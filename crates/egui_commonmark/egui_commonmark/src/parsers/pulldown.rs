@@ -3346,7 +3346,7 @@ impl CommonMarkViewerInternal {
                 // Iterate the cached events by reference and clone them one at a
                 // time; the whole stream used to be copied here with `to_vec`.
                 let event_count = events_data.len();
-                let mut events = events_data.iter().cloned().enumerate().peekable();
+                let mut events = SharedEvents::new(&events_data, 0, event_count).peekable();
                 let frontier = self.run_events(
                     ui,
                     &mut events,
@@ -3525,12 +3525,7 @@ impl CommonMarkViewerInternal {
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
             let start = frontier.event_index.min(event_count);
-            let mut events = events_data[start..]
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(offset, event)| (offset + start, event))
-                .peekable();
+            let mut events = SharedEvents::new(&events_data, start, event_count).peekable();
             let next = measurer.run_events(
                 &mut child,
                 &mut events,
@@ -3900,12 +3895,16 @@ impl CommonMarkViewerInternal {
                 let last_event_index = frontier_index
                     .map_or(last_event_index, |frontier| last_event_index.min(frontier));
 
-                let range_end = last_event_index.min(scroll_cache.events.len());
-                let events_range = if first_event_index < range_end {
-                    scroll_cache.events[first_event_index..range_end].to_vec()
-                } else {
-                    Vec::new()
-                };
+                // The slice iterates the shared stream in place: copying its
+                // events cost a frame as much as the slice held, a whole
+                // table for a table on screen (devlog 134).
+                let range_end = last_event_index
+                    .min(scroll_cache.events.len())
+                    .max(first_event_index);
+                let events_range = (
+                    std::sync::Arc::clone(&scroll_cache.events),
+                    first_event_index..range_end,
+                );
 
                 diag_report_split(
                     &scroll_cache.split_points,
@@ -3951,7 +3950,7 @@ impl CommonMarkViewerInternal {
                 first_end_y,
                 diag_viewport_min_y,
                 diag_viewport_max_y,
-                events_range.len(),
+                events_range.1.len(),
             );
 
             let slice_rect = egui::Rect::from_min_size(
@@ -3979,11 +3978,10 @@ impl CommonMarkViewerInternal {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.set_row_height(ui.text_style_height(&TextStyle::Body));
 
-                    let mut events = events_range
-                        .into_iter()
-                        .enumerate()
-                        .map(|(offset, event)| (offset + first_event_index, event))
-                        .peekable();
+                    let (slice_events, slice_range) = &events_range;
+                    let mut events =
+                        SharedEvents::new(slice_events, slice_range.start, slice_range.end)
+                            .peekable();
 
                     while let Some((index, (event, src_span))) = events.next() {
                         if events.peek().is_none() {

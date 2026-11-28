@@ -112,6 +112,57 @@ pub struct ContentGeometry {
 
 pub type EventIteratorItem<'e> = (usize, (pulldown_cmark::Event<'e>, Range<usize>));
 
+/// Iterates `events[start..end]` of a shared stream, yielding each event with
+/// its absolute index and cloning one event at a time.
+///
+/// `nth` jumps without cloning what it skips. The std adapters (`Cloned`,
+/// `Map`, `Enumerate` over them) skip by calling `next`, which clones every
+/// skipped event; a table whose parse is cached skips all of its events
+/// this way on every frame (devlog 134).
+pub struct SharedEvents<'a> {
+    events: &'a [(pulldown_cmark::Event<'static>, Range<usize>)],
+    next: usize,
+    end: usize,
+}
+
+impl<'a> SharedEvents<'a> {
+    pub fn new(
+        events: &'a [(pulldown_cmark::Event<'static>, Range<usize>)],
+        start: usize,
+        end: usize,
+    ) -> Self {
+        let end = end.min(events.len());
+        Self {
+            events,
+            next: start.min(end),
+            end,
+        }
+    }
+}
+
+impl Iterator for SharedEvents<'_> {
+    type Item = EventIteratorItem<'static>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        Some((index, self.events[index].clone()))
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.next = self.next.saturating_add(n).min(self.end);
+        self.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.end - self.next;
+        (left, Some(left))
+    }
+}
+
 /// Parse events until a desired end tag is reached or no more events are found.
 /// This is needed for multiple events that must be rendered inside a single widget
 pub fn delayed_events<'e>(
@@ -319,6 +370,53 @@ pub fn parser_options() -> Options {
 mod tests {
     use super::*;
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    fn owned_events(md: &str) -> Vec<(Event<'static>, std::ops::Range<usize>)> {
+        Parser::new_ext(md, parser_options())
+            .into_offset_iter()
+            .map(|(e, r)| (e.into_static(), r))
+            .collect()
+    }
+
+    #[test]
+    fn shared_events_yields_absolute_indices_of_its_range() {
+        let events = owned_events("# A\n\nb *c* d\n\n- e\n- f\n");
+        let got: Vec<_> = SharedEvents::new(&events, 2, 7).collect();
+        let want: Vec<_> = events[2..7]
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(offset, event)| (offset + 2, event))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(SharedEvents::new(&events, 2, 7).size_hint(), (5, Some(5)));
+        // Bounds past the stream are clamped.
+        assert_eq!(SharedEvents::new(&events, 0, usize::MAX).count(), events.len());
+        assert_eq!(SharedEvents::new(&events, 9, 3).count(), 0);
+    }
+
+    #[test]
+    fn shared_events_nth_matches_stepping_with_next() {
+        let events = owned_events("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n");
+        let len = events.len();
+        for start in 0..len {
+            for n in 0..=len {
+                let mut jumped = SharedEvents::new(&events, start, len);
+                let mut stepped = SharedEvents::new(&events, start, len);
+                for _ in 0..n {
+                    stepped.next();
+                }
+                assert_eq!(jumped.nth(n), stepped.next(), "start {start}, nth({n})");
+                // Both continue from the same place.
+                assert_eq!(jumped.next(), stepped.next(), "start {start}, after nth({n})");
+            }
+        }
+        // Through `Peekable`, as the renderer drives it: a peeked event counts.
+        let mut peekable = SharedEvents::new(&events, 0, len).peekable();
+        assert_eq!(peekable.peek().map(|(index, _)| *index), Some(0));
+        assert_eq!(peekable.nth(3).map(|(index, _)| index), Some(3));
+        assert_eq!(peekable.next().map(|(index, _)| index), Some(4));
+    }
 
     /// Helper: parse markdown, advance the iterator past the first `Tag::Item`
     /// (mirroring what `event()` does for `Tag::Item` before `item_list_wrapping`
