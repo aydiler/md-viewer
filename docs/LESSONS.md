@@ -1455,6 +1455,8 @@ parses as one nested paragraph with a `SoftBreak`, so same-row placement is vali
 ```
 Do not change renderer soft-break behavior to satisfy a fixture whose syntax expresses one paragraph.
 
+**Paragraphs too (devlog 133):** the same row swallowed a list item's second paragraph, and a paragraph after a nested list. `Tag::List` turns the paragraph newlines off, and `paragraph_end_spacing` is horizontal space in that row. `Tag::Paragraph` now ends the row with two `newline(ui)` calls (the top-level closing and opening pair) when the cursor is not at the flow's left edge. That cursor test needs no per-item state: an item's first paragraph and one after a code block already start at the edge. Keep the list gate: a footnote definition's text is meant to sit on its number's row, which also leaves the cursor off the edge.
+
 **Testing technique:** Inspect final-pass painted `Shape::Text` rectangles and assert strict top-to-bottom ordering. Response height alone can miss overlap. Keep one `CommonMarkCache` across render passes so tests match production cache lifetime and egui layout can settle.
 
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `crates/egui_commonmark/egui_commonmark/tests/wrapping.rs`, `docs/devlog/043-list-code-block-layout.md`

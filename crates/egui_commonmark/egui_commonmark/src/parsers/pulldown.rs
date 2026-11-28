@@ -5243,6 +5243,18 @@ impl CommonMarkViewerInternal {
     ) {
         match tag {
             pulldown_cmark::Tag::Paragraph => {
+                // An item's content is one wrapping row and lists turn the
+                // paragraph newlines off, so a paragraph that follows other
+                // content in the item (its first paragraph, a nested list)
+                // would continue that row. End it and leave the blank row two
+                // top-level paragraphs get: the closing and the opening
+                // newline (devlog 133). An item's first paragraph, and one
+                // after a code block (which ends its own row), start at the
+                // flow's left edge and need nothing.
+                if self.list.is_inside_a_list() && ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                    newline(ui);
+                    newline(ui);
+                }
                 self.line.try_insert_start(ui);
             }
             pulldown_cmark::Tag::Heading { level, .. } => {
