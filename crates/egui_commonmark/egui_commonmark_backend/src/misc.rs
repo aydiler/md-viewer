@@ -3609,7 +3609,8 @@ impl CommonMarkCache {
     /// (see [`measured_source_end`](Self::measured_source_end)).
     ///
     /// A block is the stretch between two of the viewer's split points, so a
-    /// list, table or blockquote counts as one block. Scrolling there makes
+    /// table or blockquote counts as one block, and so does each item of a
+    /// top-level list with everything nested in it. Scrolling there makes
     /// the viewport slice lay out that block, which records the positions
     /// inside it, such as the active search match's
     /// ([`active_search_y`](Self::active_search_y)).

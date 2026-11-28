@@ -3152,7 +3152,10 @@ impl CommonMarkViewerInternal {
             // would visually corrupt rendering. The container-state
             // check below must run after `process_event` (above) since
             // that's where the start/end of these containers updates
-            // `self.list` / `self.is_table` / `self.is_blockquote`.
+            // `self.list` / `self.is_table` / `self.is_blockquote`. The one
+            // exception is the boundary between two items of a top-level
+            // list (`item_boundary` below), which records the list state a
+            // pass needs to start there (devlog 132).
             let safe_for_split = (is_block_end || is_atomic_table)
                 && !self.list.is_inside_a_list()
                 && !self.is_table
