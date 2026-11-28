@@ -1,6 +1,6 @@
 # Fix: a list item's second paragraph starts on its own row
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/list-item-paragraphs`
 **Date:** 2026-11-28
 
@@ -52,6 +52,19 @@ footnote's text stays on its number's row.
 
 Mutations, all caught: no cursor gate (loose lists move), one newline instead
 of two (gap test), no list gate (footnote test).
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set, app
+  tests, clippy (no new warnings), `visual-regression.sh` and
+  `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` and the branch: on a document without
+  multi-paragraph items (tight, loose, task, numbered and nested lists, a code
+  block in an item, a right-to-left item, a footnote, a 300-item list) the
+  document pane is pixel-identical after opening, wheel scrolling and Page
+  Down. Only the tab name and the Explorer's file list differ. On a document
+  with multi-paragraph items, each paragraph starts on its own row at the
+  item's text column, including the one after a nested list.
 
 ## Key Discoveries
 
