@@ -233,6 +233,27 @@ pub fn delayed_events_list_item<'e>(
 }
 
 type Column<'e> = Vec<(pulldown_cmark::Event<'e>, Range<usize>)>;
+
+/// One cell of a [`ParsedTable`]: its events.
+pub type TableCell = Vec<(pulldown_cmark::Event<'static>, Range<usize>)>;
+/// One row of a [`ParsedTable`]: its cells.
+pub type TableRow = Vec<TableCell>;
+
+/// A table as the renderer lays it out, kept across frames for the cached
+/// event stream (`CommonMarkCache::parsed_table`, devlog 134): a settled table
+/// skips its events instead of copying every one of them into rows on every
+/// frame.
+#[derive(Debug)]
+pub struct ParsedTable {
+    /// Header first when there is one, then the body rows; empty rows are
+    /// dropped.
+    pub rows: Vec<TableRow>,
+    pub has_header: bool,
+    pub num_cols: usize,
+    /// Events after the table's `Start(Table)` up to and including its
+    /// `End(Table)`: what a pass skips instead of parsing them.
+    pub event_count: usize,
+}
 type Row<'e> = Vec<Column<'e>>;
 
 pub struct Table<'e> {
@@ -391,7 +412,10 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(SharedEvents::new(&events, 2, 7).size_hint(), (5, Some(5)));
         // Bounds past the stream are clamped.
-        assert_eq!(SharedEvents::new(&events, 0, usize::MAX).count(), events.len());
+        assert_eq!(
+            SharedEvents::new(&events, 0, usize::MAX).count(),
+            events.len()
+        );
         assert_eq!(SharedEvents::new(&events, 9, 3).count(), 0);
     }
 
@@ -408,7 +432,11 @@ mod tests {
                 }
                 assert_eq!(jumped.nth(n), stepped.next(), "start {start}, nth({n})");
                 // Both continue from the same place.
-                assert_eq!(jumped.next(), stepped.next(), "start {start}, after nth({n})");
+                assert_eq!(
+                    jumped.next(),
+                    stepped.next(),
+                    "start {start}, after nth({n})"
+                );
             }
         }
         // Through `Peekable`, as the renderer drives it: a peeked event counts.

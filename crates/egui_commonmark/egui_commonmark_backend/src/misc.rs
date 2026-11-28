@@ -3353,6 +3353,10 @@ pub struct CommonMarkCache {
     /// (#108). Set together with `cached_events`, so it always describes the
     /// event stream currently cached.
     rtl_block_starts: std::collections::HashSet<usize>,
+    /// Tables parsed from the cached events, by table id, with the content
+    /// hash they were parsed from. Emptied whenever the cached events change
+    /// to another text, so it holds the current document's tables only.
+    parsed_tables: HashMap<egui::Id, (u64, std::sync::Arc<crate::pulldown::ParsedTable>)>,
 
     /// Cached syntect LayoutJobs for code blocks, keyed by
     /// (content_hash, lang, theme_is_dark, mono_font_size).
@@ -3514,6 +3518,7 @@ impl Default for CommonMarkCache {
             math_rendering: HashSet::new(),
             cached_events: None,
             rtl_block_starts: Default::default(),
+            parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
         }
     }
@@ -3921,6 +3926,7 @@ impl CommonMarkCache {
         content_hash: u64,
         events: Vec<(pulldown_cmark::Event<'static>, std::ops::Range<usize>)>,
     ) {
+        self.forget_parsed_tables_unless(content_hash);
         self.cached_events = Some((content_hash, std::sync::Arc::new(events)));
     }
 
@@ -3939,7 +3945,39 @@ impl CommonMarkCache {
         content_hash: u64,
         events: crate::pulldown::ParsedEvents,
     ) {
+        self.forget_parsed_tables_unless(content_hash);
         self.cached_events = Some((content_hash, events));
+    }
+
+    fn forget_parsed_tables_unless(&mut self, content_hash: u64) {
+        if self.cached_content_hash() != Some(content_hash) {
+            self.parsed_tables.clear();
+        }
+    }
+
+    /// The table `table_id` as parsed from the cached events, if it was
+    /// parsed from the text whose events are cached now (devlog 134).
+    pub fn parsed_table(
+        &self,
+        table_id: egui::Id,
+    ) -> Option<std::sync::Arc<crate::pulldown::ParsedTable>> {
+        let content_hash = self.cached_content_hash()?;
+        self.parsed_tables
+            .get(&table_id)
+            .filter(|(hash, _)| *hash == content_hash)
+            .map(|(_, table)| std::sync::Arc::clone(table))
+    }
+
+    /// Keep `table`, parsed from the cached events, for the next passes.
+    /// Does nothing without cached events.
+    pub fn store_parsed_table(
+        &mut self,
+        table_id: egui::Id,
+        table: std::sync::Arc<crate::pulldown::ParsedTable>,
+    ) {
+        if let Some(content_hash) = self.cached_content_hash() {
+            self.parsed_tables.insert(table_id, (content_hash, table));
+        }
     }
 
     /// Move the cached events for `content_hash` out of the cache, so a pass
