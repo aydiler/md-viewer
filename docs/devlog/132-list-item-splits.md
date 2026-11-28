@@ -25,8 +25,34 @@ the viewport, and measurement can stop between items.
 - [x] Split points between top-level items, with `ItemResume`
 - [x] Slice and resumed measurement restore the list state
 - [x] Tests: items started per frame, positions against one pass, progressive geometry, stale resumes
-- [ ] Measured before/after
-- [ ] Xvfb: document pane identical to main
+- [x] Measured before/after
+- [x] Xvfb: document pane identical to main
+
+## Results
+
+Release builds, Xvfb, the block-walk probe (120 frames scrolling 120 px per
+frame inside the block, from devlog 131's harness), `main` and the branch run
+alternately, 3 rounds, load average about 2:
+
+| document | main, per frame | branch, per frame | main, first frame | branch, first frame |
+|---|---|---|---|---|
+| one list, 200 KB | 9.9 ms | 0.3 ms | 126 ms | 37 ms |
+| one list, 1 MB | 53.9 ms | 0.4 ms | 500 ms | 43 ms |
+| prose, 1 MB (control) | 0.5 ms | 0.5 ms | 40 ms | 41 ms |
+
+The 1 MB list is now measured over about 100 frames at 4 ms each instead of
+in the first frame.
+
+Xvfb, `main` against the branch on a 113 KB fixture (1,200 bullets with task
+items, nested lists, code blocks and right-to-left items; 800 loose numbered
+items starting at 7 with a heading in one; a footnote list): the document pane
+is pixel-identical after opening, 80 wheel steps, 25 Page Downs, a find-bar
+jump to a numbered item, a live edit that wraps that item onto three lines,
+outline jumps to the heading inside an item and to the heading after the lists,
+and a scrollbar track click.
+
+Seen on the way, the same on `main`: a list item's second paragraph is drawn
+on the item's first row, after its text, instead of below it.
 
 ## Key Discoveries
 

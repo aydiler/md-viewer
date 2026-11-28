@@ -1681,6 +1681,14 @@ like, and have seen it at least once.
 **Test lesson:** a check on *painted* shapes cannot show how far a pass laid out: labels outside the clip are laid out but not painted (`is_rect_visible`). The frontier-cap test passed with the cap removed until it observed recorded heading positions instead, which are set on layout.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`run_events`, `measure_from_frontier`), `crates/egui_commonmark/egui_commonmark/tests/progressive_measure.rs`, `docs/devlog/103-progressive-measure.md`
 
+### A pass resuming between list items starts at the row's top, not at `next_widget_position`
+**Context:** Devlog 132 added split points between the items of a top-level list, so the viewport slice and progressive measurement can start inside a long list.
+**Problem:** every slice that started at an item painted 15 px lower than one pass from the top, although the same boundary convention works for every other block.
+**Root cause:** the recorded boundary is `next_widget_position()`, the bottom of the empty row a block's closing `"\n"` label leaves. A paragraph or heading opens its own row with a leading newline: in one pass that newline lands on the empty row, and in a slice the first block's leading newline is skipped, so both start below it. A list item has no leading newline (`start_item` opens the row itself) and is laid out *on* that row, at its top.
+**Fix:** at an item boundary the measuring loop opens the next item's row (`List::open_next_item_row`) and records `ui.cursor().top()`; the resume state (`ItemResume`) is restored by the slice and the measurer. Clear it wherever split points are cleared: after an edit an old item boundary can be a paragraph boundary, and a slice there would continue a list that is gone (a paragraph 30 px high).
+**Test lesson:** compare *painted* positions of a slice against one pass laid out in a viewport tall enough to hold the whole document; split-point geometry alone matched for the measurer while every slice was off.
+**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`run_events`, `restore_item_resume`), `crates/egui_commonmark/egui_commonmark/src/lib.rs` (`List`), `crates/egui_commonmark/egui_commonmark/tests/list_split_points.rs`, `docs/devlog/132-list-item-splits.md`
+
 ### An offset past egui's scroll bounds leaves a velocity that outlives the clamp
 **Context:** Devlog 122. After a jump to the last heading of a 5 MB document the view slid about 580 pt back up and the heading stayed below the pane. Devlog 115 had put this down to f32 rounding.
 **Root cause:** the jump asked `ScrollArea::vertical_scroll_offset` for an offset past the deepest position. egui 0.37 treats that as overscroll and gives the area a spring-back velocity (−868 pt/s here). The renderer clamped the offset on the next frame, but the builder does not touch the velocity, so friction carried the view upward from the bottom.
