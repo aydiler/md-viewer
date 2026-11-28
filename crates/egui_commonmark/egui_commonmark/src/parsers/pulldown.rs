@@ -1074,6 +1074,98 @@ pub fn table_cells_measured_for_test() -> usize {
     TABLE_CELLS_MEASURED.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Tables `parsed_table` parsed from their events on this thread.
+    static TABLES_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tables this thread has parsed from their events. A table parses
+/// once per text and then skips its events (devlog 134); tests read this to
+/// check that a settled table parses nothing while it scrolls.
+#[doc(hidden)]
+pub fn tables_parsed_for_test() -> usize {
+    TABLES_PARSED.with(std::cell::Cell::get)
+}
+
+/// The table whose events come next in `events` (its `Start(Table)` already
+/// consumed), with those events consumed.
+///
+/// A table parsed from the cached event stream is kept in `cache` by its id;
+/// later passes over the same text skip its events with `nth`, which
+/// `SharedEvents` does without cloning them (devlog 134). Copying every event
+/// of a 1 MB table into rows on every frame was most of a frame's cost.
+fn parsed_table<'e>(
+    cache: &mut CommonMarkCache,
+    table_id: Id,
+    events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+) -> std::sync::Arc<ParsedTable> {
+    if let Some(parsed) = cache.parsed_table(table_id) {
+        if parsed.event_count > 0 {
+            let last = events.nth(parsed.event_count - 1);
+            // The skip must end exactly where parsing would have: on the
+            // table's own end tag. Ending a single event early leaves that
+            // tag to the outer loop, which takes it for another block end.
+            debug_assert!(
+                matches!(
+                    last,
+                    Some((
+                        _,
+                        (pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Table), _)
+                    ))
+                ),
+                "a cached table's skip ended on {last:?}, not on its End(Table)"
+            );
+        }
+        return parsed;
+    }
+    TABLES_PARSED.with(|count| count.set(count.get() + 1));
+    let mut event_count = 0usize;
+    let mut ended = false;
+    let Table { header, rows } = {
+        let mut counted = events.by_ref().inspect(|(_, (event, _))| {
+            event_count += 1;
+            ended = matches!(
+                event,
+                pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Table)
+            );
+        });
+        parse_table(&mut counted)
+    };
+    let to_static = |row: Vec<Vec<(pulldown_cmark::Event<'e>, Range<usize>)>>| {
+        row.into_iter()
+            .map(|cell| {
+                cell.into_iter()
+                    .map(|(event, span)| (event.into_static(), span))
+                    .collect()
+            })
+            .collect::<Vec<_>>()
+    };
+    let has_header = !header.is_empty();
+    let mut table_rows = Vec::with_capacity(rows.len() + usize::from(has_header));
+    if has_header {
+        table_rows.push(to_static(header));
+    }
+    // Drop trailing empty rows that pulldown_cmark sometimes appends.
+    table_rows.extend(
+        rows.into_iter()
+            .filter(|row| !row.is_empty())
+            .map(to_static),
+    );
+    let num_cols = table_rows.first().map_or(0, Vec::len);
+    let parsed = std::sync::Arc::new(ParsedTable {
+        rows: table_rows,
+        has_header,
+        num_cols,
+        event_count,
+    });
+    // A stream that ends inside the table gives a partial parse: use it for
+    // this pass, but don't keep it.
+    if ended {
+        cache.store_parsed_table(table_id, std::sync::Arc::clone(&parsed));
+    }
+    parsed
+}
+
 fn table_cell_height(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     line_height: f32,
@@ -3346,7 +3438,7 @@ impl CommonMarkViewerInternal {
                 // Iterate the cached events by reference and clone them one at a
                 // time; the whole stream used to be copied here with `to_vec`.
                 let event_count = events_data.len();
-                let mut events = events_data.iter().cloned().enumerate().peekable();
+                let mut events = SharedEvents::new(&events_data, 0, event_count).peekable();
                 let frontier = self.run_events(
                     ui,
                     &mut events,
@@ -3525,12 +3617,7 @@ impl CommonMarkViewerInternal {
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
             let start = frontier.event_index.min(event_count);
-            let mut events = events_data[start..]
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(offset, event)| (offset + start, event))
-                .peekable();
+            let mut events = SharedEvents::new(&events_data, start, event_count).peekable();
             let next = measurer.run_events(
                 &mut child,
                 &mut events,
@@ -3900,12 +3987,16 @@ impl CommonMarkViewerInternal {
                 let last_event_index = frontier_index
                     .map_or(last_event_index, |frontier| last_event_index.min(frontier));
 
-                let range_end = last_event_index.min(scroll_cache.events.len());
-                let events_range = if first_event_index < range_end {
-                    scroll_cache.events[first_event_index..range_end].to_vec()
-                } else {
-                    Vec::new()
-                };
+                // The slice iterates the shared stream in place: copying its
+                // events cost a frame as much as the slice held, a whole
+                // table for a table on screen (devlog 134).
+                let range_end = last_event_index
+                    .min(scroll_cache.events.len())
+                    .max(first_event_index);
+                let events_range = (
+                    std::sync::Arc::clone(&scroll_cache.events),
+                    first_event_index..range_end,
+                );
 
                 diag_report_split(
                     &scroll_cache.split_points,
@@ -3951,7 +4042,7 @@ impl CommonMarkViewerInternal {
                 first_end_y,
                 diag_viewport_min_y,
                 diag_viewport_max_y,
-                events_range.len(),
+                events_range.1.len(),
             );
 
             let slice_rect = egui::Rect::from_min_size(
@@ -3979,11 +4070,10 @@ impl CommonMarkViewerInternal {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.set_row_height(ui.text_style_height(&TextStyle::Body));
 
-                    let mut events = events_range
-                        .into_iter()
-                        .enumerate()
-                        .map(|(offset, event)| (offset + first_event_index, event))
-                        .peekable();
+                    let (slice_events, slice_range) = &events_range;
+                    let mut events =
+                        SharedEvents::new(slice_events, slice_range.start, slice_range.end)
+                            .peekable();
 
                     while let Some((index, (event, src_span))) = events.next() {
                         if events.peek().is_none() {
@@ -4333,16 +4423,17 @@ impl CommonMarkViewerInternal {
 
             // Consume events into header/rows up front so we know the column count
             // (TableBuilder requires the column count declared before rendering).
-            // `header` is a Vec<Cell> for a single header row, so `header.len()` is
-            // the column count. Each row in `rows` is itself a Vec<Cell>.
-            let Table { header, rows } = parse_table(events);
-            // Drop trailing empty rows that pulldown_cmark sometimes appends.
-            let rows: Vec<_> = rows.into_iter().filter(|r| !r.is_empty()).collect();
-            let num_cols = if !header.is_empty() {
-                header.len()
+            // A settled table skips its events and reuses its rows (devlog 134).
+            let parsed = parsed_table(cache, id, events);
+            let table_rows: &[TableRow] = &parsed.rows;
+            // The header row when there is one, its cells, and the body rows.
+            let header: &[TableCell] = if parsed.has_header {
+                &table_rows[0]
             } else {
-                rows.first().map(|r| r.len()).unwrap_or(0)
+                &[]
             };
+            let rows = &table_rows[usize::from(parsed.has_header)..];
+            let num_cols = parsed.num_cols;
             let line_h = body_line_height(ui, options);
 
             if num_cols == 0 {
@@ -4433,16 +4524,11 @@ impl CommonMarkViewerInternal {
                     (minimum_widths, desired_widths)
                 }
             };
-            let mut table_rows = Vec::with_capacity(rows.len() + usize::from(!header.is_empty()));
-            if !header.is_empty() {
-                table_rows.push(header);
-            }
-            table_rows.extend(rows);
             let content_digest = match measurements.as_mut() {
                 Some(measured) => *measured
                     .digest
-                    .get_or_insert_with(|| markdown_table_digest(&table_rows)),
-                None => markdown_table_digest(&table_rows),
+                    .get_or_insert_with(|| markdown_table_digest(table_rows)),
+                None => markdown_table_digest(table_rows),
             };
             let (table_frame, baseline_widths, visible_column_budget) =
                 framed_table_widths(ui, &desired_widths, &minimum_widths, table_bound);

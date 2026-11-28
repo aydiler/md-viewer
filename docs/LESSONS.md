@@ -1986,3 +1986,14 @@ An empty first list is the assertion worth making. It also explains rises in the
 - **A nested list item's indent includes its parent's marker.** A left-to-right nested item lives inside the parent item's content area, so its step from the parent is marker slot + gap + indentation spaces (33 px at default settings), not the spaces alone. The first mirrored version took only the spaces and came out at 15 px; `nested_rtl_items_indent_from_the_right_as_far_as_ltr_items_do_from_the_left` now compares the two directions directly instead of asserting "some" indent (devlog 092).
 - **Tables stretch to the pane (#211).** A header's text extent says nothing about where its column ends; measure a column's right edge from the next column's start.
 **Files:** `crates/epaint/PATCH.md`, `src/system_fonts.rs`, `docs/devlog/090-bidi.md`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`render_rtl_block`, `render_rtl_item`), `tests/rtl_links.rs`, `docs/devlog/091-rtl-paragraph-alignment.md`, `docs/devlog/092-rtl-lists-and-tables.md`
+
+### Skipping events through std iterator adapters still clones them
+**Context:** Devlog 134 — a table whose parse is cached skips its events with `nth` instead of parsing them.
+
+**Root cause:** `Cloned`, `Map` (and `Enumerate` over them) don't override `nth`/`advance_by`; the default calls `next` for every skipped item, so `events.iter().cloned().enumerate().nth(n)` still clones all `n` events. `Peekable::nth` and `Enumerate::nth` do forward to the inner iterator's `nth`, so only the innermost iterator decides the cost.
+
+**Fix:** `SharedEvents` (backend `pulldown.rs`) iterates the shared stream by index and overrides `nth` as an O(1) jump. Use it wherever a pass iterates `ParsedEvents`; a skip that must land on a particular event is cheap to check (`parsed_table` asserts it ends on `End(Table)` in debug builds).
+
+**Also:** don't cache per-block data in egui temp data under a table id — the id contains the source offset, so every edit above the block makes a new key and the old entry (a full copy of a large table) stays. Keep it in `CommonMarkCache` and empty it when the cached stream changes.
+
+**Mutation testing gotcha:** `cargo test --test a --test b` stops at the first failing binary; with a mutation, run with `--no-fail-fast` or the later binaries never report.
