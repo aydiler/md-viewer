@@ -1,7 +1,7 @@
 # Feature: Long lists lay out only the items near the viewport
 
-**Status:** 🚧 In Progress
-**Branch:** `perf/list-item-splits`
+**Status:** ✅ Complete
+**Branch:** `perf/list-item-splits` (PR #309)
 **Date:** 2026-11-28
 
 ## Summary
