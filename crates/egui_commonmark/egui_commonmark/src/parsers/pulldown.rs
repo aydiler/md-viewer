@@ -10,8 +10,9 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
-    blockquote, footnote, footnote_start, heading_end_spacing, heading_start_spacing, newline,
-    paragraph_end_spacing, rule, soft_break, ImmutableCheckbox,
+    blockquote, blockquote_frame, footnote, footnote_start, heading_end_spacing,
+    heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule, soft_break,
+    ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
 };
 use egui_commonmark_backend_extended::misc::*;
 use egui_commonmark_backend_extended::pulldown::*;
@@ -399,6 +400,36 @@ fn rtl_block_starts(
                 starts.insert(span.start);
             }
             _ => {}
+        }
+    }
+    starts
+}
+
+/// Source starts of the blockquotes whose first text starts with `[!`: they
+/// may be alerts (`parse_alerts`), which need their first paragraph before
+/// anything is laid out, so they are laid out in one piece (devlog 136).
+fn alert_quote_starts(
+    events: &[(pulldown_cmark::Event<'_>, Range<usize>)],
+) -> std::collections::HashSet<usize> {
+    use pulldown_cmark::{Event, Tag};
+    let mut starts = std::collections::HashSet::new();
+    for (index, (event, span)) in events.iter().enumerate() {
+        if !matches!(event, Event::Start(Tag::BlockQuote(_))) {
+            continue;
+        }
+        // The text `parse_alerts` reads: everything up to the first end tag
+        // or line break, which pulldown-cmark may split into several events
+        // (`[`, `!NOTE`, `]`).
+        let mut ident = String::new();
+        for (event, _) in &events[index + 1..] {
+            match event {
+                Event::Text(text) => ident.push_str(text),
+                Event::End(_) | Event::SoftBreak | Event::HardBreak => break,
+                _ => {}
+            }
+        }
+        if ident.trim_start().starts_with("[!") {
+            starts.insert(span.start);
         }
     }
     starts
@@ -1072,6 +1103,23 @@ thread_local! {
 #[doc(hidden)]
 pub fn table_cells_measured_for_test() -> usize {
     TABLE_CELLS_MEASURED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Events laid out inside blockquotes on this thread, for tests.
+    static QUOTE_EVENTS_LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many events this thread has laid out inside blockquotes. A frame lays
+/// out only the blocks of a long quote near the viewport (devlog 136); tests
+/// read this to check that.
+#[doc(hidden)]
+pub fn quote_events_laid_out_for_test() -> usize {
+    QUOTE_EVENTS_LAID_OUT.with(std::cell::Cell::get)
+}
+
+fn count_quote_event() {
+    QUOTE_EVENTS_LAID_OUT.with(|count| count.set(count.get() + 1));
 }
 
 thread_local! {
@@ -2632,6 +2680,19 @@ fn record_active_search_content_y(
     ));
 }
 
+/// A top-level blockquote whose frame is open while its events are laid out
+/// one at a time (devlog 136). A pass that starts or stops between two of its
+/// top-level blocks opens or closes the frame there.
+struct OpenQuote {
+    prepared: egui::containers::frame::Prepared,
+    /// Placeholder for the bar, painted behind the content once the frame
+    /// closes and its height is known.
+    bar: egui::layers::ShapeIdx,
+    top_inset: f32,
+    /// Tags open inside the quote: 0 between two of its top-level blocks.
+    depth: usize,
+}
+
 /// Newline logic is constructed by the following:
 /// All elements try to insert a newline before them (if they are allowed)
 /// and end their own line.
@@ -2705,6 +2766,12 @@ pub struct CommonMarkViewerInternal {
     def_list: DefinitionList,
     is_table: bool,
     is_blockquote: bool,
+    /// The top-level blockquote being laid out a block at a time: its frame
+    /// stays open across events (devlog 136).
+    open_quote: Option<OpenQuote>,
+    /// List-item and definition flows being laid out; a quote inside one is
+    /// laid out in one piece.
+    nested_flows: usize,
     checkbox_events: Vec<CheckboxClickEvent>,
 
     /// Track current heading for position recording
@@ -2775,6 +2842,8 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
+            open_quote: None,
+            nested_flows: 0,
             checkbox_events: Vec::new(),
             frontmatter: None,
             current_heading_y: None,
@@ -2804,6 +2873,90 @@ impl CommonMarkViewerInternal {
         self.line.should_start_newline = resume.should_start_newline;
         self.line.should_end_newline = resume.should_end_newline;
         self.line.should_not_start_newline_forced = false;
+    }
+
+    /// Continue a top-level blockquote from a boundary between two of its
+    /// blocks: reopen its frame, whose bar runs on from the pass's top
+    /// without an inset (devlog 136).
+    fn resume_quote(&mut self, ui: &mut Ui) {
+        self.open_quote_frame(ui, 0.0);
+    }
+
+    fn open_quote_frame(&mut self, ui: &mut Ui, top_inset: f32) {
+        let bar = ui.painter().add(egui::Shape::Noop);
+        let prepared = blockquote_frame().begin(ui);
+        self.is_blockquote = true;
+        self.text_style.quote = true;
+        self.open_quote = Some(OpenQuote {
+            prepared,
+            bar,
+            top_inset,
+            depth: 0,
+        });
+    }
+
+    /// Close the open quote's frame and paint its bar. `ended` is false when
+    /// the pass stops inside the quote: the bar then runs to the frame's
+    /// bottom, where the next pass's part continues it.
+    fn close_quote_frame(&mut self, ui: &mut Ui, ended: bool) {
+        let Some(quote) = self.open_quote.take() else {
+            return;
+        };
+        let accent = ui.visuals().weak_text_color();
+        let rect = quote.prepared.end(ui).rect;
+        let bottom_inset = if ended { BLOCKQUOTE_BAR_INSET } else { 0.0 };
+        paint_blockquote_bar(ui, quote.bar, rect, accent, quote.top_inset, bottom_inset);
+        self.text_style.quote = false;
+        if !ended {
+            self.is_blockquote = false;
+        }
+    }
+
+    /// Lay out one event of the open quote in its frame, as `blockquote()`
+    /// lays out the events it collects; `End(BlockQuote)` closes the quote.
+    #[allow(clippy::too_many_arguments)]
+    fn quote_event<'e>(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        event: pulldown_cmark::Event,
+        src_span: Range<usize>,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        max_width: f32,
+    ) {
+        let Some(mut quote) = self.open_quote.take() else {
+            return;
+        };
+        count_quote_event();
+        // `blockquote()` collects up to the first `End(BlockQuote)`, a nested
+        // quote's included, and so does this.
+        let ends_quote = matches!(
+            event,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_))
+        );
+        match &event {
+            pulldown_cmark::Event::Start(_) => quote.depth += 1,
+            pulldown_cmark::Event::End(_) => quote.depth = quote.depth.saturating_sub(1),
+            _ => {}
+        }
+        self.event(
+            &mut quote.prepared.content_ui,
+            event,
+            src_span,
+            cache,
+            options,
+            max_width,
+        );
+        self.open_quote = Some(quote);
+        if ends_quote {
+            self.close_quote_frame(ui, true);
+            if events.peek().is_none() {
+                self.line.should_end_newline_forced = false;
+            }
+            self.line.try_insert_end(ui);
+            self.is_blockquote = false;
+        }
     }
 }
 
@@ -3193,6 +3346,7 @@ impl CommonMarkViewerInternal {
         let owned_events: Vec<(pulldown_cmark::Event<'static>, Range<usize>)> =
             super::latex_delimiters::parse_events(text, math_enabled, options.render_frontmatter);
         cache.set_rtl_block_starts(rtl_block_starts(&owned_events));
+        cache.set_alert_quote_starts(alert_quote_starts(&owned_events));
         let events = std::sync::Arc::new(owned_events);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
@@ -3237,7 +3391,11 @@ impl CommonMarkViewerInternal {
             (f64::from((screen_y - origin_screen_y).max(0.0)) + origin_content_y) as f32
         };
         while let Some((index, (e, src_span))) = events.next() {
-            let start_position = ui.next_widget_position();
+            // Inside an open quote, blocks are laid out in its frame.
+            let start_position = match &self.open_quote {
+                Some(quote) => quote.prepared.content_ui.next_widget_position(),
+                None => ui.next_widget_position(),
+            };
             let src_end = src_span.end;
             // Add a viewport-skip waypoint at every block-level end (not
             // just list-internal ends as the original code did). Without
@@ -3285,10 +3443,12 @@ impl CommonMarkViewerInternal {
             // would visually corrupt rendering. The container-state
             // check below must run after `process_event` (above) since
             // that's where the start/end of these containers updates
-            // `self.list` / `self.is_table` / `self.is_blockquote`. The one
-            // exception is the boundary between two items of a top-level
-            // list (`item_boundary` below), which records the list state a
-            // pass needs to start there (devlog 132).
+            // `self.list` / `self.is_table` / `self.is_blockquote`. Two
+            // exceptions record what a pass needs to start there: the
+            // boundary between two items of a top-level list
+            // (`item_boundary` below, devlog 132) and the one between two
+            // top-level blocks of a top-level quote (`quote_boundary`, devlog
+            // 136).
             let safe_for_split = (is_block_end || is_atomic_table)
                 && !self.list.is_inside_a_list()
                 && !self.is_table
@@ -3307,6 +3467,26 @@ impl CommonMarkViewerInternal {
                         (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item), _)
                     ))
                 );
+            // Between two top-level blocks of a top-level quote, whose frame
+            // is open. A pass that starts here reopens it
+            // (`quote_boundaries`, devlog 136).
+            let quote_boundary = is_block_end
+                && self
+                    .open_quote
+                    .as_ref()
+                    .is_some_and(|quote| quote.depth == 0)
+                && !self.list.is_inside_a_list()
+                && !self.is_table
+                && !matches!(
+                    events.peek(),
+                    None | Some((
+                        _,
+                        (
+                            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_)),
+                            _
+                        )
+                    ))
+                );
 
             if let Some(source_id) = split_points_id {
                 if item_boundary {
@@ -3314,13 +3494,17 @@ impl CommonMarkViewerInternal {
                     // `start_item`, so the boundary is that row's top.
                     self.list.open_next_item_row(ui);
                 }
-                if safe_for_split || item_boundary {
+                if safe_for_split || item_boundary || quote_boundary {
                     // An item has no leading newline: it starts at the top
                     // of the row opened for it, where a pass resuming there
                     // must start too. Other blocks open their own row, and
                     // their boundary is where the bootstrap's cursor stands.
                     let end_position = if item_boundary {
                         egui::pos2(ui.cursor().left(), ui.cursor().top())
+                    } else if let Some(quote) = &self.open_quote {
+                        // The quote's paragraphs keep their newlines, so the
+                        // boundary is where a top-level one's would be.
+                        quote.prepared.content_ui.next_widget_position()
                     } else {
                         ui.next_widget_position()
                     };
@@ -3349,6 +3533,9 @@ impl CommonMarkViewerInternal {
                             .split_points
                             .push((split_index, relative_start, relative_end));
                     }
+                    if quote_boundary {
+                        scroll_cache.quote_boundaries.insert(split_index);
+                    }
                     if item_boundary {
                         scroll_cache.item_resumes.insert(
                             split_index,
@@ -3367,15 +3554,24 @@ impl CommonMarkViewerInternal {
                             if index == first_index {
                                 self.line.should_not_start_newline_forced = false;
                             }
-                            let row = ui.cursor();
+                            // Inside a quote the next block continues the
+                            // frame's row, not the outer ui's, which still
+                            // stands where the quote began.
+                            let (row, min_rect) = match &self.open_quote {
+                                Some(quote) => (
+                                    quote.prepared.content_ui.cursor(),
+                                    quote.prepared.content_ui.min_rect(),
+                                ),
+                                None => (ui.cursor(), ui.min_rect()),
+                            };
+                            self.close_quote_frame(ui, false);
                             return Some(MeasureFrontier {
                                 event_index: split_index,
                                 y: end_y,
                                 src_end,
                                 row_top: f64::from(row.top() - origin_screen_y) + origin_content_y,
-                                min_rect_bottom: f64::from(
-                                    ui.min_rect().bottom() - origin_screen_y,
-                                ) + origin_content_y,
+                                min_rect_bottom: f64::from(min_rect.bottom() - origin_screen_y)
+                                    + origin_content_y,
                             });
                         }
                     }
@@ -3386,6 +3582,7 @@ impl CommonMarkViewerInternal {
                 self.line.should_not_start_newline_forced = false;
             }
         }
+        self.close_quote_frame(ui, false);
         None
     }
 
@@ -3654,6 +3851,20 @@ impl CommonMarkViewerInternal {
             {
                 measurer.restore_item_resume(resume);
             }
+            if scroll_cache(cache, &source_id)
+                .quote_boundaries
+                .contains(&frontier.event_index)
+            {
+                // The frame's content starts on the frontier's row and
+                // reaches as far down as the bootstrap's did, as the child's
+                // does above.
+                measurer.resume_quote(&mut child);
+                if let Some(quote) = measurer.open_quote.as_mut() {
+                    quote.prepared.content_ui.expand_to_include_y(
+                        rect.top() + (frontier.min_rect_bottom - frontier.row_top) as f32,
+                    );
+                }
+            }
 
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
@@ -3757,6 +3968,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -3768,6 +3980,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -3778,6 +3991,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -4067,6 +4281,9 @@ impl CommonMarkViewerInternal {
                 .item_resumes
                 .get(&first_event_index)
                 .copied();
+            let resumes_quote = scroll_cache(cache, &source_id)
+                .quote_boundaries
+                .contains(&first_event_index);
 
             // Match egui's show_rows strategy: size the parent to the full
             // document, then place only the visible slice in an absolute child.
@@ -4110,6 +4327,10 @@ impl CommonMarkViewerInternal {
                     }
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.set_row_height(ui.text_style_height(&TextStyle::Body));
+                    // After the spacing: the quote's frame takes its style.
+                    if resumes_quote {
+                        self.resume_quote(ui);
+                    }
 
                     let (slice_events, slice_range) = &events_range;
                     let mut events =
@@ -4141,6 +4362,8 @@ impl CommonMarkViewerInternal {
                             self.line.should_not_start_newline_forced = false;
                         }
                     }
+                    // A slice that ends inside a quote closes its frame there.
+                    self.close_quote_frame(ui, false);
                 },
             );
 
@@ -4259,9 +4482,18 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if self.open_quote.is_some() {
+            self.quote_event(ui, events, event, src_span, cache, options, max_width);
+            return;
+        }
         let table_source_start = matches!(
             &event,
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
+        )
+        .then_some(src_span.start);
+        let quote_source_start = matches!(
+            &event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
         )
         .then_some(src_span.start);
         self.event(ui, event, src_span, cache, options, max_width);
@@ -4269,7 +4501,7 @@ impl CommonMarkViewerInternal {
         self.def_list_def_wrapping(events, max_width, cache, options, ui);
         self.item_list_wrapping(events, max_width, cache, options, ui);
         self.table(events, cache, options, ui, max_width, table_source_start);
-        self.blockquote(events, max_width, cache, options, ui);
+        self.blockquote(events, max_width, cache, options, ui, quote_source_start);
     }
 
     fn def_list_def_wrapping<'e>(
@@ -4282,6 +4514,7 @@ impl CommonMarkViewerInternal {
     ) {
         if self.def_list.is_def_list_def {
             self.def_list.is_def_list_def = false;
+            self.nested_flows += 1;
 
             let item_events = delayed_events(events, |tag| {
                 matches!(tag, pulldown_cmark::TagEnd::DefinitionListDefinition)
@@ -4346,6 +4579,7 @@ impl CommonMarkViewerInternal {
             ) {
                 self.line.try_insert_end(ui);
             }
+            self.nested_flows -= 1;
         }
     }
 
@@ -4359,6 +4593,7 @@ impl CommonMarkViewerInternal {
     ) {
         if self.is_list_item {
             self.is_list_item = false;
+            self.nested_flows += 1;
 
             let item_events = delayed_events_list_item(events);
             let mut events_iter = item_events.into_iter().enumerate().peekable();
@@ -4398,6 +4633,7 @@ impl CommonMarkViewerInternal {
                     }
                 },
             );
+            self.nested_flows -= 1;
         }
     }
 
@@ -4408,8 +4644,27 @@ impl CommonMarkViewerInternal {
         cache: &mut CommonMarkCache,
         options: &CommonMarkOptions,
         ui: &mut Ui,
+        quote_source_start: Option<usize>,
     ) {
         if self.is_blockquote {
+            // A top-level quote that is no alert keeps its frame open and is
+            // laid out one event at a time, so a pass can start or stop
+            // between its blocks (devlog 136). Alerts need their first
+            // paragraph up front; a quote inside a list item or definition
+            // stays inside that flow's single pass, and so does one whose
+            // newline rules a footnote definition changed, which a pass
+            // starting inside it would not know.
+            if self.nested_flows == 0
+                && !self.list.is_inside_a_list()
+                && self.line.should_start_newline
+                && self.line.should_end_newline
+                && quote_source_start.is_some_and(|start| !cache.is_alert_quote(start))
+            {
+                self.line.try_insert_start(ui);
+                self.line.should_not_start_newline_forced = false;
+                self.open_quote_frame(ui, BLOCKQUOTE_BAR_INSET);
+                return;
+            }
             let mut collected_events = delayed_events(events, |tag| {
                 matches!(tag, pulldown_cmark::TagEnd::BlockQuote(_))
             });
@@ -4429,6 +4684,7 @@ impl CommonMarkViewerInternal {
                 blockquote(ui, ui.visuals().weak_text_color(), |ui| {
                     self.text_style.quote = true;
                     for (event, src_span) in collected_events {
+                        count_quote_event();
                         self.event(ui, event, src_span, cache, options, max_width);
                     }
                     self.text_style.quote = false;

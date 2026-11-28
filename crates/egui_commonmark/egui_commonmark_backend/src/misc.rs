@@ -3353,6 +3353,10 @@ pub struct CommonMarkCache {
     /// (#108). Set together with `cached_events`, so it always describes the
     /// event stream currently cached.
     rtl_block_starts: std::collections::HashSet<usize>,
+    /// Source starts of the blockquotes whose first text starts with `[!`,
+    /// which may be alerts. Set together with `cached_events`. They are laid
+    /// out in one piece, the others a block at a time (devlog 136).
+    alert_quote_starts: std::collections::HashSet<usize>,
     /// Tables parsed from the cached events, by table id, with the content
     /// hash they were parsed from. Emptied whenever the cached events change
     /// to another text, so it holds the current document's tables only.
@@ -3518,6 +3522,7 @@ impl Default for CommonMarkCache {
             math_rendering: HashSet::new(),
             cached_events: None,
             rtl_block_starts: Default::default(),
+            alert_quote_starts: Default::default(),
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
         }
@@ -3614,8 +3619,9 @@ impl CommonMarkCache {
     /// (see [`measured_source_end`](Self::measured_source_end)).
     ///
     /// A block is the stretch between two of the viewer's split points, so a
-    /// table or blockquote counts as one block, and so does each item of a
-    /// top-level list with everything nested in it. Scrolling there makes
+    /// table counts as one block, and so does each item of a top-level list
+    /// with everything nested in it and each top-level block of a top-level
+    /// blockquote. Scrolling there makes
     /// the viewport slice lay out that block, which records the positions
     /// inside it, such as the active search match's
     /// ([`active_search_y`](Self::active_search_y)).
@@ -4008,6 +4014,18 @@ impl CommonMarkCache {
     /// right to left.
     pub fn is_rtl_block(&self, source_start: usize) -> bool {
         self.rtl_block_starts.contains(&source_start)
+    }
+
+    /// Record which blockquotes (by source start offset) may be alerts.
+    /// Replaces the previous set.
+    pub fn set_alert_quote_starts(&mut self, starts: std::collections::HashSet<usize>) {
+        self.alert_quote_starts = starts;
+    }
+
+    /// Whether the blockquote starting at `source_start` may be an alert: its
+    /// first text starts with `[!`.
+    pub fn is_alert_quote(&self, source_start: usize) -> bool {
+        self.alert_quote_starts.contains(&source_start)
     }
 }
 
