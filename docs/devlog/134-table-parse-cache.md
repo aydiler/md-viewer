@@ -1,6 +1,6 @@
 # Perf: a large table stops copying all its events on every frame
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `perf/table-parse-cache`
 **Date:** 2026-11-28
 
@@ -19,8 +19,30 @@ events, which holds the whole table when a table is on screen.
 - [x] Slice and measuring passes use it instead of `to_vec()` / `iter().cloned().enumerate()`
 - [x] Parsed table kept in `CommonMarkCache` for the cached stream, its events skipped on a hit
 - [x] Tests, mutations
-- [ ] Measured before/after
-- [ ] Xvfb: document pane identical to main
+- [x] Measured before/after
+- [x] Xvfb: document pane identical to main
+
+## Measured
+
+Release probe builds, Xvfb, `main` (1f6494f) and the branch alternating, 3
+rounds, load average 8–18 on 16 cores. Walk median per frame and the first
+frame:
+
+| document | main, per frame | branch, per frame | main, first frame | branch, first frame |
+|---|---|---|---|---|
+| one table, 1 MB | 27.7–30.5 ms | 0.7–0.9 ms | 0.84–1.45 s | 0.77–0.90 s |
+| one table, 200 KB | 6.0–6.7 ms | 0.5–0.6 ms | 180–346 ms | 190–238 ms |
+| prose 1 MB (control) | 0.7–0.8 ms | 0.7–0.8 ms | 43–46 ms | 44–46 ms |
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, `main` and the branch on a 400-row table: the document pane is
+  pixel-identical (0 px) after opening, dragging the Note column narrower,
+  wheel scrolling, Page Down, a find-bar search and a live edit that makes a
+  row taller.
 
 ## Architecture
 
@@ -56,8 +78,25 @@ uncaught by the new tests: the leftover `End(Table)` reaches the outer loop as
 a harmless block end. The `debug_assert` on the skip's last event now catches
 it in every test.
 
+## Found on the way (also on `main`)
+
+- **A find-bar jump to a match deep inside a large table doesn't scroll to
+  it.** The bar reports the match (1/1 for "for row 350" in a 400-row table),
+  but the view stays at the table's top. A table is one block, so the jump
+  scrolls to its measured top, and egui_extras never lays out the matching
+  row there, so its position is never recorded. Identical on `main`.
+
 ## Key Discoveries
 
 - `Cloned`, `Map` and `Enumerate` don't override `nth`; skipping through them
   calls `next` and clones every skipped event. `Peekable::nth` and
   `Enumerate::nth` do forward to the inner iterator's `nth`.
+- Egui temp data keyed by table id would have leaked: the id contains the
+  source offset, so an edit above a large table makes a new key and leaves
+  the old copy behind.
+
+## Future Improvements
+
+- A find-bar jump into a large table (above).
+- The first frame still measures every row of a table once.
+- Huge blockquotes (20 ms per frame at 1 MB) are still one block.
