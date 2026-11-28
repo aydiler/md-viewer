@@ -2572,6 +2572,9 @@ pub struct CommonMarkViewerInternal {
     def_list: DefinitionList,
     is_table: bool,
     is_blockquote: bool,
+    /// Inside a footnote definition, whose blocks share rows (its list
+    /// starts after its label): a list there stays one block (devlog 132).
+    is_footnote_definition: bool,
     checkbox_events: Vec<CheckboxClickEvent>,
 
     /// Track current heading for position recording
@@ -2642,6 +2645,7 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
+            is_footnote_definition: false,
             checkbox_events: Vec::new(),
             frontmatter: None,
             current_heading_y: None,
@@ -3128,10 +3132,8 @@ impl CommonMarkViewerInternal {
             // Likewise `Start(Item)` consumes its whole item, nested lists
             // included. Between two items of a top-level list the loop can
             // split too, given the list state to resume with (devlog 132).
-            let is_item_start = matches!(
-                &e,
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item)
-            );
+            let is_item_start =
+                matches!(&e, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item));
 
             if events.peek().is_none() {
                 self.line.should_end_newline_forced = false;
@@ -3166,9 +3168,13 @@ impl CommonMarkViewerInternal {
                 && self.list.depth() == 1
                 && !self.is_table
                 && !self.is_blockquote
+                && !self.is_footnote_definition
                 && matches!(
                     events.peek(),
-                    Some((_, (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item), _)))
+                    Some((
+                        _,
+                        (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item), _)
+                    ))
                 );
 
             if let Some(source_id) = split_points_id {
@@ -3178,7 +3184,15 @@ impl CommonMarkViewerInternal {
                     self.list.open_next_item_row(ui);
                 }
                 if safe_for_split || item_boundary {
-                    let end_position = ui.next_widget_position();
+                    // An item has no leading newline: it starts at the top
+                    // of the row opened for it, where a pass resuming there
+                    // must start too. Other blocks open their own row, and
+                    // their boundary is where the bootstrap's cursor stands.
+                    let end_position = if item_boundary {
+                        egui::pos2(ui.cursor().left(), ui.cursor().top())
+                    } else {
+                        ui.next_widget_position()
+                    };
                     let split_index = if is_atomic_table || item_boundary {
                         events
                             .peek()
@@ -5304,6 +5318,7 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {
+                self.is_footnote_definition = true;
                 self.line.try_insert_start(ui);
 
                 self.line.should_start_newline = false;
@@ -5514,6 +5529,7 @@ impl CommonMarkViewerInternal {
                 self.list.flush_pending_markers(ui, None);
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
+                self.is_footnote_definition = false;
                 self.line.should_start_newline = true;
                 self.line.should_end_newline = true;
                 self.line.try_insert_end(ui);
