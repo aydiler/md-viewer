@@ -1,7 +1,7 @@
 # Perf: a large table stops copying all its events on every frame
 
 **Status:** ✅ Complete
-**Branch:** `perf/table-parse-cache`
+**Branch:** `perf/table-parse-cache` (PR #311)
 **Date:** 2026-11-28
 
 ## Summary
