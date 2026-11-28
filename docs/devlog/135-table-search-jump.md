@@ -1,6 +1,6 @@
 # Fix: a find-bar jump reaches a match deep inside a large table
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/table-search-jump`
 **Date:** 2026-11-28
 
@@ -41,6 +41,17 @@ screens below a table.
 
 Mutations, all caught: no row spacing, row off by one, nothing recorded, the
 table's source range ignored.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` (2633ccd) and the branch on a 400-row table:
+  opening, dragging a column narrower, wheel scrolling and Page Down are
+  pixel-identical (0 px). Searching "for row 350": `main` stays at the
+  table's top, the branch shows row 350 highlighted about a third of the way
+  down the pane; the live edit of row 352 that follows shows the taller row.
 
 ## Key Discoveries
 
