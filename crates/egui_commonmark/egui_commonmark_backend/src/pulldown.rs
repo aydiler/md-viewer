@@ -250,6 +250,13 @@ pub struct ParsedTable {
     pub rows: Vec<TableRow>,
     pub has_header: bool,
     pub num_cols: usize,
+    /// Each row's first source offset, in `rows` order: where the first event
+    /// of any of its cells starts. A row without events repeats the previous
+    /// row's start. Finds the row holding a source offset (devlog 135).
+    pub row_starts: Vec<usize>,
+    /// The source the table spans, from its first event after
+    /// `Start(Table)` to the end of its `End(Table)`.
+    pub source_range: Range<usize>,
     /// Events after the table's `Start(Table)` up to and including its
     /// `End(Table)`: what a pass skips instead of parsing them.
     pub event_count: usize,

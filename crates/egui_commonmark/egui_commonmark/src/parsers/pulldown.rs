@@ -1121,9 +1121,14 @@ fn parsed_table<'e>(
     TABLES_PARSED.with(|count| count.set(count.get() + 1));
     let mut event_count = 0usize;
     let mut ended = false;
+    let mut source_range: Option<Range<usize>> = None;
     let Table { header, rows } = {
-        let mut counted = events.by_ref().inspect(|(_, (event, _))| {
+        let mut counted = events.by_ref().inspect(|(_, (event, span))| {
             event_count += 1;
+            source_range = Some(match source_range.take() {
+                Some(range) => range.start.min(span.start)..range.end.max(span.end),
+                None => span.clone(),
+            });
             ended = matches!(
                 event,
                 pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Table)
@@ -1136,9 +1141,9 @@ fn parsed_table<'e>(
             .map(|cell| {
                 cell.into_iter()
                     .map(|(event, span)| (event.into_static(), span))
-                    .collect()
+                    .collect::<TableCell>()
             })
-            .collect::<Vec<_>>()
+            .collect::<TableRow>()
     };
     let has_header = !header.is_empty();
     let mut table_rows = Vec::with_capacity(rows.len() + usize::from(has_header));
@@ -1152,11 +1157,22 @@ fn parsed_table<'e>(
             .map(to_static),
     );
     let num_cols = table_rows.first().map_or(0, Vec::len);
+    let source_range = source_range.unwrap_or(0..0);
+    let mut row_starts = Vec::with_capacity(table_rows.len());
+    for row in &table_rows {
+        let first = row
+            .iter()
+            .find_map(|cell| cell.first().map(|(_, span)| span.start));
+        let previous = row_starts.last().copied().unwrap_or(source_range.start);
+        row_starts.push(first.unwrap_or(previous));
+    }
     let parsed = std::sync::Arc::new(ParsedTable {
         rows: table_rows,
         has_header,
         num_cols,
         event_count,
+        row_starts,
+        source_range,
     });
     // A stream that ends inside the table gives a partial parse: use it for
     // this pass, but don't keep it.
@@ -1164,6 +1180,31 @@ fn parsed_table<'e>(
         cache.store_parsed_table(table_id, std::sync::Arc::clone(&parsed));
     }
     parsed
+}
+
+/// The row of `table` that holds source offset `offset`, if the table spans
+/// it (devlog 135).
+fn table_row_at(table: &ParsedTable, offset: usize) -> Option<usize> {
+    if !table.source_range.contains(&offset) {
+        return None;
+    }
+    table
+        .row_starts
+        .partition_point(|start| *start <= offset)
+        .checked_sub(1)
+}
+
+/// The screen y of row `row`'s top in a table body whose first row starts at
+/// `body_top`: egui_extras' `heterogeneous_rows` places each row after the
+/// rows above it and one item spacing after each (devlog 135). It skips the
+/// rows outside the clip rect, so a row off screen gets no text and no other
+/// position.
+fn table_row_top(body_top: f32, heights: &[f32], spacing: f32, row: usize) -> f32 {
+    let above: f64 = heights[..row.min(heights.len())]
+        .iter()
+        .map(|height| f64::from(*height + spacing))
+        .sum();
+    (f64::from(body_top) + above) as f32
 }
 
 fn table_cell_height(
@@ -4736,6 +4777,28 @@ impl CommonMarkViewerInternal {
                                             )
                                         };
                                         store_table_column_widths(body.ui_mut(), id, &widths);
+                                        // A find-bar match in a row egui_extras
+                                        // skips still needs a position: record
+                                        // its row's top. A row that is laid out
+                                        // overwrites it with its text's own.
+                                        if let Some(row) = cache
+                                            .active_search_range()
+                                            .and_then(|range| table_row_at(&parsed, range.start))
+                                        {
+                                            let body_ui = body.ui_mut();
+                                            let top = table_row_top(
+                                                body_ui.available_rect_before_wrap().top(),
+                                                &heights,
+                                                body_ui.spacing().item_spacing.y,
+                                                row,
+                                            );
+                                            record_active_search_content_y(
+                                                cache,
+                                                top,
+                                                self.render_origin_y,
+                                                self.slice_start_y,
+                                            );
+                                        }
                                         body.heterogeneous_rows(heights.iter().copied(), |mut row_ui| {
                                             let row = &table_rows[row_ui.index()];
                                                 for col in row {

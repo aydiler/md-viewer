@@ -1997,3 +1997,12 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Also:** don't cache per-block data in egui temp data under a table id — the id contains the source offset, so every edit above the block makes a new key and the old entry (a full copy of a large table) stays. Keep it in `CommonMarkCache` and empty it when the cached stream changes.
 
 **Mutation testing gotcha:** `cargo test --test a --test b` stops at the first failing binary; with a mutation, run with `--no-fail-fast` or the later binaries never report.
+
+### A table row egui_extras skips has no position unless you compute it
+**Context:** Devlog 135 — a find-bar jump to a match deep in a large table stopped at the table's top.
+
+**Root cause:** positions such as `active_search_y` are recorded when the text is laid out. `heterogeneous_rows` skips every row outside the clip rect, and a table is one block, so a row far below the table's top is never laid out in any pass.
+
+**Fix:** compute it as egui_extras places rows: the body's top (`body.ui_mut().available_rect_before_wrap().top()` before any row) plus `height + item_spacing.y` for each row above. Record it before the rows, so a row that is laid out overwrites it with its text's exact position. Don't use `TableBuilder::scroll_to_row`: it calls `ui.scroll_to_rect`, which scrolls the outer document itself.
+
+**Testing gotcha:** after scrolling to the computed position, require the match's text to be painted before reading `active_search_y` again. Otherwise the test compares the computed value with itself; that let a version without the row spacing pass.
