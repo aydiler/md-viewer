@@ -117,7 +117,7 @@ fn render(ctx: &Context, cache: &mut CommonMarkCache, md: &str, view: View) -> F
     });
     let started = list_items_started_for_test() - before;
     let out = out.expect("panel ran once");
-    let origin = out.inner_rect.top() - out.state.offset().y;
+    let origin = out.inner_rect.top() - out.state.clamped_offset().y;
     let mut texts = Vec::new();
     for clipped in full.shapes {
         collect_texts(&clipped.shape, origin, &mut texts);
