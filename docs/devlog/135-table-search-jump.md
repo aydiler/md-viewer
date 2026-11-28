@@ -1,7 +1,7 @@
 # Fix: a find-bar jump reaches a match deep inside a large table
 
 **Status:** ✅ Complete
-**Branch:** `fix/table-search-jump`
+**Branch:** `fix/table-search-jump` (PR #312)
 **Date:** 2026-11-28
 
 ## Summary
