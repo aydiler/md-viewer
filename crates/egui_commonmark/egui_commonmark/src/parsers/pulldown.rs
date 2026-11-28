@@ -2948,6 +2948,14 @@ impl CommonMarkViewerInternal {
             options,
             max_width,
         );
+        // A list item or definition inside the quote sets the flag that asks
+        // for an item or definition flow, but events inside a quote never
+        // reach those flows. Left set, it laid the block after the quote,
+        // and in practice the rest of the document, out as one such flow
+        // with no split point in it; a pass starting inside the quote after
+        // the list would not have it set at all (devlog 136).
+        self.is_list_item = false;
+        self.def_list.is_def_list_def = false;
         self.open_quote = Some(quote);
         if ends_quote {
             self.close_quote_frame(ui, true);

@@ -684,3 +684,76 @@ fn a_quote_in_a_footnote_is_not_split() {
         .len();
     assert_eq!(boundaries, 0, "a quote in a footnote was split");
 }
+
+/// The Xvfb comparison document of devlog 136: a list inside the quote, then
+/// a nested quote that ends the quote's frame, then a list item with a quote.
+fn mixed_document() -> String {
+    let mut md = vec![
+        "# Quote document".to_string(),
+        String::new(),
+        "Intro paragraph before the quote.".to_string(),
+        String::new(),
+    ];
+    for i in 0..600 {
+        if i % 100 == 50 {
+            md.push(format!("> ### Quote heading {i}"));
+            md.push(">".into());
+        } else if i == 120 {
+            md.extend(["> ```", "> code in the quote", "> ```", ">"].map(String::from));
+        } else if i == 130 {
+            md.extend(["> - nested item a", "> - nested item b", ">"].map(String::from));
+        } else if i == 140 {
+            md.push(format!("> פסקה בעברית מספר {i}"));
+            md.push(">".into());
+        } else if i == 580 {
+            md.extend(
+                [
+                    "> > nested quote line",
+                    "> >",
+                    "> > nested quote second line",
+                    ">",
+                ]
+                .map(String::from),
+            );
+        } else if i % 5 == 0 {
+            md.push(format!(
+                "> quote paragraph {i} is long enough to wrap onto a second row at the reading \
+                 width of the window, so the quote has rows of two heights"
+            ));
+            md.push(">".into());
+        } else {
+            md.push(format!("> quote paragraph {i} short"));
+            md.push(">".into());
+        }
+    }
+    md.extend(
+        [
+            "",
+            "A paragraph after the quote.",
+            "",
+            "> [!NOTE]",
+            "> An alert after the quote.",
+            "",
+            "- item",
+            "",
+            "  > quoted in an item",
+            "",
+            "## After the quotes",
+            "",
+            "Closing paragraph.",
+            "",
+        ]
+        .map(String::from),
+    );
+    md.join("\n")
+}
+
+#[test]
+fn measuring_the_mixed_quote_document_in_steps_ends_with_the_one_shot_geometry() {
+    let md = mixed_document();
+    let reference = one_shot_geometry(&md, WIDTH);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    run_to_completion(&ctx, &mut cache, &md, WIDTH);
+    assert_same_geometry(&geometry(&mut cache, &md), &reference, "progressive");
+}

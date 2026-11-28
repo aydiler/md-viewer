@@ -38,23 +38,44 @@ every frame and progressive measurement could not stop inside it.
 - **Alerts:** `parsed_events` records quotes whose first text (joined as
   `parse_alerts` joins it) starts with `[!` (`alert_quote_starts`); they keep
   the collect-all path.
+- **Leftover flags:** a list item or definition inside a quote sets
+  `is_list_item` / `is_def_list_def`, which only the item and definition
+  flows read and clear, and events inside a quote never reach them. `main`
+  left them set, so the block after such a quote, and in practice the rest of
+  the document, was laid out as one item flow with no split point in it.
+  `quote_event` now clears them after each event.
 
 ## Tests
 
-`tests/quote_split_points.rs` (10): a frame deep in a 1,500-block quote lays
+`tests/quote_split_points.rs` (11): a frame deep in a 1,500-block quote lays
 out under 300 quoted events (4,450 on `main`); slices paint every text at one
 pass's y and x; the bar covers the viewport, also 2 px below a boundary;
 progressive measurement ends with the one-shot geometry (split points,
 boundaries — exactly one per top-level block up to the nested quote —,
 extent, headings), also after a resize and an edit; frame 1 stops inside the
 quote; an edit that removes the quote leaves no boundaries; alerts and a
-quote in a list item render as before; a quote in a footnote is not split.
+quote in a list item render as before; a quote in a footnote is not split;
+the Xvfb document (a list and a nested quote inside the quote) measures in
+steps to its one-pass geometry.
 
 Mutations, all caught: boundary at the row top, no footnote gate, frame not
 reopened, bar inset on resume, split at depth 1, no resume in the measurer,
-boundaries not cleared.
+leftover flags not cleared, boundaries not cleared.
 
 ## Key Discoveries
+
+- **The leftover flag broke the first version.** The Xvfb comparison's
+  document (a list inside the quote, a nested quote near its end) measured
+  differently in steps than in one pass: 607 split points against 583, the
+  extent 15 pt apart. One pass carried `is_list_item` from the list to the
+  quote's end and laid the rest of the document out as an item flow; a pass
+  resuming after the list did not. Carrying the flag in the boundary was not
+  enough: a split right after the quote then resumed without it, and a frame
+  reopened mid-quote left the following flow 14 pt lower. Recording no
+  boundary while the flag was set kept the layout but gave up splitting for
+  the rest of any quote with a list in it. Clearing the flag inside the quote
+  fixed all three. `measuring_the_mixed_quote_document_in_steps_ends_with_the_one_shot_geometry`
+  pins it; the 1,500-block fixture had not shown it.
 
 - The first set of tests passed every time, and three mutations went
   uncaught: restoring the newline rules did nothing (inside a top-level quote
@@ -66,10 +87,9 @@ boundaries not cleared.
 - Counting painted texts does not show layout work: egui emits only the
   shapes of laid-out widgets that are visible. A counter of quoted events
   does (`quote_events_laid_out_for_test`).
-- Pre-existing quirks kept as they are: inside a quote, `Start(Item)` sets
-  `is_list_item`, which nothing clears until the next `process_event` after
-  the quote (the following block is then laid out as an item flow); and the
-  first `End(BlockQuote)`, a nested quote's, ends the outer quote's frame.
+- A pre-existing quirk kept as it is: the first `End(BlockQuote)`, a nested
+  quote's, ends the outer quote's frame, and the outer quote's remaining
+  blocks are laid out outside it.
 
 ## Found on the way (also on `main`)
 
