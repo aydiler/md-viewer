@@ -494,3 +494,68 @@ fn changes_while_measuring_inside_a_list_end_with_the_one_shot_geometry() {
         "after an edit",
     );
 }
+
+/// After an edit, the event indices that were boundaries between items can
+/// be ordinary block boundaries. A pass starting there must not continue a
+/// list that is gone: the paragraphs here would lose the newline between
+/// them and paint one row too high.
+#[test]
+fn an_edit_that_removes_the_list_forgets_its_item_boundaries() {
+    // The same number of events before each boundary: `- item k` is
+    // Start(Item), Text, End(Item) after one Start(List); `para k` is
+    // Start(Paragraph), Text, End(Paragraph) after a heading with one more
+    // event (the inline code).
+    let items = 400;
+    let mut list = String::from("# T\n\n");
+    let mut paragraphs = String::from("# T `c`\n\n");
+    for k in 0..items {
+        list.push_str(&format!("- entry {k}\n"));
+        paragraphs.push_str(&format!("entry {k}\n\n"));
+    }
+
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    settle(&ctx, &mut cache, &list, SETTLED);
+    let list_boundaries: Vec<usize> = scroll_cache(&mut cache, &Id::unique("doc"))
+        .item_resumes
+        .keys()
+        .copied()
+        .collect();
+
+    let reference = one_pass(&paragraphs, WIDTH);
+    settle(&ctx, &mut cache, &paragraphs, SETTLED);
+    let sc = scroll_cache(&mut cache, &Id::unique("doc"));
+    let reused = sc
+        .split_points
+        .iter()
+        .filter(|(index, _, _)| list_boundaries.contains(index))
+        .count();
+    assert!(
+        reused > items / 2,
+        "the fixture must put paragraph boundaries where the items were ({reused} shared)"
+    );
+    assert!(sc.item_resumes.is_empty(), "item resumes outlived the list");
+
+    for needle in ["entry 150", "entry 333"] {
+        let y = reference_y(&reference, needle) - 200.0;
+        let view = View {
+            offset: Some(y),
+            ..SETTLED
+        };
+        render(&ctx, &mut cache, &paragraphs, view);
+        let frame = render(
+            &ctx,
+            &mut cache,
+            &paragraphs,
+            View {
+                offset: None,
+                ..view
+            },
+        );
+        let compared = assert_same_positions(&frame, &reference, needle);
+        assert!(
+            compared >= 10,
+            "only {compared} texts compared at {needle:?}"
+        );
+    }
+}

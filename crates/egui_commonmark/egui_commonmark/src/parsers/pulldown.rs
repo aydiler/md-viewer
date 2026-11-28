@@ -2572,9 +2572,6 @@ pub struct CommonMarkViewerInternal {
     def_list: DefinitionList,
     is_table: bool,
     is_blockquote: bool,
-    /// Inside a footnote definition, whose blocks share rows (its list
-    /// starts after its label): a list there stays one block (devlog 132).
-    is_footnote_definition: bool,
     checkbox_events: Vec<CheckboxClickEvent>,
 
     /// Track current heading for position recording
@@ -2645,7 +2642,6 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
-            is_footnote_definition: false,
             checkbox_events: Vec::new(),
             frontmatter: None,
             current_heading_y: None,
@@ -3168,7 +3164,6 @@ impl CommonMarkViewerInternal {
                 && self.list.depth() == 1
                 && !self.is_table
                 && !self.is_blockquote
-                && !self.is_footnote_definition
                 && matches!(
                     events.peek(),
                     Some((
@@ -5318,7 +5313,6 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {
-                self.is_footnote_definition = true;
                 self.line.try_insert_start(ui);
 
                 self.line.should_start_newline = false;
@@ -5529,7 +5523,6 @@ impl CommonMarkViewerInternal {
                 self.list.flush_pending_markers(ui, None);
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
-                self.is_footnote_definition = false;
                 self.line.should_start_newline = true;
                 self.line.should_end_newline = true;
                 self.line.try_insert_end(ui);
