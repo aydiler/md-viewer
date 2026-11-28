@@ -663,7 +663,46 @@ pub(crate) struct List {
     pending_markers: Vec<(ListMarkerSlot, ListMarkerKind)>,
 }
 
+std::thread_local! {
+    static LIST_ITEMS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many list items this thread has started laying out. A frame lays out
+/// only the items of a long top-level list near the viewport (devlog 132);
+/// tests read this to check that.
+#[doc(hidden)]
+pub fn list_items_started_for_test() -> usize {
+    LIST_ITEMS_STARTED.with(std::cell::Cell::get)
+}
+
 impl List {
+    /// The state between two items of a top-level list, as a pass that starts
+    /// there needs it: one level, numbered from `current_number`, with the
+    /// next item's row already open (see [`Self::open_next_item_row`]).
+    pub fn resumed_top_level(current_number: Option<u64>) -> Self {
+        Self {
+            items: vec![ListLevel { current_number }],
+            has_list_begun: false,
+            pending_markers: Vec::new(),
+        }
+    }
+
+    /// Number the next item of the innermost level gets, `None` for bullets.
+    pub fn current_number(&self) -> Option<u64> {
+        self.items.last().and_then(|level| level.current_number)
+    }
+
+    /// Start the next item's row now instead of in [`Self::start_item`].
+    /// That is the first thing `start_item` does, after flushing markers
+    /// that the previous item's end has already flushed, so the layout is the
+    /// same; but the boundary between the items then sits at the top of the
+    /// next item's row, where a pass can start (devlog 132).
+    pub fn open_next_item_row(&mut self, ui: &mut egui::Ui) {
+        self.flush_pending_markers(ui, None);
+        newline(ui);
+        self.has_list_begun = false;
+    }
+
     pub fn start_level_with_number(&mut self, start_number: u64) {
         self.items.push(ListLevel {
             current_number: Some(start_number),
@@ -695,6 +734,7 @@ impl List {
     ) -> Option<ListMarkerKind> {
         // A nested list starts a new item before the outer item has painted any
         // text; flush the outer marker here so it stays on its own row.
+        LIST_ITEMS_STARTED.with(|count| count.set(count.get() + 1));
         self.flush_pending_markers(ui, None);
 
         // To ensure that newlines are only inserted within the list and not before it
