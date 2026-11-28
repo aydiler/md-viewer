@@ -1,7 +1,7 @@
 # Fix: a list item's second paragraph starts on its own row
 
 **Status:** ✅ Complete
-**Branch:** `fix/list-item-paragraphs`
+**Branch:** `fix/list-item-paragraphs` (PR #310)
 **Date:** 2026-11-28
 
 ## Summary
