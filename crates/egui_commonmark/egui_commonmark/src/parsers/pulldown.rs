@@ -2662,6 +2662,18 @@ impl CommonMarkViewerInternal {
     }
 }
 
+impl CommonMarkViewerInternal {
+    /// Continue a top-level list from a boundary between two of its items,
+    /// as recorded in `ScrollableCache::item_resumes` (devlog 132). The next
+    /// item's row is already open, and the pass is not at the document top.
+    fn restore_item_resume(&mut self, resume: ItemResume) {
+        self.list = List::resumed_top_level(resume.current_number);
+        self.line.should_start_newline = resume.should_start_newline;
+        self.line.should_end_newline = resume.should_end_newline;
+        self.line.should_not_start_newline_forced = false;
+    }
+}
+
 /// How far a floating scrollbar reaches into a scroll area's content: the
 /// bar plus its margins. A solid bar takes its room before the content is
 /// laid out, so it needs none.
@@ -3113,6 +3125,13 @@ impl CommonMarkViewerInternal {
                 &e,
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
             );
+            // Likewise `Start(Item)` consumes its whole item, nested lists
+            // included. Between two items of a top-level list the loop can
+            // split too, given the list state to resume with (devlog 132).
+            let is_item_start = matches!(
+                &e,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item)
+            );
 
             if events.peek().is_none() {
                 self.line.should_end_newline_forced = false;
@@ -3140,11 +3159,27 @@ impl CommonMarkViewerInternal {
                 && !self.list.is_inside_a_list()
                 && !self.is_table
                 && !self.is_blockquote;
+            // Between two items of a top-level list. A pass that starts here
+            // gets the list back from `item_resumes`; nested levels stay
+            // inside their top-level item, so only depth 1 qualifies.
+            let item_boundary = is_item_start
+                && self.list.depth() == 1
+                && !self.is_table
+                && !self.is_blockquote
+                && matches!(
+                    events.peek(),
+                    Some((_, (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item), _)))
+                );
 
             if let Some(source_id) = split_points_id {
-                if safe_for_split {
+                if item_boundary {
+                    // The next item's row opens here rather than in its
+                    // `start_item`, so the boundary is that row's top.
+                    self.list.open_next_item_row(ui);
+                }
+                if safe_for_split || item_boundary {
                     let end_position = ui.next_widget_position();
-                    let split_index = if is_atomic_table {
+                    let split_index = if is_atomic_table || item_boundary {
                         events
                             .peek()
                             .map(|(next_index, _)| *next_index)
@@ -3168,6 +3203,16 @@ impl CommonMarkViewerInternal {
                         scroll_cache
                             .split_points
                             .push((split_index, relative_start, relative_end));
+                    }
+                    if item_boundary {
+                        scroll_cache.item_resumes.insert(
+                            split_index,
+                            ItemResume {
+                                current_number: self.list.current_number(),
+                                should_start_newline: self.line.should_start_newline,
+                                should_end_newline: self.line.should_end_newline,
+                            },
+                        );
                     }
 
                     if split_index < event_count {
@@ -3457,6 +3502,13 @@ impl CommonMarkViewerInternal {
             // The bootstrap clears this after event 0: a resumed run is never
             // at the document top, so its first block opens with a newline too.
             measurer.line.should_not_start_newline_forced = false;
+            if let Some(resume) = scroll_cache(cache, &source_id)
+                .item_resumes
+                .get(&frontier.event_index)
+                .copied()
+            {
+                measurer.restore_item_resume(resume);
+            }
 
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
@@ -3564,6 +3616,7 @@ impl CommonMarkViewerInternal {
                 sc.page_size = None;
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
+                sc.item_resumes.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -3574,6 +3627,7 @@ impl CommonMarkViewerInternal {
                 sc.page_size = None;
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
+                sc.item_resumes.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -3583,6 +3637,7 @@ impl CommonMarkViewerInternal {
                 sc.page_size = None;
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
+                sc.item_resumes.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -3862,6 +3917,13 @@ impl CommonMarkViewerInternal {
                 )
             };
 
+            // A slice that starts between two items of a top-level list
+            // continues that list (devlog 132).
+            let item_resume = scroll_cache(cache, &source_id)
+                .item_resumes
+                .get(&first_event_index)
+                .copied();
+
             // Match egui's show_rows strategy: size the parent to the full
             // document, then place only the visible slice in an absolute child.
             //
@@ -3899,6 +3961,9 @@ impl CommonMarkViewerInternal {
                 |ui| {
                     self.slice_start_y = first_end_y;
                     self.render_origin_y = ui.min_rect().top();
+                    if let Some(resume) = item_resume {
+                        self.restore_item_resume(resume);
+                    }
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.set_row_height(ui.text_style_height(&TextStyle::Body));
 

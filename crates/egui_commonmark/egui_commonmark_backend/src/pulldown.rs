@@ -58,6 +58,24 @@ pub struct ScrollableCache {
     /// `page_size` holds an estimated extent and `split_points` end at the
     /// frontier. Reset wherever `split_points` are.
     pub measure_frontier: Option<MeasureFrontier>,
+    /// Renderer state at the split points that fall between two items of a
+    /// top-level list, keyed by the split point's event index (the next
+    /// item's `Start(Item)`). A viewport slice or a resumed measurement that
+    /// starts there restores it, so the list goes on as one pass would lay
+    /// it out (devlog 132). Reset wherever `split_points` are.
+    pub item_resumes: std::collections::BTreeMap<usize, ItemResume>,
+}
+
+/// What a pass needs to start between two items of a top-level list: the
+/// list's next number and the newline rules the list set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemResume {
+    /// The next item's number for an ordered list, `None` for a bullet list.
+    pub current_number: Option<u64>,
+    /// The renderer's `should_start_newline` at the boundary.
+    pub should_start_newline: bool,
+    /// The renderer's `should_end_newline` at the boundary.
+    pub should_end_newline: bool,
 }
 
 /// The point up to which a progressively measured document is laid out.
