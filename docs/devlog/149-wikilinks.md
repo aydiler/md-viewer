@@ -1,7 +1,7 @@
 # Feature: Obsidian-style `[[wikilinks]]`
 
 **Status:** ✅ Complete
-**Branch:** `feature/wikilinks`
+**Branch:** `feature/wikilinks` (PR #325)
 **Date:** 2026-11-28
 **Lines Changed:** `src/main.rs` +1147 / −5 (more than half of it tests; the
 folder walk is about 320 lines of code and 390 of tests); renderer
