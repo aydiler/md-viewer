@@ -71,9 +71,14 @@ one frame first.
 
 - `rtl_blocks_skip_paragraphs_with_widgets`: a local image is accepted; remote,
   linked and table-cell images, and alt text deciding the direction, are not.
-- `rtl_paragraph_with_inline_image_reserves_the_image_box`: one galley ending at
-  the column's right edge, the 40 × 24 image inside it on the row's bottom.
-  Fails on `main`.
+- `rtl_paragraph_and_heading_with_inline_image_reserve_the_image_box`: one
+  galley ending at the column's right edge, the 40 × 24 image inside it on the
+  row's bottom. Fails on `main`.
+- `rtl_list_item_with_inline_image_reserves_the_image_box`.
+- `rtl_items_follow_their_lead_text`: an item with a local image is RTL, one
+  with a remote image is not.
+- Nine mutations (image gate, link and remote checks, alt-text direction, table
+  cells, click, lift, size, the heading branch), each caught.
 - `clicking_an_rtl_inline_image_opens_it`.
 - `rtl_paragraph_with_remote_image_keeps_the_old_path`.
 
