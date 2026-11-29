@@ -1,7 +1,7 @@
 # Feature: A live reload keeps the reading position
 
 **Status:** ✅ Complete
-**Branch:** `feature/reload-anchor`
+**Branch:** `feature/reload-anchor` (PR #335)
 **Date:** 2026-11-29
 
 ## Summary
