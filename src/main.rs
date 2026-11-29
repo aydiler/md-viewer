@@ -692,6 +692,183 @@ fn resolve_header_jump(
     }
 }
 
+/// The outline's reading line, in points below the top of the document pane
+/// (devlog 145). It lies below the 50 pt a heading jump leaves above its
+/// heading (`resolve_header_jump`), so the heading a click lands on becomes
+/// the active one, with room for the 11 pt (at 16 px text) by which a
+/// viewport slice that starts at a heading block can place the headings after
+/// it lower than measured. The next heading is further down: even after an
+/// empty section it sits at least 40 pt below the clicked one.
+const OUTLINE_READING_LINE: f32 = 75.0;
+
+/// How close to the end of the scroll range, in body-line heights, the outline
+/// counts the view as at the bottom. The renderer pads the document end with
+/// two body lines, and its first paint at the bottom adds them to the extent
+/// again, so a heading jump that stopped at the measured bottom is left that
+/// far above the new end. The third line absorbs rounding.
+const OUTLINE_BOTTOM_BODY_LINES: f32 = 3.0;
+
+/// Heading-position lookups `active_heading` may make in one frame. A binary
+/// search over 15k headings needs 15; the rest absorbs headings without a
+/// recorded position. A long run of those (an outline parsed from different
+/// text than the rendered one) keeps the highlight instead of scanning.
+const ACTIVE_HEADING_LOOKUPS: usize = 64;
+
+/// A heading the reader jumped to (an outline click or a `#fragment` link).
+/// The outline keeps it active until the reader scrolls: near the end of the
+/// document the jump's scroll is clamped, and the reading-position rule would
+/// pick a later heading than the one just chosen (devlog 145).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JumpedHeader {
+    /// Its `outline_headers` index.
+    index: usize,
+    /// The scroll offset the jump landed at, once no jump or scroll is
+    /// pending any more.
+    landed_at: Option<f32>,
+}
+
+/// What the reading position says about the outline's active heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ActiveHeading {
+    /// No heading position is known: keep the current highlight.
+    Unknown,
+    /// The view is above the first heading: nothing is active.
+    BeforeFirst,
+    /// The section of this heading (an `outline_headers` index) is being read.
+    At(usize),
+}
+
+/// The heading whose section is being read: the last heading whose recorded
+/// top is at or above the reading line. A short final section never reaches
+/// that line, so at the bottom (the view has left the top and at most
+/// `bottom_slack` of scroll range is left) it is the last heading whose top
+/// is in view.
+///
+/// `position(i)` is heading `i`'s recorded content y; positions grow with the
+/// index, so a binary search finds the heading in O(log n) lookups. Only the
+/// first `measured` headings can have one (progressive measurement), and the
+/// viewport always lies in the measured part. A measured heading without a
+/// position, which the renderer never drew as a heading, is skipped.
+fn active_heading(
+    measured: usize,
+    position: impl Fn(usize) -> Option<f32>,
+    scroll_offset: f32,
+    viewport_height: f32,
+    content_height: f32,
+    bottom_slack: f32,
+) -> ActiveHeading {
+    let max_scroll = content_height - viewport_height;
+    // A document that scrolls less than the slack must not start out with
+    // its last heading active.
+    let at_bottom = scroll_offset > 0.5 && scroll_offset + bottom_slack >= max_scroll;
+    let line = scroll_offset
+        + if at_bottom {
+            viewport_height
+        } else {
+            OUTLINE_READING_LINE
+        };
+    let mut lookups = 0;
+    let mut known = false;
+    let mut found = None;
+    // Invariant: every positioned heading before `lo` is at or above the
+    // line, the last of them is `found`, and from `hi` on all are below it.
+    let (mut lo, mut hi) = (0, measured);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        // The nearest positioned heading at or before `mid`.
+        let mut probe = None;
+        for i in (lo..=mid).rev() {
+            if lookups == ACTIVE_HEADING_LOOKUPS {
+                return ActiveHeading::Unknown;
+            }
+            lookups += 1;
+            if let Some(y) = position(i) {
+                probe = Some((i, y));
+                break;
+            }
+        }
+        match probe {
+            Some((i, y)) if y > line => {
+                known = true;
+                hi = i;
+            }
+            Some((i, _)) => {
+                known = true;
+                found = Some(i);
+                lo = mid + 1;
+            }
+            // Nothing in `lo..=mid` has a position: none of it can be active.
+            None => lo = mid + 1,
+        }
+    }
+    match found {
+        Some(i) => ActiveHeading::At(i),
+        None if known => ActiveHeading::BeforeFirst,
+        None => ActiveHeading::Unknown,
+    }
+}
+
+/// The outline row that shows heading `index`: its own row, or the row of the
+/// collapsed ancestor hiding it. `visible` lists the shown headings in order.
+/// Everything between a collapsed heading and a hidden descendant lies in the
+/// collapsed subtree, so the last shown heading at or before `index` is that
+/// ancestor.
+fn outline_row_of(visible: &[usize], index: usize) -> Option<usize> {
+    visible.partition_point(|&i| i <= index).checked_sub(1)
+}
+
+/// The outline scroll offset that shows row `row` of `rows` with one more row
+/// beyond it, or `None` when the row is in view already. Rows are laid out
+/// like `ScrollArea::show_rows` does: `height` tall, `step` apart. `offset`
+/// and `view` are the outline's scroll offset and height.
+fn outline_reveal_offset(
+    row: usize,
+    rows: usize,
+    height: f32,
+    step: f32,
+    offset: f32,
+    view: f32,
+) -> Option<f32> {
+    let top = row as f32 * step;
+    let bottom = top + height;
+    let target = if top < offset {
+        top - step
+    } else if bottom > offset + view {
+        bottom + step - view
+    } else {
+        return None;
+    };
+    // Past the end, egui would spring the offset back (overscroll).
+    let max_offset = (rows as f32 * step - (step - height) - view).max(0.0);
+    Some(target.clamp(0.0, max_offset))
+}
+
+/// Blank rows the outline needs after its `rows` rows so that its content
+/// still reaches the bottom of a `view` tall viewport scrolled to `offset`
+/// (devlog 145). A collapse near the end otherwise leaves the content shorter
+/// than offset + view: egui clamps the offset and every row slides down. Rows
+/// are laid out as `ScrollArea::show_rows` does, `height` tall and `step`
+/// apart, so `n` rows are `n * step - (step - height)` tall.
+fn outline_hold_padding(offset: f32, view: f32, height: f32, step: f32, rows: usize) -> usize {
+    let needed = ((offset + view + (step - height)) / step).ceil();
+    if needed.is_finite() && needed > rows as f32 {
+        needed as usize - rows
+    } else {
+        0
+    }
+}
+
+/// Blank rows kept below the outline after a fold toggle collapsed headings,
+/// so the rows stay where they were (devlog 145). It belongs to one tab and
+/// the text the outline was parsed from, and `rows` only shrinks: scrolling
+/// back up uses the blank rows up, and scrolling down cannot add more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutlineHold {
+    tab: egui::Id,
+    content_version: u64,
+    rows: usize,
+}
+
 /// A find-bar jump to a match whose position may not be recorded yet
 /// (devlog 130).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1474,6 +1651,11 @@ struct Tab {
     outline_headers: Vec<Header>,
     /// Set of header indices that are collapsed in the outline
     collapsed_headers: HashSet<usize>,
+    /// The outline heading whose section is being read, recomputed after
+    /// each document pass (`update_active_header`, devlog 145).
+    active_header: Option<usize>,
+    /// The heading the reader jumped to, active until they scroll.
+    jumped_header: Option<JumpedHeader>,
     scroll_offset: f32,
     pending_scroll_offset: Option<f32>,
     /// A heading the outline click or a `#fragment` link wants to scroll to
@@ -1559,6 +1741,8 @@ impl Tab {
             document_title: parsed.document_title,
             outline_headers: parsed.outline_headers,
             collapsed_headers: HashSet::new(),
+            active_header: None,
+            jumped_header: None,
             scroll_offset: 0.0,
             pending_scroll_offset: None,
             pending_header_jump: None,
@@ -1654,6 +1838,58 @@ impl Tab {
         }
     }
 
+    /// Recompute the outline's active heading from this frame's scroll
+    /// position and recorded heading positions (devlog 145). Called after the
+    /// document pass with the body text's line height; returns whether the
+    /// heading changed. While no position is known, as right after a reload,
+    /// the previous heading stays.
+    fn update_active_header(&mut self, body_line_height: f32) -> bool {
+        // A heading the reader jumped to stays active until they scroll away
+        // from where the jump landed.
+        if let Some(jump) = self.jumped_header.as_mut() {
+            let settled =
+                self.pending_header_jump.is_none() && self.pending_scroll_offset.is_none();
+            match jump.landed_at {
+                None if settled => jump.landed_at = Some(self.scroll_offset),
+                Some(landed) if (self.scroll_offset - landed).abs() > 1.0 => {
+                    self.jumped_header = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(index) = self
+            .jumped_header
+            .map(|jump| jump.index)
+            .filter(|&index| index < self.outline_headers.len())
+        {
+            let changed = self.active_header != Some(index);
+            self.active_header = Some(index);
+            return changed;
+        }
+        let headers = &self.outline_headers;
+        // Headings before the end of the measured part have a position.
+        let measured = match self.cache.measured_source_end(self.id) {
+            Some(end) => headers.partition_point(|header| header.source_start < end),
+            None => headers.len(),
+        };
+        let cache = &self.cache;
+        let active = match active_heading(
+            measured,
+            |i| cache.get_header_position(&header_position_key(headers[i].source_start)),
+            self.scroll_offset,
+            self.last_viewport_height,
+            self.last_content_height,
+            OUTLINE_BOTTOM_BODY_LINES * body_line_height,
+        ) {
+            ActiveHeading::Unknown => self.active_header.filter(|&i| i < headers.len()),
+            ActiveHeading::BeforeFirst => None,
+            ActiveHeading::At(i) => Some(i),
+        };
+        let changed = active != self.active_header;
+        self.active_header = active;
+        changed
+    }
+
     fn load_file(&mut self, path: &Path) -> io::Result<()> {
         let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
         self.apply_loaded_content(path.to_path_buf(), content, true);
@@ -1668,9 +1904,13 @@ impl Tab {
         self.id = egui::Id::unique(&self.path);
         self.cache = CommonMarkCache::default();
         self.content_version = self.content_version.wrapping_add(1);
+        // The jumped-to heading may have moved or gone.
+        self.jumped_header = None;
         if reset_scroll {
             self.scroll_offset = 0.0;
             self.pending_scroll_offset = None;
+            // Another document; a reload keeps its heading until measured.
+            self.active_header = None;
         }
         self.base_uri = Self::compute_base_uri(&self.path);
 
@@ -1879,6 +2119,14 @@ fn apply_fragment_navigation(tab: &mut Tab, fragment: &str) -> bool {
             true
         }
         FragmentTarget::Header(header) => {
+            tab.jumped_header = tab
+                .outline_headers
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, header))
+                .map(|index| JumpedHeader {
+                    index,
+                    landed_at: None,
+                });
             let key = header_position_key(header.source_start);
             if let Some(y_pos) = tab.cache.get_header_position(&key) {
                 tab.pending_scroll_offset = Some((y_pos - 50.0).max(0.0));
@@ -2861,6 +3109,16 @@ struct MarkdownApp {
     show_explorer: bool,
     explorer_width: f32,
     outline_width: f32,
+    /// The highlighted outline row last scrolled into view, as (tab id,
+    /// heading index): the outline follows the active heading only when it
+    /// changes, so it can still be scrolled by hand (devlog 145).
+    outline_revealed: Option<(egui::Id, usize)>,
+    /// A fold toggle (− / +) changed the outline last frame. The highlight
+    /// may move with it (to a collapsed parent, or back to its child), but the
+    /// outline does not scroll to it: a toggle never moves the list (devlog 145).
+    outline_toggled: bool,
+    /// Blank rows kept below the outline after a collapse (`OutlineHold`).
+    outline_hold: Option<OutlineHold>,
     // Flash effect for updated files (path -> start time)
     flashing_paths: HashMap<PathBuf, Instant>,
     // True if running on virtual display (e.g., Xvfb :99) - limits frame rate
@@ -3135,6 +3393,9 @@ impl MarkdownApp {
             show_explorer,
             explorer_width,
             outline_width,
+            outline_revealed: None,
+            outline_toggled: false,
+            outline_hold: None,
             flashing_paths: HashMap::new(),
             is_virtual_display,
             egui_ctx: cc.egui_ctx.clone(),
@@ -4341,6 +4602,75 @@ impl MarkdownApp {
                 // typically 18–20px anyway. A small fudge keeps neighboring
                 // rows from clipping into each other.
                 let row_height = ui.spacing().interact_size.y.max(20.0);
+                // The row of the active heading, or of the collapsed ancestor
+                // hiding it (devlog 145). Positions belong to the preview, so
+                // Edit mode highlights nothing.
+                let active_row = tab
+                    .active_header
+                    .filter(|_| !tab.is_editing)
+                    .and_then(|index| outline_row_of(&visible_indices, index));
+                let active_index = active_row.map(|row| visible_indices[row]);
+                // Scroll to it only when it changes, not every frame. The
+                // offset goes in through the builder, which egui applies
+                // before laying out the rows: a `scroll_to_rect` issued while
+                // an earlier one still animates adds the step a second time.
+                // Passing the stored offset back moves nothing.
+                let revealed = active_index.map(|index| (tab.id, index));
+                let outline_id = ui.make_persistent_id(egui::IdSalt::new("outline"));
+                let mut outline_offset = egui::scroll_area::State::load(ui.ctx(), outline_id)
+                    .map_or(0.0, |state| state.unclamped_offset().y);
+                let step = row_height + ui.spacing().item_spacing.y;
+                let view = ui.available_height();
+                // Titles wider than the panel bring a horizontal scroll bar,
+                // which covers the bottom of the view: reveal rows above it.
+                let bar = &ui.spacing().scroll;
+                let reveal_view = (view
+                    - (bar.bar_inner_margin + bar.bar_width + bar.bar_outer_margin))
+                    .max(step);
+                // A fold toggle moves the highlight with it (to a collapsed
+                // parent, or back to its child) but never scrolls the list.
+                let toggled = std::mem::take(&mut self.outline_toggled);
+                if let Some(row) =
+                    active_row.filter(|_| !toggled && self.outline_revealed != revealed)
+                {
+                    if let Some(offset) = outline_reveal_offset(
+                        row,
+                        visible_indices.len(),
+                        row_height,
+                        step,
+                        outline_offset,
+                        reveal_view,
+                    ) {
+                        outline_offset = offset;
+                    }
+                }
+                self.outline_revealed = revealed;
+                // After a collapse, blank rows keep the content reaching the
+                // bottom of the view, so egui has no reason to clamp the offset
+                // and the rows stay where they were (devlog 145).
+                let padding = match self.outline_hold {
+                    Some(hold)
+                        if hold.tab == tab.id && hold.content_version == tab.content_version =>
+                    {
+                        let rows = hold.rows.min(outline_hold_padding(
+                            outline_offset,
+                            view,
+                            row_height,
+                            step,
+                            visible_indices.len(),
+                        ));
+                        self.outline_hold = (rows > 0).then_some(OutlineHold { rows, ..hold });
+                        rows
+                    }
+                    _ => {
+                        self.outline_hold = None;
+                        0
+                    }
+                };
+                let total_rows = visible_indices.len() + padding;
+                // Set when a fold toggle is applied below: `Some(true)` for a
+                // collapse.
+                let mut toggle_applied: Option<bool> = None;
 
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
@@ -4348,9 +4678,13 @@ impl MarkdownApp {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .id_salt("outline")
-                    .show_rows(ui, row_height, visible_indices.len(), |ui, row_range| {
+                    .vertical_scroll_offset(outline_offset)
+                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
                         let mut toggle_index: Option<usize> = None;
-                        for &idx in &visible_indices[row_range] {
+                        // The blank rows of a hold show no heading.
+                        let shown = row_range.start.min(visible_indices.len())
+                            ..row_range.end.min(visible_indices.len());
+                        for &idx in &visible_indices[shown] {
                             let header = &tab.outline_headers[idx];
 
                             let has_children = header_has_children(&tab.outline_headers, idx);
@@ -4407,8 +4741,11 @@ impl MarkdownApp {
                                 }
 
                                 let response = ui.add(
-                                    egui::Button::selectable(false, &header.title)
-                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Button::selectable(
+                                        active_index == Some(idx),
+                                        &header.title,
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
 
                                 // Collect header for MCP
@@ -4417,7 +4754,11 @@ impl MarkdownApp {
                                     format!("Header: {}", header.title),
                                     "header",
                                     response.rect,
-                                    Some(format!("h{}", header.level)),
+                                    Some(if active_index == Some(idx) {
+                                        format!("h{} active", header.level)
+                                    } else {
+                                        format!("h{}", header.level)
+                                    }),
                                 ));
 
                                 if !is_dragging && response.clicked() {
@@ -4429,11 +4770,24 @@ impl MarkdownApp {
                         if let Some(idx) = toggle_index {
                             if tab.collapsed_headers.contains(&idx) {
                                 tab.collapsed_headers.remove(&idx);
+                                toggle_applied = Some(false);
                             } else {
                                 tab.collapsed_headers.insert(idx);
+                                toggle_applied = Some(true);
                             }
                         }
                     });
+                if let Some(collapsed) = toggle_applied {
+                    self.outline_toggled = true;
+                    if collapsed {
+                        // The next frame works out how many blank rows it takes.
+                        self.outline_hold = Some(OutlineHold {
+                            tab: tab.id,
+                            content_version: tab.content_version,
+                            rows: usize::MAX,
+                        });
+                    }
+                }
             });
         self.outline_width = panel.response.rect.width();
         // Right panel: the draggable edge is its left border.
@@ -4455,6 +4809,10 @@ impl MarkdownApp {
         // Calculate scroll target if header was clicked
         if let Some(idx) = clicked_header_index {
             if let Some(header) = tab.outline_headers.get(idx) {
+                tab.jumped_header = Some(JumpedHeader {
+                    index: idx,
+                    landed_at: None,
+                });
                 // The renderer records the same source-stable key, so formatting
                 // and duplicate display titles cannot redirect the click.
                 let key = header_position_key(header.source_start);
@@ -4892,6 +5250,12 @@ impl MarkdownApp {
                         tab.scroll_offset = so.state.unclamped_offset().y;
                         tab.last_viewport_height = so.inner_rect.height();
                         tab.last_content_height = so.content_size.y;
+                        // The outline was drawn before this pass: show a
+                        // new active heading on the next frame.
+                        let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
+                        if tab.update_active_header(body_line_height) {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
 
@@ -8343,6 +8707,307 @@ mod tests {
             resolve_header_jump(None, None, 900),
             HeaderJumpStep::Estimate
         );
+    }
+
+    /// `active_heading` in a 600 pt pane on a 5000 pt document, with a 60 pt
+    /// bottom slack.
+    fn active_at(positions: &[Option<f32>], offset: f32) -> ActiveHeading {
+        active_heading(
+            positions.len(),
+            |i| positions[i],
+            offset,
+            600.0,
+            5000.0,
+            60.0,
+        )
+    }
+
+    #[test]
+    fn the_active_heading_is_the_last_one_past_the_reading_line() {
+        let positions = [Some(300.0), Some(900.0), Some(1500.0), Some(2600.0)];
+        // Above the first heading nothing is active.
+        assert_eq!(active_at(&positions, 0.0), ActiveHeading::BeforeFirst);
+        // A heading exactly on the reading line is active; a little lower
+        // it is not.
+        let line = OUTLINE_READING_LINE;
+        assert_eq!(active_at(&positions, 300.0 - line), ActiveHeading::At(0));
+        assert_eq!(
+            active_at(&positions, 299.0 - line),
+            ActiveHeading::BeforeFirst
+        );
+        assert_eq!(active_at(&positions, 899.5 - line), ActiveHeading::At(0));
+        assert_eq!(active_at(&positions, 900.0 - line), ActiveHeading::At(1));
+        // Anywhere inside a section.
+        assert_eq!(active_at(&positions, 2000.0), ActiveHeading::At(2));
+    }
+
+    #[test]
+    fn a_heading_jump_makes_its_heading_active() {
+        // A title, a paragraph, then empty sections: headings 45.5 pt apart,
+        // the closest two headings get at 16 px text.
+        let positions: Vec<Option<f32>> = std::iter::once(Some(24.8))
+            .chain((0..40).map(|i| Some(125.4 + i as f32 * 45.5)))
+            .collect();
+        for (index, y) in positions.iter().enumerate() {
+            let HeaderJumpStep::ScrollTo(offset) = resolve_header_jump(*y, None, 0) else {
+                panic!("a recorded heading scrolls");
+            };
+            assert_eq!(active_at(&positions, offset), ActiveHeading::At(index));
+            // A viewport slice that starts at a heading block draws the
+            // headings after it 10.9 pt lower than measured (devlog 145).
+            let drifted: Vec<Option<f32>> = positions.iter().map(|y| y.map(|y| y + 10.9)).collect();
+            assert_eq!(active_at(&drifted, offset), ActiveHeading::At(index));
+        }
+    }
+
+    #[test]
+    fn at_the_bottom_the_last_heading_in_view_is_active() {
+        // The scroll range of the 5000 pt document ends at 4400.
+        let positions = [Some(100.0), Some(4300.0), Some(4700.0), Some(4900.0)];
+        // Short of the bottom the reading line decides.
+        assert_eq!(active_at(&positions, 4300.0), ActiveHeading::At(1));
+        // At the bottom: the last heading whose top is in view, also within
+        // the slack, where a jump that stopped at the measured bottom ends.
+        assert_eq!(active_at(&positions, 4400.0), ActiveHeading::At(3));
+        assert_eq!(active_at(&positions, 4341.0), ActiveHeading::At(3));
+        // A document that scrolls less than the slack starts at its top.
+        let short = [Some(20.0), Some(300.0)];
+        let short_at = |offset| active_heading(2, |i| short[i], offset, 600.0, 640.0, 60.0);
+        assert_eq!(short_at(0.0), ActiveHeading::At(0));
+        assert_eq!(short_at(40.0), ActiveHeading::At(1));
+        // One that does not scroll at all keeps the reading line.
+        assert_eq!(
+            active_heading(2, |i| short[i], 0.0, 600.0, 500.0, 60.0),
+            ActiveHeading::At(0)
+        );
+    }
+
+    #[test]
+    fn unmeasured_headings_are_ignored_and_unknown_positions_keep_the_highlight() {
+        let view = |measured, positions: &[Option<f32>], offset| {
+            active_heading(measured, |i| positions[i], offset, 600.0, 90_000.0, 60.0)
+        };
+        // Progressive measurement: only the first two headings are measured.
+        let positions = [Some(100.0), Some(800.0), None, None];
+        assert_eq!(view(2, &positions, 5000.0), ActiveHeading::At(1));
+        // A heading past the measured part is not consulted.
+        let stale = [Some(100.0), Some(800.0), Some(900.0)];
+        assert_eq!(view(2, &stale, 5000.0), ActiveHeading::At(1));
+        // No position recorded at all, as right after a reload: unknown.
+        assert_eq!(view(3, &[None, None, None], 500.0), ActiveHeading::Unknown);
+        assert_eq!(view(0, &[Some(0.0)], 500.0), ActiveHeading::Unknown);
+        // A measured heading the renderer never drew is skipped.
+        let holes = [Some(100.0), None, Some(900.0), None, Some(1700.0)];
+        assert_eq!(view(5, &holes, 500.0), ActiveHeading::At(0));
+        assert_eq!(view(5, &holes, 1200.0), ActiveHeading::At(2));
+        assert_eq!(view(5, &holes, 2000.0), ActiveHeading::At(4));
+    }
+
+    #[test]
+    fn the_active_heading_costs_a_logarithmic_number_of_lookups() {
+        use std::cell::Cell;
+        let lookups = Cell::new(0);
+        let count = 20_000;
+        let position = |i: usize| {
+            lookups.set(lookups.get() + 1);
+            Some(i as f32 * 70.0)
+        };
+        let content = count as f32 * 70.0;
+        for offset in [0.0, 12_345.0, 700_000.0, 1_399_000.0] {
+            lookups.set(0);
+            let active = active_heading(count, position, offset, 600.0, content, 60.0);
+            assert!(matches!(active, ActiveHeading::At(_)));
+            assert!(lookups.get() <= 16, "{} lookups at {offset}", lookups.get());
+        }
+        // A long run of headings without a position gives up instead of
+        // scanning it.
+        lookups.set(0);
+        let mostly_missing = |i: usize| {
+            lookups.set(lookups.get() + 1);
+            (i == 0).then_some(0.0)
+        };
+        assert_eq!(
+            active_heading(count, mostly_missing, 5000.0, 600.0, content, 60.0),
+            ActiveHeading::Unknown
+        );
+        assert!(lookups.get() <= ACTIVE_HEADING_LOOKUPS);
+    }
+
+    #[test]
+    fn a_hidden_active_heading_lights_its_collapsed_ancestor() {
+        // T, A, A1, A1a, B, B1
+        let headers = parse_headers("# T\n## A\n### A1\n#### A1a\n## B\n### B1\n").outline_headers;
+        let shown_row = |collapsed: &[usize], index: usize| {
+            let collapsed: HashSet<usize> = collapsed.iter().copied().collect();
+            let visible: Vec<usize> = (0..headers.len())
+                .filter(|&i| !header_is_hidden(&headers, i, &collapsed))
+                .collect();
+            outline_row_of(&visible, index).map(|row| visible[row])
+        };
+        assert_eq!(shown_row(&[], 3), Some(3));
+        // A1 collapsed: A1a shows as A1.
+        assert_eq!(shown_row(&[2], 3), Some(2));
+        // A and A1 collapsed: the outermost collapsed ancestor.
+        assert_eq!(shown_row(&[1, 2], 3), Some(1));
+        // Collapsing A leaves B's subtree alone.
+        assert_eq!(shown_row(&[1], 5), Some(5));
+        // Collapse All folds everything into the title.
+        assert_eq!(shown_row(&[0, 1, 2, 4], 5), Some(0));
+    }
+
+    #[test]
+    fn the_outline_scrolls_only_to_bring_the_active_row_into_view() {
+        // 100 rows, 20 pt tall and 23 pt apart, in a 230 pt view.
+        let reveal = |row, offset| outline_reveal_offset(row, 100, 20.0, 23.0, offset, 230.0);
+        // In view: no scroll.
+        assert_eq!(reveal(10, 230.0), None);
+        assert_eq!(reveal(19, 230.0), None);
+        // Below or above the view: in, with one more row beyond it.
+        assert_eq!(reveal(30, 230.0), Some(30.0 * 23.0 + 20.0 + 23.0 - 230.0));
+        assert_eq!(reveal(5, 230.0), Some(4.0 * 23.0));
+        assert_eq!(reveal(0, 230.0), Some(0.0));
+        // Never past the end of the rows.
+        assert_eq!(reveal(99, 0.0), Some(100.0 * 23.0 - 3.0 - 230.0));
+    }
+
+    #[test]
+    fn a_collapse_at_the_end_keeps_blank_rows_so_nothing_slides() {
+        // Rows 20 pt tall and 23 pt apart: n rows are 23 n - 3 tall. A 400 pt
+        // view scrolled to the end of 40 rows sits at 40 * 23 - 3 - 400 = 517.
+        let pad = |offset, rows| outline_hold_padding(offset, 400.0, 20.0, 23.0, rows);
+        assert_eq!(pad(517.0, 40), 0, "the rows reach the bottom of the view");
+        // Collapsing a heading with ten rows under it: ten blank rows keep
+        // the content where it was, so egui does not clamp the offset.
+        assert_eq!(pad(517.0, 30), 10);
+        // Scrolling back up by five rows needs five fewer.
+        assert_eq!(pad(517.0 - 5.0 * 23.0, 30), 5);
+        // Near the top of a long outline nothing is missing.
+        assert_eq!(pad(0.0, 30), 0);
+    }
+
+    #[test]
+    fn a_heading_jumped_to_near_the_end_stays_active_until_the_reader_scrolls() {
+        // A 5000 pt document in a 600 pt view, headings at 100, 4450, 4650
+        // and 4850: the jump to the second heading asks for 4400, the end of
+        // the scroll range, where the bottom rule picks the last heading.
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-145-jump-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let document = root.join("doc.md");
+        fs::write(
+            &document,
+            "# One\n\ntext\n\n## Two\n\ntext\n\n## Three\n\ntext\n\n## Four\n\ntext\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(document).unwrap();
+        tab.last_viewport_height = 600.0;
+        tab.last_content_height = 5000.0;
+        for (header, y) in tab
+            .outline_headers
+            .iter()
+            .zip([100.0, 4450.0, 4650.0, 4850.0])
+        {
+            tab.cache
+                .record_header_content_y(&header_position_key(header.source_start), y);
+        }
+        tab.scroll_offset = 4400.0;
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(
+            tab.active_header,
+            Some(3),
+            "without a jump the bottom rule decides"
+        );
+
+        tab.jumped_header = Some(JumpedHeader {
+            index: 1,
+            landed_at: None,
+        });
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(
+            tab.active_header,
+            Some(1),
+            "the heading jumped to is active"
+        );
+        assert!(!tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, Some(1));
+
+        // Scrolling away hands it back to the reading position.
+        tab.scroll_offset = 4300.0;
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, Some(0));
+        assert_eq!(tab.jumped_header, None);
+
+        // While the jump waits for the heading to be measured, the heading
+        // is active already, and the landing offset is taken once it is done.
+        tab.jumped_header = Some(JumpedHeader {
+            index: 2,
+            landed_at: None,
+        });
+        tab.pending_header_jump = Some(PendingHeaderJump::new(&tab.outline_headers[2]));
+        tab.update_active_header(20.0);
+        assert_eq!(tab.active_header, Some(2));
+        assert_eq!(tab.jumped_header.unwrap().landed_at, None);
+        tab.pending_header_jump = None;
+        tab.scroll_offset = 4400.0;
+        tab.update_active_header(20.0);
+        assert_eq!(tab.jumped_header.unwrap().landed_at, Some(4400.0));
+        assert_eq!(tab.active_header, Some(2));
+
+        // A `#fragment` link to a heading pins it the same way, and a reload
+        // drops the pin.
+        assert!(apply_fragment_navigation(&mut tab, "four"));
+        assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(3));
+        tab.reload().unwrap();
+        assert_eq!(tab.jumped_header, None);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_active_heading_until_positions_return() {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-138-active-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let document = root.join("doc.md");
+        fs::write(
+            &document,
+            "# Title\n\ntext\n\n## One\n\ntext\n\n## Two\n\ntext\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.last_viewport_height = 600.0;
+        tab.last_content_height = 5000.0;
+        for (header, y) in tab.outline_headers.iter().zip([20.0, 1000.0, 2000.0]) {
+            tab.cache
+                .record_header_content_y(&header_position_key(header.source_start), y);
+        }
+        tab.scroll_offset = 1500.0;
+        assert!(tab.update_active_header(20.0), "a change repaints");
+        assert_eq!(tab.active_header, Some(1));
+        assert!(!tab.update_active_header(20.0), "no change, no repaint");
+
+        // A reload resets the layout; until the next pass records positions
+        // the heading stays.
+        tab.reload().unwrap();
+        assert!(!tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, Some(1));
+        // Unless the reloaded document has no such heading any more.
+        fs::write(&document, "# Title\n\ntext\n").unwrap();
+        tab.reload().unwrap();
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, None);
+
+        // Another document starts with nothing active.
+        let other = root.join("other.md");
+        fs::write(&other, "# Other\n").unwrap();
+        tab.active_header = Some(0);
+        tab.load_file(&other).unwrap();
+        assert_eq!(tab.active_header, None);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

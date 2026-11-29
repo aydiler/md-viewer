@@ -348,6 +348,18 @@ Current geometry at each boundary — both gutters exceed the grab radius:
 
 **Files:** `src/main.rs` (the three constants above), issue #139
 
+### `scroll_to_rect` while a scroll animation runs overshoots (egui 0.37)
+**Context:** Devlog 145. The outline brought its active row into view with `ui.scroll_to_rect` from inside `show_rows`. On a document with 16,654 headings, where the active heading changed on consecutive frames while measurement caught up, the outline ended about 3,900 rows past the row.
+**Cause:** `ScrollArea::begin` lays out the content at the stored offset and only then advances a running scroll animation (`offset_target`). `Prepared::end` computes the scroll-to delta from that layout but adds it to the advanced offset, so a target issued while an earlier one still animates counts the earlier step a second time. Repeating one target every frame converges; a target that moves every frame drifts further each time.
+**Fix:** set the offset with `ScrollArea::vertical_scroll_offset`, which `begin` applies before laying out. Compute it from the stored state (`State::load(ctx, ui.make_persistent_id(IdSalt::new(salt)))`) and the row geometry (`outline_reveal_offset`). On frames without a reveal, pass the stored offset back: that changes nothing and keeps the builder chain unconditional.
+**Files:** `src/main.rs` (`render_outline`, `outline_reveal_offset`), `docs/devlog/138-outline-follow.md`
+
+### Content that shrinks under the view slides every row (egui ScrollArea)
+**Context:** Devlog 145. With the outline scrolled to its end, collapsing a heading made every row slide down, so the clicked row moved under the pointer.
+**Cause:** after the rows below a collapsed heading disappear, the content ends above offset + view height; egui clamps the offset to the new end, which moves everything that was in view.
+**Fix:** keep the content reaching the bottom of the view: after a collapse, `show_rows` gets blank rows past the last real one (`OutlineHold`, `outline_hold_padding`), as many as the current offset needs and never more than the frame before, so they cannot grow while scrolling down and are used up while scrolling back up. Slice the real rows with the range clamped to their count. A toggle that moves a highlighted row must not trigger a scroll-into-view either (`outline_toggled`).
+**Files:** `src/main.rs` (`render_outline`, `outline_hold_padding`), `docs/devlog/138-outline-follow.md`
+
 ---
 
 ## Custom Tab System

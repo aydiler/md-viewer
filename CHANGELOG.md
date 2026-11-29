@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **The outline highlights the section you are reading (#315).** As you scroll, the outline marks the heading whose section is at the top of the window, and when that heading changes it scrolls the outline to show it; otherwise the outline stays where you scrolled it. Clicking a heading in the outline highlights it, also a short last section that cannot scroll to the top. Above the first heading nothing is marked, a heading inside a collapsed section marks the collapsed heading, and Edit mode marks nothing. Clicking − or + in the outline never moves the list, also when it is scrolled to its end: there, blank space stays below the last heading until you scroll back up.
+
 ## [0.3.16] - 2026-11-29
 
 Large documents scroll smoothly: long lists, list items, blockquotes and tables lay out only what is near the view, the find bar no longer freezes on large files, and a 1 MB table opens in half the time. Hebrew and Arabic text keeps its right-to-left layout with images, formulas in tables and links, and later paragraphs of list items.
