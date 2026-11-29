@@ -1538,7 +1538,15 @@ fn table_cell_height(
     options: &CommonMarkOptions,
 ) -> f32 {
     let mut bounds = TableWidthBounds::new(ui);
-    bounded_table_cell_height(cell, line_height, cache, ui, column_width, options, &mut bounds)
+    bounded_table_cell_height(
+        cell,
+        line_height,
+        cache,
+        ui,
+        column_width,
+        options,
+        &mut bounds,
+    )
 }
 
 /// `table_cell_height`, with the width bounds of the table's other cells,
@@ -5599,12 +5607,7 @@ impl CommonMarkViewerInternal {
                             max_by_bounds(
                                 column_cells(column).flat_map(|cell| short_inline_code(cell)),
                                 header_floor,
-                                |code| {
-                                    width_bounds
-                                        .code
-                                        .bound(ui, code)
-                                        .map(|width| width + 16.0)
-                                },
+                                |code| width_bounds.code.bound(ui, code).map(|width| width + 16.0),
                                 |code| {
                                     count_table_text_shaped();
                                     inline_code_width(ui, code)
@@ -5633,12 +5636,7 @@ impl CommonMarkViewerInternal {
                             max_by_bounds(
                                 column_cells(column).map(|cell| markdown_cell_text(cell)),
                                 40.0,
-                                |text| {
-                                    width_bounds
-                                        .body
-                                        .bound(ui, text)
-                                        .map(|width| width + 16.0)
-                                },
+                                |text| width_bounds.body.bound(ui, text).map(|width| width + 16.0),
                                 |text| {
                                     count_table_text_shaped();
                                     natural_text_width(ui, text)
@@ -8107,16 +8105,17 @@ mod tests {
         // The test fonts lack most of these scripts, so the refusal above
         // may come from a missing glyph: check the character rule itself.
         for c in [
-            '\n', '\t', 'ש', 'م', '\u{301}', 'न', '\u{94D}', 'ส', '😀', '\u{FE0F}', '→',
-            '✔', '\u{200B}', '\u{AD}', '\u{483}',
+            '\n', '\t', 'ש', 'م', '\u{301}', 'न', '\u{94D}', 'ส', '😀', '\u{FE0F}', '→', '✔',
+            '\u{200B}', '\u{AD}', '\u{483}',
         ] {
             assert!(!shapes_one_glyph_per_char(c), "{c:?}");
         }
-        for c in ['a', 'Z', ' ', '~', 'é', 'Ж', 'Ω', '—', '中', 'あ', 'ア', '한', '！'] {
+        for c in [
+            'a', 'Z', ' ', '~', 'é', 'Ж', 'Ω', '—', '中', 'あ', 'ア', '한', '！',
+        ] {
             assert!(shapes_one_glyph_per_char(c), "{c:?}");
         }
-        run_ui_with_fonts(1.0, |_| {
-        });
+        run_ui_with_fonts(1.0, |_| {});
     }
 
     #[test]
@@ -8215,7 +8214,10 @@ mod tests {
                     width += 3.5;
                 }
             }
-            assert!(settled > 500, "only {settled} cell widths settled by bounds");
+            assert!(
+                settled > 500,
+                "only {settled} cell widths settled by bounds"
+            );
         });
     }
 
