@@ -2790,6 +2790,13 @@ pub struct CommonMarkViewerInternal {
     def_list: DefinitionList,
     is_table: bool,
     is_blockquote: bool,
+    /// Inside a footnote definition, which turns the newline rules off for
+    /// its body: no split point there (devlog 138).
+    in_footnote: bool,
+    /// The footnote definition's first paragraph has ended. The definition
+    /// turns the newline rules off so that paragraph sits on the number's
+    /// row; its later blocks get them back (devlog 138).
+    footnote_lead_done: bool,
     /// The top-level blockquote being laid out a block at a time: its frame
     /// stays open across events (devlog 136).
     open_quote: Option<OpenQuote>,
@@ -2870,6 +2877,8 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
+            in_footnote: false,
+            footnote_lead_done: false,
             open_quote: None,
             nested_flows: 0,
             checkbox_events: Vec::new(),
@@ -3486,10 +3495,14 @@ impl CommonMarkViewerInternal {
             // (`item_boundary` below, devlog 132) and the one between two
             // top-level blocks of a top-level quote (`quote_boundary`, devlog
             // 136).
+            // A footnote definition turns the newline rules off for its
+            // body, which a pass starting inside it would not know: it is
+            // one block (devlog 138).
             let safe_for_split = (is_block_end || is_atomic_table)
                 && !self.list.is_inside_a_list()
                 && !self.is_table
-                && !self.is_blockquote;
+                && !self.is_blockquote
+                && !self.in_footnote;
             // Between two items of a top-level list. A pass that starts here
             // gets the list back from `item_resumes`; nested levels stay
             // inside their top-level item, so only depth 1 qualifies.
@@ -3497,6 +3510,7 @@ impl CommonMarkViewerInternal {
                 && self.list.depth() == 1
                 && !self.is_table
                 && !self.is_blockquote
+                && !self.in_footnote
                 && matches!(
                     events.peek(),
                     Some((
@@ -4693,6 +4707,7 @@ impl CommonMarkViewerInternal {
             // starting inside it would not know.
             if self.nested_flows == 0
                 && !self.list.is_inside_a_list()
+                && !self.in_footnote
                 && self.line.should_start_newline
                 && self.line.should_end_newline
                 && quote_source_start.is_some_and(|start| !cache.is_alert_quote(start))
@@ -5683,6 +5698,30 @@ impl CommonMarkViewerInternal {
         source_start: usize,
         options: &CommonMarkOptions,
     ) {
+        // A footnote definition's later blocks are laid out on rows of their
+        // own: its first paragraph sits on the number's row with the newline
+        // rules off, and they stayed off for the whole definition, so every
+        // later paragraph and quoted line ran on in that row (devlog 138).
+        if self.in_footnote
+            && self.footnote_lead_done
+            && !self.line.should_start_newline
+            && !self.list.is_inside_a_list()
+            && matches!(
+                tag,
+                pulldown_cmark::Tag::Paragraph
+                    | pulldown_cmark::Tag::Heading { .. }
+                    | pulldown_cmark::Tag::BlockQuote(_)
+                    | pulldown_cmark::Tag::CodeBlock(_)
+                    | pulldown_cmark::Tag::List(_)
+                    | pulldown_cmark::Tag::Table(_)
+                    | pulldown_cmark::Tag::HtmlBlock
+            )
+        {
+            self.line.should_start_newline = true;
+            self.line.should_end_newline = true;
+            // End the first paragraph's row, as its closing newline would.
+            newline(ui);
+        }
         match tag {
             pulldown_cmark::Tag::Paragraph => {
                 // An item's content is one wrapping row and lists turn the
@@ -5771,6 +5810,8 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {
+                self.in_footnote = true;
+                self.footnote_lead_done = false;
                 self.line.try_insert_start(ui);
 
                 self.line.should_start_newline = false;
@@ -5855,6 +5896,9 @@ impl CommonMarkViewerInternal {
                 self.line.try_insert_end(ui);
                 // Add extra paragraph spacing if configured
                 paragraph_end_spacing(ui, &options.typography);
+                if self.in_footnote && !self.list.is_inside_a_list() {
+                    self.footnote_lead_done = true;
+                }
             }
             pulldown_cmark::TagEnd::Heading { .. } => {
                 // Render all accumulated heading fragments at once, positioned at left edge
@@ -5989,9 +6033,15 @@ impl CommonMarkViewerInternal {
                 self.list.flush_pending_markers(ui, None);
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
+                self.in_footnote = false;
+                // A later block got the newline rules back and ended its
+                // own row; end it only once.
+                let row_ended = self.line.should_end_newline;
                 self.line.should_start_newline = true;
                 self.line.should_end_newline = true;
-                self.line.try_insert_end(ui);
+                if !row_ended {
+                    self.line.try_insert_end(ui);
+                }
             }
             pulldown_cmark::TagEnd::Table => {}
             pulldown_cmark::TagEnd::TableHead => {}
