@@ -69,16 +69,17 @@ pub fn parse_events(
     text: &str,
     math_enabled: bool,
     frontmatter_enabled: bool,
+    wikilinks_enabled: bool,
 ) -> Vec<(Event<'static>, Range<usize>)> {
     if !math_enabled {
-        return parse_owned(text, false, frontmatter_enabled);
+        return parse_owned(text, false, frontmatter_enabled, wikilinks_enabled);
     }
     let rewrites = find_rewrites(text);
     if rewrites.is_empty() {
-        return parse_owned(text, true, frontmatter_enabled);
+        return parse_owned(text, true, frontmatter_enabled, wikilinks_enabled);
     }
     let (normalized, map) = build_normalized(text, &rewrites);
-    let mut events = parse_owned(&normalized, true, frontmatter_enabled);
+    let mut events = parse_owned(&normalized, true, frontmatter_enabled, wikilinks_enabled);
     for (_, range) in events.iter_mut() {
         map.map_range(range);
     }
@@ -89,6 +90,7 @@ fn parse_owned(
     text: &str,
     math_enabled: bool,
     frontmatter_enabled: bool,
+    wikilinks_enabled: bool,
 ) -> Vec<(Event<'static>, Range<usize>)> {
     let mut options = parser_options();
     if math_enabled {
@@ -97,11 +99,18 @@ fn parse_owned(
     if frontmatter_enabled {
         options |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     }
-    coalesce_adjacent_text(
-        Parser::new_ext(text, options)
-            .into_offset_iter()
-            .map(|(event, range)| (event.into_static(), range)),
-    )
+    if wikilinks_enabled {
+        options |= Options::ENABLE_WIKILINKS;
+    }
+    let events = Parser::new_ext(text, options)
+        .into_offset_iter()
+        .map(|(event, range)| (event.into_static(), range));
+    if wikilinks_enabled {
+        // Before coalescing, so a `[[…]]` that stays text joins its prose.
+        coalesce_adjacent_text(super::wikilinks::settle_wikilinks(events))
+    } else {
+        coalesce_adjacent_text(events)
+    }
 }
 
 /// pulldown-cmark splits one run of prose into several `Text` events at
@@ -336,7 +345,7 @@ mod tests {
 
     /// Collect (event-debug, original-slice) pairs.
     fn outline(text: &str) -> Vec<(String, String)> {
-        parse_events(text, true, false)
+        parse_events(text, true, false, false)
             .into_iter()
             .map(|(event, range)| (format!("{event:?}"), text[range].to_string()))
             .collect()
@@ -350,7 +359,7 @@ mod tests {
     }
 
     fn plain_texts(text: &str) -> Vec<String> {
-        parse_events(text, true, false)
+        parse_events(text, true, false, false)
             .into_iter()
             .filter(|(event, _)| matches!(event, Event::Text(_)))
             .map(|(event, _)| match event {
@@ -379,7 +388,7 @@ mod tests {
             r"| \(a_t/(D_t^{opp}+\epsilon)\) |",
             "\n",
         );
-        let formulas: Vec<_> = parse_events(text, true, false)
+        let formulas: Vec<_> = parse_events(text, true, false, false)
             .into_iter()
             .filter_map(|(event, range)| match event {
                 Event::InlineMath(tex) => Some((tex.into_string(), text[range].to_string())),
@@ -433,7 +442,7 @@ mod tests {
             r"| first | \(\operatorname{EW}[|\Delta OI|]\) | native |",
             "\n",
         );
-        let events = parse_events(text, true, false);
+        let events = parse_events(text, true, false, false);
 
         assert_eq!(
             events
@@ -528,7 +537,7 @@ mod tests {
     #[test]
     fn ranges_after_conversion_point_into_the_original() {
         let text = "a \\(x\\) b";
-        let events = parse_events(text, true, false);
+        let events = parse_events(text, true, false, false);
         let after = events
             .iter()
             .find(|(e, _)| matches!(e, Event::Text(t) if t.contains('b')))
@@ -545,14 +554,14 @@ mod tests {
     fn fast_path_when_nothing_converts() {
         // No LaTeX pairs: identical output to a direct parse.
         assert_eq!(
-            parse_events("plain $x$ text", true, false),
-            parse_owned("plain $x$ text", true, false)
+            parse_events("plain $x$ text", true, false, false),
+            parse_owned("plain $x$ text", true, false, false)
         );
     }
 
     #[test]
     fn math_disabled_leaves_everything_alone() {
-        let events = parse_events("\\(x\\)", false, false);
+        let events = parse_events("\\(x\\)", false, false, false);
         assert!(events
             .iter()
             .all(|(e, _)| !matches!(e, Event::InlineMath(_) | Event::DisplayMath(_))));

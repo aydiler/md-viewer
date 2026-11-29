@@ -3520,7 +3520,12 @@ fn registered_auto_link_ranges(
     let mut matches = Vec::new();
 
     for destination in hooks.keys() {
-        if destination.is_empty() || destination.starts_with('#') {
+        // A wikilink's hook belongs to its link alone, not to text that
+        // spells the same brackets.
+        if destination.is_empty()
+            || destination.starts_with('#')
+            || crate::wikilink_target(destination).is_some()
+        {
             continue;
         }
         for (start, _) in text.match_indices(destination) {
@@ -3712,8 +3717,12 @@ fn registered_exact_auto_link(
     text: &str,
     hooks: &std::collections::HashMap<String, bool>,
 ) -> Option<String> {
-    (!text.is_empty() && !text.starts_with('#') && hooks.contains_key(text))
-        .then(|| text.to_owned())
+    // `[[note]]` in inline code is the syntax shown, not a link.
+    (!text.is_empty()
+        && !text.starts_with('#')
+        && crate::wikilink_target(text).is_none()
+        && hooks.contains_key(text))
+    .then(|| text.to_owned())
 }
 
 impl CommonMarkViewerInternal {
@@ -3737,7 +3746,12 @@ impl CommonMarkViewerInternal {
         // rewritten pre-parse on an in-memory copy and ranges are mapped
         // back, so they stay valid against the original text.
         let owned_events: Vec<(pulldown_cmark::Event<'static>, Range<usize>)> =
-            super::latex_delimiters::parse_events(text, math_enabled, options.render_frontmatter);
+            super::latex_delimiters::parse_events(
+                text,
+                math_enabled,
+                options.render_frontmatter,
+                options.wikilinks,
+            );
         cache.set_rtl_block_starts(rtl_block_starts(&owned_events));
         cache.set_alert_quote_starts(alert_quote_starts(&owned_events));
         let events = std::sync::Arc::new(owned_events);
@@ -6324,9 +6338,19 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Tag::Strikethrough => {
                 self.text_style.strikethrough = true;
             }
-            pulldown_cmark::Tag::Link { dest_url, .. } => {
+            pulldown_cmark::Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            } => {
+                let destination = match link_type {
+                    pulldown_cmark::LinkType::WikiLink { .. } => {
+                        crate::wikilink_destination(&dest_url)
+                    }
+                    _ => dest_url.to_string(),
+                };
                 self.link = Some(crate::Link {
-                    destination: dest_url.to_string(),
+                    destination,
                     text: Vec::new(),
                 });
             }
@@ -9213,7 +9237,7 @@ mod tests {
         let active_start = markdown.find("ACTIVE_TABLE_MATCH").unwrap();
         let active_range = active_start..active_start + "ACTIVE_TABLE_MATCH".len();
         let heading_source_start =
-            crate::parsers::latex_delimiters::parse_events(markdown, false, false)
+            crate::parsers::latex_delimiters::parse_events(markdown, false, false, false)
                 .into_iter()
                 .find_map(|(event, range)| {
                     matches!(event, Event::Start(Tag::Heading { .. })).then_some(range.start)

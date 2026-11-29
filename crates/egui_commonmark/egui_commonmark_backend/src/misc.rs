@@ -81,6 +81,11 @@ pub struct CommonMarkOptions<'f> {
     /// document that starts with `---` is *parsed*, not just painted, so it
     /// must not silently alter existing consumers' output.
     pub render_frontmatter: bool,
+    /// Opt into Obsidian-style `[[target]]`, `[[target|label]]` and
+    /// `![[target]]` links. Off by default for the same reason as
+    /// `render_frontmatter`: it changes how `[[…]]` is parsed. Such a link's
+    /// destination is [`wikilink_destination`]`(target)`.
+    pub wikilinks: bool,
     /// Size of rendered formulas, as a multiple of the resolved Body font size.
     ///
     /// `1.0` renders math at the same point size as body text. Math glyphs and
@@ -125,6 +130,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
                 &self.progressive_measure_blocks,
             )
             .field("render_frontmatter", &self.render_frontmatter)
+            .field("wikilinks", &self.wikilinks)
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .finish()
@@ -154,6 +160,7 @@ impl Default for CommonMarkOptions<'_> {
             progressive_measure: false,
             progressive_measure_blocks: None,
             render_frontmatter: false,
+            wikilinks: false,
             math_scale: 1.0,
             load_remote_images: true,
         }
@@ -190,6 +197,21 @@ pub const STRONG_FONT_FAMILY: &str = "MarkdownStrong";
 /// This does not depend on formatting, emoji expansion, or duplicate titles.
 pub fn header_position_key(source_start: usize) -> String {
     format!("heading-source:{source_start}")
+}
+
+/// The destination of a `[[target]]` or `[[target|label]]` link: the target
+/// as written, in its brackets. A hook registered for it is never matched
+/// against prose or inline code (see [`wikilink_target`]), so a target such
+/// as `notes` does not turn every word "notes" into a link the way a
+/// registered `guide.md` links every mention of the file.
+pub fn wikilink_destination(target: &str) -> String {
+    format!("[[{target}]]")
+}
+
+/// The target of a destination made by [`wikilink_destination`], or `None`
+/// for any other destination.
+pub fn wikilink_target(destination: &str) -> Option<&str> {
+    destination.strip_prefix("[[")?.strip_suffix("]]")
 }
 
 #[derive(Default, Clone)]
@@ -1318,11 +1340,12 @@ impl Link {
 }
 
 /// What a click on a link does: set its hook when the viewer resolves the
-/// destination itself, otherwise hand it to the desktop's URL handler.
+/// destination itself, otherwise hand it to the desktop's URL handler. A
+/// wikilink names a note, not a URL, so one without a hook does nothing.
 pub fn follow_link(ui: &Ui, cache: &mut CommonMarkCache, destination: &str) {
     if cache.link_hooks().contains_key(destination) {
         cache.link_hooks_mut().insert(destination.to_owned(), true);
-    } else {
+    } else if wikilink_target(destination).is_none() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(destination));
     }
 }

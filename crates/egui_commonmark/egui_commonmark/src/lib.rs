@@ -93,7 +93,7 @@ mod parsers;
 pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::misc::{
-    header_position_key, CommonMarkCache, STRONG_FONT_FAMILY,
+    header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
@@ -105,6 +105,7 @@ pub use egui_commonmark_backend_extended::{
     cached_inline_math_height, cached_inline_math_size, render_math, render_math_in_table,
     seed_inline_math_size_for_test,
 };
+pub use parsers::wikilinks::wikilink_destinations;
 
 #[doc(hidden)]
 pub use parsers::pulldown::quote_events_laid_out_for_test;
@@ -345,6 +346,23 @@ impl<'f> CommonMarkViewer<'f> {
     /// would therefore change existing consumers' output.
     pub fn render_frontmatter(mut self, enabled: bool) -> Self {
         self.options.render_frontmatter = enabled;
+        self
+    }
+
+    /// Parse Obsidian-style wikilinks: `[[target]]` shows `target` and
+    /// `[[target|label]]` shows `label`, both as links whose destination is
+    /// [`wikilink_destination`]`(target)`. Register a link hook for that
+    /// destination to handle the click; without one a click does nothing.
+    ///
+    /// `![[target]]` stays an image when `target` names one (`png`, `jpg`,
+    /// `svg`, …) and is shown as a link otherwise, since embedding a note is
+    /// not supported. Text such as `[[1, 2], [3, 4]]`, whose target would
+    /// contain a bracket, stays text.
+    ///
+    /// Off by default, like [`render_frontmatter`](Self::render_frontmatter):
+    /// it changes how `[[…]]` is parsed.
+    pub fn wikilinks(mut self, enabled: bool) -> Self {
+        self.options.wikilinks = enabled;
         self
     }
 
