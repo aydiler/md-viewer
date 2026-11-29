@@ -1,7 +1,7 @@
 # Feature: The outline highlights the section being read
 
 **Status:** ✅ Complete
-**Branch:** `feature/outline-follow`
+**Branch:** `feature/outline-follow` (PR #315)
 **Date:** 2026-11-28
 **Lines Changed:** +434 / -3 in `src/main.rs` (207 of them tests), docs
 
