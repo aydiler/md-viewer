@@ -1,7 +1,7 @@
 # Fix: right-to-left paragraphs after a list item's first paragraph
 
 **Status:** ✅ Complete
-**Branch:** `fix/rtl-item-paragraphs`
+**Branch:** `fix/rtl-item-paragraphs` (PR #314)
 **Date:** 2026-11-29
 
 ## Summary
