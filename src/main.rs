@@ -1268,9 +1268,18 @@ struct FolderNotes {
 struct PendingNoteWalk {
     root: PathBuf,
     receiver: Receiver<FolderNotes>,
-    /// Files changed under the root while it ran: its list starts stale.
+    /// Refresh was pressed while it ran: its list starts stale.
     stale: bool,
+    /// What the watcher reported under the root while it ran. When the walk
+    /// lands, these are compared with its list: a note created or removed
+    /// makes the list stale, an edited note does not. Without a list to
+    /// compare with, an agent rewriting the open note made every walk land
+    /// stale and the next miss walk again.
+    changed: Vec<PathBuf>,
 }
+
+/// Paths `PendingNoteWalk::changed` keeps; more mark the walk stale.
+const NOTE_WALK_CHANGES_KEPT: usize = 256;
 
 impl FolderNotes {
     /// Walk `root` by the Explorer's rules: a note is a file
@@ -1356,16 +1365,12 @@ impl FolderNotes {
     }
 
     /// Whether the watcher's event for `path` may have added or removed a
-    /// note the walk lists (`None`: compared with no list, as for a walk
-    /// still in flight). Editing a listed note does not.
-    fn changed_by(path: &Path, notes: Option<&Self>) -> bool {
+    /// note `notes` lists. Editing a listed note does not.
+    fn changed_by(path: &Path, notes: &Self) -> bool {
         // A folder that appeared may hold notes.
         if path.is_dir() {
             return true;
         }
-        let Some(notes) = notes else {
-            return FileExplorer::is_markdown_file(path) || !path.exists();
-        };
         // A note that appeared or vanished, or a folder of notes that
         // vanished. An edited note is listed before and after; a vanished
         // image or temporary file held no notes.
@@ -1978,6 +1983,7 @@ impl FileExplorer {
                     root,
                     receiver: rx,
                     stale: false,
+                    changed: Vec::new(),
                 });
                 true
             }
@@ -1994,7 +2000,6 @@ impl FileExplorer {
         let Some(pending) = &self.pending_note_walk else {
             return false;
         };
-        let stale = pending.stale;
         let received = pending.receiver.try_recv();
         let mut notes = match received {
             Ok(notes) => notes,
@@ -2004,11 +2009,17 @@ impl FileExplorer {
                 return false;
             }
         };
-        self.pending_note_walk = None;
+        let Some(pending) = self.pending_note_walk.take() else {
+            return false;
+        };
         if self.root.as_deref() != Some(notes.root.as_path()) {
             return false;
         }
-        notes.stale = stale;
+        notes.stale = pending.stale
+            || pending
+                .changed
+                .iter()
+                .any(|path| FolderNotes::changed_by(path, &notes));
         self.folder_notes = Some(notes);
         self.tree_version += 1;
         true
@@ -2050,13 +2061,19 @@ impl FileExplorer {
             return;
         }
         if let Some(notes) = &mut self.folder_notes {
-            if !notes.stale && FolderNotes::changed_by(path, Some(notes)) {
+            if !notes.stale && FolderNotes::changed_by(path, notes) {
                 notes.stale = true;
             }
         }
         if let Some(walk) = &mut self.pending_note_walk {
-            if !walk.stale && FolderNotes::changed_by(path, None) {
-                walk.stale = true;
+            // Judged against the list once the walk lands.
+            if !walk.stale && !walk.changed.iter().any(|changed| changed == path) {
+                if walk.changed.len() == NOTE_WALK_CHANGES_KEPT {
+                    walk.stale = true;
+                    walk.changed.clear();
+                } else {
+                    walk.changed.push(path.to_path_buf());
+                }
             }
         }
     }
@@ -10853,6 +10870,7 @@ mod tests {
             root: other.clone(),
             receiver,
             stale: false,
+            changed: Vec::new(),
         });
         tx.send(FolderNotes::walk(&other, NOTE_WALK_BUDGET))
             .unwrap();
@@ -10913,16 +10931,57 @@ mod tests {
         fs::remove_dir_all(root.join("folder")).unwrap();
         assert!(report(&mut explorer, &root.join("folder")));
 
-        // A walk in flight cannot tell an edit from an addition.
+        // A walk in flight keeps what the watcher reports and judges it
+        // against its list when it lands: a note edited meanwhile (an agent
+        // rewriting the open document) leaves the list fresh...
+        let (tx, receiver) = mpsc::channel();
+        explorer.pending_note_walk = Some(PendingNoteWalk {
+            root: root.clone(),
+            receiver,
+            stale: false,
+            changed: Vec::new(),
+        });
+        fs::write(root.join("kept.md"), "# Edited\n").unwrap();
+        explorer.watched_path_changed(&root.join("kept.md"));
+        explorer.watched_path_changed(&root.join("kept.md"));
+        assert_eq!(
+            explorer.pending_note_walk.as_ref().unwrap().changed.len(),
+            1
+        );
+        tx.send(FolderNotes::walk(&root, NOTE_WALK_BUDGET)).unwrap();
+        assert!(explorer.poll_note_walk());
+        assert!(
+            !explorer.folder_notes.as_ref().unwrap().stale,
+            "an edit during the walk made its list stale, so the next miss walks again"
+        );
+        // ...a note created after the walk listed its folder does not.
+        let (tx, receiver) = mpsc::channel();
+        explorer.pending_note_walk = Some(PendingNoteWalk {
+            root: root.clone(),
+            receiver,
+            stale: false,
+            changed: Vec::new(),
+        });
+        let walked = FolderNotes::walk(&root, NOTE_WALK_BUDGET);
+        fs::write(root.join("later.md"), "# Later\n").unwrap();
+        explorer.watched_path_changed(&root.join("later.md"));
+        tx.send(walked).unwrap();
+        assert!(explorer.poll_note_walk());
+        assert!(explorer.folder_notes.as_ref().unwrap().stale);
+        // So many reports mark it stale without keeping them.
         let (_tx, receiver) = mpsc::channel();
         explorer.pending_note_walk = Some(PendingNoteWalk {
             root: root.clone(),
             receiver,
             stale: false,
+            changed: Vec::new(),
         });
-        fs::write(root.join("kept.md"), "# Edited\n").unwrap();
-        assert!(!report(&mut explorer, &root.join("kept.md")));
-        assert!(explorer.pending_note_walk.as_ref().unwrap().stale);
+        for index in 0..=NOTE_WALK_CHANGES_KEPT {
+            explorer.watched_path_changed(&root.join(format!("n{index}.md")));
+        }
+        let walk = explorer.pending_note_walk.as_ref().unwrap();
+        assert!(walk.stale && walk.changed.is_empty());
+        explorer.pending_note_walk = None;
 
         // Refresh may bring what the watcher did not report.
         explorer.refresh();

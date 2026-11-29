@@ -29,7 +29,7 @@ cache.add_link_hook("#section");
 - `Options::all()` includes `ENABLE_WIKILINKS`, so the app's own parse had wikilinks before the renderer did. Check what `all()` turns on before assuming two parses agree.
 - 0.13.0 ends a wikilink's range one byte early (0.13.4 fixed it); the renderer workspace locks 0.13.0, the app 0.13.4.
 - `FileExplorer.tree` is lazy: a folder's files are there only after it was expanded, restored or loaded by Expand All. Anything that searches "the open folder" through it misses collapsed folders; wikilinks walk the folder separately (`FolderNotes`).
-- notify-debouncer-mini reports every change as `DebouncedEventKind::Any`: a create, a write and a remove look the same. To tell whether a file came or went, compare its existence now with what you listed (`FolderNotes::changed_by`). And the Explorer watches only the root and expanded folders, so nothing is reported from inside a collapsed folder.
+- notify-debouncer-mini reports every change as `DebouncedEventKind::Any`: a create, a write and a remove look the same. To tell whether a file came or went, compare its existence now with what you listed (`FolderNotes::changed_by`). And the Explorer watches only the root and expanded folders, so nothing is reported from inside a collapsed folder. Reports that arrive while a background walk runs have no list to compare with yet: keep them and judge them when the walk lands (`PendingNoteWalk::changed`), or an agent saving the open note marks every walk stale.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/wikilinks.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/main.rs`, `docs/devlog/135-wikilinks.md`
 
 ### Line height not exposed by default

@@ -199,8 +199,14 @@ frame loop only polls the channel with `try_recv`.
   has notes inside it. An edited note (listed before and after), an image, a
   vanished temporary file (Vim's `4913`), hidden paths and paths deeper than
   the walk goes leave the list alone, so saving notes in a vault costs no
-  walks. A walk in flight has no list to compare with, so any Markdown or
-  vanished path marks it stale, and its list lands stale.
+  walks.
+- **Watcher events during a walk**: the walk has no list yet, so it keeps the
+  reported paths (`PendingNoteWalk::changed`). When it lands,
+  `poll_note_walk` judges them against its list by the same rule. More than
+  `NOTE_WALK_CHANGES_KEPT` (256) mark it stale without being kept. The first
+  version marked a walk stale on any Markdown or vanished path. An agent
+  rewriting the open note while the walk ran then made the list land stale,
+  so the next missing note walked again (release review of #325).
 
 A stale list keeps resolving until a document misses a note, which walks
 again. Dropping it at once would turn every link it resolved into "not found"
@@ -251,7 +257,13 @@ struct FolderNotes {
     truncated: bool,                    // the budget ran out
     stale: bool,                        // files came or went since the walk
 }
-struct PendingNoteWalk { root: PathBuf, receiver: Receiver<FolderNotes>, stale: bool }
+struct PendingNoteWalk {
+    root: PathBuf,
+    receiver: Receiver<FolderNotes>,
+    stale: bool,          // Refresh pressed while it ran
+    changed: Vec<PathBuf>, // watcher reports while it ran, judged when it lands
+}
+const NOTE_WALK_CHANGES_KEPT: usize = 256; // more reports mark the walk stale
 struct FileExplorer {
     /* … */
     tree_version: u64, // bumped by set_root, close_root, a pending scan ending,
@@ -277,7 +289,7 @@ struct Tab {
 | `FolderNotes::walk(root, budget)` | Breadth-first walk by the Explorer's rules, sorted and indexed by name |
 | `FileExplorer::request_folder_notes()` | Starts the `note-walk` thread unless the root's list is fresh, a walk runs, a scan is loading the tree, or the root is GVFS |
 | `FileExplorer::poll_note_walk()` | From `ui()`: stores a landed walk for the current root, bumps `tree_version` |
-| `FileExplorer::watched_path_changed()` | From `reload_changed_tabs`: marks the list stale when a note or folder came or went |
+| `FileExplorer::watched_path_changed()` | From `reload_changed_tabs`: marks the list stale when a note or folder came or went; a walk in flight keeps the path for `poll_note_walk` to judge |
 | `FileExplorer::folder_notes_changed()`, `forget_folder_notes()` | Refresh marks stale; a root change or close drops |
 
 The open folder is searched only for a document inside it, so a note opened
@@ -306,7 +318,10 @@ from elsewhere does not link into an unrelated folder.
   direct ones, a document outside the folder), `walked_notes_of_another_folder_are_ignored`
   (a list for a subfolder neither resolves nor counts as walked; a walk
   landing for another root is dropped; Close Folder drops the list),
-  `watched_changes_make_walked_notes_stale_only_when_notes_come_or_go`,
+  `watched_changes_make_walked_notes_stale_only_when_notes_come_or_go` (also
+  during a walk: a note edited meanwhile leaves the landed list fresh, a note
+  created after the walk listed its folder makes it stale, 257 reports mark it
+  stale),
   `a_note_added_under_the_folder_resolves_once_the_watcher_reports_it`,
   `a_loading_explorer_tree_defers_the_note_walk`. Mutants checked to fail
   them: `find` ignoring the walked notes (3 tests), no root check on the list,
