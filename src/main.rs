@@ -1221,10 +1221,11 @@ fn fuzzy_score(query: &[char], text: &[char]) -> Option<i32> {
             } else {
                 NONE
             };
-            for k in j.saturating_sub(MAX_GAP)..j {
-                if best[k] > NONE {
+            let near = j.saturating_sub(MAX_GAP);
+            for (k, &earlier) in best.iter().enumerate().take(j).skip(near) {
+                if earlier > NONE {
                     let step = if k + 1 == j { 5 } else { -((j - k - 1) as i32) };
-                    score = score.max(best[k] + step);
+                    score = score.max(earlier + step);
                 }
             }
             if score > NONE {
