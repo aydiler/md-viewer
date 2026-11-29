@@ -35,6 +35,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `scroll_offset`, `pending_scroll_offset`, `last_content_height`, `last_viewport_height` - scroll state
   - `local_links: Vec<String>` - cached local markdown links
   - `history_back`, `history_forward: Vec<PathBuf>` - per-tab navigation history
+  - `stdin_markdown: Option<String>` - the text of a tab opened from standard input (`md-viewer -`), kept so Back can return to it; see "Command line"
 
 - **PersistedState**: Serializable struct for session persistence:
   - `dark_mode: Option<bool>`
@@ -46,8 +47,8 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `explorer_closed: Option<bool>` - the user closed the folder; the Explorer then starts empty, even with a file on the command line (#297)
   - `recent_folders: Option<Vec<PathBuf>>` - Recent Folders history; `None` in older state means empty
   - `expanded_dirs: Option<Vec<PathBuf>>` - expanded directories in explorer
-  - `open_tabs: Option<Vec<PathBuf>>` - restore tabs on startup
-  - `active_tab: Option<usize>` - restore active tab position
+  - `open_tabs: Option<Vec<PathBuf>>` - restore tabs on startup; only tabs showing a file that exists (`Tab::has_file`), so no stdin tab
+  - `active_tab: Option<usize>` - restore active tab position, counted among the saved tabs (`saved_tab_index`)
   - `recent_files: Option<Vec<RecentEntry>>` - recently opened files (welcome page)
 
 - **FileExplorer**: Left sidebar showing markdown files in a directory tree:
@@ -58,6 +59,8 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
 - **FileTreeNode**: Enum representing a node in the file explorer tree:
   - `File { path, name }` - a markdown file
   - `Directory { path, name, children }` - a directory containing markdown files
+
+- **Command line (devlog 147)**: `Args::file` is one optional `PATH`. `startup_target` turns it into a `StartupTarget` for `MarkdownApp::new`: `Session` (no path: restore the previous tabs), `Folder` (a directory, canonicalized: the Explorer root even after Close Folder, Explorer shown, added to Recent Folders, its README from `folder_readme` the only tab, no session restore), `Stdin` (`-`) or `File` (anything else; a missing path fails to open with the usual error). For `-`, `main` reads all of stdin (`read_stdin_markdown`) before deciding to detach; `launched_from_terminal` counts a piped stdin with stdout on a terminal as a terminal launch, and `spawn_detached_child` then gives the child a piped stdin and writes the text into it (`hand_off_markdown`), so the child reads it as its own `-`. `Tab::from_stdin` backs the tab with the pseudo path `<cwd>/<stdin>` (`STDIN_DOCUMENT_NAME`), whose folder makes links, images and the Explorer root resolve against the current directory; `Tab::is_stdin` gates the title ("stdin"), `reload`, `save_to_disk` (refused), Edit mode (off) and `has_file` (not watched or saved in the session; `check_file_changes` does not retry the watcher for it), and `load_file` restores the text from `stdin_markdown` when Back returns to the pseudo path.
 
 - **File Watching**: Uses `notify-debouncer-mini` with 200ms debounce. Watches all open tab paths. On change, reloads matching tabs. Auto-recovers up to 3 times on watcher failure.
 
@@ -139,13 +142,13 @@ The tab system uses a simple `Vec<Tab>` with an `active_tab` index:
 - Ctrl+Click on links opens in a new tab
 - Regular click navigates within the current tab
 - Each tab maintains independent navigation history (Alt+Left/Right)
-- Session restore opens previously open tabs and restores active tab
+- Session restore opens previously open tabs and restores active tab, unless a file, folder or `-` is given on the command line
 - Closing the last tab is allowed; `tabs` may be empty, which renders the **welcome page** (issue #28). `render_welcome` (shown from `render_tab_content` when no tab is active) has Open File / Open Folder buttons and a recent-files list. `push_recent`/`record_recent` maintain `recent_files` (deduped, capped at `RECENT_FILES_CAP`, persisted). A fresh launch with no file shows it too — the old built-in sample document was removed.
 
 ## File Explorer
 
 Left sidebar showing all markdown files in a hierarchical directory tree:
-- Root directory determined by `initial_explorer_root`: none if the folder was closed (`explorer_closed`), else CLI file → persisted state → first open tab → cwd
+- Root directory determined by `initial_explorer_root`: a folder given on the command line, even if the folder was closed; else none if the folder was closed (`explorer_closed`); else CLI file's folder (the cwd for `-`) → persisted state → first open tab → cwd
 - Can be re-pointed at runtime via File → Open Folder… or a Recent Folders entry (`open_folder` → `FileExplorer::set_root`, recorded by `push_recent_folder`)
 - File → Close Folder (`close_folder`) clears the root, tree and pending scan (`FileExplorer::close_root`) and reconciles the directory watches; open documents keep their file watches. With no root, `render_empty_explorer` shows Open Folder… and the Recent Folders list (devlog 125)
 - Recursive scanning with 10 level depth limit
