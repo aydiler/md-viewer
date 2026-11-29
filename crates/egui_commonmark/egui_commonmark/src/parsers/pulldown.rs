@@ -2328,6 +2328,8 @@ fn fit_column_widths(desired: &[f32], available: f32, minimums: &[f32]) -> Vec<f
 #[derive(Clone, Debug)]
 struct HeightAwareTableLayout {
     key: u64,
+    /// The visible column budget the widths were fitted to (devlog 161).
+    budget: f32,
     widths: Vec<f32>,
 }
 
@@ -3123,7 +3125,9 @@ fn table_layout_key(
     // count as a layout change — re-deriving (and resetting) column widths
     // the user had arranged. Column widths persist across pane-width changes
     // and the outer horizontal scroller absorbs any overflow; this key only
-    // guards inputs that genuinely change measured heights.
+    // guards inputs that genuinely change measured heights. Before a table is
+    // first painted there is nothing to keep, and the cache follows the
+    // budget instead (`cached_height_aware_widths`, devlog 161).
     hash_table_style(&mut hasher, ui, line_height, layout_revision, math_scale);
     content_digest.hash(&mut hasher);
     hasher.finish()
@@ -3157,10 +3161,21 @@ fn hash_table_style(
     math_scale.to_bits().hash(hasher);
 }
 
+/// The column widths for a table's layout `key`, fitted to
+/// `visible_column_budget` and kept while the key holds. `painted`: the table
+/// has been painted (it has a last visible bound). Once it has, a budget
+/// change keeps the widths: `bound_changed` refits them, and a reader's
+/// arrangement survives a sidebar drag (see `table_layout_key`). Before that,
+/// widths fitted to another budget are fitted again. Measuring passes lay a
+/// table out ahead of its first paint, and at startup they can do so while
+/// the pane is still settling (the zoom and the window size arrive over the
+/// first frames); the widths of such a passing width were kept and painted,
+/// a table narrower than the column (devlog 161).
 fn cached_height_aware_widths(
     ui: &Ui,
     table_id: Id,
     key: u64,
+    painted: bool,
     baseline: &[f32],
     desired: &[f32],
     minimums: &[f32],
@@ -3171,7 +3186,7 @@ fn cached_height_aware_widths(
     let cache_id = table_id.with("_height_aware_widths");
     let previous = ui.data(|data| data.get_temp::<HeightAwareTableLayout>(cache_id));
     if let Some(cached) = &previous {
-        if cached.key == key {
+        if cached.key == key && (painted || (cached.budget - visible_column_budget).abs() <= 1.0) {
             return (cached.widths.clone(), false);
         }
     }
@@ -3190,6 +3205,7 @@ fn cached_height_aware_widths(
             cache_id,
             HeightAwareTableLayout {
                 key,
+                budget: visible_column_budget,
                 widths: widths.clone(),
             },
         );
@@ -6010,10 +6026,13 @@ impl CommonMarkViewerInternal {
                 cache.layout_revision(),
                 options.math_scale,
             );
+            // Set by a visible pass only: whether the table has been painted.
+            let last_bound = ui.data(|data| data.get_temp::<f32>(id.with("_last_table_bound")));
             let (initial_widths, height_layout_changed) = cached_height_aware_widths(
                 ui,
                 id,
                 layout_key,
+                last_bound.is_some(),
                 &baseline_widths,
                 &desired_widths,
                 &minimum_widths,
@@ -6045,7 +6064,6 @@ impl CommonMarkViewerInternal {
             // the full pane while prose keeps the reading width. Anchor at
             // the current cursor, not max_rect, or the table would repaint on
             // top of everything above it.
-            let last_bound = ui.data(|data| data.get_temp::<f32>(id.with("_last_table_bound")));
             let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
             store_table_bound(ui, id, table_bound);
 
@@ -7480,10 +7498,13 @@ impl CommonMarkViewerInternal {
             0,
             1.0,
         );
+        // Set by a visible pass only: whether the table has been painted.
+        let last_bound = ui.data(|data| data.get_temp::<f32>(id.with("_last_table_bound")));
         let (initial_widths, height_layout_changed) = cached_height_aware_widths(
             ui,
             id,
             layout_key,
+            last_bound.is_some(),
             &baseline_widths,
             &desired_widths,
             &minimum_widths,
@@ -7502,7 +7523,6 @@ impl CommonMarkViewerInternal {
         );
         // Column widths persist across stable panes, but reflow and scale
         // when the display or pane width changes.
-        let last_bound = ui.data(|data| data.get_temp::<f32>(id.with("_last_table_bound")));
         let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
         store_table_bound(ui, id, table_bound);
 
@@ -9225,15 +9245,15 @@ mod tests {
             };
 
             let (_, first_changed) = cached_height_aware_widths(
-                ui, id, 1, &baseline, &desired, &minimums, 200.0, 1, measure,
+                ui, id, 1, false, &baseline, &desired, &minimums, 200.0, 1, measure,
             );
             let after_first = measurements.get();
             let (_, stable_changed) = cached_height_aware_widths(
-                ui, id, 1, &baseline, &desired, &minimums, 200.0, 1, measure,
+                ui, id, 1, false, &baseline, &desired, &minimums, 200.0, 1, measure,
             );
             let after_stable = measurements.get();
             let (_, new_key_changed) = cached_height_aware_widths(
-                ui, id, 2, &baseline, &desired, &minimums, 200.0, 1, measure,
+                ui, id, 2, false, &baseline, &desired, &minimums, 200.0, 1, measure,
             );
 
             assert!(!first_changed);
@@ -9261,23 +9281,89 @@ mod tests {
                 }]
             };
             // The pane-width-derived budget is deliberately not part of the
-            // layout key (sidebar drags must not re-derive widths), so the
-            // same inputs at a different budget must hit the cache and keep
-            // the first contract instead of remeasuring.
+            // layout key (sidebar drags must not re-derive widths), so for a
+            // painted table the same inputs at a different budget must hit
+            // the cache and keep the first contract instead of remeasuring.
             let key = table_layout_key(ui, &desired, &minimums, 20.0, 7, 0, 1.0);
 
             let (dense_widths, _) = cached_height_aware_widths(
-                ui, id, key, &minimums, &desired, &minimums, 199.6, 1, measure,
+                ui, id, key, true, &minimums, &desired, &minimums, 199.6, 1, measure,
             );
             let after_first = measurements.get();
             let (again_widths, changed) = cached_height_aware_widths(
-                ui, id, key, &minimums, &desired, &minimums, 160.0, 1, measure,
+                ui, id, key, true, &minimums, &desired, &minimums, 160.0, 1, measure,
             );
 
             assert!(after_first > 0);
             assert_eq!(measurements.get(), after_first, "cache hit remeasured");
             assert!(!changed, "stable layout reported a layout change");
             assert_eq!(dense_widths, again_widths);
+        });
+    }
+
+    #[test]
+    fn an_unpainted_table_fits_its_widths_to_a_new_budget() {
+        // Before its first paint a table keeps nothing a reader arranged, so
+        // widths fitted while the pane was another width are fitted again
+        // (devlog 161).
+        egui::__run_test_ui(|ui| {
+            let id = egui::Id::unique("unpainted-budget");
+            let minimums = [40.0, 40.0];
+            let desired = [100.0, 300.0];
+            let measurements = std::cell::Cell::new(0);
+            let measure = |_: usize, _: f32| {
+                measurements.set(measurements.get() + 1);
+                vec![20.0]
+            };
+            let key = table_layout_key(ui, &desired, &minimums, 20.0, 7, 0, 1.0);
+            let fit = |budget: f32| fit_column_widths(&desired, budget, &minimums);
+
+            let (narrow, _) = cached_height_aware_widths(
+                ui,
+                id,
+                key,
+                false,
+                &fit(200.0),
+                &desired,
+                &minimums,
+                200.0,
+                1,
+                measure,
+            );
+            let (wide, changed) = cached_height_aware_widths(
+                ui,
+                id,
+                key,
+                false,
+                &fit(600.0),
+                &desired,
+                &minimums,
+                600.0,
+                1,
+                measure,
+            );
+            assert!(changed, "the widths were fitted again");
+            assert!(
+                wide.iter().sum::<f32>() > narrow.iter().sum::<f32>() + 300.0,
+                "{narrow:?} -> {wide:?}"
+            );
+            // The same budget again is a hit.
+            let after_second = measurements.get();
+            let (again, changed) = cached_height_aware_widths(
+                ui,
+                id,
+                key,
+                false,
+                &fit(600.0),
+                &desired,
+                &minimums,
+                600.6,
+                1,
+                measure,
+            );
+            assert!(!changed);
+            assert_eq!(measurements.get(), after_second);
+            assert_eq!(again, wide);
         });
     }
 
