@@ -1,7 +1,7 @@
 # Feature: Copy Section as Markdown
 
 **Status:** ✅ Complete
-**Branch:** `feature/copy-section`
+**Branch:** `feature/copy-section` (PR #317)
 **Date:** 2026-11-28
 **Lines Changed:** +274 / -14 in `src/main.rs` (about 100 of them code: `Header`, `HeaderCollector`, `Tab::section_source`, `render_outline`, the editor in `render_tab_content`; the rest tests)
 
