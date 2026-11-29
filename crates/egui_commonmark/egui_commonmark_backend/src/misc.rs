@@ -3695,6 +3695,18 @@ impl CommonMarkCache {
         sc.measured_block_span(source_offset).map(|(top, _)| top)
     }
 
+    /// How far a scrollable viewer got with the scroll anchor passed with
+    /// `CommonMarkViewer::scroll_anchor`, or `None` when it has none.
+    pub fn scroll_anchor_status(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+    ) -> Option<crate::pulldown::ScrollAnchorStatus> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .and_then(|sc| sc.anchor)
+            .map(|state| state.status)
+    }
+
     /// The measured blocks of a scrollable viewer that overlap content y
     /// `ys`, in document order, each with its source range and content y
     /// span (blocks as in [`measured_block_top`](Self::measured_block_top)).

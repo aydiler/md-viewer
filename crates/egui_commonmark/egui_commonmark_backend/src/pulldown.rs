@@ -75,6 +75,71 @@ pub struct ScrollableCache {
     /// pass that starts there rebuilds both list levels and reopens the outer
     /// item's flow. Reset wherever `split_points` are.
     pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
+    /// The scroll anchor the caller passes and how far it got (md-viewer
+    /// devlog 157). Unlike the layout above it survives a content change:
+    /// a reload is what it is for.
+    pub anchor: Option<AnchorState>,
+}
+
+/// Where a scrollable viewer keeps the reader once its layout changed: after
+/// a reload, while formulas, diagrams and images settle (md-viewer devlog
+/// 157). Pass it with `CommonMarkViewer::scroll_anchor` every frame until
+/// [`ScrollAnchorStatus::Released`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollAnchor {
+    /// Keep the measured block that holds source byte `source` with its top
+    /// `delta` points above the top of the pane (negative: below it).
+    Source { source: usize, delta: f32 },
+    /// Keep the end of the document at the bottom of the pane.
+    End,
+}
+
+/// What a viewer has done with its [`ScrollAnchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAnchorStatus {
+    /// The anchor's block (or the end) is not measured yet; the view stays
+    /// where it is meanwhile.
+    Measuring,
+    /// The view is at the anchor, and follows it while the layout changes.
+    Placed,
+    /// The reader moved the view, an explicit offset was requested, or the
+    /// column changed width: the anchor no longer applies.
+    Released,
+}
+
+/// A viewer's scroll anchor and its progress.
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorState {
+    pub anchor: ScrollAnchor,
+    pub status: ScrollAnchorStatus,
+    /// Offset the next pass starts from, bootstrap passes included.
+    pub pending_move: Option<f32>,
+    /// Offset the last pass ended at. A pass that starts anywhere else was
+    /// moved by someone else, which releases the anchor.
+    pub rest: Option<f32>,
+    /// Layout signature (width, zoom, theme) the anchor was set under.
+    pub layout_signature: u64,
+    /// Passes in a row that moved the view; past a few, moves wait for the
+    /// next frame instead of discarding passes.
+    pub moves_in_a_row: u32,
+}
+
+impl AnchorState {
+    pub fn new(anchor: ScrollAnchor, layout_signature: u64) -> Self {
+        Self {
+            anchor,
+            status: ScrollAnchorStatus::Measuring,
+            pending_move: None,
+            rest: None,
+            layout_signature,
+            moves_in_a_row: 0,
+        }
+    }
+
+    /// Still steering the view.
+    pub fn active(&self) -> bool {
+        self.status != ScrollAnchorStatus::Released
+    }
 }
 
 /// What a pass needs to start between two nested items of a top-level list
