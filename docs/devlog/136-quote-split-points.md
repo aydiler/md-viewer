@@ -1,7 +1,7 @@
 # Perf: long blockquotes lay out only the blocks near the viewport
 
 **Status:** ✅ Complete
-**Branch:** `perf/quote-split-points`
+**Branch:** `perf/quote-split-points` (PR #313)
 **Date:** 2026-11-29
 
 ## Summary
