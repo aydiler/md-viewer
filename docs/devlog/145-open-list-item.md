@@ -40,3 +40,15 @@ As #313 did for blockquotes (devlog 136):
   the two-level list and reopens the flow at its left edge; a pass that stops
   inside the item closes the flow without ending the item.
 - Right-to-left items keep the collected path.
+
+## Results (probe builds, Xvfb, 3 runs; walk = 30 frames of scrolling)
+
+| Document | `main` first frame / walk median | Branch first frame / walk median |
+|---|---|---|
+| One item, 2,518 nested (200 KB) | 165–451 ms / 17.7–19.5 ms | 50–95 ms / 0.6–0.7 ms |
+| One item, 12,506 nested (1 MB) | 620–1131 ms / 87–102 ms | 48–103 ms / 0.4–0.8 ms |
+| Flat list, 1 MB | 42–79 ms / 0.4–0.5 ms | 44–47 ms / 0.4–0.6 ms |
+
+All list test files pass (list_split_points, list_item_paragraphs,
+list_marker_alignment, nested_item_split_points). Still to do: full suites,
+mutations, Xvfb pixel comparison, docs, PR.
