@@ -2009,6 +2009,24 @@ struct TableMeasurements {
 }
 
 impl TableMeasurements {
+    /// Give the body the reserved heights when they were measured for the
+    /// body's own widths, as on a table's first frame, instead of measuring
+    /// every row a second time (devlog 142).
+    fn reuse_reserved_for_body(&mut self, key: &[u32]) {
+        let body_matches = self
+            .body_heights
+            .as_ref()
+            .is_some_and(|(cached, _)| row_keys_match(cached, key));
+        if body_matches {
+            return;
+        }
+        if let Some((cached, heights)) = &self.reserved_heights {
+            if row_keys_match(cached, key) {
+                self.body_heights = Some((cached.clone(), std::sync::Arc::clone(heights)));
+            }
+        }
+    }
+
     /// The cached measurements for `content_id` and `style_key`, keeping what
     /// is still valid: the digest survives a style change, nothing survives a
     /// content change.
@@ -2042,7 +2060,30 @@ fn table_content_id(content_hash: u64, table_id: Id) -> u64 {
     hasher.finish()
 }
 
-/// Key for the row heights measured at `widths` in `ui`.
+/// How far a column width may move and still reuse the row heights measured
+/// at the old one. egui_extras hands back the stored widths a float ulp or so
+/// off on a table's third and fourth frames; at 1 MB of table, re-measuring
+/// every row for that took 0.5 s (devlog 142). No text wraps differently over
+/// a hundredth of a point.
+const ROW_HEIGHT_WIDTH_TOLERANCE: f32 = 0.01;
+
+/// Whether row heights measured for `cached` serve `key`: the same item
+/// spacing, and every column width within `ROW_HEIGHT_WIDTH_TOLERANCE`.
+fn row_keys_match(cached: &[u32], key: &[u32]) -> bool {
+    let (Some((cached_spacing, cached_widths)), Some((spacing, widths))) =
+        (cached.split_last(), key.split_last())
+    else {
+        return cached == key;
+    };
+    cached_spacing == spacing
+        && cached_widths.len() == widths.len()
+        && cached_widths.iter().zip(widths).all(|(a, b)| {
+            (f32::from_bits(*a) - f32::from_bits(*b)).abs() <= ROW_HEIGHT_WIDTH_TOLERANCE
+        })
+}
+
+/// Key for the row heights measured at `widths` in `ui`: the widths, then
+/// the item spacing.
 fn row_heights_key(ui: &Ui, widths: &[f32]) -> Vec<u32> {
     widths
         .iter()
@@ -2063,7 +2104,7 @@ fn cached_row_heights(
         return std::sync::Arc::new(measure());
     };
     if let Some((cached_key, heights)) = slot.as_ref() {
-        if *cached_key == key {
+        if row_keys_match(cached_key, &key) {
             return std::sync::Arc::clone(heights);
         }
     }
@@ -5196,11 +5237,15 @@ impl CommonMarkViewerInternal {
                                         let widths = body.widths().to_vec();
                                         let heights = {
                                             let measure_ui = body.ui_mut();
+                                            let key = row_heights_key(measure_ui, &widths);
+                                            if let Some(measured) = measurements.as_mut() {
+                                                measured.reuse_reserved_for_body(&key);
+                                            }
                                             cached_row_heights(
                                                 measurements
                                                     .as_mut()
                                                     .map(|measured| &mut measured.body_heights),
-                                                row_heights_key(measure_ui, &widths),
+                                                key,
                                                 || {
                                                     table_rows
                                                         .iter()
@@ -8021,8 +8066,29 @@ mod tests {
         });
     }
 
-    /// Row heights are reused only for exactly the column widths, and the
-    /// item spacing, they were measured at.
+    /// A column width that moves by a float ulp, as egui_extras' do on a
+    /// table's third frame, keeps the row heights (devlog 142); a real width
+    /// change or another item spacing does not.
+    #[test]
+    fn row_heights_survive_a_width_change_below_the_tolerance() {
+        let key = |widths: &[f32], spacing: f32| -> Vec<u32> {
+            widths
+                .iter()
+                .chain(std::iter::once(&spacing))
+                .map(|w| w.to_bits())
+                .collect()
+        };
+        let base = key(&[113.23887, 115.17039], 3.0);
+        // egui_extras' drift on a table's third frame: one ulp.
+        assert!(row_keys_match(&base, &key(&[113.23886, 115.17038], 3.0)));
+        assert!(row_keys_match(&base, &key(&[113.24, 115.17039], 3.0)));
+        assert!(!row_keys_match(&base, &key(&[113.25, 115.17039], 3.0)));
+        assert!(!row_keys_match(&base, &key(&[113.23887, 115.17039], 3.5)));
+        assert!(!row_keys_match(&base, &key(&[113.23887], 3.0)));
+    }
+
+    /// Row heights are reused only for the column widths, and the item
+    /// spacing, they were measured at.
     #[test]
     fn cached_row_heights_are_kept_per_column_widths() {
         egui::__run_test_ui(|ui| {
