@@ -1,7 +1,7 @@
 # Fix: the block after a long table has one position at every scroll offset
 
 **Status:** ✅ Complete
-**Branch:** `fix/table-trailing-spacing`
+**Branch:** `fix/table-trailing-spacing` (PR #320)
 **Date:** 2026-11-29
 
 ## Summary
