@@ -2790,6 +2790,9 @@ pub struct CommonMarkViewerInternal {
     def_list: DefinitionList,
     is_table: bool,
     is_blockquote: bool,
+    /// Inside a footnote definition, which turns the newline rules off for
+    /// its body: no split point there (devlog 138).
+    in_footnote: bool,
     /// The top-level blockquote being laid out a block at a time: its frame
     /// stays open across events (devlog 136).
     open_quote: Option<OpenQuote>,
@@ -2870,6 +2873,7 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
+            in_footnote: false,
             open_quote: None,
             nested_flows: 0,
             checkbox_events: Vec::new(),
@@ -3486,10 +3490,14 @@ impl CommonMarkViewerInternal {
             // (`item_boundary` below, devlog 132) and the one between two
             // top-level blocks of a top-level quote (`quote_boundary`, devlog
             // 136).
+            // A footnote definition turns the newline rules off for its
+            // body, which a pass starting inside it would not know: it is
+            // one block (devlog 138).
             let safe_for_split = (is_block_end || is_atomic_table)
                 && !self.list.is_inside_a_list()
                 && !self.is_table
-                && !self.is_blockquote;
+                && !self.is_blockquote
+                && !self.in_footnote;
             // Between two items of a top-level list. A pass that starts here
             // gets the list back from `item_resumes`; nested levels stay
             // inside their top-level item, so only depth 1 qualifies.
@@ -3497,6 +3505,7 @@ impl CommonMarkViewerInternal {
                 && self.list.depth() == 1
                 && !self.is_table
                 && !self.is_blockquote
+                && !self.in_footnote
                 && matches!(
                     events.peek(),
                     Some((
@@ -5771,6 +5780,7 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {
+                self.in_footnote = true;
                 self.line.try_insert_start(ui);
 
                 self.line.should_start_newline = false;
@@ -5989,6 +5999,7 @@ impl CommonMarkViewerInternal {
                 self.list.flush_pending_markers(ui, None);
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
+                self.in_footnote = false;
                 self.line.should_start_newline = true;
                 self.line.should_end_newline = true;
                 self.line.try_insert_end(ui);
