@@ -5,7 +5,13 @@ use egui::{self, epaint, NumExt, RichText, Sense, TextStyle, Ui, Vec2};
 /// Returns the amount of space added.
 #[inline]
 pub fn typography_spacing(ui: &mut Ui, spacing: f32) {
-    if spacing > 0.0 {
+    // The spacing is vertical. In the document's wrapping left-to-right
+    // layout `add_space` would move the cursor sideways instead: by 2 em
+    // before a heading, which made a right-to-left heading start that far in,
+    // and past the column's right edge after a block that ends there, which
+    // widened the layout and every table after it (devlog 143). The rows
+    // there are spaced by `newline` and the heading's own height.
+    if spacing > 0.0 && !ui.layout().main_dir().is_horizontal() {
         ui.add_space(spacing);
     }
 }
