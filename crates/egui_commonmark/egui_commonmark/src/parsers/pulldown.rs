@@ -4912,41 +4912,20 @@ impl CommonMarkViewerInternal {
                 // Content changed — cached split_points y-coords are no
                 // longer valid for this content. Drop them so the first
                 // post-change frame falls into the bootstrap branch below.
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
             // new layout, even though parsed events are still good.
             if sc.layout_signature != layout_sig {
                 layout_invalidated = true;
                 sc.layout_signature = layout_sig;
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
                 sc.available_size = available_size;
             }
             if sc.layout_revision != layout_revision {
                 layout_invalidated = true;
                 sc.layout_revision = layout_revision;
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
             }
             // An unknown navigation target may require painting every event
             // so its precise position can be measured. Scrolling to an
@@ -7403,21 +7382,8 @@ impl CommonMarkViewerInternal {
             }
             pulldown_cmark::TagEnd::HtmlBlock => {
                 if !self.html_block.is_empty() {
-                    if let Some(table) =
-                        egui_commonmark_backend_extended::html_table::parse_html_table(
-                            &self.html_block,
-                        )
-                    {
-                        self.render_html_table(ui, &table, options, max_width);
-                    } else if let Some(html_fn) = options.html_fn {
-                        html_fn(ui, &self.html_block);
-                    } else {
-                        // Render non-table HTML as plain text (existing fallback)
-                        let text: pulldown_cmark::CowStr =
-                            std::mem::take(&mut self.html_block).into();
-                        self.event_text(text, ui, options);
-                    }
-                    self.html_block.clear();
+                    let html = std::mem::take(&mut self.html_block);
+                    self.render_html_text(ui, html, options, max_width);
                 }
             }
 
@@ -7485,6 +7451,25 @@ impl CommonMarkViewerInternal {
             }
             self.code_lines = None;
             self.line.try_insert_end(ui);
+        }
+    }
+
+    /// Draw an HTML block's source: a `<table>` as a table, otherwise through
+    /// the `html_fn` callback, otherwise as plain text.
+    fn render_html_text(
+        &mut self,
+        ui: &mut Ui,
+        html: String,
+        options: &CommonMarkOptions,
+        max_width: f32,
+    ) {
+        if let Some(table) = egui_commonmark_backend_extended::html_table::parse_html_table(&html)
+        {
+            self.render_html_table(ui, &table, options, max_width);
+        } else if let Some(html_fn) = options.html_fn {
+            html_fn(ui, &html);
+        } else {
+            self.event_text(html.into(), ui, options);
         }
     }
 

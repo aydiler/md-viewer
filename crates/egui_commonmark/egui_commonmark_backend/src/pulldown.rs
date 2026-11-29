@@ -162,6 +162,24 @@ impl AnchorState {
     }
 }
 
+impl ScrollableCache {
+    /// Forget every measured position, so the next frame measures the
+    /// document again from the top: the extent, its floor, the split points
+    /// with everything keyed by them, and the frontier. For when y positions
+    /// stop matching the layout: new content, a new width or zoom, async
+    /// content that changed size.
+    pub fn forget_layout(&mut self) {
+        self.page_size = None;
+        self.observed_extent_bottom = 0.0;
+        self.split_points.clear();
+        self.item_resumes.clear();
+        self.nested_item_resumes.clear();
+        self.quote_boundaries.clear();
+        self.block_rows.clear();
+        self.measure_frontier = None;
+    }
+}
+
 /// What a pass needs to start between two nested items of a top-level list
 /// item (devlog 151).
 #[derive(Clone, Copy, Debug, PartialEq)]
