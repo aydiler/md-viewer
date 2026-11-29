@@ -2151,3 +2151,12 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Cause:** `egui::__run_test_ui` calls `ctx.set_fonts(FontDefinitions::empty())`, so no character has a glyph there: `has_glyph` is false and `glyph_width` is 0 for everything. Code that falls back when a glyph is missing passes every test there without its main path running. egui's default fonts in turn lack most non-Latin scripts, so a check that refuses Hebrew or Devanagari may pass only because the glyph is missing.
 
 **Fix:** run such tests in a `Context::default()` (egui's default fonts) through `ctx.run_ui(..)` and `drop_without_applying_deltas()`, and test a character rule directly as well as through the fonts.
+
+### On a wrapping row, only top-aligned text keeps its line next to a later, taller widget
+**Context:** Devlog 150 — in `Embedded image: ![[pic.png]] and embedded note: ![[Beta]].` the link sat well above the words before it, and the words after the image sat below the words before it.
+
+**Root cause:** egui places a wrapping row's widgets one at a time and only grows the row downward. A label is laid out with `first_row_min_height = cursor.height()` (the row's height so far) and its glyphs placed in that box by `valign`. Text before a tall image saw a one-line row (top); text after it saw the image's height and, with egui's default `override_text_valign = Center`, went to the middle; links used `Align::LEFT` as the valign, which is `TOP`. Any alignment but top depends on what came earlier in the row, and earlier labels never move.
+
+**Fix:** top-align the text in a row an image made taller (`tall_image_row`, `inline_text_valign`), and let whatever mirrors a label's layout (the list marker's reference galley) take the label's own valign. Not every taller row: an inline formula's box is taller than a line too, and its baseline is placed for centred text after it; top-aligning all text moved that text 4 px above the formula (`tests/rtl_math.rs` caught it). Check with a headless test that reads each text shape's first visible glyph baseline; a leading space has no height, so take the first non-whitespace glyph for x-height.
+
+**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`tall_image_row`, `inline_text_valign`, `emit_text`), `egui_commonmark_backend/src/elements.rs` (`first_line_baseline`), `egui_commonmark_backend/src/misc.rs` (`Link::end`), `egui_commonmark/tests/inline_alignment.rs`, `tests/rtl_math.rs`

@@ -229,8 +229,10 @@ pub fn paint_rtl_list_marker(
 ///
 /// The reference galley reproduces what `Label::layout_in_ui` does to the job
 /// it lays out on a wrapping horizontal row: `first_row_min_height` from the
-/// cursor's current height, `valign` from the layout, and the format's own
-/// line height. The row box that drives glyph placement is
+/// cursor's current height, the job's `valign` (`ui.text_valign()` without a
+/// format; the text's own, which is top after a tall inline image in the row,
+/// devlog 150), and the format's own line height. The row box that drives
+/// glyph placement is
 /// `max(cursor height, line height)` — so this must run after every widget
 /// sharing the marker's line has been allocated, right before the text's own
 /// label.
@@ -240,12 +242,12 @@ fn first_line_baseline(
     format: Option<&egui::TextFormat>,
 ) -> (f32, f32) {
     let cursor_top = ui.cursor().top();
-    let mut format = format.cloned().unwrap_or_else(|| egui::TextFormat {
+    let format = format.cloned().unwrap_or_else(|| egui::TextFormat {
         font_id: TextStyle::Body.resolve(ui.style()),
         line_height: Some(slot.box_height),
+        valign: ui.text_valign(),
         ..egui::TextFormat::default()
     });
-    format.valign = ui.text_valign();
     let job = egui::text::LayoutJob {
         text: "x".to_owned(),
         sections: vec![egui::text::LayoutSection {
