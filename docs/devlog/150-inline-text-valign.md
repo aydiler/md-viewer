@@ -1,7 +1,7 @@
 # Fix: Text beside a tall inline image stays on one line
 
 **Status:** ✅ Complete
-**Branch:** `fix/inline-valign`
+**Branch:** `fix/inline-valign` (PR #336)
 **Date:** 2026-11-29
 
 ## Summary
