@@ -257,3 +257,29 @@ fn a_narrower_pane_rewraps_the_rows() {
         "in the narrower pane",
     );
 }
+
+/// A new table measures each cell once while it settles: the body takes the
+/// heights the table reserved its height from when the widths agree, and the
+/// widths egui_extras hands back a float ulp off on the third and fourth
+/// frames do not measure every row again (devlog 142). Before, a new 300-row
+/// table measured its cells three times over and a 1 MB one spent 0.7 s on it.
+#[test]
+fn a_new_table_measures_each_cell_once() {
+    let md = document(None);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let before = table_cells_measured_for_test();
+    let settled = settle(&ctx, &mut cache, &md, 600.0);
+    let measured = table_cells_measured_for_test() - before;
+    let cells = (ROWS + 1) * 2;
+    assert_eq!(
+        measured, cells,
+        "a new {ROWS}-row table measured {measured} cells while settling, it has {cells}"
+    );
+    assert_rows_stacked(&settled, "settled");
+    assert_close(
+        settled.height,
+        fresh_height(&md, 600.0, None),
+        "settled height",
+    );
+}
