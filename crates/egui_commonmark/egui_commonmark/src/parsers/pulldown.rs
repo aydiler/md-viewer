@@ -1528,6 +1528,38 @@ fn one_line_cell(
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
 
+/// The screen y of each row's top in a table body whose first row starts at
+/// `body_top`, as [`table_row_top`] gives them one at a time (devlog 157).
+fn table_row_tops(body_top: f32, heights: &[f32], spacing: f32) -> Vec<f32> {
+    let mut above = 0.0f64;
+    heights
+        .iter()
+        .map(|height| {
+            let top = (f64::from(body_top) + above) as f32;
+            above += f64::from(*height + spacing);
+            top
+        })
+        .collect()
+}
+
+/// Each row's source bytes: from its first cell to the end of its last
+/// cell's text, so they lie on the row's own line (devlog 157).
+fn table_row_sources(table: &ParsedTable) -> Vec<Range<usize>> {
+    table
+        .rows
+        .iter()
+        .zip(&table.row_starts)
+        .map(|(row, &start)| {
+            let end = row
+                .iter()
+                .rev()
+                .find_map(|cell| cell.last().map(|(_, span)| span.end))
+                .unwrap_or(start);
+            start..end.max(start)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn table_cell_height(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
@@ -2762,13 +2794,15 @@ const CHANGE_BAR_GAP: f32 = 3.0;
 /// - a bar beside a block that a range overlaps, or that text was removed
 ///   from inside of (an empty range within it);
 /// - a wedge at the top of the block that follows an empty range lying
-///   between two blocks.
+///   between two blocks, before the document's first block, or after its
+///   last (`at_end`: the last of `blocks` is the document's last), below it.
 ///
 /// `origin` is the screen y of content y 0.
 fn paint_change_marks(
     ui: &Ui,
     marks: &[Range<usize>],
     blocks: &[MeasuredBlock],
+    at_end: bool,
     content_left: f32,
     origin: f32,
 ) {
@@ -2807,15 +2841,21 @@ fn paint_change_marks(
             painter.rect_filled(rect, 1.0, bar);
         }
     }
-    let from = marks.partition_point(|mark| mark.start < first.source.start);
+    // The document's first block starts at the top: text removed before it
+    // (blank lines and front matter come before its own start) is marked too.
+    let from = if first.top <= 0.0 {
+        0
+    } else {
+        marks.partition_point(|mark| mark.start < first.source.start)
+    };
     for mark in marks[from..]
         .iter()
-        .take_while(|mark| mark.start <= last.source.end)
+        .take_while(|mark| at_end || mark.start <= last.source.end)
         .filter(|mark| mark.is_empty())
     {
         let next = blocks.partition_point(|block| block.source.start < mark.start);
         // Inside the block before it: that block has a bar.
-        let between = next >= 1 && blocks[next - 1].source.end <= mark.start;
+        let between = next == 0 || blocks[next - 1].source.end <= mark.start;
         if !between {
             continue;
         }
@@ -4816,6 +4856,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -4829,6 +4870,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -4841,6 +4883,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -4990,9 +5033,9 @@ impl CommonMarkViewerInternal {
         let anchor_source = scroll_cache(cache, &source_id)
             .anchor
             .filter(|state| state.active())
-            .map(|state| match state.anchor {
-                ScrollAnchor::Source { source, .. } => source,
-                ScrollAnchor::End => text.len(),
+            .and_then(|state| match state.anchor {
+                ScrollAnchor::Source { source, .. } => Some(source),
+                ScrollAnchor::End => Some(text.len()),
             });
         let measure_target = [measure_to_source, anchor_source]
             .into_iter()
@@ -5322,12 +5365,20 @@ impl CommonMarkViewerInternal {
             if !cache.change_marks().is_empty() {
                 // From a screen above, so the block before the first one on
                 // screen tells whether text was removed right above it.
-                let blocks = scroll_cache(cache, &source_id)
-                    .measured_blocks(viewport.min.y - viewport.height()..viewport.max.y);
+                let sc = scroll_cache(cache, &source_id);
+                let blocks = sc.measured_blocks(viewport.min.y - viewport.height()..viewport.max.y);
+                // Text removed after the last block is marked below it.
+                let at_end = sc.measure_frontier.is_none()
+                    && blocks.last().is_some_and(|block| {
+                        sc.events
+                            .last()
+                            .is_some_and(|(_, span)| span.end <= block.source.end)
+                    });
                 paint_change_marks(
                     ui,
                     cache.change_marks(),
                     &blocks,
+                    at_end,
                     content_left,
                     ui.max_rect().top(),
                 );
@@ -5382,8 +5433,10 @@ impl CommonMarkViewerInternal {
                 }
                 let sc = scroll_cache(cache, &source_id);
                 anchor_target = match state.anchor {
+                    // The row in a table, so a table edited above the row
+                    // being read keeps that row in place.
                     ScrollAnchor::Source { source, delta } => sc
-                        .measured_block_span(source)
+                        .measured_unit_span(source)
                         .map(|(top, bottom)| top + delta.min(bottom - top)),
                     // Not the extent floor: it is reset with every layout,
                     // and the view would bounce by the trailing padding.
@@ -6168,6 +6221,31 @@ impl CommonMarkViewerInternal {
                                             )
                                         };
                                         store_table_column_widths(body.ui_mut(), id, &widths);
+                                        // Where each row lies, for a scroll
+                                        // anchor in the table (devlog 157):
+                                        // once per layout, like split points.
+                                        if let Some(source_id) = self.source_id {
+                                            let body_ui = body.ui_mut();
+                                            let tops = table_row_tops(
+                                                body_ui.available_rect_before_wrap().top(),
+                                                &heights,
+                                                body_ui.spacing().item_spacing.y,
+                                            );
+                                            let (origin, slice_start) =
+                                                (self.render_origin_y, self.slice_start_y);
+                                            scroll_cache(cache, &source_id)
+                                                .table_rows
+                                                .entry(parsed.source_range.start)
+                                                .or_insert_with(|| TableRows {
+                                                    sources: table_row_sources(&parsed),
+                                                    tops: tops
+                                                        .into_iter()
+                                                        .map(|top| {
+                                                            content_relative_y(top, origin, slice_start)
+                                                        })
+                                                        .collect(),
+                                                });
+                                        }
                                         // A find-bar match in a row egui_extras
                                         // skips still needs a position: record
                                         // its row's top. A row that is laid out

@@ -75,10 +75,24 @@ pub struct ScrollableCache {
     /// pass that starts there rebuilds both list levels and reopens the outer
     /// item's flow. Reset wherever `split_points` are.
     pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
+    /// Where the rows of each laid-out table lie, keyed by the table's
+    /// source start, so a scroll anchor inside a table keeps the row being
+    /// read (md-viewer devlog 157). Reset wherever `split_points` are.
+    pub table_rows: std::collections::BTreeMap<usize, TableRows>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
     /// devlog 157). Unlike the layout above it survives a content change:
     /// a reload is what it is for.
     pub anchor: Option<AnchorState>,
+}
+
+/// The rows of a table in a viewer's layout (md-viewer devlog 157).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableRows {
+    /// Source bytes of each row, from its first cell to the end of its last
+    /// cell's text, on the row's own line.
+    pub sources: Vec<Range<usize>>,
+    /// Content y of each row's top.
+    pub tops: Vec<f32>,
 }
 
 /// Where a scrollable viewer keeps the reader once its layout changed: after
@@ -87,8 +101,9 @@ pub struct ScrollableCache {
 /// [`ScrollAnchorStatus::Released`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollAnchor {
-    /// Keep the measured block that holds source byte `source` with its top
-    /// `delta` points above the top of the pane (negative: below it).
+    /// Keep the measured unit that holds source byte `source` with its top
+    /// `delta` points above the top of the pane (negative: below it). A
+    /// unit is a table row in a table, else a measured block.
     Source { source: usize, delta: f32 },
     /// Keep the end of the document at the bottom of the pane.
     End,
@@ -213,6 +228,60 @@ impl ScrollableCache {
     /// `source_offset`, or `None` without a measured layout or when the
     /// measured part ends at or before the offset.
     pub fn measured_block_span(&self, source_offset: usize) -> Option<(f32, f32)> {
+        self.block_at(source_offset)
+            .map(|block| (block.top, block.bottom))
+    }
+
+    /// Like [`measured_block_span`](Self::measured_block_span), but in a
+    /// table whose rows are recorded, the span of the row that holds
+    /// `source_offset` (md-viewer devlog 157). The rows tile the table: the
+    /// first starts at the block's top and the last ends at its bottom.
+    pub fn measured_unit_span(&self, source_offset: usize) -> Option<(f32, f32)> {
+        let block = self.block_at(source_offset)?;
+        let Some(rows) = self.rows_of(&block) else {
+            return Some((block.top, block.bottom));
+        };
+        let row = rows
+            .sources
+            .partition_point(|source| source.start <= source_offset)
+            .saturating_sub(1);
+        Some(row_span(rows, &block, row))
+    }
+
+    /// The measured units that overlap content y `ys`, in document order: a
+    /// table's rows when they are recorded, else measured blocks
+    /// ([`measured_blocks`](Self::measured_blocks)).
+    pub fn measured_units(&self, ys: Range<f32>) -> Vec<MeasuredBlock> {
+        let mut units = Vec::new();
+        for block in self.measured_blocks(ys.clone()) {
+            let Some(rows) = self.rows_of(&block) else {
+                units.push(block);
+                continue;
+            };
+            let first = rows
+                .tops
+                .partition_point(|top| *top <= ys.start)
+                .saturating_sub(1);
+            for row in first..rows.tops.len() {
+                let (top, bottom) = row_span(rows, &block, row);
+                if top >= ys.end {
+                    break;
+                }
+                if bottom > ys.start {
+                    units.push(MeasuredBlock {
+                        source: rows.sources[row].clone(),
+                        top,
+                        bottom,
+                    });
+                }
+            }
+        }
+        units
+    }
+
+    /// The measured block that holds `source_offset`: what
+    /// `measured_block_span` answers, with its source range.
+    fn block_at(&self, source_offset: usize) -> Option<MeasuredBlock> {
         let page_size = self.page_size?;
         if self
             .measure_frontier
@@ -228,15 +297,36 @@ impl ScrollableCache {
                 .get(*event_index)
                 .is_some_and(|(_, span)| span.start <= source_offset)
         });
-        let top = match before.checked_sub(1) {
-            Some(i) => self.split_points[i].2.y,
-            None => 0.0,
+        let (start_event, top) = match before.checked_sub(1) {
+            Some(i) => (self.split_points[i].0, self.split_points[i].2.y),
+            None => (0, 0.0),
         };
-        let bottom = self
+        let (end_event, bottom) = self
             .split_points
             .get(before)
-            .map_or(page_size.y, |(_, _, end)| end.y);
-        Some((top, bottom.max(top)))
+            .map_or((self.events.len(), page_size.y), |(event, _, end)| {
+                (*event, end.y)
+            });
+        let start = self
+            .events
+            .get(start_event)
+            .map_or(0, |(_, span)| span.start);
+        let end = end_event
+            .checked_sub(1)
+            .and_then(|last| self.events.get(last))
+            .map_or(start, |(_, span)| span.end);
+        Some(MeasuredBlock {
+            source: start..end.max(start),
+            top,
+            bottom: bottom.max(top),
+        })
+    }
+
+    /// The recorded rows of the table that `block` is.
+    fn rows_of(&self, block: &MeasuredBlock) -> Option<&TableRows> {
+        self.table_rows
+            .get(&block.source.start)
+            .filter(|rows| !rows.tops.is_empty() && rows.tops.len() == rows.sources.len())
     }
 
     /// The measured blocks that overlap content y `ys`, in document order:
@@ -276,6 +366,21 @@ impl ScrollableCache {
         }
         blocks
     }
+}
+
+/// Content y of the top and bottom of row `row` of the table `block`, as
+/// units that tile the block.
+fn row_span(rows: &TableRows, block: &MeasuredBlock, row: usize) -> (f32, f32) {
+    let top = if row == 0 {
+        block.top
+    } else {
+        rows.tops[row].clamp(block.top, block.bottom)
+    };
+    let bottom = rows
+        .tops
+        .get(row + 1)
+        .map_or(block.bottom, |next| next.clamp(block.top, block.bottom));
+    (top, bottom.max(top))
 }
 
 /// Layout geometry of the content column, captured at bootstrap.

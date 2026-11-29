@@ -565,11 +565,20 @@ fn the_end_anchor_follows_appended_text() {
     );
     let new_deepest = after.out.content_size.y - after.out.inner_rect.height();
     assert!(new_deepest > deepest + 100.0);
+    // The bottom of the last block at the bottom of the pane: only the
+    // trailing padding below it stays out of view.
+    let last = cache
+        .measured_blocks("doc", 0.0..f32::INFINITY)
+        .pop()
+        .expect("measured");
+    let expected = last.bottom - after.out.inner_rect.height();
     assert!(
-        (after.offset() - new_deepest).abs() <= 2.0 * VIEW_HEIGHT / 10.0,
-        "at {:.1}, the end is at {new_deepest:.1}",
-        after.offset()
+        (after.offset() - expected).abs() <= 0.5,
+        "at {:.1}, the last block ends {:.1} below the top",
+        after.offset(),
+        last.bottom
     );
+    assert!(after.offset() <= new_deepest);
     assert!(
         after.y_of("Inserted paragraph 7").is_some(),
         "the appended text shows"
@@ -616,6 +625,204 @@ fn a_bootstrap_pass_measures_on_to_an_anchor_below_the_view() {
         (y_after - y_before).abs() <= 1.0,
         "{label:?} at {y_after:.1}, was at {y_before:.1}"
     );
+}
+
+/// An intro paragraph, a table of `rows` rows and a closing paragraph.
+fn table_document(rows: usize) -> String {
+    let mut md = String::from("Intro paragraph above the table.\n\n| Name | Value |\n|---|---|\n");
+    for i in 0..rows {
+        md.push_str(&format!("| row {i} cell | value {i} |\n"));
+    }
+    md.push_str("\nClosing paragraph below the table.\n");
+    md
+}
+
+#[test]
+fn a_table_edited_above_the_row_being_read_keeps_that_row() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let old = table_document(150);
+    render(&ctx, &mut cache, &old, ONE_SHOT);
+
+    // The rows tile the table's block, the header row first.
+    let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+    let table = blocks
+        .iter()
+        .find(|block| old[block.source.clone()].starts_with("| Name"))
+        .expect("the table is a block");
+    let rows = cache.measured_units("doc", table.top..table.bottom);
+    assert_eq!(rows.len(), 151, "the header and 150 rows");
+    assert_eq!(rows[0].top, table.top);
+    assert_eq!(rows[150].bottom, table.bottom);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[0].bottom, pair[1].top, "rows follow each other");
+    }
+    assert!(old[rows[0].source.clone()].starts_with("| Name"));
+    assert!(old[rows[70].source.clone()].starts_with("| row 69 cell"));
+    assert!(!old[rows[70].source.clone()].contains('\n'), "one line");
+
+    // The reader a little past the top of row 69.
+    let offset = rows[70].top + 3.0;
+    let before = settle_at(&ctx, &mut cache, &old, ONE_SHOT, offset);
+    let y_before = before.y_of("row 69 cell").expect("row 69 is painted");
+    let unit = cache
+        .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(old[unit.source.clone()].starts_with("| row 69 cell"));
+
+    // 20 rows inserted near the table's top: the block's top stays, the row
+    // moves down by 20 rows.
+    let at = old.find("| row 4 cell").unwrap();
+    let insert: String = (0..20)
+        .map(|k| format!("| new row {k} | added {k} |\n"))
+        .collect();
+    let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+    let mut cache = CommonMarkCache::default();
+    let after = render(
+        &ctx,
+        &mut cache,
+        &new,
+        View {
+            version: 2,
+            anchor: Some(ScrollAnchor::Source {
+                source: unit.source.start + insert.len(),
+                delta: before.offset() - unit.top,
+            }),
+            ..ONE_SHOT
+        },
+    );
+    assert_eq!(
+        cache.scroll_anchor_status("doc"),
+        Some(ScrollAnchorStatus::Placed)
+    );
+    let y_after = after.y_of("row 69 cell").expect("row 69 is painted");
+    assert!(
+        (y_after - y_before).abs() <= 1.0,
+        "row 69 at {y_after:.1}, was at {y_before:.1}"
+    );
+}
+
+/// The reader at `offset` in `old`, then `insert` added at byte `at`, with
+/// the anchor the app takes: the first unit on screen. The text nearest the
+/// top of the pane stays where it was.
+fn keeps_its_place(what: &str, old: &str, at: usize, insert: &str, offset: f32) {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let before = settle_at(&ctx, &mut cache, old, ONE_SHOT, offset);
+    let pane_top = before.out.inner_rect.top();
+    let (label, y_before) = before
+        .texts
+        .iter()
+        .filter(|(text, y)| *y >= pane_top + 1.0 && text.chars().any(|c| c.is_ascii_digit()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .cloned()
+        .unwrap_or_else(|| panic!("{what}: no text on screen"));
+    let unit = cache
+        .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{what}: no unit on screen"));
+    let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+    let source = if unit.source.start >= at {
+        unit.source.start + insert.len()
+    } else {
+        unit.source.start
+    };
+    let mut cache = CommonMarkCache::default();
+    let after = render(
+        &ctx,
+        &mut cache,
+        &new,
+        View {
+            version: 2,
+            anchor: Some(ScrollAnchor::Source {
+                source,
+                delta: before.offset() - unit.top,
+            }),
+            ..ONE_SHOT
+        },
+    );
+    let y_after = after
+        .texts
+        .iter()
+        .find(|(text, _)| *text == label)
+        .map(|(_, y)| *y)
+        .unwrap_or_else(|| panic!("{what}: {label:?} is not painted"));
+    assert!(
+        (y_after - y_before).abs() <= 1.0,
+        "{what}: {label:?} at {y_after:.1}, was at {y_before:.1}"
+    );
+}
+
+#[test]
+fn the_anchor_keeps_lists_nested_items_quotes_and_right_to_left_text_in_place() {
+    let list: String = (0..80)
+        .map(|i| format!("- Item {i} has enough words in it to wrap onto a second line here.\n"))
+        .collect();
+    let new_items: String = (0..12)
+        .map(|k| format!("- New item {k} added to the list above the reader.\n"))
+        .collect();
+    keeps_its_place("list, items added above", &list, 0, &new_items, 1500.0);
+
+    let nested: String = (0..40)
+        .map(|i| {
+            format!(
+                "- Outer item {i} with a few words.\n  - Nested item {i} a with words enough to wrap here.\n  - Nested item {i} b with words enough to wrap here.\n"
+            )
+        })
+        .collect();
+    let at = nested.find("  - Nested item 2 a").unwrap();
+    let new_nested: String = (0..10)
+        .map(|k| format!("  - New nested item {k} added above the reader.\n"))
+        .collect();
+    keeps_its_place("nested items added above", &nested, at, &new_nested, 1500.0);
+
+    let quote: String = (0..60)
+        .map(|i| {
+            format!(
+                "> Quoted paragraph {i} has enough words in it to wrap onto a second line.\n>\n"
+            )
+        })
+        .collect();
+    let new_quoted: String = (0..10)
+        .map(|k| format!("> New quoted paragraph {k} above the reader.\n>\n"))
+        .collect();
+    keeps_its_place(
+        "quote, paragraphs added above",
+        &quote,
+        0,
+        &new_quoted,
+        1500.0,
+    );
+
+    let rtl: String = (0..60)
+        .map(|i| format!("פסקה {i} עם מספיק מילים כדי לגלוש לשורה שנייה בעמודה צרה כזאת.\n\n"))
+        .collect();
+    keeps_its_place("right-to-left", &rtl, 0, &inserted_above(12), 1500.0);
+}
+
+#[test]
+fn change_marks_mark_text_removed_at_the_start_and_at_the_end() {
+    for md in [document(2), format!("\n\n{}", document(2))] {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        cache.set_change_marks(vec![0..0, md.len()..md.len()]);
+        let frame = render(&ctx, &mut cache, &md, ONE_SHOT);
+        let text_left = frame.text_left;
+        let wedges: Vec<f32> = frame
+            .filled
+            .iter()
+            .filter(|(is_rect, rect)| !*is_rect && rect.max.x <= text_left)
+            .map(|(_, rect)| rect.center().y)
+            .collect();
+        assert_eq!(wedges.len(), 2, "{wedges:?}");
+        let first = frame.y_of("Paragraph 0").unwrap();
+        let last = frame.y_of("Heading 1").unwrap();
+        assert!(wedges[0] <= first + 4.0, "{wedges:?} vs {first:.1}");
+        assert!(wedges[1] > last, "{wedges:?} vs {last:.1}");
+    }
 }
 
 #[test]

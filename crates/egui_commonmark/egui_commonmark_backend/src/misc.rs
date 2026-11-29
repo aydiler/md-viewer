@@ -3727,6 +3727,21 @@ impl CommonMarkCache {
             .unwrap_or_default()
     }
 
+    /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows in
+    /// place of the table, once its layout recorded them: the units a
+    /// [`ScrollAnchor`](crate::pulldown::ScrollAnchor) keeps (md-viewer
+    /// devlog 157).
+    pub fn measured_units(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        ys: std::ops::Range<f32>,
+    ) -> Vec<crate::pulldown::MeasuredBlock> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.measured_units(ys))
+            .unwrap_or_default()
+    }
+
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook
     /// specified with this method will be set to true. It's status can be acquired
     /// with [`get_link_hook`](Self::get_link_hook). Be aware that all hook state is reset once
