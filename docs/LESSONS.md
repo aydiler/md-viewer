@@ -21,6 +21,13 @@ cache.add_link_hook("#section");
 ```
 **Files:** `src/main.rs`
 
+### Map a held position from the text it was exact on, not through every version since
+**Context:** Devlog 157 — a file emptied and then rewritten threw the reader to its last line.
+
+**Root cause:** the reload anchor was mapped through each reload's diff. The empty version had nowhere to put it but the end, and the next diff mapped that guess as if it were the reader's place.
+
+**Fix:** keep the text the anchor was last exact on (`AnchorBase`) and map from it until the anchor lands on an unchanged line again. The same holds for anything carried across versions of a text, such as marks or jump targets: a guess must not become the next mapping's input.
+
 ### A scroll move found inside a scroll area applies one pass later: discard the pass
 **Context:** the scroll anchor of a live reload (devlog 157).
 **Gotcha:** `ScrollArea::begin` fixes the pass's offset before the content closure measures anything, so an offset computed from the new layout can only apply to the next pass, and the pass at the old offset would be shown. `ctx.request_discard(reason)` runs the next pass at once (egui's default `max_passes` is 2) and never shows the first; that pass gets no input events. The next pass can itself be a bootstrap: images first seen in the pass before (in invisible measuring children too) bump `layout_revision`. The renderer's `pending_clamp` is taken only on non-bootstrap passes, so a move must not ride on it; the anchor has its own `pending_move`, and clears a left-over `pending_clamp` when it applies on a bootstrap pass.
