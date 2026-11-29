@@ -393,6 +393,12 @@ if let Some(idx) = tab_to_close {
 **Fix:** Use `ui.close()` instead
 **Files:** `src/main.rs`
 
+### Outline offsets describe the loaded text, not the edited one
+**Context:** Copy Section as Markdown (devlog 146) slices `Tab::content` with the outline's byte offsets.
+**Gotcha:** In Edit mode the `TextEdit` edits `tab.content` in place, but `outline_headers` (`source_start`, `section`) is parsed only by `Tab::new` and `apply_loaded_content`. Neither an edit, nor leaving Edit mode, nor Ctrl+S parses it again; after a save only the watcher's reload does, and not under `--no-watch`. Offsets from the outline can then point into the middle of other text, or past a char boundary, where slicing panics.
+**Fix:** The editor sets `Tab::outline_stale` when its response reports `changed()`; a load or reload clears it. Code that applies outline offsets to `content` checks it, as `Tab::section_source` does (it parses the current text again on the click). Outline clicks still use the stale `source_start` keys after an unsaved edit.
+**Files:** `src/main.rs`
+
 ---
 
 ## notify / File Watching
