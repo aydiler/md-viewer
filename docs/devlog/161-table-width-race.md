@@ -1,7 +1,7 @@
 # Fix: A table first measured while the pane settles fills the column
 
 **Status:** ✅ Complete
-**Branch:** `fix/table-width-race`
+**Branch:** `fix/table-width-race` (PR #342)
 **Date:** 2026-11-29
 
 ## Summary
