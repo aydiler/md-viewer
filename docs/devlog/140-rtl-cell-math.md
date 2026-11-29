@@ -1,6 +1,6 @@
 # Feature: inline math in right-to-left table cells; formulas on striped rows
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/rtl-cell-math`
 **Date:** 2026-11-29
 
@@ -47,3 +47,20 @@ The backend tests that found ink by comparing with white now look at alpha.
 
 Mutations, all caught: stripe not painted, every row striped, math in cells
 excluded, the old page-colour composite.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` (5b7e14e) and the branch:
+  - a right-to-left table with formulas in striped and plain rows: on `main`
+    the cells were laid out left to right with their text drawn over itself;
+    on the branch they sit at the cell's right edge, formulas in place, and
+    the pixels around a formula in a striped row are the stripe's (23 against
+    the page's 18; it read 18 before the transparency fix);
+  - a left-to-right table with formulas: `main` shows a dark box behind the
+    formula in the striped row, the branch none;
+  - prose with inline and display formulas and a quote: 2 pixels differ, 0
+    with a 1 % colour tolerance;
+  - a right-to-left table without formulas: unchanged.
