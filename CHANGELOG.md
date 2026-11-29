@@ -6,6 +6,7 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Added
 - **The outline highlights the section you are reading (#315).** As you scroll, the outline marks the heading whose section is at the top of the window, and when that heading changes it scrolls the outline to show it; otherwise the outline stays where you scrolled it. Clicking a heading in the outline highlights it, also a short last section that cannot scroll to the top. Above the first heading nothing is marked, a heading inside a collapsed section marks the collapsed heading, and Edit mode marks nothing. Clicking − or + in the outline never moves the list, also when it is scrolled to its end: there, blank space stays below the last heading until you scroll back up.
+- **A section of a document can be copied as Markdown (#317).** Right-click a heading in the outline and choose Copy Section as Markdown: the heading and everything under it, up to the next heading of the same or a higher level, goes to the clipboard as Markdown source, ready to paste into a chat with an agent. An h2 section takes its h3s along and stops at the next h2 or h1; the last one runs to the end of the file. `#` lines in code blocks don't end a section, and underlined headings (`Title` over `=====`) work like `#` headings. In Edit mode the copy is the text as it stands in the editor, unsaved changes included.
 
 ## [0.3.16] - 2026-11-29
 

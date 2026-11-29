@@ -952,6 +952,11 @@ struct Header {
     /// position under the same source-stable key, independent of formatting.
     source_start: usize,
     line_number: usize,
+    /// The heading's section in the parsed text: from the start of its line
+    /// to the start of the line of the next heading of the same or a higher
+    /// level, or to the end of the text. "Copy Section as Markdown" copies
+    /// it (devlog 146).
+    section: std::ops::Range<usize>,
 }
 
 /// Result of parsing markdown headers
@@ -1656,6 +1661,10 @@ struct Tab {
     active_header: Option<usize>,
     /// The heading the reader jumped to, active until they scroll.
     jumped_header: Option<JumpedHeader>,
+    /// The editor has changed `content` since the outline was parsed, so the
+    /// outline's offsets are from an older text. Only a load or reload
+    /// parses the outline again (devlog 146).
+    outline_stale: bool,
     scroll_offset: f32,
     pending_scroll_offset: Option<f32>,
     /// A heading the outline click or a `#fragment` link wants to scroll to
@@ -1743,6 +1752,7 @@ impl Tab {
             collapsed_headers: HashSet::new(),
             active_header: None,
             jumped_header: None,
+            outline_stale: false,
             scroll_offset: 0.0,
             pending_scroll_offset: None,
             pending_header_jump: None,
@@ -1825,6 +1835,27 @@ impl Tab {
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str) {
         self.search_matches = find_matches(&self.content, query);
+    }
+
+    /// The Markdown source of outline row `index`'s section, read from
+    /// `content`, which holds the editor's unsaved changes too (devlog 146).
+    /// Once the editor has changed the text, the outline's offsets no longer
+    /// fit it: the text is parsed again and the row's heading found there by
+    /// its title, counting the earlier headings with that title. `None` when
+    /// the edited text no longer has the heading.
+    fn section_source(&self, index: usize) -> Option<&str> {
+        let header = self.outline_headers.get(index)?;
+        if !self.outline_stale {
+            return section_markdown(&self.content, header);
+        }
+        let same_title = |h: &&Header| h.title == header.title;
+        let occurrence = self.outline_headers[..index]
+            .iter()
+            .filter(same_title)
+            .count();
+        let current = parse_headers(&self.content).outline_headers;
+        let heading = current.iter().filter(same_title).nth(occurrence)?;
+        section_markdown(&self.content, heading)
     }
 
     /// Start a find-bar jump to match `index`. Nothing scrolls yet: the
@@ -1918,6 +1949,7 @@ impl Tab {
         self.document_title = parsed.document_title;
         self.outline_headers = parsed.outline_headers;
         self.collapsed_headers.clear();
+        self.outline_stale = false;
 
         self.local_links = local_links;
         for link in &self.local_links {
@@ -2468,9 +2500,9 @@ fn resolve_local_link_path(destination: &str, document_dir: &Path) -> io::Result
 }
 
 /// Parse headings with the same CommonMark rules used by the renderer.
-/// The outline alone. The app uses [`parse_document`]; this single pass is
-/// the tests' reference.
-#[cfg(test)]
+/// The outline alone. Loading a document uses [`parse_document`]; this
+/// single pass is the tests' reference, and reads the headings of text the
+/// editor changed when a section is copied (`Tab::section_source`).
 fn parse_headers(content: &str) -> ParsedHeaders {
     let mut headers = HeaderCollector::new(content);
     for (event, range) in
@@ -2484,6 +2516,7 @@ fn parse_headers(content: &str) -> ParsedHeaders {
 /// The per-event half of [`parse_headers`].
 struct HeaderCollector {
     line_starts: Vec<usize>,
+    text_len: usize,
     all_headers: Vec<Header>,
     current: Option<(u8, usize, usize, String)>,
 }
@@ -2494,6 +2527,7 @@ impl HeaderCollector {
             line_starts: std::iter::once(0)
                 .chain(content.match_indices('\n').map(|(offset, _)| offset + 1))
                 .collect(),
+            text_len: content.len(),
             all_headers: Vec::new(),
             current: None,
         }
@@ -2528,15 +2562,16 @@ impl HeaderCollector {
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, source_start, line_number, title)) = self.current.take() {
-                    let title = title.trim().to_owned();
-                    if !title.is_empty() {
-                        self.all_headers.push(Header {
-                            level,
-                            title,
-                            source_start,
-                            line_number,
-                        });
-                    }
+                    // An untitled heading is kept until `finish`: it is no
+                    // outline entry, but it still ends the section above it.
+                    let line_start = self.line_starts[line_number];
+                    self.all_headers.push(Header {
+                        level,
+                        title: title.trim().to_owned(),
+                        source_start,
+                        line_number,
+                        section: line_start..self.text_len,
+                    });
                 }
             }
             Event::Text(text) | Event::Code(text) => {
@@ -2566,7 +2601,17 @@ impl HeaderCollector {
     }
 
     fn finish(self) -> ParsedHeaders {
-        let all_headers = self.all_headers;
+        let mut all_headers = self.all_headers;
+        // A section ends where the next heading of the same or a higher level
+        // starts. A scan only passes deeper headings, and there are six
+        // levels, so all the scans together stay linear in the headings.
+        for index in 0..all_headers.len() {
+            let level = all_headers[index].level;
+            if let Some(next) = all_headers[index + 1..].iter().find(|h| h.level <= level) {
+                all_headers[index].section.end = next.section.start;
+            }
+        }
+        all_headers.retain(|h| !h.title.is_empty());
         let document_title = all_headers
             .iter()
             .find(|h| h.level == 1)
@@ -2689,6 +2734,30 @@ fn header_is_hidden(headers: &[Header], index: usize, collapsed: &HashSet<usize>
         // Headers at same or higher level are siblings/cousins, skip them
     }
     false
+}
+
+/// The source of `header`'s section in `content`, the text it was parsed
+/// from: byte for byte, without the blank lines at its end.
+fn section_markdown<'a>(content: &'a str, header: &Header) -> Option<&'a str> {
+    content
+        .get(header.section.clone())
+        .map(trim_trailing_blank_lines)
+}
+
+/// `text` without the blank lines at its end. The last line with content
+/// keeps its line break.
+fn trim_trailing_blank_lines(text: &str) -> &str {
+    let mut end = text.len();
+    for line in text.split_inclusive('\n').rev() {
+        if !line
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            break;
+        }
+        end -= line.len();
+    }
+    &text[..end]
 }
 
 /// Check if a header has any children (headers with higher level immediately following)
@@ -4526,6 +4595,8 @@ impl MarkdownApp {
 
         // Handle outline header click (store index to access both title and line_number)
         let mut clicked_header_index: Option<usize> = None;
+        // A row's context menu asked to copy its section (devlog 146).
+        let mut copy_section_index: Option<usize> = None;
 
         // Collect widget data for MCP registration (name, widget_type, rect, value)
         #[cfg(feature = "mcp")]
@@ -4764,6 +4835,21 @@ impl MarkdownApp {
                                 if !is_dragging && response.clicked() {
                                     clicked_header_index = Some(idx);
                                 }
+
+                                response.context_menu(|ui| {
+                                    let copy = ui.button("Copy Section as Markdown");
+                                    #[cfg(feature = "mcp")]
+                                    widget_data.push((
+                                        "Outline: Copy Section as Markdown".to_string(),
+                                        "button",
+                                        copy.rect,
+                                        None,
+                                    ));
+                                    if copy.clicked() {
+                                        copy_section_index = Some(idx);
+                                        ui.close();
+                                    }
+                                });
                             });
                         }
                         // Apply toggle after iteration to avoid borrow issues
@@ -4827,6 +4913,21 @@ impl MarkdownApp {
                     tab.pending_scroll_offset = Some((y_pos - 50.0).max(0.0));
                 } else {
                     tab.pending_header_jump = Some(PendingHeaderJump::new(header));
+                }
+            }
+        }
+
+        if let Some(idx) = copy_section_index {
+            match tab.section_source(idx) {
+                Some(source) => ctx.copy_text(source.to_owned()),
+                None => {
+                    let title = tab
+                        .outline_headers
+                        .get(idx)
+                        .map_or("", |h| h.title.as_str());
+                    self.error_message = Some(format!(
+                        "Unable to copy section \"{title}\": the edited text no longer has this heading"
+                    ));
                 }
             }
         }
@@ -5155,6 +5256,9 @@ impl MarkdownApp {
                             })
                             .inner
                         });
+                    if edit_out.inner.changed() {
+                        tab.outline_stale = true;
+                    }
                     // Drag-selecting past the top or bottom edge scrolls the
                     // text (#258). egui's TextEdit only scrolls to its cursor
                     // when the selection changes, and a pointer held still
@@ -8601,12 +8705,14 @@ mod tests {
                 title: "Installation".to_owned(),
                 source_start: 10,
                 line_number: 4,
+                section: 10..90,
             },
             Header {
                 level: 2,
                 title: "Settings & Config".to_owned(),
                 source_start: 90,
                 line_number: 20,
+                section: 90..120,
             },
         ];
 
@@ -10233,7 +10339,15 @@ mod tests {
             let (headers, links) = parse_document(content, &document);
             let separate = parse_headers(content);
             assert_eq!(headers.document_title, separate.document_title);
-            let key = |h: &Header| (h.level, h.title.clone(), h.source_start, h.line_number);
+            let key = |h: &Header| {
+                (
+                    h.level,
+                    h.title.clone(),
+                    h.source_start,
+                    h.line_number,
+                    h.section.clone(),
+                )
+            };
             assert_eq!(
                 headers.outline_headers.iter().map(key).collect::<Vec<_>>(),
                 separate.outline_headers.iter().map(key).collect::<Vec<_>>()
@@ -10255,6 +10369,152 @@ mod tests {
             links.contains(&"docs/guide.md".to_owned()) && links.contains(&"notes.md".to_owned()),
             "{links:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every outline row's title and the source "Copy Section as Markdown"
+    /// copies for it (devlog 146), in outline order.
+    fn assert_sections(content: &str, expected: &[(&str, &str)]) {
+        let headers = parse_headers(content).outline_headers;
+        let copied: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|h| (h.title.as_str(), section_markdown(content, h).unwrap()))
+            .collect();
+        assert_eq!(copied, expected);
+    }
+
+    #[test]
+    fn a_section_runs_to_the_next_heading_of_its_level_or_higher() {
+        let content = "# Doc\n\nintro\n\n## Install\n\nstep\n\n### From source\n\nbuild\n\n\
+                       ## Usage\n\nuse it\n\n### Flags\n\nflags\n\n# Appendix\n\nnotes\n";
+        // The first h1 is the document title and also the first outline row;
+        // its section runs to the later h1.
+        assert_eq!(
+            parse_headers(content).document_title.as_deref(),
+            Some("Doc")
+        );
+        assert_sections(
+            content,
+            &[
+                (
+                    "Doc",
+                    "# Doc\n\nintro\n\n## Install\n\nstep\n\n### From source\n\nbuild\n\n\
+                     ## Usage\n\nuse it\n\n### Flags\n\nflags\n",
+                ),
+                (
+                    "Install",
+                    "## Install\n\nstep\n\n### From source\n\nbuild\n",
+                ),
+                ("From source", "### From source\n\nbuild\n"),
+                ("Usage", "## Usage\n\nuse it\n\n### Flags\n\nflags\n"),
+                ("Flags", "### Flags\n\nflags\n"),
+                ("Appendix", "# Appendix\n\nnotes\n"),
+            ],
+        );
+    }
+
+    #[test]
+    fn hash_lines_in_code_blocks_do_not_end_a_section() {
+        let content = "## Real\n\n```sh\n# not a heading\n## nor this\n```\n\n\
+                       ~~~\n# also code\n~~~\n\n    # indented code\n\nafter\n\n## Next\n\nx\n";
+        assert_sections(
+            content,
+            &[
+                (
+                    "Real",
+                    "## Real\n\n```sh\n# not a heading\n## nor this\n```\n\n\
+                     ~~~\n# also code\n~~~\n\n    # indented code\n\nafter\n",
+                ),
+                ("Next", "## Next\n\nx\n"),
+            ],
+        );
+    }
+
+    #[test]
+    fn setext_headings_have_sections() {
+        let content = "Title\n=====\n\nIntro\n\nPart One\n--------\n\none\n\n### Detail\n\nd\n\n\
+                       Part Two\n--------\n\ntwo\n";
+        assert_sections(
+            content,
+            &[
+                ("Title", content),
+                ("Part One", "Part One\n--------\n\none\n\n### Detail\n\nd\n"),
+                ("Detail", "### Detail\n\nd\n"),
+                ("Part Two", "Part Two\n--------\n\ntwo\n"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_section_drops_only_its_trailing_blank_lines() {
+        // The last section runs to the end of the text. Trailing spaces on
+        // its last line with content are content.
+        assert_sections(
+            "## A\n\na\n\n\n## B\n\nb  \n\n \t\n\n",
+            &[("A", "## A\n\na\n"), ("B", "## B\n\nb  \n")],
+        );
+        assert_sections(
+            "## A\r\n\r\na\r\n\r\n## B\r\nb\r\n\r\n",
+            &[("A", "## A\r\n\r\na\r\n"), ("B", "## B\r\nb\r\n")],
+        );
+        assert_sections("intro\n\n## C\ntext", &[("C", "## C\ntext")]);
+    }
+
+    #[test]
+    fn sections_follow_headings_that_have_no_title_or_sit_in_containers() {
+        // `##` alone is an empty h2: no outline row, but a heading.
+        assert_sections("## A\n\na\n\n##\n\nafter\n", &[("A", "## A\n\na\n")]);
+        // Sections start and end at the start of a heading's line, so a
+        // quoted heading keeps its `> ` and a listed one its `- `.
+        assert_sections(
+            "> ## Quoted\n> text\n\n- item\n- ## Listed\n\n## After\n",
+            &[
+                ("Quoted", "> ## Quoted\n> text\n\n- item\n"),
+                ("Listed", "- ## Listed\n"),
+                ("After", "## After\n"),
+            ],
+        );
+    }
+
+    /// In Edit mode `content` is the editor's buffer, while the outline keeps
+    /// the offsets of the text it was parsed from. A copy reads the edited
+    /// text (devlog 146).
+    #[test]
+    fn a_section_is_copied_from_the_edited_text() {
+        let dir = std::env::temp_dir().join(format!("mdv-copy-section-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let document = dir.join("plan.md");
+        std::fs::write(
+            &document,
+            "# Plan\n\n## Notes\n\nold\n\n## Step\n\ns\n\n## Notes\n\nsecond\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(document).unwrap();
+        let titles: Vec<_> = tab.outline_headers.iter().map(|h| &h.title).collect();
+        assert_eq!(titles, ["Plan", "Notes", "Step", "Notes"]);
+        assert_eq!(tab.section_source(1), Some("## Notes\n\nold\n"));
+
+        // What typing in the editor does.
+        tab.content = "# Plan\n\nA new intro.\n\n## Notes\n\nedited\n\n## Inserted\n\ni\n\n\
+                       ## Step\n\ns\n\n## Notes\n\nsecond, edited\n"
+            .to_owned();
+        tab.outline_stale = true;
+        assert_eq!(tab.section_source(1), Some("## Notes\n\nedited\n"));
+        assert_eq!(tab.section_source(2), Some("## Step\n\ns\n"));
+        assert_eq!(
+            tab.section_source(3),
+            Some("## Notes\n\nsecond, edited\n"),
+            "the second row named Notes is the second heading named Notes"
+        );
+
+        // A heading renamed in the editor is no longer in the text.
+        tab.content = tab.content.replace("## Step", "## Stage");
+        assert_eq!(tab.section_source(2), None);
+
+        // A reload parses the outline again.
+        tab.reload().unwrap();
+        assert!(!tab.outline_stale);
+        assert_eq!(tab.section_source(1), Some("## Notes\n\nold\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
