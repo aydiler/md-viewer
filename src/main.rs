@@ -7273,11 +7273,14 @@ impl MarkdownApp {
         let root = self.file_explorer.root.clone();
         let key = (root.clone(), self.file_explorer.tree_version);
         if self.quick_open.entries_key.as_ref() != Some(&key) {
+            // The document on screen is not a place to go: the recent files
+            // start with the one before it, so Ctrl+P, Enter switches back.
+            let current = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
             let recent: Vec<PathBuf> = self
                 .recent_files
                 .iter()
                 .map(|entry| entry.path.clone())
-                .filter(|path| path.exists())
+                .filter(|path| Some(path) != current.as_ref() && path.exists())
                 .collect();
             let notes = self.file_explorer.note_paths();
             self.quick_open.entries = quick_open_entries(root.as_deref(), &recent, &notes);
@@ -7357,8 +7360,17 @@ impl MarkdownApp {
                         };
                         ui.weak(message);
                     }
+                    // Sized for the rows up front: a scroll area otherwise
+                    // takes its height from the previous frame's content, and
+                    // an idle window draws no further frame after a keystroke.
+                    let row_height = (ui.text_style_height(&egui::TextStyle::Body)
+                        + 2.0 * ui.spacing().button_padding.y)
+                        .max(ui.spacing().interact_size.y)
+                        + ui.spacing().item_spacing.y;
+                    let list_height = (rows as f32 * row_height).min(360.0);
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
+                        .min_scrolled_height(list_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let weak = ui.visuals().weak_text_color();
