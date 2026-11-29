@@ -10,6 +10,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `dark_mode: bool` - global theme setting
   - `zoom_level: f32` - global zoom (0.5 to 3.0)
   - `show_outline: bool` - toggle outline sidebar visibility
+  - `outline_revealed: Option<(egui::Id, usize)>` - the highlighted outline row last scrolled into view (tab id, heading index); the outline follows the active heading only when this changes (devlog 145)
   - `show_tab_bar: bool` - tab bar visibility (#208); the bar still shows while the active tab is in Edit mode (`tab_bar_visible`)
   - `show_explorer: bool` - toggle file explorer visibility
   - `file_explorer: FileExplorer` - file explorer state
@@ -28,6 +29,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `cache: CommonMarkCache` - **must persist across frames** (never recreate per-frame, only reset on file load)
   - `document_title: Option<String>` - first h1 used as sidebar title
   - `outline_headers: Vec<Header>` - parsed headers for outline
+  - `active_header: Option<usize>` - the outline heading whose section is being read (devlog 145)
   - `scroll_offset`, `pending_scroll_offset`, `last_content_height`, `last_viewport_height` - scroll state
   - `local_links: Vec<String>` - cached local markdown links
   - `history_back`, `history_forward: Vec<PathBuf>` - per-tab navigation history
@@ -57,7 +59,9 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
 
 - **File Watching**: Uses `notify-debouncer-mini` with 200ms debounce. Watches all open tab paths. On change, reloads matching tabs. Auto-recovers up to 3 times on watcher failure.
 
-- **Header Outline**: `parse_headers()` returns a `ParsedHeaders` struct containing `document_title` (first h1) and `outline_headers` (remaining headers). Rendered as a resizable left sidebar.
+- **Header Outline**: `parse_headers()` returns a `ParsedHeaders` struct containing `document_title` (first h1, matched first by `#fragment` links) and `outline_headers` (every heading, the first h1 included). Rendered by `render_outline` as a resizable right sidebar: `show_rows` over the headings no collapsed ancestor hides.
+
+- **Outline follows the reader (devlog 145)**: after each preview pass `Tab::update_active_header` picks the heading whose section is being read: the last one whose recorded position is at or above `OUTLINE_READING_LINE` (75 pt below the pane top, below the 50 pt a heading jump leaves), or, within `OUTLINE_BOTTOM_BODY_LINES` of the end of the scroll range, the last one whose top is in view. `active_heading` binary-searches the measured headings (the ones before `measured_source_end`), so a frame costs O(log n) position lookups; when nothing is recorded yet (after a reload) the previous heading stays. The outline, drawn before the document pass, shows it on the next frame (`request_repaint` on change). `outline_row_of` maps a heading hidden by a collapsed ancestor to that ancestor's row, and when the highlighted row changes `outline_reveal_offset` scrolls the outline to it through `vertical_scroll_offset`. A fold toggle (− / +) never moves the list: the frame after one records the new highlighted row without scrolling (`outline_toggled`), and after a collapse `OutlineHold` gives `show_rows` blank rows below the last one (`outline_hold_padding`), as many as keep the content reaching the bottom of the view, so egui does not clamp the offset; they only shrink, as the user scrolls back up. Edit mode shows no highlight.
 
 - **Link Navigation**: Uses egui_commonmark's link hook mechanism. Ctrl+Click opens links in new tabs, regular click navigates within the current tab.
 
@@ -110,9 +114,11 @@ update() → check_file_changes() → reload affected tabs
          → TopBottomPanel (tab bar) → render_tab_bar()
          → SidePanel::left (file explorer) → render_file_explorer()
            → visible_rows() → show_rows → render_tree_row() (rows in view only, devlog 120)
+         → SidePanel::right (outline, if show_outline && headers exist) → render_outline()
+           → show_rows (active row highlighted, scrolled to when it changes, devlog 145)
          → CentralPanel → render_tab_content()
-           → SidePanel::right (outline, if show_outline && headers exist)
-           → ScrollArea::show_viewport → CommonMarkViewer
+           → show_scrollable → CommonMarkViewer
+           → Tab::update_active_header() (the outline's active heading for the next frame)
            → check_link_hooks() → handle navigation
          → Drag-and-drop overlay
 ```
