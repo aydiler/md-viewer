@@ -2181,10 +2181,3 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** one frame lays the document out several times (bootstrap or measuring chunks, the viewport slice, more measurement after it). A click lands in the slice; flipping the state there makes the later passes of the same frame measure the other state. Measuring passes are invisible but egui still hit-tests them.
 
 **Fix:** queue the change in the cache and apply it before anything reads the state in the next frame (`apply_details_changes` at the start of `show_scrollable`); passes only read (`get_temp(..).unwrap_or(default)`, never insert); `interact` only when `ui.is_visible()`; `request_repaint` on the click so the next frame comes.
-
-### A slice that starts at a heading paints it a few points low
-**Context:** Devlog 152 — a slice-versus-one-pass test failed by 7.5 pt from a `### heading` on.
-
-**Root cause:** not found yet. It is the drift devlog 145 measured (10.9 to 21.8 pt depending on the level), and it happens with plain paragraphs and headings only: a probe with no `<details>` and the option off drifted the same +7.5 pt at every slice that started at a heading.
-
-**Workaround for tests:** a test comparing slices with one pass for something else should keep headings away from slice starts (use bold paragraphs), and say so; check a suspect failure with a heading-only probe first.

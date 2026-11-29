@@ -126,14 +126,16 @@ frontier made the estimate several times too small. `estimated_extent` now
 divides shown bytes by shown bytes, using the outermost closed bodies
 (`ScrollableCache::details_closed`).
 
-### Headings at a slice start drift, with or without regions
+### Headings at a slice start drifted, with or without regions
 
 The first version of the slice test failed: a slice that started at a
 `### heading` painted it, and everything after, 7.5 pt lower than one pass. A
 probe with only paragraphs and `###` headings, the option off, showed the same
-+7.5 pt. It is the known renderer bug noted in devlog 145 (10.9 to 21.8 pt for
-other heading levels), not this feature. The slice test uses bold paragraphs
-instead of headings.
++7.5 pt: the renderer bug noted in devlog 145, not this feature. The test used
+bold paragraphs instead of headings until #329 (devlog 153) fixed that bug on
+`main`. Rebased onto it, the test has its headings back, an `###` inside an
+open region and an `##` between regions, and passes; with #329's rule switched
+off it fails again, "Open heading 19" 7.4 pt low.
 
 ## Architecture
 
@@ -218,5 +220,3 @@ pub fn forget_layout(&mut self);
 - `<details>` inside list items and quotes; inline `<details>`; the macro
   path.
 - Keep a reader's choices across restarts.
-- Fix the heading drift at slice starts (devlog 145), then put headings back
-  in the slice test.

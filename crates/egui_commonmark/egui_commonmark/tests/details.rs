@@ -355,9 +355,8 @@ fn a_toggle_measures_no_table_again() {
     );
 }
 
-/// Every form, closed and open, with unique text. No headings: a slice that
-/// starts at a heading paints it a few points low with or without regions
-/// (a known renderer bug, devlog 152), which is not what this test is about.
+/// Every form, closed and open, with unique text, and headings inside an open
+/// region and between regions, so that some slices start at a heading.
 fn long_document() -> String {
     let mut md = String::from("Intro paragraph.\n\n");
     for i in 0..24 {
@@ -366,7 +365,7 @@ fn long_document() -> String {
                 "<details>\n<summary>Closed {i}</summary>\n\nHidden paragraph {i}.\n\n- hidden item {i}\n\n</details>\n\nVisible after closed {i}.\n\n"
             )),
             1 => md.push_str(&format!(
-                "<details open>\n<summary>Open {i}</summary>\n\n**Open lead {i}**\n\nOpen paragraph {i} with words enough to wrap onto a second line at this width.\n\n```\ncode in open {i}\n```\n\n</details>\n\nVisible after open {i}.\n\n"
+                "<details open>\n<summary>Open {i}</summary>\n\n### Open heading {i}\n\nOpen paragraph {i} with words enough to wrap onto a second line at this width.\n\n```\ncode in open {i}\n```\n\n</details>\n\nVisible after open {i}.\n\n"
             )),
             2 => md.push_str(&format!(
                 "<details><summary>Question {i} a</summary>\n\nHidden answer {i} a.\n\n</details>\n<details open><summary>Question {i} b</summary>\n\nOpen answer {i} b.\n\n</details>\n\nVisible after chain {i}.\n\n"
@@ -378,7 +377,7 @@ fn long_document() -> String {
                 "<details open>\n<summary>Outer {i}</summary>\n\nOuter paragraph {i}.\n\n<details>\n<summary>Inner {i}</summary>\n\nHidden inner {i}.\n\n</details>\n\nOuter tail {i}.\n\n</details>\n\nVisible after nested {i}.\n\n"
             )),
             _ => md.push_str(&format!(
-                "Plain paragraph {i} between regions.\n\n**Plain lead {i}**\n\n"
+                "Plain paragraph {i} between regions.\n\n## Plain heading {i}\n\n"
             )),
         }
     }
