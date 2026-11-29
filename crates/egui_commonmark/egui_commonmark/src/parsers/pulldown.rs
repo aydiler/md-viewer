@@ -391,6 +391,19 @@ fn rtl_block_starts(
             {
                 starts.insert(span.start);
             }
+            // A paragraph after an item's lead: the item itself covers its
+            // first paragraph (devlog 137).
+            Event::Start(Tag::Paragraph)
+                if containers == 0
+                    && lists > 0
+                    && !matches!(
+                        index.checked_sub(1).map(|i| &events[i].0),
+                        Some(Event::Start(Tag::Item))
+                    )
+                    && block_is_rtl(rest, true) =>
+            {
+                starts.insert(span.start);
+            }
             Event::Start(Tag::Item) if containers == 0 && block_is_rtl(rest, true) => {
                 starts.insert(span.start);
             }
@@ -880,6 +893,29 @@ fn render_rtl_block(
     placed
 }
 
+/// Gap between the marker slot and the text, as `List::start_item` leaves.
+const RTL_MARKER_GAP: f32 = 4.0;
+
+/// Where the text of a right-to-left item at `depth` ends: left of its marker
+/// slot and the gap. A left-to-right nested item sits inside its parent's
+/// content area, past the parent's marker slot and gap, then its own
+/// indentation spaces. A right-to-left parent reserves nothing on the left,
+/// so the whole step is taken here, from the right. The item's later
+/// paragraphs end here too (devlog 137).
+fn rtl_item_text_right(
+    ui: &Ui,
+    options: &CommonMarkOptions,
+    column_right: f32,
+    depth: usize,
+) -> f32 {
+    use egui_commonmark_backend_extended::elements::{body_spaces_width, list_marker_width};
+    let marker = list_marker_width(ui);
+    let step = marker + RTL_MARKER_GAP + body_spaces_width(ui, options.indentation_spaces);
+    let slot_right =
+        column_right.min(ui.max_rect().right()) - step * depth.saturating_sub(1) as f32;
+    slot_right - marker - RTL_MARKER_GAP
+}
+
 /// Draw the lead text of a right-to-left list item (#108) with its marker on
 /// the right: the mirror of the left-to-right item, where indentation and the
 /// marker sit on the left of the text.
@@ -894,22 +930,10 @@ fn render_rtl_item(
     max_width: f32,
     options: &CommonMarkOptions,
 ) -> Option<bool> {
-    use egui_commonmark_backend_extended::elements::{
-        body_spaces_width, list_marker_width, paint_rtl_list_marker,
-    };
-    // Gap between the marker slot and the text, as `List::start_item` leaves.
-    const MARKER_GAP: f32 = 4.0;
-    // A left-to-right nested item sits inside its parent's content area, past
-    // the parent's marker slot and gap, then its own indentation spaces. A
-    // right-to-left parent reserves nothing on the left, so the whole step is
-    // taken here, from the right.
-    let marker = list_marker_width(ui);
-    let step = marker + MARKER_GAP + body_spaces_width(ui, options.indentation_spaces);
-    let slot_right =
-        column_right.min(ui.max_rect().right()) - step * depth.saturating_sub(1) as f32;
-    let slot_left = slot_right - marker;
+    use egui_commonmark_backend_extended::elements::paint_rtl_list_marker;
     let mut block = block;
-    let mut text_right = slot_left - MARKER_GAP;
+    let mut text_right = rtl_item_text_right(ui, options, column_right, depth);
+    let slot_left = text_right + RTL_MARKER_GAP;
     let mut toggled = None;
     if let Some((mut checked, _)) = block.task.take() {
         // Mirror the left-to-right row: marker, gap, checkbox, text, with the
@@ -2799,6 +2823,10 @@ pub struct CommonMarkViewerInternal {
     )>,
     /// Set for the `Tag::Item` about to start when it is right to left.
     next_item_rtl: bool,
+    /// For each open list item, innermost last, whether it is laid out right
+    /// to left: an item's later right-to-left paragraphs end at its text's
+    /// edge (devlog 137).
+    item_rtl: Vec<bool>,
     /// Content-space Y of the first event rendered by the current slice.
     slice_start_y: f32,
     /// Screen-space Y of the root UI for the current full or sliced render.
@@ -2856,6 +2884,7 @@ impl CommonMarkViewerInternal {
             rtl_paragraph: None,
             rtl_item: None,
             next_item_rtl: false,
+            item_rtl: Vec::new(),
             slice_start_y: 0.0,
             render_origin_y: 0.0,
             column_right: f32::INFINITY,
@@ -5734,6 +5763,7 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Tag::Item => {
                 self.is_list_item = true;
                 let rtl = std::mem::take(&mut self.next_item_rtl);
+                self.item_rtl.push(rtl);
                 if let Some(kind) = self.list.start_item(ui, options, rtl) {
                     self.rtl_item = Some((kind, self.list.depth()));
                     self.rtl_paragraph = Some(RtlBlock::default());
@@ -5813,7 +5843,14 @@ impl CommonMarkViewerInternal {
                 if self.rtl_item.is_some() {
                     self.finish_rtl_item(ui, cache, options, max_width);
                 } else if let Some(block) = self.rtl_paragraph.take() {
-                    render_rtl_block(ui, cache, block, self.column_right, max_width, options);
+                    // A paragraph after a right-to-left item's lead ends at
+                    // the item text's edge, left of its marker (devlog 137).
+                    let right = if self.item_rtl.last() == Some(&true) {
+                        rtl_item_text_right(ui, options, self.column_right, self.list.depth())
+                    } else {
+                        self.column_right
+                    };
+                    render_rtl_block(ui, cache, block, right, max_width, options);
                 }
                 self.line.try_insert_end(ui);
                 // Add extra paragraph spacing if configured
@@ -5944,6 +5981,7 @@ impl CommonMarkViewerInternal {
             }
             pulldown_cmark::TagEnd::Item => {
                 self.finish_rtl_item(ui, cache, options, max_width);
+                self.item_rtl.pop();
                 // The item is over without ever painting text — a code block,
                 // nested list or math block came first, say — so align its
                 // deferred marker with whatever line the content produced
@@ -6442,10 +6480,16 @@ mod tests {
     }
 
     #[test]
-    fn rtl_blocks_cover_headings_and_quotes_but_not_paragraphs_in_lists_or_footnotes() {
+    fn rtl_blocks_cover_headings_quotes_and_later_item_paragraphs_but_not_leads_or_footnotes() {
         assert_eq!(rtl_blocks("# כותרת\n"), vec!["# כותרת"]);
         assert_eq!(rtl_blocks("> שלום\n"), vec!["שלום"]);
+        // An item's lead paragraph belongs to the item.
         assert!(rtl_blocks("- שלום\n\n- עולם\n").is_empty());
+        // Its later paragraphs are blocks of their own (devlog 137), in a
+        // left-to-right item too.
+        assert_eq!(rtl_blocks("- שלום\n\n  עולם\n"), vec!["עולם"]);
+        assert_eq!(rtl_blocks("- English\n\n  עולם\n"), vec!["עולם"]);
+        assert!(rtl_blocks("- שלום\n\n  English\n").is_empty());
         assert!(rtl_blocks("| א |\n|---|\n| ב |\n").is_empty());
         assert!(rtl_blocks("שלום[^1]\n\n[^1]: עולם\n").is_empty());
     }
