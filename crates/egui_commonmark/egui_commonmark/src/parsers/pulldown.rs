@@ -4885,7 +4885,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -4899,7 +4899,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -4912,7 +4912,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -6257,9 +6257,9 @@ impl CommonMarkViewerInternal {
                                             let (origin, slice_start) =
                                                 (self.render_origin_y, self.slice_start_y);
                                             scroll_cache(cache, &source_id)
-                                                .table_rows
+                                                .block_rows
                                                 .entry(parsed.source_range.start)
-                                                .or_insert_with(|| TableRows {
+                                                .or_insert_with(|| BlockRows {
                                                     sources: table_row_sources(&parsed),
                                                     tops: tops
                                                         .into_iter()
