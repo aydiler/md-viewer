@@ -223,7 +223,7 @@ fn measured_blocks_tile_the_measured_layout() {
     let middle = blocks[11].clone();
     assert_eq!(
         cache.measured_blocks("doc", middle.top + 1.0..middle.bottom - 1.0),
-        [middle.clone()]
+        std::slice::from_ref(&middle)
     );
     assert_eq!(
         cache.measured_blocks("doc", middle.top..middle.bottom + 1.0),
@@ -389,12 +389,11 @@ fn an_anchor_past_the_first_measurement_is_placed_once_measured() {
         Some(ScrollAnchorStatus::Measuring)
     );
     assert!(!first.texts.is_empty(), "the view keeps painting meanwhile");
-    let mut frame = first;
     for _ in 0..200 {
         if cache.scroll_anchor_status("doc") == Some(ScrollAnchorStatus::Placed) {
             break;
         }
-        frame = render(&ctx, &mut cache, &new, view);
+        let frame = render(&ctx, &mut cache, &new, view);
         assert!(!frame.texts.is_empty());
     }
     assert_eq!(
