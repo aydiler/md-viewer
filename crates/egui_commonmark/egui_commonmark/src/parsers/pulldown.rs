@@ -2674,6 +2674,10 @@ pub(crate) struct MeasureStop {
     /// Content y the run must pass before it may stop.
     pub(crate) min_y: f32,
     pub(crate) budget: MeasureBudget,
+    /// A source offset to measure past (`to_source`). The budget is then a
+    /// cap rather than a minimum: the run stops once the measured part ends
+    /// past the offset, or once the budget is spent.
+    src_target: Option<usize>,
     /// Safe block boundaries passed so far in this run.
     blocks: usize,
     /// Whether `reached` has answered yes. A run that stops at the end of a
@@ -2760,8 +2764,19 @@ impl MeasureStop {
         Self {
             min_y,
             budget,
+            src_target: None,
             blocks: 0,
             satisfied: false,
+        }
+    }
+
+    /// Measure until the block that holds source offset `target` is measured
+    /// (the measured part ends past it, which `measured_block_top` needs), or
+    /// until `cap` is spent, whichever comes first.
+    pub(crate) fn to_source(target: usize, cap: MeasureBudget) -> Self {
+        Self {
+            src_target: Some(target),
+            ..Self::new(0.0, cap)
         }
     }
 
@@ -2771,18 +2786,25 @@ impl MeasureStop {
         Self::new(f32::INFINITY, MeasureBudget::Nothing)
     }
 
-    /// Called at every safe block boundary with the content y after it.
-    fn reached(&mut self, y: f32) -> bool {
+    /// Called at every safe block boundary with the content y after it and
+    /// the source offset where the measured part then ends.
+    fn reached(&mut self, y: f32, src_end: usize) -> bool {
         self.blocks += 1;
-        if y < self.min_y {
-            return false;
-        }
-        self.satisfied = match self.budget {
+        let spent = match self.budget {
             MeasureBudget::Nothing => true,
             MeasureBudget::Blocks(n) => self.blocks >= n,
             #[cfg(not(target_arch = "wasm32"))]
             MeasureBudget::Until(deadline) => std::time::Instant::now() >= deadline,
         };
+        if let Some(target) = self.src_target {
+            let capped = !matches!(self.budget, MeasureBudget::Nothing) && spent;
+            self.satisfied = src_end > target || capped;
+            return self.satisfied;
+        }
+        if y < self.min_y {
+            return false;
+        }
+        self.satisfied = spent;
         self.satisfied
     }
 }
@@ -4255,7 +4277,9 @@ impl CommonMarkViewerInternal {
 
                     if split_index < event_count {
                         // Ask the stop first: it counts every boundary.
-                        let satisfied = stop.as_deref_mut().is_some_and(|stop| stop.reached(end_y));
+                        let satisfied = stop
+                            .as_deref_mut()
+                            .is_some_and(|stop| stop.reached(end_y, src_end));
                         if satisfied || end_y >= chunk_end {
                             if index == first_index {
                                 self.line.should_not_start_newline_forced = false;
@@ -7250,6 +7274,27 @@ impl CommonMarkViewerInternal {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_source_stop_ends_past_its_target_or_at_its_cap() {
+        let mut stop = MeasureStop::to_source(500, MeasureBudget::Blocks(10));
+        assert!(!stop.reached(10.0, 100));
+        assert!(
+            !stop.reached(20.0, 500),
+            "the block holding 500 is measured only once the measured part ends past it"
+        );
+        assert!(stop.reached(30.0, 501));
+        let mut capped = MeasureStop::to_source(5000, MeasureBudget::Blocks(2));
+        assert!(!capped.reached(10.0, 100));
+        assert!(
+            capped.reached(20.0, 200),
+            "the cap ends the run short of the target"
+        );
+        // Without a target the source offset plays no part.
+        let mut plain = MeasureStop::new(50.0, MeasureBudget::Nothing);
+        assert!(!plain.reached(10.0, 10_000));
+        assert!(plain.reached(60.0, 0));
+    }
 
     #[test]
     fn a_navigation_target_raises_the_budget_only_while_it_lies_ahead() {

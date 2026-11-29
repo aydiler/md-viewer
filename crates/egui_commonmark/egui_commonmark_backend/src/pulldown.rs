@@ -129,6 +129,90 @@ pub struct MeasureFrontier {
     pub min_rect_bottom: f64,
 }
 
+/// One measured block of a scrollable viewer's layout: the stretch between
+/// two of its split points. A table is one block, and so is each item of a
+/// top-level list with everything nested in it and each top-level block of a
+/// top-level blockquote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasuredBlock {
+    /// Source bytes from the block's first event to the end of its last.
+    pub source: Range<usize>,
+    /// Content y of the block's top.
+    pub top: f32,
+    /// Content y of the next block's top.
+    pub bottom: f32,
+}
+
+impl ScrollableCache {
+    /// Content y of the top and bottom of the measured block that holds
+    /// `source_offset`, or `None` without a measured layout or when the
+    /// measured part ends at or before the offset.
+    pub fn measured_block_span(&self, source_offset: usize) -> Option<(f32, f32)> {
+        let page_size = self.page_size?;
+        if self
+            .measure_frontier
+            .is_some_and(|frontier| source_offset >= frontier.src_end)
+        {
+            return None;
+        }
+        // A split point records the event that starts the next block and the
+        // position after the block it closes, which is where the next one
+        // starts.
+        let before = self.split_points.partition_point(|(event_index, _, _)| {
+            self.events
+                .get(*event_index)
+                .is_some_and(|(_, span)| span.start <= source_offset)
+        });
+        let top = match before.checked_sub(1) {
+            Some(i) => self.split_points[i].2.y,
+            None => 0.0,
+        };
+        let bottom = self
+            .split_points
+            .get(before)
+            .map_or(page_size.y, |(_, _, end)| end.y);
+        Some((top, bottom.max(top)))
+    }
+
+    /// The measured blocks that overlap content y `ys`, in document order:
+    /// none past the measured part, and none without a measured layout.
+    pub fn measured_blocks(&self, ys: Range<f32>) -> Vec<MeasuredBlock> {
+        if self.page_size.is_none() {
+            return Vec::new();
+        }
+        let first = self
+            .split_points
+            .partition_point(|(_, _, end)| end.y <= ys.start);
+        let mut blocks = Vec::new();
+        for k in first..self.split_points.len() {
+            let (start_event, top) = match k.checked_sub(1) {
+                Some(previous) => (
+                    self.split_points[previous].0,
+                    self.split_points[previous].2.y,
+                ),
+                None => (0, 0.0),
+            };
+            if top >= ys.end {
+                break;
+            }
+            let (end_event, _, end) = self.split_points[k];
+            let start = self.events.get(start_event).map(|(_, span)| span.start);
+            let source_end = end_event
+                .checked_sub(1)
+                .and_then(|last| self.events.get(last))
+                .map(|(_, span)| span.end);
+            if let (Some(start), Some(source_end)) = (start, source_end) {
+                blocks.push(MeasuredBlock {
+                    source: start..source_end.max(start),
+                    top,
+                    bottom: end.y.max(top),
+                });
+            }
+        }
+        blocks
+    }
+}
+
 /// Layout geometry of the content column, captured at bootstrap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContentGeometry {

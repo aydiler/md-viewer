@@ -95,6 +95,7 @@ pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::misc::{
     header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, STRONG_FONT_FAMILY,
 };
+pub use egui_commonmark_backend_extended::pulldown::MeasuredBlock;
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::warm_math_fonts;

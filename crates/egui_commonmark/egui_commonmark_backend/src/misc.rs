@@ -3692,25 +3692,22 @@ impl CommonMarkCache {
         source_offset: usize,
     ) -> Option<f32> {
         let sc = self.scroll.get(&egui::Id::unique(source_id))?;
-        sc.page_size?;
-        if sc
-            .measure_frontier
-            .is_some_and(|frontier| source_offset >= frontier.src_end)
-        {
-            return None;
-        }
-        // A split point records the event that starts the next block and the
-        // position after the block it closes, which is where the next one
-        // starts.
-        let before = sc.split_points.partition_point(|(event_index, _, _)| {
-            sc.events
-                .get(*event_index)
-                .is_some_and(|(_, span)| span.start <= source_offset)
-        });
-        Some(match before.checked_sub(1) {
-            Some(i) => sc.split_points[i].2.y,
-            None => 0.0,
-        })
+        sc.measured_block_span(source_offset).map(|(top, _)| top)
+    }
+
+    /// The measured blocks of a scrollable viewer that overlap content y
+    /// `ys`, in document order, each with its source range and content y
+    /// span (blocks as in [`measured_block_top`](Self::measured_block_top)).
+    /// Empty without a measured layout; nothing past the measured part.
+    pub fn measured_blocks(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        ys: std::ops::Range<f32>,
+    ) -> Vec<crate::pulldown::MeasuredBlock> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.measured_blocks(ys))
+            .unwrap_or_default()
     }
 
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook
