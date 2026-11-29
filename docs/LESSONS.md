@@ -21,6 +21,36 @@ cache.add_link_hook("#section");
 ```
 **Files:** `src/main.rs`
 
+### Code in a pass egui discards still runs: don't latch a position there
+**Context:** Devlog 157 — the outline's pinned heading was dropped when a reload anchor moved the view.
+
+**Root cause:** the anchor's move is found inside the scroll area, so it applies on the next pass, and the pass that found it is discarded (`request_discard`). The app's code still ran in that pass: the outline settled its pin at the old offset, and the rerun's new offset unpinned it. A test that updated the outline once per frame, after both passes, never saw that pass.
+
+**Fix:** settle only when no move is pending (`scroll_anchor_moving`). In tests, run per-pass app logic inside the pass closure, as the app does.
+
+### A test that looks a tab up by path must use the tab's own path
+**Context:** Devlog 157 — two reload tests passed on Linux and failed on windows-latest, with nothing reloaded.
+
+**Root cause:** `Tab::new` canonicalizes its path, and code that finds a tab by path (`reload_tabs_showing`, as the watcher's events do) compares with that. On Windows the canonical form is `\\?\C:\…`, not the path the test wrote to. Linux's temp dir is canonical already, which hid it.
+
+**Fix:** hand the code `tab.path`, not the path the test built. To see such a failure on Linux, run the tests with `TMPDIR` pointing at a symlink: canonical paths then differ there too.
+
+### Map a held position from the text it was exact on, not through every version since
+**Context:** Devlog 157 — a file emptied and then rewritten threw the reader to its last line.
+
+**Root cause:** the reload anchor was mapped through each reload's diff. The empty version had nowhere to put it but the end, and the next diff mapped that guess as if it were the reader's place.
+
+**Fix:** keep the text the anchor was last exact on (`AnchorBase`) and map from it until the anchor lands on an unchanged line again. The same holds for anything carried across versions of a text, such as marks or jump targets: a guess must not become the next mapping's input.
+
+### A scroll move found inside a scroll area applies one pass later: discard the pass
+**Context:** the scroll anchor of a live reload (devlog 157).
+**Gotcha:** `ScrollArea::begin` fixes the pass's offset before the content closure measures anything, so an offset computed from the new layout can only apply to the next pass, and the pass at the old offset would be shown. `ctx.request_discard(reason)` runs the next pass at once (egui's default `max_passes` is 2) and never shows the first; that pass gets no input events. The next pass can itself be a bootstrap: images first seen in the pass before (in invisible measuring children too) bump `layout_revision`. The renderer's `pending_clamp` is taken only on non-bootstrap passes, so a move must not ride on it; the anchor has its own `pending_move`, and clears a left-over `pending_clamp` when it applies on a bootstrap pass.
+**Also:**
+- `MeasureStop`'s budget is a minimum ("reach `min_y`, then spend at least this"). To measure toward a target without overrunning, the budget must be a cap: `MeasureStop::to_source`.
+- A line diff of Markdown with Myers can pair a deleted paragraph with the next one across the blank lines between them (equal-length edit scripts); patience diff (`similar::Algorithm::Patience`) pairs unique lines first and gets it right.
+- An anchor kept by an absolute target fights a reader who scrolls unless the renderer releases it when a pass ends away from where it started.
+**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/reload_diff.rs`, `src/main.rs`, `docs/devlog/157-reload-anchor.md`
+
 ### A link hook is also an auto-link pattern
 **Context:** `[[wikilinks]]` (devlog 149).
 **Gotcha:** the renderer links every prose occurrence of a registered hook (`registered_auto_link_ranges`) and inline code equal to one (`registered_exact_auto_link`); that is how a bare `guide.md` mention becomes clickable. Registering a hook for a wikilink target such as `notes` would link every word "notes". Wikilinks therefore carry the destination `[[notes]]` (`wikilink_destination`), which both auto-link paths skip.

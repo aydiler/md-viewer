@@ -3434,6 +3434,10 @@ pub struct CommonMarkCache {
     /// Byte ranges of search matches in the source content. Renderer paints a background
     /// color on overlapping text events. Sorted ascending by start.
     search_ranges: Vec<std::ops::Range<usize>>,
+    /// Source ranges a reload changed (md-viewer devlog 157); a viewer
+    /// paints a bar beside the blocks they touch, and an empty range marks
+    /// where text was removed.
+    change_marks: Vec<std::ops::Range<usize>>,
     /// Active match — gets a stronger highlight color.
     active_search_range: Option<std::ops::Range<usize>>,
     /// Content-relative y position recorded by the renderer when the active match
@@ -3540,6 +3544,7 @@ impl Default for CommonMarkCache {
             header_positions: HashMap::new(),
             current_scroll_offset: 0.0,
             search_ranges: Vec::new(),
+            change_marks: Vec::new(),
             active_search_range: None,
             active_search_y: None,
             layout_revision: 0,
@@ -3692,25 +3697,59 @@ impl CommonMarkCache {
         source_offset: usize,
     ) -> Option<f32> {
         let sc = self.scroll.get(&egui::Id::unique(source_id))?;
-        sc.page_size?;
-        if sc
-            .measure_frontier
-            .is_some_and(|frontier| source_offset >= frontier.src_end)
-        {
-            return None;
-        }
-        // A split point records the event that starts the next block and the
-        // position after the block it closes, which is where the next one
-        // starts.
-        let before = sc.split_points.partition_point(|(event_index, _, _)| {
-            sc.events
-                .get(*event_index)
-                .is_some_and(|(_, span)| span.start <= source_offset)
-        });
-        Some(match before.checked_sub(1) {
-            Some(i) => sc.split_points[i].2.y,
-            None => 0.0,
-        })
+        sc.measured_block_span(source_offset).map(|(top, _)| top)
+    }
+
+    /// How far a scrollable viewer got with the scroll anchor passed with
+    /// `CommonMarkViewer::scroll_anchor`, or `None` when it has none.
+    /// Whether a scrollable viewer's scroll anchor has a move for its next
+    /// pass: the view is about to change although this pass ended where it
+    /// started (md-viewer devlog 157).
+    pub fn scroll_anchor_moving(&self, source_id: impl std::hash::Hash + std::fmt::Debug) -> bool {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .and_then(|sc| sc.anchor)
+            .is_some_and(|state| state.pending_move.is_some())
+    }
+
+    pub fn scroll_anchor_status(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+    ) -> Option<crate::pulldown::ScrollAnchorStatus> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .and_then(|sc| sc.anchor)
+            .map(|state| state.status)
+    }
+
+    /// The measured blocks of a scrollable viewer that overlap content y
+    /// `ys`, in document order, each with its source range and content y
+    /// span (blocks as in [`measured_block_top`](Self::measured_block_top)).
+    /// Empty without a measured layout; nothing past the measured part.
+    pub fn measured_blocks(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        ys: std::ops::Range<f32>,
+    ) -> Vec<crate::pulldown::MeasuredBlock> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.measured_blocks(ys))
+            .unwrap_or_default()
+    }
+
+    /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows in
+    /// place of the table, once its layout recorded them: the units a
+    /// [`ScrollAnchor`](crate::pulldown::ScrollAnchor) keeps (md-viewer
+    /// devlog 157).
+    pub fn measured_units(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        ys: std::ops::Range<f32>,
+    ) -> Vec<crate::pulldown::MeasuredBlock> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.measured_units(ys))
+            .unwrap_or_default()
     }
 
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook
@@ -3839,6 +3878,22 @@ impl CommonMarkCache {
     /// non-overlapping; the caller is responsible for that invariant.
     pub fn set_search_ranges(&mut self, ranges: Vec<std::ops::Range<usize>>) {
         self.search_ranges = ranges;
+    }
+
+    /// Mark the parts of the text a reload changed (md-viewer devlog 157): a
+    /// scrollable viewer paints a bar left of each measured block a range
+    /// overlaps, and a small wedge at the block boundary where an empty range
+    /// lies (text removed there). Sorted by start, like the search ranges.
+    pub fn set_change_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
+        self.change_marks = marks;
+    }
+
+    pub fn clear_change_marks(&mut self) {
+        self.change_marks.clear();
+    }
+
+    pub fn change_marks(&self) -> &[std::ops::Range<usize>] {
+        &self.change_marks
     }
 
     /// Set the currently active match. Renderer uses a stronger highlight color for it.

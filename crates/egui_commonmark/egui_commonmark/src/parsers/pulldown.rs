@@ -1528,6 +1528,38 @@ fn one_line_cell(
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
 
+/// The screen y of each row's top in a table body whose first row starts at
+/// `body_top`, as [`table_row_top`] gives them one at a time (devlog 157).
+fn table_row_tops(body_top: f32, heights: &[f32], spacing: f32) -> Vec<f32> {
+    let mut above = 0.0f64;
+    heights
+        .iter()
+        .map(|height| {
+            let top = (f64::from(body_top) + above) as f32;
+            above += f64::from(*height + spacing);
+            top
+        })
+        .collect()
+}
+
+/// Each row's source bytes: from its first cell to the end of its last
+/// cell's text, so they lie on the row's own line (devlog 157).
+fn table_row_sources(table: &ParsedTable) -> Vec<Range<usize>> {
+    table
+        .rows
+        .iter()
+        .zip(&table.row_starts)
+        .map(|(row, &start)| {
+            let end = row
+                .iter()
+                .rev()
+                .find_map(|cell| cell.last().map(|(_, span)| span.end))
+                .unwrap_or(start);
+            start..end.max(start)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn table_cell_height(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
@@ -2682,6 +2714,10 @@ pub(crate) struct MeasureStop {
     /// Content y the run must pass before it may stop.
     pub(crate) min_y: f32,
     pub(crate) budget: MeasureBudget,
+    /// A source offset to measure past (`to_source`). The budget is then a
+    /// cap rather than a minimum: the run stops once the measured part ends
+    /// past the offset, or once the budget is spent.
+    src_target: Option<usize>,
     /// Safe block boundaries passed so far in this run.
     blocks: usize,
     /// Whether `reached` has answered yes. A run that stops at the end of a
@@ -2724,6 +2760,14 @@ const CONTINUE_MEASURE_MS: u64 = 4;
 /// Large enough to reach a target in a 5 MB document within a few seconds,
 /// small enough that the window keeps repainting meanwhile.
 const TARGET_MEASURE_MS: u64 = 32;
+/// Time cap for measuring toward a scroll anchor on a bootstrap pass (devlog
+/// 157), on top of what the pass measures anyway. Past it the anchor's block
+/// is measured on later frames at `TARGET_MEASURE_MS`.
+const ANCHOR_MEASURE_MS: u64 = 100;
+/// Passes in a row that may discard their output to move the view to its
+/// anchor (devlog 157). Past that, a move waits for the next frame, so a
+/// layout that never settles cannot double every frame's work.
+const MAX_ANCHOR_DISCARDS: u32 = 3;
 
 /// Whether a requested navigation target lies past the measured part.
 fn target_ahead(frontier_src_end: usize, target: Option<usize>) -> bool {
@@ -2748,6 +2792,105 @@ fn continue_budget(
     }
 }
 
+/// Width of a change bar and its gap to the content column (devlog 157). The
+/// app leaves an 8 pt margin left of the column, also at full width.
+const CHANGE_BAR_WIDTH: f32 = 3.0;
+const CHANGE_BAR_GAP: f32 = 3.0;
+
+/// Paint the bars and wedges of `marks` (sorted source ranges) for the
+/// measured `blocks` (on screen, and the one just above it):
+/// - a bar beside a block that a range overlaps, or that text was removed
+///   from inside of (an empty range within it);
+/// - a wedge at the top of the block that follows an empty range lying
+///   between two blocks, before the document's first block, or after its
+///   last (`at_end`: the last of `blocks` is the document's last), below it.
+///
+/// `origin` is the screen y of content y 0.
+fn paint_change_marks(
+    ui: &Ui,
+    marks: &[Range<usize>],
+    blocks: &[MeasuredBlock],
+    at_end: bool,
+    content_left: f32,
+    origin: f32,
+) {
+    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+        return;
+    };
+    let dark = ui.visuals().dark_mode;
+    let bar = if dark {
+        egui::Color32::from_rgb(70, 160, 90)
+    } else {
+        egui::Color32::from_rgb(60, 170, 90)
+    };
+    let removed = if dark {
+        egui::Color32::from_rgb(200, 90, 90)
+    } else {
+        egui::Color32::from_rgb(210, 70, 70)
+    };
+    let right = content_left - CHANGE_BAR_GAP;
+    let left = right - CHANGE_BAR_WIDTH;
+    // A block runs to where the next one starts, past the empty row its end
+    // newline leaves; half a body line short of that the bar ends at its
+    // text, and two changed blocks in a row keep a gap between their bars.
+    let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
+    let painter = ui.painter();
+    for block in blocks {
+        let source = &block.source;
+        let from = marks.partition_point(|mark| mark.end <= source.start);
+        let touched = marks[from..]
+            .iter()
+            .take_while(|mark| mark.start < source.end)
+            .any(|mark| !mark.is_empty() || mark.start > source.start);
+        if touched {
+            let bottom = (block.bottom - half_row).max(block.top + half_row);
+            let rect =
+                egui::Rect::from_x_y_ranges(left..=right, origin + block.top..=origin + bottom);
+            painter.rect_filled(rect, 1.0, bar);
+        }
+    }
+    // The document's first block starts at the top: text removed before it
+    // (blank lines and front matter come before its own start) is marked too.
+    let from = if first.top <= 0.0 {
+        0
+    } else {
+        marks.partition_point(|mark| mark.start < first.source.start)
+    };
+    for mark in marks[from..]
+        .iter()
+        .take_while(|mark| at_end || mark.start <= last.source.end)
+        .filter(|mark| mark.is_empty())
+    {
+        let next = blocks.partition_point(|block| block.source.start < mark.start);
+        // Inside the block before it: that block has a bar.
+        let between = next == 0 || blocks[next - 1].source.end <= mark.start;
+        if !between {
+            continue;
+        }
+        let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(left - 2.0, y - 4.0),
+                egui::pos2(right, y),
+                egui::pos2(left - 2.0, y + 4.0),
+            ],
+            removed,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
+/// Cap for measuring toward a scroll anchor on a bootstrap pass. The
+/// block-count test hook scales by the same ratio as the time budget.
+fn anchor_budget(options: &CommonMarkOptions) -> MeasureBudget {
+    match options.progressive_measure_blocks {
+        Some(blocks) => MeasureBudget::Blocks(
+            blocks.max(1) * (ANCHOR_MEASURE_MS / CONTINUE_MEASURE_MS) as usize,
+        ),
+        None => MeasureBudget::millis(ANCHOR_MEASURE_MS),
+    }
+}
+
 fn progressive_budget(options: &CommonMarkOptions, ms: u64) -> MeasureBudget {
     match options.progressive_measure_blocks {
         Some(blocks) => MeasureBudget::Blocks(blocks.max(1)),
@@ -2768,8 +2911,19 @@ impl MeasureStop {
         Self {
             min_y,
             budget,
+            src_target: None,
             blocks: 0,
             satisfied: false,
+        }
+    }
+
+    /// Measure until the block that holds source offset `target` is measured
+    /// (the measured part ends past it, which `measured_block_top` needs), or
+    /// until `cap` is spent, whichever comes first.
+    pub(crate) fn to_source(target: usize, cap: MeasureBudget) -> Self {
+        Self {
+            src_target: Some(target),
+            ..Self::new(0.0, cap)
         }
     }
 
@@ -2779,18 +2933,25 @@ impl MeasureStop {
         Self::new(f32::INFINITY, MeasureBudget::Nothing)
     }
 
-    /// Called at every safe block boundary with the content y after it.
-    fn reached(&mut self, y: f32) -> bool {
+    /// Called at every safe block boundary with the content y after it and
+    /// the source offset where the measured part then ends.
+    fn reached(&mut self, y: f32, src_end: usize) -> bool {
         self.blocks += 1;
-        if y < self.min_y {
-            return false;
-        }
-        self.satisfied = match self.budget {
+        let spent = match self.budget {
             MeasureBudget::Nothing => true,
             MeasureBudget::Blocks(n) => self.blocks >= n,
             #[cfg(not(target_arch = "wasm32"))]
             MeasureBudget::Until(deadline) => std::time::Instant::now() >= deadline,
         };
+        if let Some(target) = self.src_target {
+            let capped = !matches!(self.budget, MeasureBudget::Nothing) && spent;
+            self.satisfied = src_end > target || capped;
+            return self.satisfied;
+        }
+        if y < self.min_y {
+            return false;
+        }
+        self.satisfied = spent;
         self.satisfied
     }
 }
@@ -4263,7 +4424,9 @@ impl CommonMarkViewerInternal {
 
                     if split_index < event_count {
                         // Ask the stop first: it counts every boundary.
-                        let satisfied = stop.as_deref_mut().is_some_and(|stop| stop.reached(end_y));
+                        let satisfied = stop
+                            .as_deref_mut()
+                            .is_some_and(|stop| stop.reached(end_y, src_end));
                         if satisfied || end_y >= chunk_end {
                             if index == first_index {
                                 self.line.should_not_start_newline_forced = false;
@@ -4657,6 +4820,7 @@ impl CommonMarkViewerInternal {
         pending_scroll_offset: Option<f32>,
         force_full_render: bool,
         measure_to_source: Option<usize>,
+        scroll_anchor: Option<ScrollAnchor>,
         scroll_source: Option<egui::scroll_area::ScrollSource>,
     ) -> egui::scroll_area::ScrollAreaOutput<()> {
         self.source_id = Some(source_id);
@@ -4700,6 +4864,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -4713,6 +4878,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -4725,6 +4891,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
+                sc.table_rows.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -4835,6 +5002,55 @@ impl CommonMarkViewerInternal {
             (pending_scroll_offset, None)
         };
 
+        // Scroll anchor (devlog 157). It outlives a content change, which
+        // resets everything above. The reader's own moves release it: a pass
+        // that starts away from where the last one left the view, an explicit
+        // offset, another column width. Its move for this pass applies on a
+        // bootstrap pass too: images first seen in the last pass invalidate
+        // the layout again, and `pending_clamp` waits for a measured extent.
+        let scroll_state_id = ui.make_persistent_id(egui::IdSalt::new(scroll_id));
+        let stored_offset = egui::scroll_area::State::load(ui.ctx(), scroll_state_id)
+            .map(|state| state.unclamped_offset().y);
+        let anchor_move = {
+            let explicit_offset = pending_scroll_offset.is_some() || deferred_offset.is_some();
+            let sc = scroll_cache(cache, &source_id);
+            match scroll_anchor {
+                None => {
+                    sc.anchor = None;
+                    None
+                }
+                Some(anchor) => {
+                    if sc.anchor.is_none_or(|state| state.anchor != anchor) {
+                        sc.anchor = Some(AnchorState::new(anchor, layout_sig));
+                    }
+                    let state = sc.anchor.as_mut().expect("set above");
+                    let moved_away = state.pending_move.is_none()
+                        && state
+                            .rest
+                            .zip(stored_offset)
+                            .is_some_and(|(rest, stored)| (rest - stored).abs() > 0.5);
+                    if moved_away || explicit_offset || state.layout_signature != layout_sig {
+                        state.status = ScrollAnchorStatus::Released;
+                        state.pending_move = None;
+                    }
+                    state.pending_move.take()
+                }
+            }
+        };
+        // Where the anchor needs measuring to: its block, or the end.
+        let anchor_source = scroll_cache(cache, &source_id)
+            .anchor
+            .filter(|state| state.active())
+            .and_then(|state| match state.anchor {
+                ScrollAnchor::Source { source, .. } => Some(source),
+                ScrollAnchor::End => Some(text.len()),
+                _ => None,
+            });
+        let measure_target = [measure_to_source, anchor_source]
+            .into_iter()
+            .flatten()
+            .min();
+
         // Clamp a persisted or requested offset that starts its window beyond
         // the measured content end BEFORE the viewport is computed from it.
         // egui's `show_viewport` loads the stored offset in `begin` and hands
@@ -4865,9 +5081,15 @@ impl CommonMarkViewerInternal {
         // A bootstrap frame has no extent yet to clamp against; the scroll
         // area clamps the offset once the measured extent is set.
         let pending_scroll_offset = match scroll_cache(cache, &source_id).page_size {
-            None => pending_scroll_offset,
+            None => {
+                // A bootstrap pass never takes `pending_clamp`; one left over
+                // would undo the anchor's move on the next pass.
+                if anchor_move.is_some() {
+                    scroll_cache(cache, &source_id).pending_clamp = None;
+                }
+                pending_scroll_offset.or(anchor_move)
+            }
             Some(page_size) => {
-                let scroll_state_id = ui.make_persistent_id(egui::IdSalt::new(scroll_id));
                 let sc = scroll_cache(cache, &source_id);
                 let deepest_scroll = deepest_offset(
                     page_size.y,
@@ -4887,6 +5109,7 @@ impl CommonMarkViewerInternal {
                 // padding on every scroll to the end.
                 pending_scroll_offset
                     .map(|offset| offset.min(deepest_scroll))
+                    .or(anchor_move)
                     .or(carried)
                     .or(stored_overshoot.then_some(deepest_scroll))
                     .map(|offset| {
@@ -4900,6 +5123,9 @@ impl CommonMarkViewerInternal {
         };
 
         let num_rows = scroll_cache(cache, &source_id).events.len();
+        // The offset this pass starts from, when one is set rather than kept.
+        let requested_offset = pending_scroll_offset;
+        let mut anchor_target = None;
 
         let out = make_scroll_area(pending_scroll_offset).show_viewport(ui, |ui, viewport| {
             // The cursor inside show_viewport is viewport-relative; adding
@@ -5143,13 +5369,37 @@ impl CommonMarkViewerInternal {
                 },
             );
 
+            // What the last reload changed (devlog 157): bars left of the
+            // column beside the blocks on screen that a change touches.
+            if !cache.change_marks().is_empty() {
+                // From a screen above, so the block before the first one on
+                // screen tells whether text was removed right above it.
+                let sc = scroll_cache(cache, &source_id);
+                let blocks = sc.measured_blocks(viewport.min.y - viewport.height()..viewport.max.y);
+                // Text removed after the last block is marked below it.
+                let at_end = sc.measure_frontier.is_none()
+                    && blocks.last().is_some_and(|block| {
+                        sc.events
+                            .last()
+                            .is_some_and(|(_, span)| span.end <= block.source.end)
+                    });
+                paint_change_marks(
+                    ui,
+                    cache.change_marks(),
+                    &blocks,
+                    at_end,
+                    content_left,
+                    ui.max_rect().top(),
+                );
+            }
+
             // Progressive measurement: spend this frame's budget measuring on
             // from the frontier, then come back for more. A navigation target
             // past the frontier gets a larger budget (`measure_to_source`).
             // A bootstrap frame has spent its budget already.
             if let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
                 if !bootstrap {
-                    let budget = continue_budget(options, frontier.src_end, measure_to_source);
+                    let budget = continue_budget(options, frontier.src_end, measure_target);
                     self.measure_from_frontier(
                         ui,
                         cache,
@@ -5162,6 +5412,67 @@ impl CommonMarkViewerInternal {
                     );
                 }
                 ui.ctx().request_repaint();
+            }
+
+            // Scroll anchor (devlog 157): measure to its block, then find
+            // where the view must start for it. A bootstrap pass measures
+            // toward it right away, up to a cap; later passes at the target
+            // budget above. Then a screen or two past the target, so the
+            // estimated extent lets the next pass scroll there.
+            if let Some(state) = scroll_cache(cache, &source_id)
+                .anchor
+                .filter(|state| state.active())
+            {
+                if let (true, Some(wanted_src)) = (bootstrap, anchor_source) {
+                    if scroll_cache(cache, &source_id)
+                        .measure_frontier
+                        .is_some_and(|frontier| frontier.src_end <= wanted_src)
+                    {
+                        self.measure_from_frontier(
+                            ui,
+                            cache,
+                            options,
+                            source_id,
+                            content_left,
+                            max_width,
+                            text.len(),
+                            &mut MeasureStop::to_source(wanted_src, anchor_budget(options)),
+                        );
+                    }
+                }
+                let sc = scroll_cache(cache, &source_id);
+                anchor_target = match state.anchor {
+                    // The row in a table, so a table edited above the row
+                    // being read keeps that row in place.
+                    ScrollAnchor::Source { source, delta } => sc
+                        .measured_unit_span(source)
+                        .map(|(top, bottom)| top + delta.min(bottom - top)),
+                    // Not the extent floor: it is reset with every layout,
+                    // and the view would bounce by the trailing padding.
+                    ScrollAnchor::End => sc.measure_frontier.is_none().then(|| {
+                        sc.page_size
+                            .map_or(0.0, |size| (size.y - viewport.height()).max(0.0))
+                    }),
+                    _ => None,
+                };
+                if let Some(target) = anchor_target {
+                    let wanted = target + 2.0 * viewport.height();
+                    if scroll_cache(cache, &source_id)
+                        .measure_frontier
+                        .is_some_and(|frontier| frontier.y < wanted)
+                    {
+                        self.measure_from_frontier(
+                            ui,
+                            cache,
+                            options,
+                            source_id,
+                            content_left,
+                            max_width,
+                            text.len(),
+                            &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
+                        );
+                    }
+                }
             }
 
             // Extent floor. The bootstrap's `page_size` is the base measurement, but
@@ -5239,6 +5550,32 @@ impl CommonMarkViewerInternal {
             );
             sc.pending_clamp = Some(offset.min(deepest));
             ui.ctx().request_repaint();
+        }
+        // Scroll anchor (devlog 157): a pass that ended away from where it
+        // started was moved by the reader. Otherwise the next pass starts at
+        // the anchor's target, and this pass's output is discarded so the view
+        // at the old offset is never shown.
+        let end = out.state.unclamped_offset().y;
+        let begin = requested_offset.or(stored_offset).unwrap_or(0.0);
+        let sc = scroll_cache(cache, &source_id);
+        if let Some(state) = sc.anchor.as_mut().filter(|state| state.active()) {
+            if (end - begin.clamp(0.0, real_max_scroll)).abs() > 0.5 {
+                state.status = ScrollAnchorStatus::Released;
+            } else if let Some(target) = anchor_target {
+                state.status = ScrollAnchorStatus::Placed;
+                let target = target.clamp(0.0, real_max_scroll);
+                if (target - end).abs() > 0.5 {
+                    state.pending_move = Some(target);
+                    state.moves_in_a_row += 1;
+                    if state.moves_in_a_row <= MAX_ANCHOR_DISCARDS {
+                        ui.ctx().request_discard("scroll anchor");
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    state.moves_in_a_row = 0;
+                }
+            }
+            state.rest = Some(end);
         }
         out
         // No trailing invalidation needed — layout_signature is checked at
@@ -5884,6 +6221,31 @@ impl CommonMarkViewerInternal {
                                             )
                                         };
                                         store_table_column_widths(body.ui_mut(), id, &widths);
+                                        // Where each row lies, for a scroll
+                                        // anchor in the table (devlog 157):
+                                        // once per layout, like split points.
+                                        if let Some(source_id) = self.source_id {
+                                            let body_ui = body.ui_mut();
+                                            let tops = table_row_tops(
+                                                body_ui.available_rect_before_wrap().top(),
+                                                &heights,
+                                                body_ui.spacing().item_spacing.y,
+                                            );
+                                            let (origin, slice_start) =
+                                                (self.render_origin_y, self.slice_start_y);
+                                            scroll_cache(cache, &source_id)
+                                                .table_rows
+                                                .entry(parsed.source_range.start)
+                                                .or_insert_with(|| TableRows {
+                                                    sources: table_row_sources(&parsed),
+                                                    tops: tops
+                                                        .into_iter()
+                                                        .map(|top| {
+                                                            content_relative_y(top, origin, slice_start)
+                                                        })
+                                                        .collect(),
+                                                });
+                                        }
                                         // A find-bar match in a row egui_extras
                                         // skips still needs a position: record
                                         // its row's top. A row that is laid out
@@ -7248,6 +7610,27 @@ impl CommonMarkViewerInternal {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_source_stop_ends_past_its_target_or_at_its_cap() {
+        let mut stop = MeasureStop::to_source(500, MeasureBudget::Blocks(10));
+        assert!(!stop.reached(10.0, 100));
+        assert!(
+            !stop.reached(20.0, 500),
+            "the block holding 500 is measured only once the measured part ends past it"
+        );
+        assert!(stop.reached(30.0, 501));
+        let mut capped = MeasureStop::to_source(5000, MeasureBudget::Blocks(2));
+        assert!(!capped.reached(10.0, 100));
+        assert!(
+            capped.reached(20.0, 200),
+            "the cap ends the run short of the target"
+        );
+        // Without a target the source offset plays no part.
+        let mut plain = MeasureStop::new(50.0, MeasureBudget::Nothing);
+        assert!(!plain.reached(10.0, 10_000));
+        assert!(plain.reached(60.0, 0));
+    }
 
     #[test]
     fn a_navigation_target_raises_the_budget_only_while_it_lies_ahead() {
@@ -9115,6 +9498,7 @@ mod tests {
                     false,
                     None,
                     None,
+                    None,
                 );
                 ui.data(|data| {
                     let layout = data
@@ -9159,6 +9543,7 @@ mod tests {
                     Some(version),
                     None,
                     false,
+                    None,
                     None,
                     None,
                 );
@@ -9225,6 +9610,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             );
             let sc = scroll_cache(&mut cache, &source_id);
             assert!(sc.page_size.is_some_and(|size| size.y > 0.0));
@@ -9258,6 +9644,7 @@ mod tests {
                 Some(1),
                 None,
                 false,
+                None,
                 None,
                 None,
             );

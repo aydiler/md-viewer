@@ -95,6 +95,9 @@ pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::misc::{
     header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, STRONG_FONT_FAMILY,
 };
+pub use egui_commonmark_backend_extended::pulldown::{
+    MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
+};
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::warm_math_fonts;
@@ -152,6 +155,9 @@ pub struct CommonMarkViewer<'f> {
     /// Source byte offset the caller needs measured (a navigation target);
     /// see [`measure_to_source`](Self::measure_to_source).
     measure_to_source: Option<usize>,
+    /// Where to keep the reader while the layout changes; see
+    /// [`scroll_anchor`](Self::scroll_anchor).
+    scroll_anchor: Option<ScrollAnchor>,
     /// Scroll source config for the renderer-owned ScrollArea. Useful when
     /// the caller needs to disable drag-scroll (e.g. to keep text selection
     /// working) while preserving wheel-scroll.
@@ -571,6 +577,22 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Keep the reader at a place in the document while its layout changes,
+    /// typically after the text was reloaded (md-viewer devlog 157): the
+    /// block holding a source offset at a distance from the top of the pane,
+    /// or the end of the document. The viewer measures toward it, moves the
+    /// view there in the same frame (the pass painted at the old offset is
+    /// discarded) and follows it while formulas, diagrams and images settle.
+    /// Pass the same anchor every frame until
+    /// [`CommonMarkCache::scroll_anchor_status`] says
+    /// [`ScrollAnchorStatus::Released`]: the reader scrolled, an explicit
+    /// [`pending_scroll_offset`](Self::pending_scroll_offset) was given, or
+    /// the column width changed. Pass `None` to drop it.
+    pub fn scroll_anchor(mut self, anchor: Option<ScrollAnchor>) -> Self {
+        self.scroll_anchor = anchor;
+        self
+    }
+
     /// Configure which scroll inputs the renderer-owned ScrollArea reacts to.
     ///
     /// Default is whatever `egui::ScrollArea::vertical()` provides. Callers
@@ -671,6 +693,7 @@ impl<'f> CommonMarkViewer<'f> {
             self.pending_scroll_offset,
             self.force_full_render,
             self.measure_to_source,
+            self.scroll_anchor,
             self.scroll_source,
         )
     }
