@@ -1,5 +1,5 @@
 //! Split points between the nested items of one top-level list item
-//! (devlog 145).
+//! (devlog 151).
 //!
 //! A top-level item used to be laid out as one block: its events were
 //! collected and laid out in one wrapping flow, so a document whose single

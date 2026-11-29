@@ -2950,7 +2950,7 @@ fn record_active_search_content_y(
 /// one at a time (devlog 136). A pass that starts or stops between two of its
 /// top-level blocks opens or closes the frame there.
 /// A top-level list item whose wrapping flow is open while its events are
-/// laid out one at a time (devlog 145). A pass that starts or stops between
+/// laid out one at a time (devlog 151). A pass that starts or stops between
 /// two of its nested items opens or closes the flow there.
 struct OpenItem {
     ui: Ui,
@@ -3054,7 +3054,7 @@ pub struct CommonMarkViewerInternal {
     /// stays open across events (devlog 136).
     open_quote: Option<OpenQuote>,
     /// The top-level list item being laid out an event at a time: its flow
-    /// stays open across events (devlog 145).
+    /// stays open across events (devlog 151).
     open_item: Option<OpenItem>,
     /// The open item ended with the last event: the boundary after it is
     /// the one between two top-level items (devlog 132).
@@ -3856,7 +3856,7 @@ impl CommonMarkViewerInternal {
             // Between two items of a top-level list. A pass that starts here
             // gets the list back from `item_resumes`. An item laid out whole
             // ends with its `Start(Item)`; an open item ends when its flow
-            // closes (devlog 145).
+            // closes (devlog 151).
             let item_done = (is_item_start && self.open_item.is_none())
                 || std::mem::take(&mut self.item_just_closed);
             let item_boundary = item_done
@@ -3874,7 +3874,7 @@ impl CommonMarkViewerInternal {
                 );
             // Between two nested items of an open top-level item: a pass that
             // starts here rebuilds both list levels and reopens the item's
-            // flow (`nested_item_resumes`, devlog 145). Deeper levels stay
+            // flow (`nested_item_resumes`, devlog 151). Deeper levels stay
             // inside their nested item.
             let nested_item_boundary = is_item_start
                 && self.open_item.is_some()
@@ -4314,7 +4314,7 @@ impl CommonMarkViewerInternal {
                 .get(&frontier.event_index)
                 .copied()
             {
-                // Likewise for the item's flow (devlog 145).
+                // Likewise for the item's flow (devlog 151).
                 measurer.resume_nested_item(&mut child, resume);
                 if let Some(item) = measurer.open_item.as_mut() {
                     item.ui.expand_to_include_y(
@@ -4745,7 +4745,7 @@ impl CommonMarkViewerInternal {
                 .quote_boundaries
                 .contains(&first_event_index);
             // One that starts between two nested items of a top-level item
-            // continues that item (devlog 145).
+            // continues that item (devlog 151).
             let nested_item_resume = scroll_cache(cache, &source_id)
                 .nested_item_resumes
                 .get(&first_event_index)
@@ -5068,7 +5068,7 @@ impl CommonMarkViewerInternal {
     ) {
         // A left-to-right top-level item outside other flows keeps its flow
         // open and is laid out an event at a time, so a pass can start or stop
-        // between its nested items (devlog 145).
+        // between its nested items (devlog 151).
         if self.is_list_item
             && self.list.depth() == 1
             && self.nested_flows == 0

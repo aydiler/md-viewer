@@ -695,7 +695,7 @@ impl List {
 
     /// The state between two nested items of a top-level item, as a pass that
     /// starts there needs it: two levels, numbered from `outer` and `nested`,
-    /// with the next nested item's row already open (devlog 145).
+    /// with the next nested item's row already open (devlog 151).
     pub fn resumed_nested(outer: Option<u64>, nested: Option<u64>) -> Self {
         Self {
             items: vec![
