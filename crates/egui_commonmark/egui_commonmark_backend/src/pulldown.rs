@@ -64,6 +64,12 @@ pub struct ScrollableCache {
     /// starts there restores it, so the list goes on as one pass would lay
     /// it out (devlog 132). Reset wherever `split_points` are.
     pub item_resumes: std::collections::BTreeMap<usize, ItemResume>,
+    /// Split-point event indices that lie between two top-level blocks of a
+    /// top-level blockquote. A pass that starts there reopens the quote's
+    /// frame and bar (devlog 136). Only quotes laid out with the default
+    /// newline rules are split, so nothing else needs restoring. Reset
+    /// wherever `split_points` are.
+    pub quote_boundaries: std::collections::BTreeSet<usize>,
 }
 
 /// What a pass needs to start between two items of a top-level list: the

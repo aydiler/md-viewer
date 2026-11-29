@@ -511,27 +511,50 @@ impl egui::Widget for ImmutableCheckbox<'_> {
 
 pub fn blockquote(ui: &mut Ui, accent: egui::Color32, add_contents: impl FnOnce(&mut Ui)) {
     let start = ui.painter().add(egui::Shape::Noop);
-    let response = egui::Frame::new()
+    let response = blockquote_frame().show(ui, add_contents).response;
+    paint_blockquote_bar(
+        ui,
+        start,
+        response.rect,
+        accent,
+        BLOCKQUOTE_BAR_INSET,
+        BLOCKQUOTE_BAR_INSET,
+    );
+}
+
+/// How far the bar stays inside the quote's top and bottom edges.
+pub const BLOCKQUOTE_BAR_INSET: f32 = 5.0;
+
+/// The frame a blockquote's content is laid out in.
+pub fn blockquote_frame() -> egui::Frame {
+    egui::Frame::new()
         // offset the frame so that we can use the space for the horizontal line and other stuff
         // By not using a separator we have better control
         .outer_margin(egui::Margin {
             left: 10,
             ..Default::default()
         })
-        .show(ui, add_contents)
-        .response;
+}
 
+/// Paint a blockquote's bar into the `start` placeholder, along the left edge
+/// of the frame's `rect`. A pass that lays out only part of a quote (devlog
+/// 136) passes an inset of 0 where it begins or stops inside the quote, so its
+/// part of the bar joins the next one's.
+pub fn paint_blockquote_bar(
+    ui: &Ui,
+    start: egui::layers::ShapeIdx,
+    rect: egui::Rect,
+    accent: egui::Color32,
+    top_inset: f32,
+    bottom_inset: f32,
+) {
     // FIXME: Add some rounding
-
     ui.painter().set(
         start,
         egui::epaint::Shape::line_segment(
             [
-                egui::pos2(response.rect.left_top().x, response.rect.left_top().y + 5.0),
-                egui::pos2(
-                    response.rect.left_bottom().x,
-                    response.rect.left_bottom().y - 5.0,
-                ),
+                egui::pos2(rect.left_top().x, rect.left_top().y + top_inset),
+                egui::pos2(rect.left_bottom().x, rect.left_bottom().y - bottom_inset),
             ],
             egui::Stroke::new(3.0_f32, accent),
         ),
