@@ -1121,6 +1121,180 @@ struct SearchState {
     active_match_index: usize,
 }
 
+/// How many matching files the quick-open palette lists (devlog 158).
+const QUICK_OPEN_ROWS: usize = 50;
+
+/// One file the quick-open palette can offer (devlog 158).
+#[derive(Clone, Debug)]
+struct QuickOpenEntry {
+    path: PathBuf,
+    /// The file name, the row's title.
+    name: String,
+    /// The folder shown after the name: relative to the Explorer's root, or
+    /// the whole parent path for a file outside it.
+    folder: String,
+    /// `name`, lower-cased, as characters.
+    name_lower: Vec<char>,
+    /// The path relative to the root (or the whole path), lower-cased.
+    path_lower: Vec<char>,
+}
+
+impl QuickOpenEntry {
+    fn new(path: PathBuf, root: Option<&Path>) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let relative = root.and_then(|root| path.strip_prefix(root).ok());
+        let folder = match relative {
+            Some(rel) => rel
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            None => path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let shown_path = relative.unwrap_or(&path).to_string_lossy().to_lowercase();
+        Self {
+            name_lower: name.to_lowercase().chars().collect(),
+            path_lower: shown_path.chars().collect(),
+            path,
+            name,
+            folder,
+        }
+    }
+}
+
+/// The palette's files: recent files first, then the folder's notes, each
+/// path once.
+fn quick_open_entries(
+    root: Option<&Path>,
+    recent: &[PathBuf],
+    notes: &[PathBuf],
+) -> Vec<QuickOpenEntry> {
+    let mut seen = HashSet::new();
+    recent
+        .iter()
+        .chain(notes)
+        .filter(|path| seen.insert((*path).clone()))
+        .map(|path| QuickOpenEntry::new(path.clone(), root))
+        .collect()
+}
+
+/// How well `query` matches `text` as a subsequence (both lower-cased), or
+/// `None` if it does not. Each matched character scores 1, more at the start
+/// of `text` or after a separator, more again right after the previous
+/// matched character; a gap between two matched characters costs its length,
+/// at most 10. The best alignment counts, so "rd" in "red-dog" pairs the two
+/// word starts rather than the first `d`.
+fn fuzzy_score(query: &[char], text: &[char]) -> Option<i32> {
+    const NONE: i32 = i32::MIN / 2;
+    const MAX_GAP: usize = 10;
+    let is_separator = |c: char| matches!(c, '/' | '\\' | '-' | '_' | ' ' | '.');
+    let bonus = |j: usize| -> i32 {
+        if j == 0 || is_separator(text[j - 1]) {
+            9
+        } else {
+            1
+        }
+    };
+    let first = *query.first()?;
+    // best[j]: the best score of the query so far with its last character at j.
+    let mut best: Vec<i32> = (0..text.len())
+        .map(|j| if text[j] == first { bonus(j) } else { NONE })
+        .collect();
+    for &wanted in &query[1..] {
+        let mut next = vec![NONE; text.len()];
+        // The best earlier score more than MAX_GAP characters back.
+        let mut far = NONE;
+        for j in 0..text.len() {
+            if j > MAX_GAP {
+                far = far.max(best[j - MAX_GAP - 1]);
+            }
+            if text[j] != wanted {
+                continue;
+            }
+            let mut score = if far > NONE {
+                far - MAX_GAP as i32
+            } else {
+                NONE
+            };
+            for k in j.saturating_sub(MAX_GAP)..j {
+                if best[k] > NONE {
+                    let step = if k + 1 == j { 5 } else { -((j - k - 1) as i32) };
+                    score = score.max(best[k] + step);
+                }
+            }
+            if score > NONE {
+                next[j] = score + bonus(j);
+            }
+        }
+        best = next;
+    }
+    best.into_iter().filter(|&score| score > NONE).max()
+}
+
+/// The entries matching `query`, best first: a match in the file name before
+/// one in the path, then by score, then the shorter name, then the path. An
+/// empty query keeps the entries' order (devlog 158).
+fn quick_open_rank(query: &str, entries: &[QuickOpenEntry]) -> Vec<usize> {
+    let query: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if query.is_empty() {
+        return (0..entries.len()).collect();
+    }
+    let mut scored: Vec<(bool, i32, usize, usize)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if let Some(score) = fuzzy_score(&query, &entry.name_lower) {
+                Some((true, score, entry.name_lower.len(), index))
+            } else {
+                fuzzy_score(&query, &entry.path_lower)
+                    .map(|score| (false, score, entry.name_lower.len(), index))
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then_with(|| entries[a.3].path_lower.cmp(&entries[b.3].path_lower))
+    });
+    scored.into_iter().map(|(_, _, _, index)| index).collect()
+}
+
+/// The quick-open palette (Ctrl+P, devlog 158).
+#[derive(Default)]
+struct QuickOpenState {
+    is_open: bool,
+    query: String,
+    /// Row selected among the ranked matches.
+    selected: usize,
+    /// Set when the palette opens, so its text field takes the focus.
+    focus_requested: bool,
+    /// The keyboard moved the selection: scroll it into view.
+    scroll_to_selected: bool,
+    entries: Vec<QuickOpenEntry>,
+    /// The root and `tree_version` the entries were built from.
+    entries_key: Option<(Option<PathBuf>, u64)>,
+    /// Indices into `entries`, best match first.
+    ranked: Vec<usize>,
+    /// The query `ranked` was computed for; `None` forces a ranking.
+    ranked_query: Option<String>,
+}
+
+/// What the palette asks for, applied after it is drawn.
+enum QuickOpenAction {
+    Close,
+    Open { path: PathBuf, new_tab: bool },
+}
+
 /// Action from file explorer interaction
 #[derive(Default)]
 struct ExplorerAction {
@@ -1927,6 +2101,31 @@ impl FileExplorer {
         }
         let dirs = std::iter::once(root).chain(expanded).cloned().collect();
         (dirs, cut)
+    }
+
+    /// Every note under the root this explorer knows of: the files of the
+    /// loaded tree and the walked notes, sorted, each once (devlog 158).
+    fn note_paths(&self) -> Vec<PathBuf> {
+        fn collect(nodes: &[FileTreeNode], out: &mut Vec<PathBuf>) {
+            for node in nodes {
+                match node {
+                    FileTreeNode::File { path, .. } => out.push(path.clone()),
+                    FileTreeNode::Directory {
+                        children: Some(children),
+                        ..
+                    } => collect(children, out),
+                    FileTreeNode::Directory { .. } => {}
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        collect(&self.tree, &mut paths);
+        if let Some(notes) = self.folder_notes() {
+            paths.extend(notes.notes.iter().cloned());
+        }
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     /// The walked notes, if they are the current root's.
@@ -4113,6 +4312,7 @@ struct MarkdownApp {
     lightbox_open_count: u64,
     // Find-bar state (current-document search)
     search: SearchState,
+    quick_open: QuickOpenState,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -4397,6 +4597,7 @@ impl MarkdownApp {
             lightbox_scroll: 0.0,
             lightbox_open_count: 0,
             search: SearchState::default(),
+            quick_open: QuickOpenState::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -7037,6 +7238,181 @@ impl MarkdownApp {
         }
     }
 
+    /// Open the quick-open palette with an empty query. The folder's notes
+    /// are walked in the background if they are not listed yet, and the
+    /// palette's list fills in when the walk lands (devlog 158).
+    fn open_quick_open(&mut self) {
+        self.file_explorer.request_folder_notes();
+        self.quick_open.is_open = true;
+        self.quick_open.query.clear();
+        self.quick_open.selected = 0;
+        self.quick_open.focus_requested = true;
+        self.quick_open.entries_key = None;
+        self.quick_open.ranked_query = None;
+    }
+
+    fn apply_quick_open(&mut self, action: QuickOpenAction) {
+        self.quick_open.is_open = false;
+        match action {
+            QuickOpenAction::Close => {}
+            // As an Explorer click does: the current tab, or a new one with
+            // Ctrl.
+            QuickOpenAction::Open { path, new_tab } => {
+                if new_tab {
+                    self.open_in_new_tab(path);
+                } else {
+                    self.navigate_active_tab_to(&path);
+                }
+            }
+        }
+    }
+
+    /// Rebuild the palette's files when the folder or its known notes
+    /// changed, and rank them when the query changed.
+    fn refresh_quick_open(&mut self) {
+        let root = self.file_explorer.root.clone();
+        let key = (root.clone(), self.file_explorer.tree_version);
+        if self.quick_open.entries_key.as_ref() != Some(&key) {
+            let recent: Vec<PathBuf> = self
+                .recent_files
+                .iter()
+                .map(|entry| entry.path.clone())
+                .filter(|path| path.exists())
+                .collect();
+            let notes = self.file_explorer.note_paths();
+            self.quick_open.entries = quick_open_entries(root.as_deref(), &recent, &notes);
+            self.quick_open.entries_key = Some(key);
+            self.quick_open.ranked_query = None;
+        }
+        if self.quick_open.ranked_query.as_deref() != Some(self.quick_open.query.as_str()) {
+            self.quick_open.ranked =
+                quick_open_rank(&self.quick_open.query, &self.quick_open.entries);
+            self.quick_open.ranked_query = Some(self.quick_open.query.clone());
+            self.quick_open.selected = 0;
+        }
+    }
+
+    /// The quick-open palette: a text field and the matching files, over a
+    /// dimmed window (devlog 158). Returns what the user asked for.
+    fn render_quick_open(&mut self, ctx: &egui::Context) -> Option<QuickOpenAction> {
+        if !self.quick_open.is_open {
+            return None;
+        }
+        self.refresh_quick_open();
+        let screen = ctx.content_rect();
+        let mut action = None;
+        egui::Area::new(egui::Id::unique("quick_open_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let response = ui.allocate_response(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(96));
+                if response.clicked() {
+                    action = Some(QuickOpenAction::Close);
+                }
+            });
+        let width = (screen.width() * 0.6).clamp(320.0, 640.0);
+        let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let walking = self.file_explorer.pending_note_walk.is_some();
+        let truncated = self
+            .file_explorer
+            .folder_notes()
+            .is_some_and(|notes| notes.truncated);
+        egui::Area::new(egui::Id::unique("quick_open"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(
+                screen.center().x - width / 2.0,
+                screen.top() + 60.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_open.query)
+                            .hint_text("Go to a file by name")
+                            .desired_width(f32::INFINITY),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge
+                        .register_widget("Quick Open: Input", "textbox", &input, None);
+                    if self.quick_open.focus_requested {
+                        input.request_focus();
+                        self.quick_open.focus_requested = false;
+                    } else if !input.has_focus() && action.is_none() {
+                        // Typing goes to the field even after a row click
+                        // took the focus.
+                        input.request_focus();
+                    }
+                    ui.separator();
+                    let quick_open = &mut self.quick_open;
+                    let rows = quick_open.ranked.len().min(QUICK_OPEN_ROWS);
+                    if rows == 0 {
+                        let message = if walking {
+                            "Searching the folder…"
+                        } else if quick_open.entries.is_empty() {
+                            "No Markdown files: open a folder to search it"
+                        } else {
+                            "No matching file"
+                        };
+                        ui.weak(message);
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let weak = ui.visuals().weak_text_color();
+                            let strong = ui.visuals().strong_text_color();
+                            for row in 0..rows {
+                                let entry = &quick_open.entries[quick_open.ranked[row]];
+                                let mut job = egui::text::LayoutJob::default();
+                                let body = egui::TextStyle::Body.resolve(ui.style());
+                                job.append(
+                                    &entry.name,
+                                    0.0,
+                                    egui::TextFormat::simple(body.clone(), strong),
+                                );
+                                if !entry.folder.is_empty() {
+                                    job.append(
+                                        &entry.folder,
+                                        12.0,
+                                        egui::TextFormat::simple(body, weak),
+                                    );
+                                }
+                                let selected = row == quick_open.selected;
+                                let response = ui.add(
+                                    egui::Button::selectable(selected, job)
+                                        .min_size(egui::vec2(ui.available_width(), 0.0)),
+                                );
+                                #[cfg(feature = "mcp")]
+                                self.mcp_bridge.register_widget(
+                                    &format!("Quick Open: {}", entry.name),
+                                    "button",
+                                    &response,
+                                    selected.then_some("selected"),
+                                );
+                                if selected && quick_open.scroll_to_selected {
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() {
+                                    action = Some(QuickOpenAction::Open {
+                                        path: entry.path.clone(),
+                                        new_tab: ctrl_held,
+                                    });
+                                }
+                            }
+                            quick_open.scroll_to_selected = false;
+                        });
+                    if walking && rows > 0 {
+                        ui.weak("Searching the folder…");
+                    } else if truncated {
+                        ui.weak("The folder is large: only part of it was searched");
+                    }
+                });
+            });
+        action
+    }
+
     fn render_font_settings(&mut self, ctx: &egui::Context) {
         if !self.show_font_dialog {
             return;
@@ -7785,6 +8161,10 @@ impl eframe::App for MarkdownApp {
         let mut close_search_kb = false;
         let mut keyboard_scroll_action: Option<KeyboardScrollAction> = None;
         let mut save_request = false;
+        let mut open_quick_open = false;
+        let mut quick_open_move: i32 = 0;
+        let mut quick_open_enter: Option<bool> = None;
+        let mut close_quick_open = false;
 
         // Ctrl+/- zoom: applies to lightbox when open, document otherwise.
         // Steps are multiplicative (×1.25) like browsers and the lightbox.
@@ -7821,6 +8201,30 @@ impl eframe::App for MarkdownApp {
 
         if self.lightbox.is_none() {
             ctx.input(|i| {
+                // The quick-open palette takes the keyboard while it is open:
+                // its keys only, no document shortcuts or scrolling (devlog
+                // 158).
+                if self.quick_open.is_open {
+                    if i.key_pressed(egui::Key::Escape)
+                        || (i.modifiers.ctrl && i.key_pressed(egui::Key::P))
+                    {
+                        close_quick_open = true;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        quick_open_move += 1;
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        quick_open_move -= 1;
+                    }
+                    if i.key_pressed(egui::Key::Enter) {
+                        quick_open_enter = Some(i.modifiers.ctrl || i.modifiers.command);
+                    }
+                    return;
+                }
+                // Ctrl+P: quick open
+                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P) {
+                    open_quick_open = true;
+                }
                 // Ctrl+O: Open file
                 if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O) {
                     open_dialog = true;
@@ -7956,6 +8360,32 @@ impl eframe::App for MarkdownApp {
             });
         } // end lightbox guard
 
+        if open_quick_open {
+            self.open_quick_open();
+        }
+        if close_quick_open {
+            self.quick_open.is_open = false;
+        }
+        if quick_open_move != 0 {
+            let rows = self.quick_open.ranked.len().min(QUICK_OPEN_ROWS);
+            if rows > 0 {
+                let selected = self.quick_open.selected as i32 + quick_open_move;
+                self.quick_open.selected = selected.clamp(0, rows as i32 - 1) as usize;
+                self.quick_open.scroll_to_selected = true;
+            }
+        }
+        if let Some(new_tab) = quick_open_enter {
+            let chosen = self
+                .quick_open
+                .ranked
+                .get(self.quick_open.selected)
+                .and_then(|&index| self.quick_open.entries.get(index))
+                .map(|entry| entry.path.clone());
+            if let Some(path) = chosen {
+                self.apply_quick_open(QuickOpenAction::Open { path, new_tab });
+            }
+        }
+
         if open_dialog || new_tab {
             self.open_file_dialog();
         }
@@ -8088,6 +8518,14 @@ impl eframe::App for MarkdownApp {
                         .clicked()
                     {
                         self.open_file_dialog();
+                        ui.close();
+                    }
+
+                    if ui
+                        .add(egui::Button::new("Quick Open...").shortcut_text("Ctrl+P"))
+                        .clicked()
+                    {
+                        self.open_quick_open();
                         ui.close();
                     }
 
@@ -8678,6 +9116,10 @@ impl eframe::App for MarkdownApp {
         self.render_color_settings(ctx);
         // Document font picker window
         self.render_font_settings(ctx);
+        // Quick-open palette (Ctrl+P)
+        if let Some(action) = self.render_quick_open(ctx) {
+            self.apply_quick_open(action);
+        }
 
         // Drag and drop overlay
         if self.is_dragging {
@@ -10872,6 +11314,132 @@ mod tests {
         assert!(top.truncated);
         assert_eq!(walked_inside(&top), ["a.md", "b.md"].map(PathBuf::from));
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Entries for quick-open tests: paths under `/vault`.
+    fn quick_open_test_entries(paths: &[&str]) -> Vec<QuickOpenEntry> {
+        let root = PathBuf::from("/vault");
+        let paths: Vec<PathBuf> = paths.iter().map(|p| root.join(p)).collect();
+        quick_open_entries(Some(&root), &[], &paths)
+    }
+
+    fn quick_open_names(query: &str, entries: &[QuickOpenEntry]) -> Vec<String> {
+        quick_open_rank(query, entries)
+            .into_iter()
+            .map(|index| {
+                entries[index]
+                    .path
+                    .strip_prefix("/vault")
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// The palette's ranking (devlog 158): a subsequence match, the file name
+    /// before the path, a contiguous run or a word start before scattered
+    /// letters, the shorter name on a tie.
+    #[test]
+    fn quick_open_ranks_name_matches_tight_matches_and_short_names_first() {
+        let entries = quick_open_test_entries(&[
+            "guides/install.md",
+            "notes/installation-notes.md",
+            "install/readme.md",
+            "misc/insert-tall.md",
+            "archive/old.md",
+        ]);
+        // The name before the path ("install/readme.md" matches only in its
+        // folder), a contiguous run before scattered letters, the shorter name
+        // on a tie.
+        assert_eq!(
+            quick_open_names("install", &entries),
+            [
+                "guides/install.md",
+                "notes/installation-notes.md",
+                "misc/insert-tall.md",
+                "install/readme.md"
+            ]
+        );
+        // Not a subsequence: left out.
+        assert!(quick_open_names("xyz", &entries).is_empty());
+        // Case-insensitive; spaces ignored.
+        assert_eq!(quick_open_names("OLD", &entries)[0], "archive/old.md");
+        assert_eq!(quick_open_names("ar old", &entries)[0], "archive/old.md");
+        // An empty query keeps the given order.
+        assert_eq!(quick_open_names("  ", &entries).len(), entries.len());
+        assert_eq!(quick_open_names("", &entries)[0], "guides/install.md");
+    }
+
+    #[test]
+    fn quick_open_prefers_word_starts_and_later_tight_matches() {
+        let entries = quick_open_test_entries(&["a/rate-design.md", "a/red-dog.md"]);
+        // "rd": scattered in "rate-design", a word start then a word start in
+        // "red-dog"; the tighter one wins even though both match.
+        assert_eq!(
+            quick_open_names("rd", &entries),
+            ["a/red-dog.md", "a/rate-design.md"]
+        );
+        // A later contiguous run beats the first, scattered occurrence.
+        let entries = quick_open_test_entries(&["a/xaxbxc-abc.md", "a/xaxbxc.md"]);
+        assert_eq!(quick_open_names("abc", &entries)[0], "a/xaxbxc-abc.md");
+    }
+
+    /// Recent files come first, each path once, and a file outside the
+    /// folder shows its whole folder.
+    #[test]
+    fn quick_open_entries_list_recent_files_first_once() {
+        let root = PathBuf::from("/vault");
+        let recent = [
+            PathBuf::from("/vault/b.md"),
+            PathBuf::from("/elsewhere/x.md"),
+        ];
+        let notes = [PathBuf::from("/vault/a.md"), PathBuf::from("/vault/b.md")];
+        let entries = quick_open_entries(Some(&root), &recent, &notes);
+        let paths: Vec<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/vault/b.md"),
+                Path::new("/elsewhere/x.md"),
+                Path::new("/vault/a.md")
+            ]
+        );
+        assert_eq!(entries[0].folder, "");
+        assert_eq!(entries[1].folder, "/elsewhere");
+        // No folder open: recent files only, with their whole folders.
+        let entries = quick_open_entries(None, &recent, &[]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].folder, "/vault");
+    }
+
+    /// The palette lists the loaded tree's files at once, and every note
+    /// under the folder once the walk has landed.
+    #[test]
+    fn quick_open_paths_add_the_walked_notes_to_the_loaded_tree() {
+        let (root, mut explorer) = wikilink_vault("quick-open");
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        let inside = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+            paths
+                .into_iter()
+                .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+                .collect()
+        };
+        let before = inside(explorer.note_paths());
+        assert!(before.contains(&PathBuf::from("home.md")));
+        assert!(!before.contains(&PathBuf::from("notes/Alpha.md")));
+
+        assert!(explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
+        let after = inside(explorer.note_paths());
+        assert!(after.contains(&PathBuf::from("home.md")));
+        assert!(after.contains(&PathBuf::from("notes/Alpha.md")));
+        assert!(after.contains(&PathBuf::from("notes/deep/Gamma.md")));
+        let mut sorted = after.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(after, sorted, "sorted, each path once");
         fs::remove_dir_all(&root).ok();
     }
 
