@@ -4819,7 +4819,26 @@ impl CommonMarkViewerInternal {
                         self.restore_item_resume(resume);
                     }
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.set_row_height(ui.text_style_height(&TextStyle::Body));
+                    // A heading starts with `end_row`, which adds the row's
+                    // height. The measuring child starts on a row of no
+                    // height, so a slice that starts with a heading does too,
+                    // or it lays the heading out a body row lower than measured
+                    // and records that position for outline jumps (devlog 153).
+                    // At the document's top the slice is the whole layout's
+                    // start, which the measurement matches already.
+                    let starts_with_heading = events_range.1.start > 0
+                        && matches!(
+                            events_range.0.get(events_range.1.start),
+                            Some((
+                                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. }),
+                                _
+                            ))
+                        );
+                    ui.set_row_height(if starts_with_heading {
+                        0.0
+                    } else {
+                        ui.text_style_height(&TextStyle::Body)
+                    });
                     // After the spacing: the quote's frame takes its style.
                     if resumes_quote {
                         self.resume_quote(ui);
