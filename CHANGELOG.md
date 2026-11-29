@@ -17,7 +17,7 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A document shorter than the window has no scrollbar (#319).** Hovering a short document showed a scrollbar beside it with nothing to scroll. The bar now appears only when the document is taller than the window, and the text keeps its width either way.
 
 ### Fixed
-- **Back and Forward update the Explorer, the window title and file watching (#PR).** After ◀ Back the Explorer kept highlighting the file you came from, the title kept its name, and that file stayed watched while the one shown was not.
+- **Back and Forward update the Explorer, the window title and file watching (#330).** After ◀ Back the Explorer kept highlighting the file you came from, the title kept its name, and that file stayed watched while the one shown was not.
 
 ## [0.3.16] - 2026-11-29
 
