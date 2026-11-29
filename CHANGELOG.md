@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Images inside links no longer push Hebrew or Arabic text back to the left-to-right layout (#PR).** A paragraph with something like `[see ![map](map.png) here](notes.md)` now sits at the right edge with the image among the link's words. Clicking the image opens it, as in left-to-right text.
+- **Images inside links no longer push Hebrew or Arabic text back to the left-to-right layout (#332).** A paragraph with something like `[see ![map](map.png) here](notes.md)` now sits at the right edge with the image among the link's words. Clicking the image opens it, as in left-to-right text.
 
 ### Added
 - **The outline highlights the section you are reading (#315).** As you scroll, the outline marks the heading whose section is at the top of the window, and when that heading changes it scrolls the outline to show it; otherwise the outline stays where you scrolled it. Clicking a heading in the outline highlights it, also a short last section that cannot scroll to the top. Above the first heading nothing is marked, a heading inside a collapsed section marks the collapsed heading, and Edit mode marks nothing. Clicking − or + in the outline never moves the list, also when it is scrolled to its end: there, blank space stays below the last heading until you scroll back up.
