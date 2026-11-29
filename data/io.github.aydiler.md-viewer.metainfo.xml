@@ -86,6 +86,18 @@
   </provides>
 
   <releases>
+    <release version="0.3.16" date="2026-11-29">
+      <description>
+        <p>Smooth scrolling in large documents and better right-to-left layout.</p>
+        <ul>
+          <li>Long lists, list items with many nested items, blockquotes and tables lay out only what is near the view</li>
+          <li>The find bar no longer freezes on large documents and jumps to matches deep inside tables</li>
+          <li>Large tables open in half the time</li>
+          <li>Hebrew and Arabic text keeps its right-to-left layout with inline images, formulas in tables and links, and later paragraphs of list items</li>
+          <li>Footnotes with several paragraphs, and tables after right-to-left headings, are laid out correctly</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.15" date="2026-11-27">
       <description>
         <p>Better right-to-left layout and a math fix.</p>
