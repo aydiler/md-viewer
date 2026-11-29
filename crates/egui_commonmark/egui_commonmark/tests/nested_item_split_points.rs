@@ -30,7 +30,7 @@ const FIRST_NUMBER: usize = 3;
 /// around them. Every text is unique.
 fn document(edited: Option<usize>) -> String {
     let mut md = String::from(
-        "# Nested\n\nIntro paragraph.\n\n- The only big item, holding a nested list\n",
+        "# Nested\n\nIntro paragraph.\n\n1. The only big item, holding a nested list\n",
     );
     for i in 0..NESTED {
         let extra = if Some(i) == edited {
@@ -40,27 +40,27 @@ fn document(edited: Option<usize>) -> String {
             ""
         };
         if i % 4 == 0 {
-            md.push_str(&format!("  - [ ] nested task {i}{extra}\n"));
+            md.push_str(&format!("   - [ ] nested task {i}{extra}\n"));
         } else if i % 9 == 4 {
             md.push_str(&format!(
-                "  - nested item {i} whose text is long enough to wrap onto a second row at \
+                "   - nested item {i} whose text is long enough to wrap onto a second row at \
                  the width of this fixture{extra}\n"
             ));
         } else {
-            md.push_str(&format!("  - nested item {i} with a few words{extra}\n"));
+            md.push_str(&format!("   - nested item {i} with a few words{extra}\n"));
         }
         if i % 25 == 7 {
-            md.push_str(&format!("    - deeper {i} a\n    - deeper {i} b\n"));
+            md.push_str(&format!("     - deeper {i} a\n     - deeper {i} b\n"));
         }
         if i % 31 == 11 {
-            md.push_str(&format!("    ```\n    code in nested {i}\n    ```\n"));
+            md.push_str(&format!("     ```\n     code in nested {i}\n     ```\n"));
         }
     }
-    md.push_str("\n  Closing paragraph of the big item.\n\n");
-    md.push_str("- Second top-level item, with a numbered list\n\n");
+    md.push_str("\n   Closing paragraph of the big item.\n\n");
+    md.push_str("2. Second top-level item, with a numbered list\n\n");
     for i in 0..NUMBERED {
         md.push_str(&format!(
-            "  {}. numbered nested {i} here\n",
+            "   {}. numbered nested {i} here\n",
             FIRST_NUMBER + i
         ));
     }
@@ -71,6 +71,8 @@ fn document(edited: Option<usize>) -> String {
 struct Frame {
     /// Painted text and its content y (screen y minus the content top).
     texts: Vec<(String, f32)>,
+    /// Painted text and its left edge (the pane does not scroll sideways).
+    lefts: Vec<(String, f32)>,
     started: usize,
 }
 
@@ -116,21 +118,54 @@ fn render(ctx: &Context, cache: &mut CommonMarkCache, md: &str, view: View) -> F
     let out = out.expect("panel ran once");
     let origin = out.inner_rect.top() - out.state.clamped_offset().y;
     let mut texts = Vec::new();
+    let mut lefts = Vec::new();
     for clipped in full.shapes {
-        collect_texts(&clipped.shape, origin, &mut texts);
+        collect_texts(&clipped.shape, origin, &mut texts, &mut lefts);
     }
-    Frame { texts, started }
+    Frame {
+        texts,
+        lefts,
+        started,
+    }
 }
 
-fn collect_texts(shape: &Shape, origin: f32, texts: &mut Vec<(String, f32)>) {
+fn collect_texts(
+    shape: &Shape,
+    origin: f32,
+    texts: &mut Vec<(String, f32)>,
+    lefts: &mut Vec<(String, f32)>,
+) {
     match shape {
-        Shape::Text(text) => texts.push((
-            text.galley.text().to_owned(),
-            text.pos.y + text.galley.rect.top() - origin,
-        )),
-        Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_texts(s, origin, texts)),
+        Shape::Text(text) => {
+            texts.push((
+                text.galley.text().to_owned(),
+                text.pos.y + text.galley.rect.top() - origin,
+            ));
+            lefts.push((
+                text.galley.text().to_owned(),
+                text.pos.x + text.galley.rect.left(),
+            ));
+        }
+        Shape::Vec(shapes) => shapes
+            .iter()
+            .for_each(|s| collect_texts(s, origin, texts, lefts)),
         _ => {}
     }
+}
+
+/// Left edge of every painted text, laid out in one pass from the top.
+fn one_pass_lefts(md: &str, width: f32) -> Vec<(String, f32)> {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let view = View {
+        height: WHOLE_HEIGHT,
+        width,
+        ..SETTLED
+    };
+    for _ in 0..3 {
+        render(&ctx, &mut cache, md, view);
+    }
+    render(&ctx, &mut cache, md, view).lefts
 }
 
 /// Content y of every painted text, laid out in one pass from the top.
@@ -352,6 +387,8 @@ fn scrolling_one_big_item_lays_out_only_the_nested_items_near_the_viewport() {
 fn a_slice_inside_one_big_item_paints_where_one_pass_lays_out() {
     let md = document(None);
     let reference = one_pass(&md, WIDTH);
+    let reference_lefts = one_pass_lefts(&md, WIDTH);
+    let mut outer_marker_seen = false;
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
     settle(&ctx, &mut cache, &md, SETTLED);
@@ -377,6 +414,27 @@ fn a_slice_inside_one_big_item_paints_where_one_pass_lays_out() {
             compared >= 10,
             "only {compared} texts compared at {needle:?}"
         );
+        // The item's flow is reopened at its own left edge, past the outer
+        // marker: every text sits where one pass puts it sideways too.
+        for (text, x) in &frame.lefts {
+            let mut matches = reference_lefts.iter().filter(|(t, _)| t == text);
+            if let (Some((_, expected)), None) = (matches.next(), matches.next()) {
+                assert!(
+                    (x - expected).abs() <= 1.0,
+                    "{needle}: {text:?} painted at x {x:.1}, one pass at {expected:.1}"
+                );
+            }
+        }
+        // The outer list goes on numbered after a pass that starts inside
+        // its first item.
+        if let Some((_, y)) = frame.texts.iter().find(|(t, _)| t == "2.") {
+            let item = reference_y(&reference, "Second top-level item");
+            assert!(
+                (y - item).abs() < 4.0,
+                "the outer marker 2. painted at {y:.1}, its item at {item:.1}"
+            );
+            outer_marker_seen = true;
+        }
         for i in [40, 119] {
             let marker = format!("{}.", FIRST_NUMBER + i);
             if let Some((_, y)) = frame.texts.iter().find(|(t, _)| *t == marker) {
@@ -390,6 +448,7 @@ fn a_slice_inside_one_big_item_paints_where_one_pass_lays_out() {
         }
     }
     assert!(numbers_seen >= 2, "no numbered marker was checked");
+    assert!(outer_marker_seen, "the outer marker 2. was not checked");
 }
 
 #[test]
