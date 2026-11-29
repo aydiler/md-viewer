@@ -2788,6 +2788,10 @@ fn paint_change_marks(
     };
     let right = content_left - CHANGE_BAR_GAP;
     let left = right - CHANGE_BAR_WIDTH;
+    // A block runs to where the next one starts, past the empty row its end
+    // newline leaves; half a body line short of that the bar ends at its
+    // text, and two changed blocks in a row keep a gap between their bars.
+    let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
     let painter = ui.painter();
     for block in blocks {
         let source = &block.source;
@@ -2797,10 +2801,9 @@ fn paint_change_marks(
             .take_while(|mark| mark.start < source.end)
             .any(|mark| !mark.is_empty() || mark.start > source.start);
         if touched {
-            let rect = egui::Rect::from_x_y_ranges(
-                left..=right,
-                origin + block.top..=origin + block.bottom,
-            );
+            let bottom = (block.bottom - half_row).max(block.top + half_row);
+            let rect =
+                egui::Rect::from_x_y_ranges(left..=right, origin + block.top..=origin + bottom);
             painter.rect_filled(rect, 1.0, bar);
         }
     }
