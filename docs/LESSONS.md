@@ -2029,3 +2029,12 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** on a table's third and fourth frames, `body.widths()` returns the stored column widths a float ulp off (113.23887 → 113.23886). A cache keyed on the widths' exact bits misses, and every row is measured again: 470 ms for 8,536 rows.
 
 **Fix:** compare cached widths with a tolerance (`row_keys_match`, 0.01 pt). To find such misses, log the cache's misses with old and new keys in a probe build; the counts per frame (`table_cells_measured_for_test`) show the pattern headless too.
+
+### `ui.add_space` in the document's wrapping layout moves the cursor sideways
+**Context:** Devlog 143 — a table after a right-to-left heading was wider than the column, in the app only.
+
+**Root cause:** the document is laid out in a wrapping left-to-right layout. `typography_spacing` (heading spacing above and below, paragraph spacing) called `ui.add_space`, which there advances the cursor horizontally. After a block ending at the column's right edge, the cursor went past it, and egui grows a layout's `max_rect` to include anything placed beyond it; the table's width is capped at `ui.max_rect().right()`.
+
+**Why headless tests missed it:** the default typography has no spacing, and the cap applies only with the scrollbar gutter and a `table_max_width` (md-viewer sets both). Reproduce with md-viewer's own options: `paragraph_spacing(2.0)`, `heading_spacing_above(2.0)`, `heading_spacing_below(0.75)`, `table_max_width` at the pane's width.
+
+**Debugging:** a probe build logging `ui.max_rect()`, `ui.cursor()` and the table's bound before and after the suspect block showed offsets equal to the settings (2.0 × 21.8 = 43.6, 0.75 × 21.8 = 16.3).
