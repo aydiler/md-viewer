@@ -1,7 +1,7 @@
 # Feature: `md-viewer <folder>` and `md-viewer -` (standard input)
 
 **Status:** ✅ Complete
-**Branch:** `feature/cli-folder-stdin`
+**Branch:** `feature/cli-folder-stdin` (PR #318)
 **Date:** 2026-11-28
 **Lines Changed:** `src/main.rs` +299 / -25 outside tests, +255 in tests; docs
 
