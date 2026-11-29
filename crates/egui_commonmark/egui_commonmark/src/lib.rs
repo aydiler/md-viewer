@@ -109,6 +109,8 @@ pub use egui_commonmark_backend_extended::{
 #[doc(hidden)]
 pub use parsers::pulldown::quote_events_laid_out_for_test;
 #[doc(hidden)]
+pub use parsers::pulldown::rtl_link_spans_for_test;
+#[doc(hidden)]
 pub use parsers::pulldown::table_cells_measured_for_test;
 #[doc(hidden)]
 pub use parsers::pulldown::tables_parsed_for_test;

@@ -1082,6 +1082,11 @@ fn rtl_inline_math_inside_a_link_is_part_of_the_link() {
             "שלום \u{FFFC}",
             "formula only",
         ),
+        (
+            format!("{ENGLISH}\n\n## שלום [קישור $x^2$ כאן](a.md) עולם\n"),
+            "קישור \u{FFFC}",
+            "heading",
+        ),
     ] {
         let ctx = context();
         let mut cache = CommonMarkCache::default();
@@ -1119,5 +1124,21 @@ fn rtl_inline_math_inside_a_link_is_part_of_the_link() {
             rtl.contains_rect(image.shrink(0.5)),
             "{what}: the formula {image:?} lies outside the paragraph {rtl:?}"
         );
+        // A click is hit-tested against the link's character range: every
+        // placeholder must lie inside it.
+        let spans = egui_commonmark_extended::rtl_link_spans_for_test();
+        let (_, ranges) = spans
+            .iter()
+            .rev()
+            .find(|(galley_text, _)| galley_text == text)
+            .unwrap_or_else(|| panic!("{what}: no link in {text:?}"));
+        for (index, chr) in text.chars().enumerate() {
+            if chr == '\u{FFFC}' {
+                assert!(
+                    ranges.iter().any(|range| range.contains(&index)),
+                    "{what}: placeholder {index} of {text:?} lies outside the link {ranges:?}"
+                );
+            }
+        }
     }
 }

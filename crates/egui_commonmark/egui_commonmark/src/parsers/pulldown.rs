@@ -1036,6 +1036,7 @@ fn render_rtl_block(
     if link_spans.is_empty() {
         return placed;
     }
+    record_rtl_link_spans(&galley.job.text, &link_spans);
     let hovered_link = response.hover_pos().and_then(|pointer| {
         let local = pointer - galley_pos;
         // Only a pointer over a row's glyphs can be on a link.
@@ -1298,6 +1299,35 @@ thread_local! {
 #[doc(hidden)]
 pub fn table_cells_measured_for_test() -> usize {
     TABLE_CELLS_MEASURED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The text and link character ranges of the latest right-to-left blocks
+    /// with links laid out on this thread, for tests.
+    static RTL_LINK_SPANS: std::cell::RefCell<Vec<(String, Vec<Range<usize>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The text and the links' character ranges of the right-to-left blocks with
+/// links this thread laid out last (at most 32). A click is hit-tested against
+/// these ranges (devlog 144); tests read them because a headless galley
+/// without the script's fonts cannot be hit-tested reliably.
+#[doc(hidden)]
+pub fn rtl_link_spans_for_test() -> Vec<(String, Vec<Range<usize>>)> {
+    RTL_LINK_SPANS.with(|spans| spans.borrow().clone())
+}
+
+fn record_rtl_link_spans(text: &str, spans: &[(Range<usize>, String)]) {
+    RTL_LINK_SPANS.with(|recorded| {
+        let mut recorded = recorded.borrow_mut();
+        if recorded.len() >= 32 {
+            recorded.remove(0);
+        }
+        recorded.push((
+            text.to_owned(),
+            spans.iter().map(|(span, _)| span.clone()).collect(),
+        ));
+    });
 }
 
 thread_local! {
