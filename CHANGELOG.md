@@ -16,6 +16,9 @@ All notable changes to markdown-viewer will be documented in this file.
 - **The sidebars leave the document room in a narrow window (#319).** The Explorer and the outline kept the widths they were dragged to whatever the window's size, so on a narrow or portrait monitor they could squeeze the document: at 122 % zoom on a 1440 px wide monitor, sidebars of 404 and 458 pt left it about 400 px. The document now keeps 600 pt, or 60 % of a window narrower than 1000 pt, and the open sidebars share the rest; one open sidebar may use all of it. A sidebar is drawn narrower only while the window is too narrow for it and has its width back when the window is wide again; dragging a divider still sets the width, up to that limit. In a narrow sidebar the Explorer's sort menu and the outline's Collapse All button move to a second row instead of being cut off.
 - **A document shorter than the window has no scrollbar (#319).** Hovering a short document showed a scrollbar beside it with nothing to scroll. The bar now appears only when the document is taller than the window, and the text keeps its width either way.
 
+### Fixed
+- **Back and Forward update the Explorer, the window title and file watching (#PR).** After ◀ Back the Explorer kept highlighting the file you came from, the title kept its name, and that file stayed watched while the one shown was not.
+
 ## [0.3.16] - 2026-11-29
 
 Large documents scroll smoothly: long lists, list items, blockquotes and tables lay out only what is near the view, the find bar no longer freezes on large files, and a 1 MB table opens in half the time. Hebrew and Arabic text keeps its right-to-left layout with images, formulas in tables and links, and later paragraphs of list items.
