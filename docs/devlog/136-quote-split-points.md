@@ -1,6 +1,6 @@
 # Perf: long blockquotes lay out only the blocks near the viewport
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `perf/quote-split-points`
 **Date:** 2026-11-29
 
@@ -61,6 +61,42 @@ steps to its one-pass geometry.
 Mutations, all caught: boundary at the row top, no footnote gate, frame not
 reopened, bar inset on resume, split at depth 1, no resume in the measurer,
 leftover flags not cleared, boundaries not cleared.
+
+## Measured
+
+Release probe builds, Xvfb, `main` (2e1290e) and the branch (e1c80e3)
+alternating, 3 rounds, load average 10–18 on 16 cores. Walk median per frame
+and the first frame:
+
+| document | main, per frame | branch, per frame | main, first frame | branch, first frame |
+|---|---|---|---|---|
+| one quote, 1 MB | 28.0–28.2 ms | 0.7–0.9 ms | 515–780 ms | 44–148 ms |
+| one quote, 200 KB | 5.7–6.0 ms | 0.6–0.8 ms | 129–140 ms | 43–137 ms |
+| prose 1 MB (control) | 0.9–1.0 ms | 0.9 ms | 50–55 ms | 47–52 ms |
+
+The flag fix (cf9546c) only affects quotes that contain a list or definition,
+which these fixtures do not.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, `main` and the branch (cf9546c) on a 600-block quote with headings, a
+  code block, a list, an RTL paragraph and a nested quote, followed by an
+  alert and a quote in a list item. The document area is pixel-identical
+  after opening, wheel scrolling, Page Down, an outline jump into the quote, a
+  find jump into it and a live edit of a quoted paragraph.
+- **One intended difference.** Because the quote contains a list, `main` lays
+  out the rest of the document as one item flow (the leftover flag above),
+  which adds blank space below the last paragraph: the extent is 30903.5 on
+  `main` and 30838.4 on the branch in the app window, 20093.5 and 20078.5 at
+  width 600. Every text after the quote sits at the same y on both (checked
+  one pass from the top: the last quoted paragraph, the paragraph, alert,
+  quote in an item, heading and closing paragraph after it). What changes is
+  where the end of the document is: a scrollbar click, and a view scrolled
+  to the bottom, land that much higher on `main`; the thumb is a few pixels
+  different.
 
 ## Key Discoveries
 
