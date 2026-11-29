@@ -12,6 +12,8 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Fixed
 - **After a restart, the tab that was active is selected again when a tab before it was not saved (#318).** A tab whose file had been deleted is left out of the saved session, and the tabs after it moved up one place while the saved selection did not, so the tab to its right was selected. A stdin tab is left out the same way.
+- **The sidebars leave the document room in a narrow window (#319).** The Explorer and the outline kept the widths they were dragged to whatever the window's size, so on a narrow or portrait monitor they could squeeze the document: at 122 % zoom on a 1440 px wide monitor, sidebars of 404 and 458 pt left it about 400 px. The document now keeps 600 pt, or 60 % of a window narrower than 1000 pt, and the open sidebars share the rest; one open sidebar may use all of it. A sidebar is drawn narrower only while the window is too narrow for it and has its width back when the window is wide again; dragging a divider still sets the width, up to that limit. In a narrow sidebar the Explorer's sort menu and the outline's Collapse All button move to a second row instead of being cut off.
+- **A document shorter than the window has no scrollbar (#319).** Hovering a short document showed a scrollbar beside it with nothing to scroll. The bar now appears only when the document is taller than the window, and the text keeps its width either way.
 
 ## [0.3.16] - 2026-11-29
 

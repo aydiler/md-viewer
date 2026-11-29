@@ -682,6 +682,92 @@ fn saved_tab_index(saved: impl Iterator<Item = bool>, active: usize) -> usize {
     saved.take(active).filter(|&saved| saved).count()
 }
 
+/// The widest a sidebar is drawn in a window `window` points wide with
+/// `shown` sidebars open (devlog 148). The document keeps
+/// `CONTENT_OPTIMAL_WIDTH`, or 60 % of a window narrower than 1000 pt, and
+/// the open sidebars share the rest equally, each at least
+/// `SIDEBAR_MIN_WIDTH`. A window of unknown width caps nothing.
+fn sidebar_cap(window: f32, shown: usize) -> f32 {
+    if !(window.is_finite() && window > 0.0) {
+        return f32::INFINITY;
+    }
+    let content_min = CONTENT_OPTIMAL_WIDTH.min(0.6 * window);
+    let room = (window - content_min).max(0.0);
+    (room / shown.max(1) as f32).max(SIDEBAR_MIN_WIDTH)
+}
+
+/// A sidebar's width for one frame (devlog 148).
+///
+/// `explorer_width` and `outline_width` are the widths the user chose by
+/// dragging a divider. A sidebar is drawn at its chosen width capped by
+/// `sidebar_cap`, so a narrow window leaves the document its room and a wide
+/// one gives the sidebar its chosen width back. Only a resize by the user
+/// changes the chosen width.
+#[derive(Clone, Copy, Debug)]
+struct SidebarSizing {
+    /// The width the sidebar is drawn at: the chosen width, capped.
+    width: f32,
+    /// The widest the user can drag it.
+    cap: f32,
+    /// The user resizes the panel this frame: drags its divider, lets go of
+    /// it, or resizes it through an assistive technology.
+    resizing: bool,
+}
+
+impl SidebarSizing {
+    /// Size the sidebar panel `panel_id` for this frame. Call it before the
+    /// panel is shown.
+    fn begin(ctx: &egui::Context, panel_id: egui::Id, chosen: f32, cap: f32) -> Self {
+        // egui's id for a panel's divider (`resize_widget_id` in its
+        // `panel.rs`); `paint_sidebar_resize_affordance` reads it too.
+        let resize_id = panel_id.with("__resize");
+        let dragging = ctx
+            .read_response(resize_id)
+            .is_some_and(|response| response.dragged() || response.drag_stopped());
+        let assistive = ctx.input(|input| {
+            use egui::accesskit::Action;
+            [Action::Increment, Action::Decrement, Action::SetValue]
+                .into_iter()
+                .any(|action| input.has_accesskit_action_request(resize_id, action))
+        });
+        let resizing = dragging || assistive;
+        if !resizing {
+            // egui draws a panel at the width it remembers from the last
+            // frame and uses `default_size` only without one. Forgotten, the
+            // panel follows `width` when the window or the other sidebar
+            // changes, and is back at its chosen width once there is room.
+            // While the user resizes, the remembered width stays: a screen
+            // reader's step starts from it. Not `exact_size`: its one-point
+            // range makes egui show a one-way resize cursor and tell
+            // assistive technologies the divider cannot move.
+            ctx.data_mut(|data| data.remove::<egui::PanelState>(panel_id));
+        }
+        Self {
+            width: chosen.min(cap),
+            cap,
+            resizing,
+        }
+    }
+
+    /// `panel` with this frame's width and drag range.
+    fn size(self, panel: egui::Panel) -> egui::Panel {
+        panel
+            .default_size(self.width)
+            .size_range(SIDEBAR_MIN_WIDTH..=self.cap)
+    }
+
+    /// The chosen width once the panel was drawn `drawn` wide. Only a resize
+    /// by the user changes it: a narrow window draws the panel at its cap and
+    /// a tiny one squeezes it further, and neither is the user's choice.
+    fn chosen_after(self, chosen: f32, drawn: f32) -> f32 {
+        if self.resizing && (drawn - self.width).abs() > 0.5 {
+            drawn.max(SIDEBAR_MIN_WIDTH)
+        } else {
+            chosen
+        }
+    }
+}
+
 /// A pending scroll to a heading that has not been measured yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PendingHeaderJump {
@@ -4858,19 +4944,43 @@ impl MarkdownApp {
         tab_to_close
     }
 
+    /// Whether `render_outline` draws the outline this frame: it is on and
+    /// the active document has headings.
+    fn outline_shown(&self) -> bool {
+        self.show_outline
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| !tab.outline_headers.is_empty())
+    }
+
+    /// The widest a sidebar is drawn this frame: `sidebar_cap` for the
+    /// window's width and the sidebars drawn in it.
+    fn current_sidebar_cap(&self, ctx: &egui::Context) -> f32 {
+        let shown = usize::from(self.show_explorer) + usize::from(self.outline_shown());
+        sidebar_cap(ctx.content_rect().width(), shown)
+    }
+
     /// Render the outline sidebar (right panel)
     /// Rendered at top level for proper layout space allocation
     fn render_outline(&mut self, ui: &mut egui::Ui) {
         // egui 0.37: panels are shown in the root `Ui`, not on the `Context`.
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        if !self.outline_shown() {
+            return;
+        }
+        // Panel::id in egui 0.37: parent scope id combined with the salt.
+        let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("outline"));
+        let sizing = SidebarSizing::begin(
+            ctx,
+            panel_id,
+            self.outline_width,
+            self.current_sidebar_cap(ctx),
+        );
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-
-        if !self.show_outline || tab.outline_headers.is_empty() {
-            return;
-        }
 
         // Handle outline header click (store index to access both title and line_number)
         let mut clicked_header_index: Option<usize> = None;
@@ -4883,10 +4993,8 @@ impl MarkdownApp {
 
         let is_dragging = ctx.input(|i| i.pointer.any_down());
 
-        let panel = egui::Panel::right("outline")
-            .resizable(true)
-            .default_size(self.outline_width)
-            .size_range(SIDEBAR_MIN_WIDTH..=f32::INFINITY)
+        let panel = sizing
+            .size(egui::Panel::right("outline").resizable(true))
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
                     left: 8,
@@ -4899,7 +5007,10 @@ impl MarkdownApp {
                 // Expand/Collapse All buttons (only if there are nested headers)
                 let has_nested = any_header_has_children(&tab.outline_headers);
                 if has_nested {
-                    ui.horizontal(|ui| {
+                    // Wrapped: a capped outline can be narrower than the row,
+                    // and a right panel's overflowing content shifts its rect
+                    // into the document, which then covers it (devlog 148).
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space(6.0);
                         let expand_btn = ui.small_button("Expand All");
 
@@ -5154,14 +5265,13 @@ impl MarkdownApp {
                     }
                 }
             });
-        self.outline_width = panel.response.rect.width();
+        self.outline_width = sizing.chosen_after(self.outline_width, panel.response.rect.width());
         // Right panel: the draggable edge is its left border.
         paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.left(),
             panel.response.rect.y_range(),
-            // Panel::id in egui 0.37: parent scope id combined with the salt.
-            ui.scope_id().with_salt(egui::IdSalt::new("outline")),
+            panel_id,
         );
 
         // Register all collected widgets with MCP bridge
@@ -5881,10 +5991,15 @@ impl MarkdownApp {
             return action;
         }
 
-        let panel = egui::Panel::left("file_explorer")
-            .resizable(true)
-            .default_size(self.explorer_width)
-            .size_range(SIDEBAR_MIN_WIDTH..=f32::INFINITY)
+        let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("file_explorer"));
+        let sizing = SidebarSizing::begin(
+            ctx,
+            panel_id,
+            self.explorer_width,
+            self.current_sidebar_cap(ctx),
+        );
+        let panel = sizing
+            .size(egui::Panel::left("file_explorer").resizable(true))
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
                     left: 8,
@@ -5946,8 +6061,9 @@ impl MarkdownApp {
                     }
                 });
 
-                // Sort order dropdown
-                ui.horizontal(|ui| {
+                // Sort order dropdown, wrapped below its label when a capped
+                // Explorer is narrower than the row (devlog 148).
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Sort:");
                     #[allow(unused_variables)]
                     let current_label = self.file_explorer.sort_order.label();
@@ -6035,13 +6151,13 @@ impl MarkdownApp {
                     self.reconcile_explorer_watches();
                 }
             });
-        self.explorer_width = panel.response.rect.width();
+        self.explorer_width = sizing.chosen_after(self.explorer_width, panel.response.rect.width());
         // Left panel: the draggable edge is its right border.
         paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.right(),
             panel.response.rect.y_range(),
-            ui.scope_id().with_salt(egui::IdSalt::new("file_explorer")),
+            panel_id,
         );
 
         action
@@ -10618,6 +10734,198 @@ mod tests {
         assert_eq!(restored_sidebar_width(Some(f32::NAN), 200.0), 200.0);
         assert_eq!(restored_sidebar_width(Some(f32::INFINITY), 200.0), 200.0);
         assert_eq!(restored_sidebar_width(None, 200.0), 200.0);
+    }
+
+    #[test]
+    fn sidebars_are_capped_so_the_document_keeps_its_room() {
+        // The default widths fit the default window (1040 pt): nothing changes.
+        let cap = sidebar_cap(1040.0, 2);
+        assert_eq!(cap, 220.0);
+        assert!(EXPLORER_DEFAULT_WIDTH.max(OUTLINE_DEFAULT_WIDTH) <= cap);
+
+        // A 1440 px portrait monitor at 122 % zoom: 404/458 pt sidebars left
+        // the document about 320 pt. Capped, it keeps 600.
+        let window = 1180.0;
+        let cap = sidebar_cap(window, 2);
+        assert_eq!(cap, 290.0);
+        let (explorer, outline) = (404.0_f32.min(cap), 458.0_f32.min(cap));
+        assert_eq!(window - explorer - outline, CONTENT_OPTIMAL_WIDTH);
+
+        // A 2560 px monitor at the same zoom leaves the chosen widths alone.
+        let cap = sidebar_cap(2098.0, 2);
+        assert!(404.0_f32.max(458.0) < cap);
+
+        // One sidebar may use all the room the document leaves.
+        assert_eq!(sidebar_cap(window, 1), window - CONTENT_OPTIMAL_WIDTH);
+        assert_eq!(sidebar_cap(window, 0), sidebar_cap(window, 1));
+
+        // A window narrower than 1000 pt keeps 60 % for the document, and no
+        // sidebar goes below its minimum width.
+        assert!((sidebar_cap(800.0, 2) - 160.0).abs() < 1e-3);
+        assert!((sidebar_cap(400.0, 1) - 160.0).abs() < 1e-3);
+        assert_eq!(sidebar_cap(150.0, 2), SIDEBAR_MIN_WIDTH);
+
+        // A window of unknown width caps nothing.
+        for window in [0.0, -5.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(sidebar_cap(window, 2), f32::INFINITY, "window {window}");
+        }
+    }
+
+    #[test]
+    fn only_a_resize_by_the_user_changes_a_sidebars_chosen_width() {
+        let capped = |resizing| SidebarSizing {
+            width: 290.0,
+            cap: 290.0,
+            resizing,
+        };
+        // Drawn at the cap, or squeezed by a tiny window: not a choice.
+        assert_eq!(capped(false).chosen_after(404.0, 290.0), 404.0);
+        assert_eq!(capped(false).chosen_after(404.0, 50.0), 404.0);
+        // Dragged against the cap: the wider choice stays for a wider window.
+        assert_eq!(capped(true).chosen_after(404.0, 290.0), 404.0);
+        assert_eq!(capped(true).chosen_after(404.0, 290.4), 404.0);
+        // Dragged narrower: that is the new width.
+        assert_eq!(capped(true).chosen_after(404.0, 250.0), 250.0);
+        // Never below the minimum, even where egui squeezed the panel.
+        assert_eq!(capped(true).chosen_after(404.0, 30.0), SIDEBAR_MIN_WIDTH);
+    }
+
+    /// One frame of a window `width` points wide holding a resizable left
+    /// sidebar sized like md-viewer's (`SidebarSizing`, `chosen` updated
+    /// like `explorer_width`) and a document. Returns the width the sidebar
+    /// was drawn at and its panel id.
+    fn sidebar_frame(
+        ctx: &egui::Context,
+        width: f32,
+        chosen: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> (f32, egui::Id) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            events,
+            ..Default::default()
+        };
+        let mut shown = None;
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|root| {
+                let panel_id = root.scope_id().with_salt(egui::IdSalt::new("sidebar"));
+                let cap = sidebar_cap(ctx.content_rect().width(), 1);
+                let sizing = SidebarSizing::begin(ctx, panel_id, *chosen, cap);
+                let panel = sizing
+                    .size(egui::Panel::left("sidebar").resizable(true))
+                    .show(root, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| ui.label("files"));
+                    });
+                let drawn = panel.response.rect.width();
+                *chosen = sizing.chosen_after(*chosen, drawn);
+                egui::CentralPanel::default().show(root, |ui| {
+                    ui.label("document");
+                });
+                shown = Some((drawn, panel_id));
+            });
+        });
+        out.textures_delta.clear();
+        shown.expect("sidebar shown")
+    }
+
+    /// Drag `sidebar_frame`'s divider from x `from` to `to` and let go.
+    /// Returns the width drawn on the frame after.
+    fn drag_sidebar_divider(
+        ctx: &egui::Context,
+        width: f32,
+        chosen: &mut f32,
+        from: f32,
+        to: f32,
+    ) -> f32 {
+        let at = |x| egui::pos2(x, 300.0);
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        sidebar_frame(
+            ctx,
+            width,
+            chosen,
+            vec![egui::Event::PointerMoved(at(from))],
+        );
+        sidebar_frame(ctx, width, chosen, vec![button(from, true)]);
+        for step in 1..=4 {
+            let x = from + (to - from) * step as f32 / 4.0;
+            sidebar_frame(ctx, width, chosen, vec![egui::Event::PointerMoved(at(x))]);
+        }
+        sidebar_frame(ctx, width, chosen, vec![button(to, false)]);
+        sidebar_frame(ctx, width, chosen, vec![]).0
+    }
+
+    #[test]
+    fn a_capped_sidebar_gets_its_chosen_width_back_when_the_window_widens() {
+        let ctx = egui::Context::default();
+        let mut chosen = 404.0;
+        let frames = |ctx: &egui::Context, width, chosen: &mut f32| {
+            (0..3)
+                .map(|_| sidebar_frame(ctx, width, chosen, vec![]).0)
+                .last()
+                .expect("frames ran")
+        };
+        assert!((frames(&ctx, 2098.0, &mut chosen) - 404.0).abs() < 0.5);
+        // 900 pt: the document keeps 540, the sidebar gets the other 360.
+        assert!((frames(&ctx, 900.0, &mut chosen) - 360.0).abs() < 0.5);
+        assert_eq!(chosen, 404.0, "a narrow window is not the user's choice");
+        // egui remembers the 360 it drew; the chosen width must win over it.
+        let (drawn, _) = sidebar_frame(&ctx, 2098.0, &mut chosen, vec![]);
+        assert!((drawn - 404.0).abs() < 0.5, "drawn {drawn}");
+    }
+
+    #[test]
+    fn a_sidebar_drag_stops_at_the_cap_and_a_narrower_drag_is_the_new_width() {
+        let ctx = egui::Context::default();
+        let mut chosen = 404.0;
+        let narrow = 900.0;
+        let cap = sidebar_cap(narrow, 1);
+        for _ in 0..3 {
+            sidebar_frame(&ctx, narrow, &mut chosen, vec![]);
+        }
+        // Wider than the cap: the divider stops there, and the wider choice
+        // stays for a wider window.
+        let drawn = drag_sidebar_divider(&ctx, narrow, &mut chosen, cap, cap + 200.0);
+        assert!((drawn - cap).abs() < 0.5, "drawn {drawn}, cap {cap}");
+        assert_eq!(chosen, 404.0);
+        // Narrower: the new width, kept when the window widens.
+        let drawn = drag_sidebar_divider(&ctx, narrow, &mut chosen, cap, 250.0);
+        assert!((drawn - 250.0).abs() < 0.5, "drawn {drawn}");
+        assert!((chosen - 250.0).abs() < 0.5, "chosen {chosen}");
+        let (drawn, _) = sidebar_frame(&ctx, 2098.0, &mut chosen, vec![]);
+        assert!((drawn - 250.0).abs() < 0.5, "drawn {drawn}");
+    }
+
+    #[test]
+    fn a_screen_reader_resize_of_a_sidebar_is_the_new_width() {
+        let ctx = egui::Context::default();
+        let mut chosen = 200.0;
+        let mut panel_id = egui::Id::NULL;
+        for _ in 0..3 {
+            panel_id = sidebar_frame(&ctx, 2000.0, &mut chosen, vec![]).1;
+        }
+        let increment = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Increment,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: panel_id.with("__resize").accesskit_id(),
+            data: None,
+        });
+        let step = ctx.global_style().spacing.interact_size.x;
+        let (drawn, _) = sidebar_frame(&ctx, 2000.0, &mut chosen, vec![increment]);
+        assert!((drawn - (200.0 + step)).abs() < 0.5, "drawn {drawn}");
+        assert!((chosen - drawn).abs() < 0.5, "chosen {chosen}");
+        let (drawn, _) = sidebar_frame(&ctx, 2000.0, &mut chosen, vec![]);
+        assert!((drawn - (200.0 + step)).abs() < 0.5, "kept: drawn {drawn}");
     }
 
     #[test]

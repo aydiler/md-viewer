@@ -324,6 +324,20 @@ if raw_scroll.abs() > 0.0 {
 - *A cap that applies with no gutter changes other callers.* Capping tables at `max_rect` unconditionally changed plain `show()` layouts (`html_table_uses_height_aware_column_widths` went red), so the cap applies only when a gutter is reserved. That failure surfaced only on a `--no-fail-fast` run: a plain `cargo test` stopped at the first failing target.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`floating_scrollbar_reach`, `show_measuring`, both table sites), `crates/egui_commonmark/egui_commonmark/tests/scrollbar_gutter.rs`, `docs/devlog/111-scrollbar-gutter.md`
 
+### A panel sized by the app must forget the width egui remembers
+**Context:** Devlog 148 caps the sidebars by the window and gives them their chosen width back when the window widens.
+**Problem:** egui draws a panel at `clamp(remembered width, size range)`; `default_size` applies only when the panel's `PanelState` is missing (`Panel::outer_size`). The sidebars' `default_size(self.explorer_width)` therefore only mattered on the first frame. A capped frame stores the capped width, and the panel stayed capped after the window widened.
+**Fix:** remove the panel's state before showing it, unless the user is resizing it: `ctx.data_mut(|d| d.remove::<egui::PanelState>(panel_id))` with `panel_id = ui.scope_id().with_salt(egui::IdSalt::new(salt))` (`SidebarSizing::begin`). A test that widens the window after a capped frame catches the panel keeping the capped width.
+**Not `exact_size`:** its one-point range makes `Panel::cursor_icon` treat the panel as being at its minimum, so hovering the divider shows a one-way resize cursor, and the AccessKit node gets min = max and no Increment/Decrement.
+**Also:** decide "the user resized it" from the divider's response (`panel_id.with("__resize")`: `dragged() || drag_stopped()`) plus AccessKit Increment/Decrement/SetValue requests for that id. Taking any drawn width that differs from the planned one as a choice records egui squeezing the panel into a tiny window.
+**Files:** `src/main.rs` (`SidebarSizing`, `sidebar_cap`), `docs/devlog/141-sidebar-space.md`
+
+### A right panel whose content overflows moves into the document
+**Context:** Devlog 148, a capped outline narrower than its Expand All / Collapse All row.
+**Problem:** after `Frame::show`, egui clamps a panel's rect to the size range's maximum with `set_rect_size`, which keeps the panel's *fixed* side. For a right panel that is the right edge, and an overflowing row has already moved it past the window. The left edge moves right by the overflow, the document starts there and paints over the outline's first columns (fold markers and the start of Expand All vanished at 800 px). A left panel only clips the row at its divider.
+**Fix:** rows outside a scroll area in a panel that can be narrower than them use `ui.horizontal_wrapped`.
+**Files:** `src/main.rs` (`render_outline`, `render_file_explorer`), `docs/devlog/141-sidebar-space.md`
+
 ### Resize handle and scrollbar overlap causes jitter
 **Context:** Resizing outline panel caused mouse jitter when near content scrollbar
 **Problem:** The SidePanel resize handle sensing area overlaps with the adjacent ScrollArea scrollbar, causing rapid switching between resize and scroll modes.
@@ -603,6 +617,12 @@ ctx.request_repaint_after(Duration::from_millis(50)); // NOT request_repaint()
 **Problem:** the probe never fired, on the fixed build as well. md-viewer's shortcuts check `i.modifiers.ctrl && i.key_pressed(Key::D)`, and `i.modifiers` is the state *after* all of the frame's events. `xdotool key ctrl+d` presses and releases within a few milliseconds, so on an idle window (one frame per 100 ms) Ctrl is often already up when the frame reads it. On a frozen window every queued event lands in the same frame, so the chord can never register: the probe fails on exactly the build it is there to measure.
 **Fix:** hold the modifier: `xdotool keydown ctrl; xdotool key --delay 100 d`, wait for the response, then `xdotool keyup ctrl`. Ctrl+Q worked with the fast form by luck of timing, which is what made the failure look like a broken shortcut.
 **Files:** N/A (test harness), `docs/devlog/118-explorer-expand-order.md`
+
+### An Xvfb test instance opens its file dialog on the real desktop
+**Context:** Devlog 148, toggling the outline on Xvfb with `xdotool keydown ctrl keydown shift key o …` under a load average of 23.
+**Problem:** one chord arrived as Ctrl+O (the modifier race above). md-viewer's file picker goes through the XDG desktop portal on the session bus, and the test instance had the desktop's `DBUS_SESSION_BUS_ADDRESS`, so the portal showed the dialog on the real desktop. The instance blocked in `pick_file` and stopped repainting, which looked like a hang. `busctl --user tree org.freedesktop.portal.Desktop` listed the open `rfd_…` request; `Request.Close` from another client is refused, and stopping the instance closed it.
+**Fix:** start test instances without the session bus, e.g. `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. The portal probe then fails and the picker falls back to Tk on the virtual display. Prefer menu clicks to modifier chords where either works.
+**Files:** N/A (test harness), `docs/devlog/141-sidebar-space.md`
 
 ---
 

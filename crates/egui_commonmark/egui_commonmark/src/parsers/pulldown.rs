@@ -4494,17 +4494,30 @@ impl CommonMarkViewerInternal {
             cache.forget_active_search_y();
         }
 
+        // The bar shows only when the document is taller than the pane, as
+        // long as it cannot change the column width. A floating bar that
+        // allocates no width (egui's default style, and md-viewer's) is drawn
+        // over the gutter the column leaves for it either way
+        // (`scrollbar_gutter`, devlog 111), so the column is the same with or
+        // without it, and a short document has no bar that scrolls nothing
+        // (devlog 148). A bar that takes width (solid, or floating with a
+        // `floating_allocated_width`) stays permanent (b84b163): a
+        // needed-only one appearing/disappearing at the scroll edges flips
+        // the column width, which flips the layout signature and re-measures
+        // the document — two nearby extents alternating is visible as flicker
+        // at the bottom.
+        let bar_visibility = if ui.spacing().scroll.allocated_width() <= 0.0 {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+        };
+
         // Helper: build the renderer-owned ScrollArea with caller config.
         let make_scroll_area = |pending_scroll_offset: Option<f32>| {
             let mut sa = egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .auto_shrink([false, true])
-                // A permanent bar keeps the content width identical between
-                // passes and frames: a needed-only bar appearing/disappearing
-                // at the scroll edges flips the column width, which flips the
-                // layout signature and re-measures the document — two nearby
-                // extents alternating is visible as flicker at the bottom.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                .scroll_bar_visibility(bar_visibility);
             if let Some(offset) = pending_scroll_offset {
                 sa = sa.vertical_scroll_offset(offset);
             }
