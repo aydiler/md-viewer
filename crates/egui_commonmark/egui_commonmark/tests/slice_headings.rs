@@ -131,14 +131,13 @@ fn slices_starting_at_a_heading_lay_it_out_where_one_pass_does() {
     let mut compared = 0;
     let mut mismatches = Vec::new();
     for end in ends.iter().step_by(7) {
-        render(&ctx, &mut cache, &md, 600.0, Some(end + 0.5));
+        // A whole-point offset just past the split point. At a fractional
+        // offset egui rounds each scroll area's content to whole pixels, and
+        // a code block's text sits in its own horizontal scroll area, so it
+        // lands up to a pixel off one pass's position (devlog 159).
+        render(&ctx, &mut cache, &md, 600.0, Some(end.floor() + 1.0));
         let frame = render(&ctx, &mut cache, &md, 600.0, None);
         for (text, y) in &frame {
-            // A code block in a slice sits 1.5 pt off on `main` as well: a
-            // separate issue, not this one (devlog 153).
-            if text.starts_with("code ") {
-                continue;
-            }
             let mut matches = reference.iter().filter(|(t, _)| t == text);
             if let (Some((_, expected)), None) = (matches.next(), matches.next()) {
                 if (y - expected).abs() > 1.0 {

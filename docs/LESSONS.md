@@ -2106,3 +2106,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** the measuring child starts on a row of no height, the viewport slice on a body-height row. Bottom-aligned text does not notice; `ui.end_row()`, which a heading starts with, adds the row's height.
 
 **Fix:** a slice whose first event is a heading (past event 0) starts on a row of no height. Moving the split point's recorded end to the row's top instead overshot by half a row: the measuring pass's row there is not the slice's first row.
+
+### Nested scroll areas snap to pixels at fractional offsets
+**Context:** Devlog 159 — code blocks in a viewport slice were painted up to 1.5 pt off one pass's position.
+
+**Cause:** egui's `ScrollArea` rounds its content rect to whole pixels. A code block (or wide table) lays out inside its own horizontal scroll area, so when the document is scrolled by a fractional amount its content snaps by up to a pixel, while text outside a nested scroll area does not.
+
+**Testing:** compare positions at whole-point scroll offsets, or allow a pixel for content inside nested scroll areas.
