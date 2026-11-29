@@ -2038,3 +2038,8 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Why headless tests missed it:** the default typography has no spacing, and the cap applies only with the scrollbar gutter and a `table_max_width` (md-viewer sets both). Reproduce with md-viewer's own options: `paragraph_spacing(2.0)`, `heading_spacing_above(2.0)`, `heading_spacing_below(0.75)`, `table_max_width` at the pane's width.
 
 **Debugging:** a probe build logging `ui.max_rect()`, `ui.cursor()` and the table's bound before and after the suspect block showed offsets equal to the settings (2.0 × 21.8 = 43.6, 0.75 × 21.8 = 16.3).
+
+### A probe build sharing another worktree's target directory can leave it stale
+**Context:** Devlog 151 — after probe builds of another worktree were built into `worktrees/main/target` (`CARGO_TARGET_DIR`), `cargo build --release` in `main` failed: "method `observe_image_size` is private", though `main`'s source had it public and `cargo metadata` resolved the right paths.
+
+**Fix:** `cargo clean --release -p egui_commonmark_backend_extended`, then build. Better: give probe builds their own target directory.
