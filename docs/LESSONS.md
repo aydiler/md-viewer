@@ -2160,3 +2160,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Fix:** top-align the text in a row an image made taller (`tall_image_row`, `inline_text_valign`), and let whatever mirrors a label's layout (the list marker's reference galley) take the label's own valign. Not every taller row: an inline formula's box is taller than a line too, and its baseline is placed for centred text after it; top-aligning all text moved that text 4 px above the formula (`tests/rtl_math.rs` caught it). Check with a headless test that reads each text shape's first visible glyph baseline; a leading space has no height, so take the first non-whitespace glyph for x-height.
 
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs` (`tall_image_row`, `inline_text_valign`, `emit_text`), `egui_commonmark_backend/src/elements.rs` (`first_line_baseline`), `egui_commonmark_backend/src/misc.rs` (`Link::end`), `egui_commonmark/tests/inline_alignment.rs`, `tests/rtl_math.rs`
+
+### A cache that ignores the pane width on purpose must not keep a width from before the first paint
+**Context:** Devlog 161 — a table below the first screen came up narrower than the column in most launches, and filled it only now and then.
+
+**Root cause:** the height-aware column widths are keyed without the column budget, so a sidebar drag keeps what a reader arranged, and pane changes are noticed through a bound only visible passes store. Measuring passes lay a table out before its first paint, while the zoom and window size are still arriving, and the widths of such a passing width stayed: no visible bound existed to compare with.
+
+**Fix:** record the budget with the cached widths and fit again when it moved, until the table has been painted. To find such a race, log each pass of the table (visible or not, bound, stored values) and pin the app to two cores (`taskset -c 0,1`), which shifts how time-budgeted passes split.
