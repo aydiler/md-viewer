@@ -1,7 +1,7 @@
 # Fix: Sidebars leave the document room; the scrollbar shows only when needed
 
 **Status:** ✅ Complete
-**Branch:** `fix/sidebar-space`
+**Branch:** `fix/sidebar-space` (PR #319)
 **Date:** 2026-11-28
 
 ## Summary
