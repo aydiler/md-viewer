@@ -100,6 +100,7 @@ pub struct TableRows {
 /// 157). Pass it with `CommonMarkViewer::scroll_anchor` every frame until
 /// [`ScrollAnchorStatus::Released`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ScrollAnchor {
     /// Keep the measured unit that holds source byte `source` with its top
     /// `delta` points above the top of the pane (negative: below it). A
@@ -111,6 +112,7 @@ pub enum ScrollAnchor {
 
 /// What a viewer has done with its [`ScrollAnchor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScrollAnchorStatus {
     /// The anchor's block (or the end) is not measured yet; the view stays
     /// where it is meanwhile.

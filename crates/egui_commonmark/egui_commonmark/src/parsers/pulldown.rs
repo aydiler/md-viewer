@@ -5036,6 +5036,7 @@ impl CommonMarkViewerInternal {
             .and_then(|state| match state.anchor {
                 ScrollAnchor::Source { source, .. } => Some(source),
                 ScrollAnchor::End => Some(text.len()),
+                _ => None,
             });
         let measure_target = [measure_to_source, anchor_source]
             .into_iter()
@@ -5444,6 +5445,7 @@ impl CommonMarkViewerInternal {
                         sc.page_size
                             .map_or(0.0, |size| (size.y - viewport.height()).max(0.0))
                     }),
+                    _ => None,
                 };
                 if let Some(target) = anchor_target {
                     let wanted = target + 2.0 * viewport.height();
