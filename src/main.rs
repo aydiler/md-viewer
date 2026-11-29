@@ -4620,8 +4620,21 @@ impl MarkdownApp {
                 tab.navigate_forward()
             }
         });
-        if let Some(Err(error)) = result {
-            self.error_message = Some(format!("Unable to navigate history: {error}"));
+        match result {
+            // The tab shows another file now: the Explorer's highlight, the
+            // window title and the watched files follow it, as they do when a
+            // tab opens or closes (devlog 154).
+            Some(Ok(true)) => {
+                self.title_dirty = true;
+                self.refresh_open_tab_paths();
+                if self.watch_enabled {
+                    self.update_watched_paths();
+                }
+            }
+            Some(Err(error)) => {
+                self.error_message = Some(format!("Unable to navigate history: {error}"));
+            }
+            _ => {}
         }
     }
 
