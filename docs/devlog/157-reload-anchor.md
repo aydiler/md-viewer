@@ -321,6 +321,10 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
     none after the last (renderer); no base kept, the delta zeroed for a
     rewritten unit, blocks instead of rows, the find bar's tab by path, the
     pin not kept (app).
+- The two find-bar tests first failed on windows-latest: they handed
+  `reload_tabs_showing` the path they wrote to, while `Tab::new` keeps the
+  canonical one (`\\?\C:\…` there). They use the tab's path now; with
+  `TMPDIR` on a symlink the old version fails the same way on Linux.
 
 - On Xvfb (:101, no session bus), with a generated log of 12 sections (150
   lines with code blocks, tables, inline and display math and images),

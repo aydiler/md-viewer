@@ -21,6 +21,13 @@ cache.add_link_hook("#section");
 ```
 **Files:** `src/main.rs`
 
+### A test that looks a tab up by path must use the tab's own path
+**Context:** Devlog 157 — two reload tests passed on Linux and failed on windows-latest, with nothing reloaded.
+
+**Root cause:** `Tab::new` canonicalizes its path, and code that finds a tab by path (`reload_tabs_showing`, as the watcher's events do) compares with that. On Windows the canonical form is `\\?\C:\…`, not the path the test wrote to. Linux's temp dir is canonical already, which hid it.
+
+**Fix:** hand the code `tab.path`, not the path the test built. To see such a failure on Linux, run the tests with `TMPDIR` pointing at a symlink: canonical paths then differ there too.
+
 ### Map a held position from the text it was exact on, not through every version since
 **Context:** Devlog 157 — a file emptied and then rewritten threw the reader to its last line.
 
