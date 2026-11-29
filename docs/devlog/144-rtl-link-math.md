@@ -1,6 +1,6 @@
 # Feature: Formulas inside links in right-to-left text
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `fix/rtl-link-math`
 **Date:** 2026-11-29
 
@@ -33,10 +33,23 @@ The shared `Link` type is unchanged.
   `cursor_from_pos` lands on the wrong character. The click is checked in the
   app on Xvfb, which has Hebrew fonts.
 
+## Test hook
+
+`rtl_link_spans_for_test` returns the galley text and link character ranges of
+the latest right-to-left blocks with links (at most 32), so a test can check
+what a click would be hit-tested against without hit-testing a galley.
+
 ## Testing
 
 - `rtl_blocks_take_inline_math_only_over_the_page_background`: a formula in a
   link, or a link of only a formula, is now an RTL block.
 - `rtl_inline_math_inside_a_link_is_part_of_the_link`: one galley at the
   column's right edge, the placeholder between the link's words, the formula
-  painted inside the paragraph; also for a link of only a formula.
+  painted inside the paragraph, and every placeholder inside the link's
+  character range (`rtl_link_spans_for_test`); also for a link of only a
+  formula and for a heading.
+- Mutations, each caught: the old `links == 0` gate, formulas appended after
+  the link's text, every formula at the link's start, the heading path not
+  recording the link, a formula-only link dropped.
+- In the app on Xvfb: clicking the formula inside `[קישור $x^2$ כאן](b.md)`,
+  and the formula of `[$y^3$](b.md)`, each opens `b.md`.
