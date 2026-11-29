@@ -701,7 +701,7 @@ mod tests {
     }
 
     /// The horizontal ink extent `(first, last)` of each band of consecutive
-    /// rows that hold ink, top to bottom, in an image rendered on white.
+    /// rows that hold ink (any alpha), top to bottom.
     #[cfg(feature = "math")]
     fn ink_bands(image: &egui::ColorImage) -> Vec<(usize, usize)> {
         ink_bands_from(image, 0)
@@ -716,14 +716,8 @@ mod tests {
         let mut in_band = false;
         for row in image.pixels.chunks(width) {
             let row = &row[from..];
-            let first = row
-                .iter()
-                .position(|p| *p != egui::Color32::WHITE)
-                .map(|x| x + from);
-            let last = row
-                .iter()
-                .rposition(|p| *p != egui::Color32::WHITE)
-                .map(|x| x + from);
+            let first = row.iter().position(|p| p.a() > 0).map(|x| x + from);
+            let last = row.iter().rposition(|p| p.a() > 0).map(|x| x + from);
             match (first, last, in_band) {
                 (Some(first), Some(last), true) => {
                     let band = bands.last_mut().unwrap();
@@ -738,12 +732,11 @@ mod tests {
     }
 
     /// The vertical ink extent `(first, last)` of each run of consecutive
-    /// columns that hold ink, left to right, in an image rendered on white.
+    /// columns that hold ink (any alpha), left to right.
     #[cfg(feature = "math")]
     fn ink_columns(image: &egui::ColorImage) -> Vec<(usize, usize)> {
         let [width, height] = image.size;
-        let inked =
-            |x: usize| (0..height).any(|y| image.pixels[y * width + x] != egui::Color32::WHITE);
+        let inked = |x: usize| (0..height).any(|y| image.pixels[y * width + x].a() > 0);
         let mut runs = Vec::new();
         let mut start = None;
         for x in 0..width {
@@ -887,11 +880,7 @@ mod tests {
         assert!(width(r"\phantom{xxxx}") > width(r"\phantom{x}") + 10.0);
         let phantom = render_display(r"\phantom{xxxx}");
         assert!(
-            phantom
-                .image
-                .pixels
-                .iter()
-                .all(|p| *p == egui::Color32::WHITE),
+            phantom.image.pixels.iter().all(|p| p.a() == 0),
             "\\phantom painted ink"
         );
 
@@ -1151,6 +1140,42 @@ mod tests {
             "different CJK characters must not render as the same missing-glyph box"
         );
     }
+    /// A formula's image is transparent where it has no ink, so it shows
+    /// whatever lies under it, a striped table row too, and its ink is the
+    /// foreground colour (devlog 140). It used to be composited onto the
+    /// page colour: an opaque box on a striped row.
+    #[cfg(feature = "math")]
+    #[test]
+    fn a_formula_image_is_transparent_where_it_has_no_ink() {
+        let fg = egui::Color32::from_rgb(200, 180, 40);
+        let rendered = render_math_formula("x + y", true, fg, egui::Color32::BLACK, 16.0).unwrap();
+        let pixels = &rendered.image.pixels;
+        assert_eq!(
+            pixels[0],
+            egui::Color32::TRANSPARENT,
+            "the corner is not transparent"
+        );
+        let empty = pixels.iter().filter(|p| p.a() == 0).count();
+        assert!(
+            empty > pixels.len() / 2,
+            "only {empty} of {} pixels are transparent",
+            pixels.len()
+        );
+        let densest = pixels.iter().max_by_key(|p| p.a()).unwrap();
+        assert!(
+            densest.a() > 200,
+            "the densest ink has alpha {}",
+            densest.a()
+        );
+        let [r, g, b, _] = densest.to_srgba_unmultiplied();
+        for (got, want) in [(r, fg.r()), (g, fg.g()), (b, fg.b())] {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "ink {densest:?} is not the foreground colour {fg:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "math")]
     #[test]
     fn inline_fraction_raster_keeps_vertical_ink_margin() {
@@ -1168,7 +1193,7 @@ mod tests {
             .filter(|y| {
                 rendered.image.pixels[y * width..(y + 1) * width]
                     .iter()
-                    .any(|pixel| *pixel != bg)
+                    .any(|pixel| pixel.a() > 0)
             })
             .collect();
         let top = *ink_rows.first().expect("formula has ink");
@@ -2696,21 +2721,28 @@ fn render_math_formula(
     // Transparent background: typst-render outputs premultiplied RGBA.
     // The alpha channel cleanly separates "ink" from "no ink".
     // We boost alpha via pow(0.6) so thin strokes (like numerals) appear
-    // more solid, then composite fg over bg using the boosted alpha.
+    // more solid, and give the ink the foreground colour at that alpha.
+    //
+    // The image stays transparent where there is no ink: egui blends it over
+    // whatever lies under the formula. It used to be composited onto `bg`
+    // (the page colour), which made every formula an opaque page-coloured box
+    // on a striped table row (devlog 140). Over the page itself egui's
+    // blending gives the same pixels the composite did.
     //
     // Alpha is a u8, so there are only 256 possible boosted values. Precompute
-    // the composited fg/bg color for every alpha once (a 256-entry LUT) instead
-    // of running a powf + 3 lerps per pixel — the per-pixel loop was the single
-    // largest render cost (~90 ms/formula, more on big display equations).
-    let mut lut = [bg; 256];
+    // the colour for every alpha once (a 256-entry LUT) instead of running a
+    // powf per pixel — the per-pixel loop was the single largest render cost
+    // (~90 ms/formula, more on big display equations).
+    let _ = bg;
+    let mut lut = [egui::Color32::TRANSPARENT; 256];
     for (a, slot) in lut.iter_mut().enumerate() {
         if a >= 3 {
             let boosted = (a as f32 / 255.0).powf(0.6).min(1.0);
-            let inv = 1.0 - boosted;
-            *slot = egui::Color32::from_rgb(
-                (fg.r() as f32 * boosted + bg.r() as f32 * inv) as u8,
-                (fg.g() as f32 * boosted + bg.g() as f32 * inv) as u8,
-                (fg.b() as f32 * boosted + bg.b() as f32 * inv) as u8,
+            *slot = egui::Color32::from_rgba_unmultiplied(
+                fg.r(),
+                fg.g(),
+                fg.b(),
+                (boosted * 255.0).round() as u8,
             );
         }
     }

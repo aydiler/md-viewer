@@ -767,7 +767,9 @@ fn rtl_inline_math_is_painted_over_a_patch_after_its_text() {
 #[cfg(feature = "math")]
 #[test]
 fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
-    let doc = format!("{ENGLISH}\n\n| שלום $x^2$ | b |\n|---|---|\n| עולם $x^2$ | d |\n");
+    let doc = format!(
+        "{ENGLISH}\n\n| שלום $x^2$ | b |\n|---|---|\n| עולם $x^2$ | d |\n| סכום $x^2$ | f |\n"
+    );
     let (steps, panel_fill) = math_frames(&doc, vec2(30.0, 20.0));
     let faint_bg = context().global_style().visuals.faint_bg_color;
     let images: Vec<(usize, egui::Rect)> = steps
@@ -778,7 +780,7 @@ fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
             _ => None,
         })
         .collect();
-    assert_eq!(images.len(), 2, "two formulas; steps {steps:#?}");
+    assert_eq!(images.len(), 3, "three formulas; steps {steps:#?}");
     let patch_with = |image: &egui::Rect, fill: egui::Color32, before: usize| {
         steps[..before].iter().rposition(|s| {
             matches!(s, Step::Fill(r, f) if *f == fill
@@ -800,5 +802,11 @@ fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
     assert!(
         patch_with(&body, faint_bg, body_at).is_none(),
         "the second row is not striped, so its patch is the page background only"
+    );
+    // The third row is striped again.
+    let (third_at, third) = images[2];
+    assert!(
+        patch_with(&third, faint_bg, third_at).is_some(),
+        "the third row's formula needs the stripe over its patch; steps {steps:#?}"
     );
 }
