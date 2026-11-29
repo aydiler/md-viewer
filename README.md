@@ -52,6 +52,7 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 - **Navigation Buttons** - Back/forward buttons in title bar for quick history navigation
 - **Per-Tab History** - Independent back/forward navigation within each tab (Alt+Left/Right)
 - **Internal Links** - Navigate between markdown files with relative links
+- **Wikilinks** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` link notes as in Obsidian and Foam; the note is looked up next to the document, then anywhere in the folder opened in the Explorer
 
 *Find bar with inline highlights and a match counter; Enter and Shift+Enter cycle*
 
