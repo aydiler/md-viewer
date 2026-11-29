@@ -11381,6 +11381,13 @@ mod tests {
             quick_open_names("rd", &entries),
             ["a/red-dog.md", "a/rate-design.md"]
         );
+        // A run that starts a word beats the same run inside a word, though
+        // the other name is shorter.
+        let entries = quick_open_test_entries(&["a/xdoc.md", "a/x-doc.md"]);
+        assert_eq!(
+            quick_open_names("doc", &entries),
+            ["a/x-doc.md", "a/xdoc.md"]
+        );
         // A later contiguous run beats the first, scattered occurrence.
         let entries = quick_open_test_entries(&["a/xaxbxc-abc.md", "a/xaxbxc.md"]);
         assert_eq!(quick_open_names("abc", &entries)[0], "a/xaxbxc-abc.md");
