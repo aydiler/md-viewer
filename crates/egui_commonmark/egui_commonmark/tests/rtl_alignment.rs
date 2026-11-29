@@ -1013,3 +1013,132 @@ fn rtl_list_item_with_inline_image_reserves_the_image_box() {
         );
     }
 }
+
+/// Frames of a document whose `$x^2$` is seeded as a rendered 30 × 20
+/// formula, with `a.md` as a link hook. Returns the cache and the paint steps
+/// of the last frame.
+#[cfg(feature = "math")]
+fn linked_math_frames(
+    ctx: &Context,
+    cache: &mut CommonMarkCache,
+    markdown: &str,
+    events: Vec<egui::Event>,
+) -> Vec<(String, Rect, bool)> {
+    let full = ctx.run_frame(RawInput { events, ..input() }, |ctx| {
+        egui::CentralPanel::default().show_ctx(ctx, |ui| {
+            egui_commonmark_extended::seed_inline_math_size_for_test(
+                ui,
+                cache,
+                "x^2",
+                &egui_commonmark_backend_extended::CommonMarkOptions::default(),
+                vec2(30.0, 20.0),
+            );
+            CommonMarkViewer::new()
+                .default_width(Some(COLUMN_WIDTH))
+                .show_scrollable("rtl-doc", ui, cache, markdown);
+        });
+    });
+    // (text or "IMAGE", rect, is image)
+    fn walk(shape: &Shape, out: &mut Vec<(String, Rect, bool)>) {
+        match shape {
+            Shape::Text(t) => out.push((
+                t.galley.job.text.clone(),
+                t.galley.rect.translate(t.pos.to_vec2()),
+                false,
+            )),
+            Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() => {
+                out.push(("IMAGE".into(), r.rect, true))
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in full.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// A formula inside a link in a right-to-left paragraph sits in the
+/// paragraph's galley, which ends at the column's right edge, among the
+/// link's words, so the link's character range covers it (devlog 144). A
+/// link of nothing but a formula keeps it.
+///
+/// Clicking it is checked in the app: egui's default fonts have no Hebrew, and
+/// the replacement glyphs they lay out do not map one to one to characters,
+/// so a hit test on this galley lands on the wrong character.
+#[cfg(feature = "math")]
+#[test]
+fn rtl_inline_math_inside_a_link_is_part_of_the_link() {
+    for (doc, link_text, what) in [
+        (
+            format!("{ENGLISH}\n\nשלום [קישור $x^2$ כאן](a.md) עולם\n"),
+            "קישור \u{FFFC}",
+            "text and formula",
+        ),
+        (
+            format!("{ENGLISH}\n\nשלום [$x^2$](a.md) עולם\n"),
+            "שלום \u{FFFC}",
+            "formula only",
+        ),
+        (
+            format!("{ENGLISH}\n\n## שלום [קישור $x^2$ כאן](a.md) עולם\n"),
+            "קישור \u{FFFC}",
+            "heading",
+        ),
+    ] {
+        let ctx = context();
+        let mut cache = CommonMarkCache::default();
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            steps = linked_math_frames(&ctx, &mut cache, &doc, Vec::new());
+        }
+        let english = steps
+            .iter()
+            .find(|(t, _, _)| t.contains("Reference paragraph"))
+            .expect("reference paragraph")
+            .1;
+        let (left, right) = (english.left(), english.left() + COLUMN_WIDTH as f32);
+        let (text, rtl, _) = steps
+            .iter()
+            .find(|(t, _, _)| t.contains("שלום"))
+            .expect("the RTL paragraph");
+        assert!(
+            text.contains("עולם")
+                && rtl.right() > right - 4.0
+                && rtl.right() <= right + 0.5
+                && rtl.left() > left + 100.0,
+            "{what}: the paragraph {text:?} at {rtl:?} should be one galley at the column's right edge {right:.1}"
+        );
+        assert!(
+            text.contains(link_text),
+            "{what}: the formula's placeholder is not in its place in {text:?}"
+        );
+        let image = steps
+            .iter()
+            .find(|(_, _, image)| *image)
+            .unwrap_or_else(|| panic!("{what}: the formula was not painted"))
+            .1;
+        assert!(
+            rtl.contains_rect(image.shrink(0.5)),
+            "{what}: the formula {image:?} lies outside the paragraph {rtl:?}"
+        );
+        // A click is hit-tested against the link's character range: every
+        // placeholder must lie inside it.
+        let spans = egui_commonmark_extended::rtl_link_spans_for_test();
+        let (_, ranges) = spans
+            .iter()
+            .rev()
+            .find(|(galley_text, _)| galley_text == text)
+            .unwrap_or_else(|| panic!("{what}: no link in {text:?}"));
+        for (index, chr) in text.chars().enumerate() {
+            if chr == '\u{FFFC}' {
+                assert!(
+                    ranges.iter().any(|range| range.contains(&index)),
+                    "{what}: placeholder {index} of {text:?} lies outside the link {ranges:?}"
+                );
+            }
+        }
+    }
+}

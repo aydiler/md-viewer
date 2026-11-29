@@ -485,8 +485,10 @@ fn block_is_rtl(
             // `$5` and the like render as text.
             Event::InlineMath(tex) if is_likely_currency(tex) => {}
             // A formula is painted over the box its placeholder reserves; a
-            // `math_fn` callback draws widgets, which a galley cannot hold.
-            Event::InlineMath(_) if allow_math && links == 0 && cfg!(feature = "math") => {}
+            // `math_fn` callback draws widgets, which a galley cannot hold. In
+            // a link, the placeholder lies inside the link's click range
+            // (devlog 144).
+            Event::InlineMath(_) if allow_math && cfg!(feature = "math") => {}
             Event::End(
                 TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
             ) => break,
@@ -568,6 +570,9 @@ struct RtlMath {
     /// An inline image instead of a formula: its box is reserved and painted
     /// the same way (devlog 141).
     image: Option<crate::Image>,
+    /// A formula inside link `links`: how many of the link's text pieces
+    /// precede it (devlog 144).
+    in_link: Option<usize>,
 }
 
 /// The character that reserves an inline formula's box in a right-to-left
@@ -889,16 +894,29 @@ fn render_rtl_block(
     };
     // Character range of each link inside `job.text`, with its destination.
     let mut link_spans: Vec<(Range<usize>, String)> = Vec::new();
-    let mut push_link = |job: &mut egui::text::LayoutJob, link: crate::Link| {
-        let start = job.text.chars().count();
-        // Same look as `Link::end`. Styled before appending: `append_to` merges
-        // a piece into the previous section when the formats are equal, so
-        // restyling sections afterwards can miss the link entirely.
-        for text in link.text {
-            append(job, text.color(link_color).underline());
-        }
-        link_spans.push((start..job.text.chars().count(), link.destination));
-    };
+    // A link's formulas go among its text, so the link's character range,
+    // which clicks are hit-tested against, covers them (devlog 144).
+    let mut push_link =
+        |job: &mut egui::text::LayoutJob,
+         link: crate::Link,
+         formulas: Vec<RtlMath>,
+         push_math: &mut dyn FnMut(&mut egui::text::LayoutJob, RtlMath)| {
+            let start = job.text.chars().count();
+            let mut formulas = formulas.into_iter().peekable();
+            // Same look as `Link::end`. Styled before appending: `append_to` merges
+            // a piece into the previous section when the formats are equal, so
+            // restyling sections afterwards can miss the link entirely.
+            for (index, text) in link.text.into_iter().enumerate() {
+                while let Some(m) = formulas.next_if(|m| m.in_link.unwrap_or(0) <= index) {
+                    push_math(job, m);
+                }
+                append(job, text.color(link_color).underline());
+            }
+            for m in formulas {
+                push_math(job, m);
+            }
+            link_spans.push((start..job.text.chars().count(), link.destination));
+        };
     let mut slots: Vec<RtlMathSlot> = Vec::new();
     let mut push_math = |job: &mut egui::text::LayoutJob, m: RtlMath| {
         if let Some(image) = m.image {
@@ -944,8 +962,17 @@ fn render_rtl_block(
     };
     // Texts, links and formulas in source order: a formula follows the texts
     // and links that preceded it.
+    let mut link_math: Vec<Vec<RtlMath>> = (0..links.len()).map(|_| Vec::new()).collect();
+    let mut math_outside_links = Vec::with_capacity(math.len());
+    for m in math {
+        match (m.in_link, link_math.get_mut(m.links)) {
+            (Some(_), Some(formulas)) => formulas.push(m),
+            _ => math_outside_links.push(RtlMath { in_link: None, ..m }),
+        }
+    }
+    let mut link_math = link_math.into_iter();
     let mut links = links.into_iter().enumerate().peekable();
-    let mut math = math.into_iter().peekable();
+    let mut math = math_outside_links.into_iter().peekable();
     let text_count = texts.len();
     let mut texts = texts.into_iter();
     for index in 0..=text_count {
@@ -956,7 +983,13 @@ fn render_rtl_block(
             if math_ready && math.peek().is_some_and(|m| m.links <= emitted_links) {
                 push_math(&mut job, math.next().unwrap());
             } else if link_ready {
-                push_link(&mut job, links.next().unwrap().1 .1);
+                let formulas = link_math.next().unwrap_or_default();
+                push_link(
+                    &mut job,
+                    links.next().unwrap().1 .1,
+                    formulas,
+                    &mut push_math,
+                );
             } else if math_ready {
                 push_math(&mut job, math.next().unwrap());
             } else {
@@ -968,7 +1001,8 @@ fn render_rtl_block(
         }
     }
     for (_, (_, link)) in links {
-        push_link(&mut job, link);
+        let formulas = link_math.next().unwrap_or_default();
+        push_link(&mut job, link, formulas, &mut push_math);
     }
     for m in math {
         push_math(&mut job, m);
@@ -1002,6 +1036,7 @@ fn render_rtl_block(
     if link_spans.is_empty() {
         return placed;
     }
+    record_rtl_link_spans(&galley.job.text, &link_spans);
     let hovered_link = response.hover_pos().and_then(|pointer| {
         let local = pointer - galley_pos;
         // Only a pointer over a row's glyphs can be on a link.
@@ -1264,6 +1299,35 @@ thread_local! {
 #[doc(hidden)]
 pub fn table_cells_measured_for_test() -> usize {
     TABLE_CELLS_MEASURED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The text and link character ranges of the latest right-to-left blocks
+    /// with links laid out on this thread, for tests.
+    static RTL_LINK_SPANS: std::cell::RefCell<Vec<(String, Vec<Range<usize>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The text and the links' character ranges of the right-to-left blocks with
+/// links this thread laid out last (at most 32). A click is hit-tested against
+/// these ranges (devlog 144); tests read them because a headless galley
+/// without the script's fonts cannot be hit-tested reliably.
+#[doc(hidden)]
+pub fn rtl_link_spans_for_test() -> Vec<(String, Vec<Range<usize>>)> {
+    RTL_LINK_SPANS.with(|spans| spans.borrow().clone())
+}
+
+fn record_rtl_link_spans(text: &str, spans: &[(Range<usize>, String)]) {
+    RTL_LINK_SPANS.with(|recorded| {
+        let mut recorded = recorded.borrow_mut();
+        if recorded.len() >= 32 {
+            recorded.remove(0);
+        }
+        recorded.push((
+            text.to_owned(),
+            spans.iter().map(|(span, _)| span.clone()).collect(),
+        ));
+    });
 }
 
 thread_local! {
@@ -2952,6 +3016,8 @@ struct DefinitionList {
 }
 
 pub struct CommonMarkViewerInternal {
+    /// The open link holds a formula of a right-to-left block (devlog 144).
+    link_has_math: bool,
     curr_table: usize,
     curr_code_block: usize,
     source_id: Option<Id>,
@@ -3067,6 +3133,7 @@ impl CommonMarkViewerInternal {
             current_heading_rich_texts: Vec::new(),
             current_heading_links: Vec::new(),
             current_heading_rtl: false,
+            link_has_math: false,
             current_heading_math: Vec::new(),
             rtl_paragraph: None,
             rtl_item: None,
@@ -5581,19 +5648,26 @@ impl CommonMarkViewerInternal {
                     self.event_text(text, ui, options);
                 } else if self.text_style.heading.is_some() && self.current_heading_rtl {
                     // Placed inside the heading's galley at its end.
+                    let in_link = self.link.as_ref().map(|link| link.text.len());
+                    self.link_has_math |= in_link.is_some();
                     self.current_heading_math.push(RtlMath {
                         texts: self.current_heading_rich_texts.len(),
                         links: self.current_heading_links.len(),
                         latex: tex.to_string(),
                         image: None,
+                        in_link,
                     });
                 } else if let Some(block) = self.rtl_paragraph.as_mut() {
-                    // Placed inside the block's galley (`render_rtl_block`).
+                    // Placed inside the block's galley (`render_rtl_block`);
+                    // inside a link, among the link's text (devlog 144).
+                    let in_link = self.link.as_ref().map(|link| link.text.len());
+                    self.link_has_math |= in_link.is_some();
                     block.math.push(RtlMath {
                         texts: block.texts.len(),
                         links: block.links.len(),
                         latex: tex.to_string(),
                         image: None,
+                        in_link,
                     });
                 } else {
                     #[cfg(feature = "math")]
@@ -6268,14 +6342,17 @@ impl CommonMarkViewerInternal {
                 self.text_style.strikethrough = false;
             }
             pulldown_cmark::TagEnd::Link => {
+                let has_math = std::mem::take(&mut self.link_has_math);
                 if let Some(link) = self.link.take() {
                     // A linked image has already rendered its image widget and
                     // leaves no text in the surrounding Link. Rendering an
                     // empty Label here resets egui's wrapped-row cursor to the
                     // row start, so the next inline image is painted on top of
                     // the previous one. Empty links have no visible widget to
-                    // render; keep the cursor where the image left it.
-                    if !link.text.is_empty() {
+                    // render; keep the cursor where the image left it. A link
+                    // of nothing but a formula in a right-to-left block still
+                    // holds the formula (devlog 144).
+                    if !link.text.is_empty() || has_math {
                         self.finish_link(link, ui, cache);
                     }
                 }
@@ -6290,6 +6367,7 @@ impl CommonMarkViewerInternal {
                             links: self.current_heading_links.len(),
                             latex: String::new(),
                             image: Some(image),
+                            in_link: None,
                         });
                     } else if let Some(block) = self.rtl_paragraph.as_mut() {
                         block.math.push(RtlMath {
@@ -6297,6 +6375,7 @@ impl CommonMarkViewerInternal {
                             links: block.links.len(),
                             latex: String::new(),
                             image: Some(image),
+                            in_link: None,
                         });
                     } else {
                         image.end(ui, cache, options);
@@ -6872,10 +6951,11 @@ mod tests {
         );
         // …and painted over a patch of the page background. Blockquotes and
         // alerts only draw a bar; in a table cell the patch repeats the row's
-        // stripe (devlog 140); a link would need its click target to cover the
-        // formula.
+        // stripe (devlog 140); in a link the placeholder lies inside the
+        // link's click range (devlog 144).
         assert_eq!(marked("> שלום $x^2$ עולם\n"), math);
-        assert!(!marked("[שלום $x^2$](a.md) עולם\n"));
+        assert_eq!(marked("[שלום $x^2$](a.md) עולם\n"), math);
+        assert_eq!(marked("שלום [$x^2$](a.md) עולם\n"), math);
         assert_eq!(
             rtl_items_and_cells("| a |\n|---|\n| שלום $x^2$ |\n").len(),
             usize::from(math)
