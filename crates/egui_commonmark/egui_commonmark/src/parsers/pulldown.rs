@@ -387,7 +387,7 @@ fn rtl_block_starts(
                 containers = containers.saturating_sub(1)
             }
             Event::Start(Tag::Paragraph | Tag::Heading { .. })
-                if containers == 0 && lists == 0 && block_is_rtl(rest, true) =>
+                if containers == 0 && lists == 0 && block_is_rtl(rest, true, true) =>
             {
                 starts.insert(span.start);
             }
@@ -400,16 +400,18 @@ fn rtl_block_starts(
                         index.checked_sub(1).map(|i| &events[i].0),
                         Some(Event::Start(Tag::Item))
                     )
-                    && block_is_rtl(rest, true) =>
+                    && block_is_rtl(rest, true, true) =>
             {
                 starts.insert(span.start);
             }
-            Event::Start(Tag::Item) if containers == 0 && block_is_rtl(rest, true) => {
+            Event::Start(Tag::Item) if containers == 0 && block_is_rtl(rest, true, true) => {
                 starts.insert(span.start);
             }
             // An inline formula is painted over a patch of what lies under
             // it: in a table cell, the row's stripe too (devlog 140).
-            Event::Start(Tag::TableCell) if block_is_rtl(rest, true) => {
+            // Images in cells keep the left-to-right path: table rows reserve
+            // the size an image last painted at.
+            Event::Start(Tag::TableCell) if block_is_rtl(rest, true, false) => {
                 starts.insert(span.start);
             }
             _ => {}
@@ -452,13 +454,32 @@ fn alert_quote_starts(
 /// can be merged into one galley. Stops where the block's inline content ends:
 /// its end tag, or, for a list item, the first nested block. `allow_math` lets
 /// inline formulas into the galley (`render_rtl_block` reserves their box).
-fn block_is_rtl(events: &[(pulldown_cmark::Event<'_>, Range<usize>)], allow_math: bool) -> bool {
+fn block_is_rtl(
+    events: &[(pulldown_cmark::Event<'_>, Range<usize>)],
+    allow_math: bool,
+    allow_images: bool,
+) -> bool {
     use pulldown_cmark::{Event, Tag, TagEnd};
     use unicode_bidi::BidiClass;
     let mut first_strong_rtl = None;
     let mut links = 0usize;
+    // Inside an image: its alt text is not laid out, so it sets no direction.
+    let mut image_depth = 0usize;
     for (index, (event, _)) in events.iter().enumerate() {
         match event {
+            // A local image's box is reserved in the galley like a formula's
+            // (devlog 141). A remote one may be blocked, which the
+            // left-to-right path draws as a button; one inside a link would
+            // need the link's click target to cover it.
+            Event::Start(Tag::Image { dest_url, .. })
+                if allow_images
+                    && links == 0
+                    && !egui_commonmark_backend_extended::misc::is_remote_image_uri(dest_url) =>
+            {
+                image_depth += 1
+            }
+            Event::End(TagEnd::Image) if image_depth > 0 => image_depth -= 1,
+            _ if image_depth > 0 => {}
             Event::Start(Tag::Link { .. }) => links += 1,
             Event::End(TagEnd::Link) => links = links.saturating_sub(1),
             // `$5` and the like render as text.
@@ -544,6 +565,9 @@ struct RtlMath {
     texts: usize,
     links: usize,
     latex: String,
+    /// An inline image instead of a formula: its box is reserved and painted
+    /// the same way (devlog 141).
+    image: Option<crate::Image>,
 }
 
 /// The character that reserves an inline formula's box in a right-to-left
@@ -561,6 +585,8 @@ struct RtlMathSlot {
     lift: f32,
     /// `None` while the formula is still rendering: a spinner is painted.
     texture: Option<egui::TextureId>,
+    /// An inline image, painted from its uri instead of `texture`.
+    image: Option<crate::Image>,
 }
 
 // Without `math` every formula shows its source.
@@ -672,6 +698,8 @@ fn append_math_placeholder(
 /// bottom is the row's bottom, as `render_math_with_layout` places it.
 fn paint_rtl_math(
     ui: &Ui,
+    cache: &mut CommonMarkCache,
+    options: &CommonMarkOptions,
     galley: &egui::Galley,
     galley_pos: egui::Pos2,
     slots: Vec<RtlMathSlot>,
@@ -729,6 +757,10 @@ fn paint_rtl_math(
             egui::pos2(left, bottom - (slot.size.y + slot.lift)),
             slot.size,
         );
+        if let Some(source) = slot.image {
+            paint_rtl_image(ui, cache, options, source, image);
+            continue;
+        }
         match slot.texture {
             Some(texture) => egui::Image::new(egui::ImageSource::Texture(
                 egui::load::SizedTexture::new(texture, slot.size),
@@ -736,6 +768,72 @@ fn paint_rtl_math(
             .paint_at(ui, image),
             None => egui::Spinner::new().paint_at(ui, image),
         }
+    }
+}
+
+/// The box an inline image takes in a right-to-left galley: the size the
+/// left-to-right path would give it (`Image::end`), the size it last painted
+/// at while it loads, or a spinner's square before that.
+fn rtl_image_size(
+    ui: &Ui,
+    cache: &CommonMarkCache,
+    uri: &str,
+    options: &CommonMarkOptions,
+    width: f32,
+) -> egui::Vec2 {
+    let max_width = options.max_width(ui).min(width);
+    egui::Image::from_uri(uri)
+        .fit_to_original_size(1.0)
+        .max_width(max_width)
+        .load_and_calc_size(ui, egui::vec2(max_width, f32::INFINITY))
+        .or_else(|| cache.observed_image_size(uri))
+        .unwrap_or_else(|| egui::Vec2::splat(ui.spacing().interact_size.y))
+}
+
+/// Paint an inline image over its placeholder glyphs and give it what the
+/// left-to-right path gives it (`Image::end`): a pointing hand, a click that
+/// opens the image viewer, the alt text on hover, and its size recorded.
+fn paint_rtl_image(
+    ui: &Ui,
+    cache: &mut CommonMarkCache,
+    options: &CommonMarkOptions,
+    source: crate::Image,
+    rect: egui::Rect,
+) {
+    egui::Image::from_uri(&source.uri)
+        .fit_to_original_size(1.0)
+        .paint_at(ui, rect);
+    // Recorded once the image has its own size, so measurements taken with the
+    // stand-in square are redone (`observe_image_size`, #124).
+    if let Ok(egui::load::TexturePoll::Ready { .. }) = ui.ctx().try_load_texture(
+        &source.uri,
+        egui::TextureOptions::default(),
+        egui::load::SizeHint::default(),
+    ) {
+        cache.observe_image_size(&source.uri, rect.size());
+    }
+    let id = ui
+        .scope_id()
+        .with(("rtl_image", rect.min.x as i32, rect.min.y as i32));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = ui.ctx().try_load_texture(
+            &source.uri,
+            egui::TextureOptions::default(),
+            egui::load::SizeHint::default(),
+        ) {
+            cache.set_clicked_image(texture.id, texture.size);
+        }
+    }
+    if !source.alt_text.is_empty() && options.show_alt_text_on_hover {
+        response.on_hover_ui_at_pointer(|ui| {
+            for alt in source.alt_text {
+                ui.label(alt);
+            }
+        });
     }
 }
 
@@ -802,26 +900,47 @@ fn render_rtl_block(
         link_spans.push((start..job.text.chars().count(), link.destination));
     };
     let mut slots: Vec<RtlMathSlot> = Vec::new();
-    let mut push_math = |job: &mut egui::text::LayoutJob, m: RtlMath| match rtl_math_piece(
-        ui, cache, &m.latex, options, width,
-    ) {
-        RtlMathPiece::Box {
-            size,
-            lift,
-            texture,
-        } => {
-            if let Some(count) = append_math_placeholder(ui, job, size.y + lift, size.x, valign) {
-                slots.push(RtlMathSlot {
+    let mut push_math = |job: &mut egui::text::LayoutJob, m: RtlMath| {
+        if let Some(image) = m.image {
+            let size = rtl_image_size(ui, cache, &image.uri, options, width);
+            match append_math_placeholder(ui, job, size.y, size.x, valign) {
+                Some(count) => slots.push(RtlMathSlot {
                     count,
                     size,
-                    lift,
-                    texture,
-                });
-            } else {
-                append(job, rtl_math_source(ui, &m.latex));
+                    lift: 0.0,
+                    texture: None,
+                    image: Some(image),
+                }),
+                // No glyph to reserve the box with: the alt text stands in.
+                None => {
+                    for alt in image.alt_text {
+                        append(job, alt);
+                    }
+                }
             }
+            return;
         }
-        RtlMathPiece::Source => append(job, rtl_math_source(ui, &m.latex)),
+        match rtl_math_piece(ui, cache, &m.latex, options, width) {
+            RtlMathPiece::Box {
+                size,
+                lift,
+                texture,
+            } => {
+                if let Some(count) = append_math_placeholder(ui, job, size.y + lift, size.x, valign)
+                {
+                    slots.push(RtlMathSlot {
+                        count,
+                        size,
+                        lift,
+                        texture,
+                        image: None,
+                    });
+                } else {
+                    append(job, rtl_math_source(ui, &m.latex));
+                }
+            }
+            RtlMathPiece::Source => append(job, rtl_math_source(ui, &m.latex)),
+        }
     };
     // Texts, links and formulas in source order: a formula follows the texts
     // and links that preceded it.
@@ -876,7 +995,7 @@ fn render_rtl_block(
     // The label placed the galley's origin at its right edge (Align::RIGHT).
     let galley_pos = response.rect.right_top();
     if !slots.is_empty() {
-        paint_rtl_math(ui, &galley, galley_pos, slots, stripe);
+        paint_rtl_math(ui, cache, options, &galley, galley_pos, slots, stripe);
     }
 
     let placed = Some((galley.clone(), response.rect));
@@ -5421,6 +5540,7 @@ impl CommonMarkViewerInternal {
                         texts: self.current_heading_rich_texts.len(),
                         links: self.current_heading_links.len(),
                         latex: tex.to_string(),
+                        image: None,
                     });
                 } else if let Some(block) = self.rtl_paragraph.as_mut() {
                     // Placed inside the block's galley (`render_rtl_block`).
@@ -5428,6 +5548,7 @@ impl CommonMarkViewerInternal {
                         texts: block.texts.len(),
                         links: block.links.len(),
                         latex: tex.to_string(),
+                        image: None,
                     });
                 } else {
                     #[cfg(feature = "math")]
@@ -6116,7 +6237,25 @@ impl CommonMarkViewerInternal {
             }
             pulldown_cmark::TagEnd::Image => {
                 if let Some(image) = self.image.take() {
-                    image.end(ui, cache, options);
+                    // In a right-to-left block the image is placed inside the
+                    // block's galley, among its words (devlog 141).
+                    if self.text_style.heading.is_some() && self.current_heading_rtl {
+                        self.current_heading_math.push(RtlMath {
+                            texts: self.current_heading_rich_texts.len(),
+                            links: self.current_heading_links.len(),
+                            latex: String::new(),
+                            image: Some(image),
+                        });
+                    } else if let Some(block) = self.rtl_paragraph.as_mut() {
+                        block.math.push(RtlMath {
+                            texts: block.texts.len(),
+                            links: block.links.len(),
+                            latex: String::new(),
+                            image: Some(image),
+                        });
+                    } else {
+                        image.end(ui, cache, options);
+                    }
                 }
             }
             pulldown_cmark::TagEnd::HtmlBlock => {
@@ -6696,7 +6835,23 @@ mod tests {
 
     #[test]
     fn rtl_blocks_skip_paragraphs_with_widgets() {
-        assert!(rtl_blocks("שלום ![x](a.png)\n").is_empty());
+        // A local image is reserved in the galley (devlog 141); a remote one
+        // may be drawn as a button, and one in a link would need the link's
+        // click range.
+        assert_eq!(rtl_blocks("שלום ![x](a.png)\n"), vec!["שלום ![x](a.png)"]);
+        assert!(rtl_blocks("שלום ![x](https://e.com/a.png)\n").is_empty());
+        assert!(rtl_blocks("שלום [![x](a.png)](b.md)\n").is_empty());
+        // Alt text does not set the direction.
+        assert!(rtl_blocks("![שלום](a.png) hello\n").is_empty());
+        // A table cell with an image keeps the left-to-right path.
+        let cell_starts = |markdown: &str| {
+            let events: Vec<_> = Parser::new_ext(markdown, Options::all())
+                .into_offset_iter()
+                .collect();
+            rtl_block_starts(&events).len()
+        };
+        assert_eq!(cell_starts("| a |\n|---|\n| שלום |\n"), 1);
+        assert_eq!(cell_starts("| a |\n|---|\n| שלום ![x](a.png) |\n"), 0);
         assert!(rtl_blocks("שלום <b>עולם</b>\n").is_empty());
         assert_eq!(
             rtl_blocks("שלום [קישור](a.md)\n"),
