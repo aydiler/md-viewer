@@ -760,3 +760,53 @@ fn rtl_inline_math_is_painted_over_a_patch_after_its_text() {
         );
     }
 }
+
+/// A formula in a right-to-left table cell is painted over a patch of what
+/// lies under the cell: the page background, and in a striped row the stripe
+/// over it, as egui_extras paints the row (devlog 140).
+#[cfg(feature = "math")]
+#[test]
+fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
+    let doc = format!(
+        "{ENGLISH}\n\n| שלום $x^2$ | b |\n|---|---|\n| עולם $x^2$ | d |\n| סכום $x^2$ | f |\n"
+    );
+    let (steps, panel_fill) = math_frames(&doc, vec2(30.0, 20.0));
+    let faint_bg = context().global_style().visuals.faint_bg_color;
+    let images: Vec<(usize, egui::Rect)> = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            Step::Image(r) => Some((i, *r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 3, "three formulas; steps {steps:#?}");
+    let patch_with = |image: &egui::Rect, fill: egui::Color32, before: usize| {
+        steps[..before].iter().rposition(|s| {
+            matches!(s, Step::Fill(r, f) if *f == fill
+                && r.contains_rect(image.shrink(0.5))
+                && (r.width() - image.width()).abs() < 1.0)
+        })
+    };
+    // The header is the table's first row, which egui_extras stripes.
+    let (header_at, header) = images[0];
+    let base = patch_with(&header, panel_fill, header_at).expect("the header formula's patch");
+    let stripe = patch_with(&header, faint_bg, header_at)
+        .expect("the header formula's patch in the stripe's colour");
+    assert!(base < stripe, "the stripe goes over the background patch");
+    let (body_at, body) = images[1];
+    assert!(
+        patch_with(&body, panel_fill, body_at).is_some(),
+        "the body formula's patch"
+    );
+    assert!(
+        patch_with(&body, faint_bg, body_at).is_none(),
+        "the second row is not striped, so its patch is the page background only"
+    );
+    // The third row is striped again.
+    let (third_at, third) = images[2];
+    assert!(
+        patch_with(&third, faint_bg, third_at).is_some(),
+        "the third row's formula needs the stripe over its patch; steps {steps:#?}"
+    );
+}

@@ -407,9 +407,9 @@ fn rtl_block_starts(
             Event::Start(Tag::Item) if containers == 0 && block_is_rtl(rest, true) => {
                 starts.insert(span.start);
             }
-            // An inline formula is painted over a patch of the page background,
-            // and table rows are striped.
-            Event::Start(Tag::TableCell) if block_is_rtl(rest, false) => {
+            // An inline formula is painted over a patch of what lies under
+            // it: in a table cell, the row's stripe too (devlog 140).
+            Event::Start(Tag::TableCell) if block_is_rtl(rest, true) => {
                 starts.insert(span.start);
             }
             _ => {}
@@ -533,6 +533,9 @@ struct RtlBlock {
     task: Option<(bool, Range<usize>)>,
     /// Inline formulas, in order.
     math: Vec<RtlMath>,
+    /// The stripe egui_extras paints under a table cell's row, if any: a
+    /// formula's patch repeats it over the page background (devlog 140).
+    stripe: Option<egui::Color32>,
 }
 
 /// An inline formula inside a right-to-left block, with how many texts and
@@ -667,7 +670,13 @@ fn append_math_placeholder(
 /// background over the whole box, because egui recolours selected glyphs and
 /// the placeholders would show; then the image at the top of the box, whose
 /// bottom is the row's bottom, as `render_math_with_layout` places it.
-fn paint_rtl_math(ui: &Ui, galley: &egui::Galley, galley_pos: egui::Pos2, slots: Vec<RtlMathSlot>) {
+fn paint_rtl_math(
+    ui: &Ui,
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+    slots: Vec<RtlMathSlot>,
+    stripe: Option<egui::Color32>,
+) {
     // Placeholder glyphs in galley (logical) order: (left, right, top, bottom,
     // ink). The ink is the replacement box epaint draws for the glyph, which
     // can reach below the row.
@@ -711,6 +720,11 @@ fn paint_rtl_math(ui: &Ui, galley: &egui::Galley, galley_pos: egui::Pos2, slots:
         }
         ui.painter()
             .rect_filled(patch, 0.0, ui.visuals().panel_fill);
+        // In a striped table row, the stripe over the page background, as
+        // egui_extras paints it under the cell.
+        if let Some(stripe) = stripe {
+            ui.painter().rect_filled(patch, 0.0, stripe);
+        }
         let image = egui::Rect::from_min_size(
             egui::pos2(left, bottom - (slot.size.y + slot.lift)),
             slot.size,
@@ -744,7 +758,11 @@ fn render_rtl_block(
     options: &CommonMarkOptions,
 ) -> Option<(std::sync::Arc<egui::Galley>, egui::Rect)> {
     let RtlBlock {
-        texts, links, math, ..
+        texts,
+        links,
+        math,
+        stripe,
+        ..
     } = block;
     if texts.is_empty() && links.is_empty() && math.is_empty() {
         return None;
@@ -858,7 +876,7 @@ fn render_rtl_block(
     // The label placed the galley's origin at its right edge (Align::RIGHT).
     let galley_pos = response.rect.right_top();
     if !slots.is_empty() {
-        paint_rtl_math(ui, &galley, galley_pos, slots);
+        paint_rtl_math(ui, &galley, galley_pos, slots, stripe);
     }
 
     let placed = Some((galley.clone(), response.rect));
@@ -5117,6 +5135,9 @@ impl CommonMarkViewerInternal {
                                                 last_row_laid_out.set(true);
                                             }
                                             let row = &table_rows[row_ui.index()];
+                                            // egui_extras stripes every other row,
+                                            // starting with the first (`striped(true)`).
+                                            let striped_row = row_ui.index() % 2 == 0;
                                                 for col in row {
                                                     row_ui.col(|ui| {
                                                         ui.style_mut().wrap_mode =
@@ -5147,8 +5168,12 @@ impl CommonMarkViewerInternal {
                                                                     .then(|| cache.is_rtl_block(span.start))
                                                                 }) == Some(true);
                                                                 if rtl {
-                                                                    self.rtl_paragraph =
-                                                                        Some(RtlBlock::default());
+                                                                    self.rtl_paragraph = Some(RtlBlock {
+                                                                        stripe: striped_row.then(|| {
+                                                                            ui.visuals().faint_bg_color
+                                                                        }),
+                                                                        ..RtlBlock::default()
+                                                                    });
                                                                 }
                                                                 ui.horizontal_wrapped(|ui| {
                                                                     for (e, src_span) in col {
@@ -5924,6 +5949,7 @@ impl CommonMarkViewerInternal {
                         links: std::mem::take(&mut self.current_heading_links),
                         task: None,
                         math: std::mem::take(&mut self.current_heading_math),
+                        stripe: None,
                     };
                     render_rtl_block(ui, cache, block, self.column_right, max_width, options);
                 } else if !self.current_heading_rich_texts.is_empty()
@@ -6655,11 +6681,15 @@ mod tests {
             usize::from(math)
         );
         // …and painted over a patch of the page background. Blockquotes and
-        // alerts only draw a bar; table rows are striped; a link would need its
-        // click target to cover the formula.
+        // alerts only draw a bar; in a table cell the patch repeats the row's
+        // stripe (devlog 140); a link would need its click target to cover the
+        // formula.
         assert_eq!(marked("> שלום $x^2$ עולם\n"), math);
         assert!(!marked("[שלום $x^2$](a.md) עולם\n"));
-        assert!(rtl_items_and_cells("| a |\n|---|\n| שלום $x^2$ |\n").is_empty());
+        assert_eq!(
+            rtl_items_and_cells("| a |\n|---|\n| שלום $x^2$ |\n").len(),
+            usize::from(math)
+        );
         // Currency is text, with or without math.
         assert!(marked("שלום $5 ו-$10\n"));
     }
