@@ -468,12 +468,11 @@ fn block_is_rtl(
     for (index, (event, _)) in events.iter().enumerate() {
         match event {
             // A local image's box is reserved in the galley like a formula's
-            // (devlog 141). A remote one may be blocked, which the
-            // left-to-right path draws as a button; one inside a link would
-            // need the link's click target to cover it.
+            // (devlog 141), inside a link among the link's words (devlog 155).
+            // A remote one may be blocked, which the left-to-right path draws
+            // as a button.
             Event::Start(Tag::Image { dest_url, .. })
                 if allow_images
-                    && links == 0
                     && !egui_commonmark_backend_extended::misc::is_remote_image_uri(dest_url) =>
             {
                 image_depth += 1
@@ -6614,13 +6613,19 @@ impl CommonMarkViewerInternal {
                 if let Some(image) = self.image.take() {
                     // In a right-to-left block the image is placed inside the
                     // block's galley, among its words (devlog 141).
+                    // Inside a link it goes among the link's words (devlog
+                    // 155). Its own click opens the image viewer, as in
+                    // left-to-right text; a link holding nothing but the
+                    // image is dropped there too, and the image laid out where
+                    // the link was.
+                    let in_link = self.link.as_ref().map(|link| link.text.len());
                     if self.text_style.heading.is_some() && self.current_heading_rtl {
                         self.current_heading_math.push(RtlMath {
                             texts: self.current_heading_rich_texts.len(),
                             links: self.current_heading_links.len(),
                             latex: String::new(),
                             image: Some(image),
-                            in_link: None,
+                            in_link,
                         });
                     } else if let Some(block) = self.rtl_paragraph.as_mut() {
                         block.math.push(RtlMath {
@@ -6628,7 +6633,7 @@ impl CommonMarkViewerInternal {
                             links: block.links.len(),
                             latex: String::new(),
                             image: Some(image),
-                            in_link: None,
+                            in_link,
                         });
                     } else {
                         image.end(ui, cache, options);
@@ -7219,12 +7224,15 @@ mod tests {
 
     #[test]
     fn rtl_blocks_skip_paragraphs_with_widgets() {
-        // A local image is reserved in the galley (devlog 141); a remote one
-        // may be drawn as a button, and one in a link would need the link's
-        // click range.
+        // A local image is reserved in the galley (devlog 141), also inside a
+        // link (devlog 155); a remote one may be drawn as a button.
         assert_eq!(rtl_blocks("שלום ![x](a.png)\n"), vec!["שלום ![x](a.png)"]);
         assert!(rtl_blocks("שלום ![x](https://e.com/a.png)\n").is_empty());
-        assert!(rtl_blocks("שלום [![x](a.png)](b.md)\n").is_empty());
+        assert_eq!(
+            rtl_blocks("שלום [![x](a.png)](b.md)\n"),
+            vec!["שלום [![x](a.png)](b.md)"]
+        );
+        assert!(rtl_blocks("שלום [![x](https://e.com/a.png)](b.md)\n").is_empty());
         // Alt text does not set the direction.
         assert!(rtl_blocks("![שלום](a.png) hello\n").is_empty());
         // A table cell with an image keeps the left-to-right path.
