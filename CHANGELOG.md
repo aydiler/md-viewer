@@ -7,6 +7,9 @@ All notable changes to markdown-viewer will be documented in this file.
 ### Added
 - **Ctrl+P opens a file in the open folder by name (#334).** Type a few letters of a file's name and pick it from the list: Enter opens it in the current tab, Ctrl+Enter in a new one. Letters may be spread out (`instnot` finds `installation-notes.md`), and matches at word starts come first. With nothing typed the list starts with recent files, the one before the current document at the top, so Ctrl+P then Enter switches back. Also in File → Quick Open….
 
+### Fixed
+- **A large table of short values opens faster (#340).** Opening a table measured each of its cells by laying the text out, even where a cell plainly fits its column: a 1 MB table of ids, dates and amounts took about 0.6 s before the first frame showed. md-viewer now estimates a text's width from its letters and lays out only the cells whose estimate leaves the answer open: that table opens in about 0.4 s. Tables of up to a few thousand cells look exactly as before; in a larger one a column can come out about a point wider or narrower, which may move a line break. A large table whose cells wrap onto several lines still opens at about the old speed.
+
 ## [0.3.16] - 2026-11-29
 
 The outline follows the section you are reading and can copy a section as Markdown, `[[wikilinks]]` link notes, and `md-viewer` opens a folder or Markdown piped to it. Large documents scroll smoothly: long lists, list items, blockquotes and tables lay out only what is near the view, the find bar no longer freezes on large files, and a 1 MB table opens in half the time. Hebrew and Arabic text keeps its right-to-left layout with images, formulas in tables and links, and later paragraphs of list items.

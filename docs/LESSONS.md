@@ -2113,3 +2113,11 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Cause:** egui's `ScrollArea` rounds its content rect to whole pixels. A code block (or wide table) lays out inside its own horizontal scroll area, so when the document is scrolled by a fractional amount its content snaps by up to a pixel, while text outside a nested scroll area does not.
 
 **Testing:** compare positions at whole-point scroll offsets, or allow a pixel for content inside nested scroll areas.
+
+## egui's `__run_test_ui` has no fonts
+
+**Context:** Devlog 160 — tests of a width bound built from `glyph_width`.
+
+**Cause:** `egui::__run_test_ui` calls `ctx.set_fonts(FontDefinitions::empty())`, so no character has a glyph there: `has_glyph` is false and `glyph_width` is 0 for everything. Code that falls back when a glyph is missing passes every test there without its main path running. egui's default fonts in turn lack most non-Latin scripts, so a check that refuses Hebrew or Devanagari may pass only because the glyph is missing.
+
+**Fix:** run such tests in a `Context::default()` (egui's default fonts) through `ctx.run_ui(..)` and `drop_without_applying_deltas()`, and test a character rule directly as well as through the fonts.

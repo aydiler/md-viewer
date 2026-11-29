@@ -115,6 +115,8 @@ pub use parsers::pulldown::rtl_link_spans_for_test;
 pub use parsers::pulldown::table_cells_measured_for_test;
 #[doc(hidden)]
 pub use parsers::pulldown::tables_parsed_for_test;
+#[doc(hidden)]
+pub use parsers::pulldown::{set_table_width_bounds_for_test, table_texts_shaped_for_test};
 
 #[cfg(feature = "macros")]
 pub use egui_commonmark_macros_extended::*;
