@@ -37,7 +37,8 @@ folder opened in the Explorer` in the error bar, like a broken Markdown link.
 - [x] `CommonMarkViewer::wikilinks(true)` (off by default) turns on
   pulldown-cmark's `ENABLE_WIKILINKS` in the renderer's parse.
 - [x] A wikilink's destination is `wikilink_destination(target)` =
-  `[[target]]`; md-viewer registers a link hook for it.
+  `[[target]]`; md-viewer registers a link hook for each wikilink the viewer
+  draws as a link, found by the viewer's own parse (`wikilink_destinations`).
 - [x] Embeds that do not name an image become links; `[[…]]` whose target
   holds a bracket goes back to text (`settle_wikilinks`).
 - [x] Resolution: same folder, then the open folder's root, then the open
@@ -98,6 +99,32 @@ Checked with a probe over 35 inputs:
   `item.end = end_ix + 2`). The app's lockfile has 0.13.4, the renderer
   workspace's has 0.13.0, so nothing here depends on the end of that range:
   restored text closes its `]]` after the last event inside.
+
+### Hooks come from the viewer's parse, not the app's
+
+The first version registered a hook for every `WikiLink` link and image of
+`parse_document`'s parse. That parse runs pulldown-cmark with
+`Options::all()`, not the viewer's `parse_events`. So it neither settles the
+wikilinks nor rewrites `\(…\)` delimiters, and it hooked three kinds of
+`[[…]]` the viewer never draws as links:
+- the target `1, 2], [3, 4` of `[[1, 2], [3, 4]]`, which the viewer shows as
+  text;
+- `[[a]]` inside a `\(…\)` formula;
+- image embeds such as `![[pic.png]]`.
+
+A hook that nothing draws is never clicked, but `resolve_wikilinks` resolves
+every hook. One it cannot find makes a document in the open folder walk the
+folder, so a page of matrices walked it for a note named `1, 2], [3, 4`
+(release review of #325).
+
+`parse_document` now takes these hooks from the renderer's
+`wikilink_destinations(text, math, frontmatter)`. It runs `parse_events` with
+the viewer's flags and returns the destination of each `WikiLink` link left
+after settling. It parses only text that holds `[[`, so a document without
+wikilinks costs nothing more. One with wikilinks is parsed once more on load,
+twice with math on (`context_ranges` first). The collector's `WikiLink` arm
+stays, empty, so a `[[note.md]]` does not also register `note.md` as a
+Markdown link.
 
 ### A link hook is also an auto-link pattern
 
@@ -241,6 +268,7 @@ pub fn wikilink_target(destination: &str) -> Option<&str>;
 | `CommonMarkViewer::wikilinks()` | Opt in; changes the parse, like `render_frontmatter` |
 | `parse_events(.., wikilinks_enabled)` | Adds `ENABLE_WIKILINKS`, runs `settle_wikilinks` before coalescing |
 | `settle_wikilinks()` (`parsers/wikilinks.rs`) | Non-image embed → link; bracketed target → source text |
+| `wikilink_destinations(text, math, frontmatter)` | The viewer's parse of `text` (none without `[[`): each wikilink link's destination, sorted, for the app's hooks |
 | `start_tag(Tag::Link)` | A `WikiLink` gets `wikilink_destination(dest_url)`; LTR, RTL and heading links all read it from there |
 | `registered_auto_link_ranges`, `registered_exact_auto_link` | Skip wikilink destinations |
 | `follow_link` | A wikilink without a hook does nothing |
@@ -280,7 +308,7 @@ struct Tab {
 
 | Function | Purpose |
 |----------|---------|
-| `LinkCollector::event` | Registers `[[target]]` for every `WikiLink` link or image |
+| `LinkCollector::add_wikilinks()` | From `parse_document`: hooks `wikilink_destinations(content, true, true)` (the `math` feature, `render_frontmatter(true)`); `event` skips `WikiLink` links |
 | `Tab::resolve_wikilinks()` | Called each frame before the hook check; recomputes only when the stamp changed; returns whether a note of a document in the open folder was not found |
 | `split_wikilink()` | Hook key → note and heading (`#Parent#Child` → `Child`) |
 | `NoteIndex` | The loaded tree's files by lower-cased name plus the walked notes; `find` returns every path-suffix match, nearest the root first |
@@ -304,7 +332,9 @@ from elsewhere does not link into an unrelated folder.
   `wikilinks_resolve_again_when_the_explorer_loads_a_folder`,
   `wikilink_clicks_open_notes_in_place_or_in_a_new_tab` (label, Ctrl+Click
   with heading, unresolved error, same-document heading, Back, heading in
-  another note), `wikilinks_are_hooked_by_their_brackets_not_by_prose_words`.
+  another note), `wikilinks_are_hooked_by_their_brackets_not_by_prose_words`
+  (also through `parse_document`), `only_the_wikilinks_the_viewer_draws_are_hooked`
+  (bracketed prose, `\(…\)` and `\[…\]` math, image embeds: no hook).
 - `src/main.rs`, the walk: `note_walk_lists_notes_by_the_explorer_rules`
   (nested folders, `.txt` and `.MD`, hidden files and folders, an image, a
   file without extension, a folder named `folder.md`, a note ten folders down
@@ -328,7 +358,10 @@ from elsewhere does not link into an unrelated folder.
   one level deeper than Expand All, a stale list counting as fresh, no wait
   for a loading tree.
 - Renderer `parsers/wikilinks.rs`: every form's destination and shown text,
-  off unless enabled, embeds, bracketed prose restored byte for byte, code.
+  off unless enabled, embeds, bracketed prose restored byte for byte, code;
+  `wikilink_destinations` gives each drawn link once and nothing for
+  bracketed prose, math, image embeds, code and frontmatter, and the math and
+  frontmatter flags change what it finds.
 - `tests/wikilinks.rs` (root workspace, patched epaint): clicking each form
   fires its `[[target]]` hook; a wikilink in a Hebrew paragraph follows on a
   click on its glyphs and not on the prose; `[[1, 2], [3, 4]]` and

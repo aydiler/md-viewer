@@ -17,7 +17,7 @@ use clap::Parser;
 use eframe::egui;
 use egui::Widget;
 use egui_commonmark_extended::{
-    header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, CommonMarkViewer,
+    header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
 };
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
@@ -2924,13 +2924,13 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
     for event in pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()) {
         links.event(&event);
     }
+    links.add_wikilinks(content);
     links.finish()
 }
 
 /// The outline and the link hooks of a document from one parse. Loading a
-/// document used to parse it once for each (devlog 110). `Options::all()`
-/// includes `ENABLE_WIKILINKS`, which the viewer turns on with
-/// `.wikilinks(true)`: both parses must find the same `[[…]]` links.
+/// document used to parse it once for each (devlog 110). The `[[…]]` hooks
+/// come from the renderer's parse instead, only when the text holds `[[`.
 fn parse_document(content: &str, document_path: &Path) -> (ParsedHeaders, Vec<String>) {
     let mut headers = HeaderCollector::new(content);
     let mut links = LinkCollector::new(document_path);
@@ -2940,6 +2940,7 @@ fn parse_document(content: &str, document_path: &Path) -> (ParsedHeaders, Vec<St
         headers.event(&event, &range);
         links.event(&event);
     }
+    links.add_wikilinks(content);
     (headers.finish(), links.finish())
 }
 
@@ -2970,23 +2971,14 @@ impl<'p> LinkCollector<'p> {
             pulldown_cmark::Event::End(pulldown_cmark::TagEnd::CodeBlock) => {
                 self.in_code_block = false;
             }
-            // `[[note]]`, and `![[note]]`, which the renderer shows as a link
-            // unless it names an image: hooked by the destination the renderer
-            // gives them, resolved by `Tab::resolve_wikilinks` (devlog 149).
-            pulldown_cmark::Event::Start(
-                pulldown_cmark::Tag::Link {
-                    link_type: pulldown_cmark::LinkType::WikiLink { .. },
-                    dest_url,
-                    ..
-                }
-                | pulldown_cmark::Tag::Image {
-                    link_type: pulldown_cmark::LinkType::WikiLink { .. },
-                    dest_url,
-                    ..
-                },
-            ) => {
-                self.links.insert(wikilink_destination(dest_url));
-            }
+            // `[[…]]` links are hooked by `add_wikilinks`: this parse is not
+            // the viewer's, which leaves bracketed prose and `\(…\)` math
+            // unlinked, and shows an embed that names no image as a link.
+            // Here a `[[note.md]]` would also pass for a Markdown link.
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                link_type: pulldown_cmark::LinkType::WikiLink { .. },
+                ..
+            }) => {}
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
                 let destination = dest_url.as_ref();
                 if is_local_markdown_link(destination) || destination.starts_with('#') {
@@ -3001,6 +2993,15 @@ impl<'p> LinkCollector<'p> {
             }
             _ => {}
         }
+    }
+
+    /// Hook every wikilink the viewer draws as a link by the destination it
+    /// gives the link (`[[target]]`), for `Tab::resolve_wikilinks` (devlog
+    /// 149). The flags are the viewer's: the renderer's `math` feature and
+    /// `.render_frontmatter(true)`.
+    fn add_wikilinks(&mut self, content: &str) {
+        self.links
+            .extend(wikilink_destinations(content, true, true));
     }
 
     fn finish(self) -> Vec<String> {
@@ -10419,7 +10420,7 @@ mod tests {
     /// with every folder loaded, as after Expand All.
     fn wikilink_vault(name: &str) -> (PathBuf, FileExplorer) {
         let root = std::env::temp_dir().join(format!(
-            "md-viewer-135-{name}-{}-{}",
+            "md-viewer-149-{name}-{}-{}",
             std::process::id(),
             now_epoch_secs()
         ));
@@ -10608,22 +10609,42 @@ mod tests {
 
     #[test]
     fn wikilinks_are_hooked_by_their_brackets_not_by_prose_words() {
-        let document = std::env::temp_dir().join("md-viewer-135-hooks/index.md");
+        let document = std::env::temp_dir().join("md-viewer-149-hooks/index.md");
         let content = "[[notes]], [[notes|Notes]], notes, `[[code]]`, ![[pic.png]], \
                        ![[note#Part]]\n\n```\n[[block]]\n```\n";
-        // An embed is hooked too: the renderer shows one that names no image
-        // as a link.
+        // An embed is hooked when the renderer shows it as a link: when it
+        // names no image.
         assert_eq!(
             parse_local_links(content, &document),
-            ["[[note#Part]]", "[[notes]]", "[[pic.png]]"]
+            ["[[note#Part]]", "[[notes]]"]
         );
+        let (_, links) = parse_document(content, &document);
+        assert_eq!(links, ["[[note#Part]]", "[[notes]]"]);
+    }
+
+    /// The wikilinks the renderer leaves as text get no hook, so a document
+    /// holding them does not walk the folder for notes it never links (#325
+    /// review).
+    #[test]
+    fn only_the_wikilinks_the_viewer_draws_are_hooked() {
+        let document = std::env::temp_dir().join("md-viewer-149-hooks/index.md");
+        for content in [
+            "The matrix [[1, 2], [3, 4]] is invertible.",
+            "A formula \\([[a]]\\) and \\[[[b]]\\].",
+            "![[pic.png]] and ![[Photo.JPEG|200]]",
+        ] {
+            let (_, links) = parse_document(content, &document);
+            assert!(links.is_empty(), "{content:?}: {links:?}");
+        }
+        let (_, links) = parse_document("[[a.md]] and [[b]]", &document);
+        assert_eq!(links, ["[[a.md]]", "[[b]]"]);
     }
 
     /// A folder holding `files` (paths inside it), for the note walk tests
     /// (devlog 149).
     fn note_walk_folder(name: &str, files: &[&str]) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "md-viewer-135-walk-{name}-{}-{}",
+            "md-viewer-149-walk-{name}-{}-{}",
             std::process::id(),
             now_epoch_secs()
         ));

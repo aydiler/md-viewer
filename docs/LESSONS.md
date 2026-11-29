@@ -26,11 +26,11 @@ cache.add_link_hook("#section");
 **Gotcha:** the renderer links every prose occurrence of a registered hook (`registered_auto_link_ranges`) and inline code equal to one (`registered_exact_auto_link`); that is how a bare `guide.md` mention becomes clickable. Registering a hook for a wikilink target such as `notes` would link every word "notes". Wikilinks therefore carry the destination `[[notes]]` (`wikilink_destination`), which both auto-link paths skip.
 **Also:**
 - pulldown-cmark 0.13 with `ENABLE_WIKILINKS` pairs the first `[[` with the last `]]`: `[[1, 2], [3, 4]]` is a link to `1, 2], [3, 4`. `settle_wikilinks` turns a target holding `[` or `]` back into text.
-- `Options::all()` includes `ENABLE_WIKILINKS`, so the app's own parse had wikilinks before the renderer did. Check what `all()` turns on before assuming two parses agree.
+- `Options::all()` includes `ENABLE_WIKILINKS`, so the app's own parse had wikilinks before the renderer did. Check what `all()` turns on before assuming two parses agree. Even with the same options they differ: the viewer's `parse_events` also settles wikilinks and rewrites `\(…\)` math. Anything that must match what the viewer draws, such as wikilink hooks, comes from the renderer's parse (`wikilink_destinations`).
 - 0.13.0 ends a wikilink's range one byte early (0.13.4 fixed it); the renderer workspace locks 0.13.0, the app 0.13.4.
 - `FileExplorer.tree` is lazy: a folder's files are there only after it was expanded, restored or loaded by Expand All. Anything that searches "the open folder" through it misses collapsed folders; wikilinks walk the folder separately (`FolderNotes`).
 - notify-debouncer-mini reports every change as `DebouncedEventKind::Any`: a create, a write and a remove look the same. To tell whether a file came or went, compare its existence now with what you listed (`FolderNotes::changed_by`). And the Explorer watches only the root and expanded folders, so nothing is reported from inside a collapsed folder. Reports that arrive while a background walk runs have no list to compare with yet: keep them and judge them when the walk lands (`PendingNoteWalk::changed`), or an agent saving the open note marks every walk stale.
-**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/wikilinks.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/main.rs`, `docs/devlog/135-wikilinks.md`
+**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/wikilinks.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/main.rs`, `docs/devlog/149-wikilinks.md`
 
 ### Line height not exposed by default
 **Context:** Wanted to set 1.5x line height for readability

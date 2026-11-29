@@ -1,5 +1,5 @@
 //! Obsidian-style wikilinks (`CommonMarkViewer::wikilinks`, md-viewer devlog
-//! 135), settled after pulldown-cmark has found them.
+//! 149), settled after pulldown-cmark has found them.
 //!
 //! pulldown-cmark turns `[[target]]` into a link and `![[target]]` into an
 //! image, both with `LinkType::WikiLink`. Two of its answers are not what a
@@ -85,6 +85,34 @@ pub(crate) fn settle_wikilinks(
         last_end = settled.1.end;
         settled
     })
+}
+
+/// The destination of every wikilink the viewer draws as a link in `text`
+/// ([`crate::wikilink_destination`]), each once and sorted, for an app that
+/// registers them as link hooks. `math` and `frontmatter` must be the
+/// viewer's: math is on with the `math` feature or a `math_fn`, frontmatter
+/// with `render_frontmatter`. The text is parsed as the viewer parses it, so
+/// bracketed prose, a wikilink inside a `\(…\)` formula and an embed that
+/// names an image give none. Text without `[[` is not parsed.
+pub fn wikilink_destinations(text: &str, math: bool, frontmatter: bool) -> Vec<String> {
+    if !text.contains("[[") {
+        return Vec::new();
+    }
+    let mut destinations: Vec<String> =
+        super::latex_delimiters::parse_events(text, math, frontmatter, true)
+            .into_iter()
+            .filter_map(|(event, _)| match event {
+                Event::Start(Tag::Link {
+                    link_type: LinkType::WikiLink { .. },
+                    dest_url,
+                    ..
+                }) => Some(crate::wikilink_destination(&dest_url)),
+                _ => None,
+            })
+            .collect();
+    destinations.sort();
+    destinations.dedup();
+    destinations
 }
 
 /// Obsidian forbids `[` and `]` in note names, so a target holding one is
@@ -231,5 +259,37 @@ mod tests {
         assert!(links("`[[name]]`").is_empty());
         assert!(links("```\n[[name]]\n```\n").is_empty());
         assert!(links("    [[name]]\n").is_empty());
+    }
+
+    #[test]
+    fn destinations_are_those_of_the_links_the_viewer_draws() {
+        use super::wikilink_destinations;
+        assert_eq!(
+            wikilink_destinations(
+                "[[note]], [[note|label]], ![[Beta]], [[a#H]] and [[note]]",
+                true,
+                true
+            ),
+            ["[[Beta]]", "[[a#H]]", "[[note]]"]
+        );
+        let frontmatter = "---\ntitle: '[[x]]'\n---\n";
+        for text in [
+            "The matrix [[1, 2], [3, 4]] is invertible.",
+            r"\([[a]]\)",
+            r"\[[[a]]\]",
+            "![[pic.png]]",
+            "`[[code]]`",
+            frontmatter,
+            "no wikilink",
+        ] {
+            assert!(
+                wikilink_destinations(text, true, true).is_empty(),
+                "{text:?}"
+            );
+        }
+        // The flags change what the viewer draws: without math `\(` is an
+        // escaped bracket, without frontmatter the block is a heading.
+        assert_eq!(wikilink_destinations(r"\([[a]]\)", false, true), ["[[a]]"]);
+        assert_eq!(wikilink_destinations(frontmatter, true, false), ["[[x]]"]);
     }
 }

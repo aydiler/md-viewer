@@ -105,6 +105,7 @@ pub use egui_commonmark_backend_extended::{
     cached_inline_math_height, cached_inline_math_size, render_math, render_math_in_table,
     seed_inline_math_size_for_test,
 };
+pub use parsers::wikilinks::wikilink_destinations;
 
 #[doc(hidden)]
 pub use parsers::pulldown::quote_events_laid_out_for_test;
