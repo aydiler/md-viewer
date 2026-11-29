@@ -1142,3 +1142,71 @@ fn rtl_inline_math_inside_a_link_is_part_of_the_link() {
         }
     }
 }
+
+/// A local image inside a link in a right-to-left paragraph takes its place
+/// among the link's words, inside the link's character range, and the
+/// paragraph stays one galley at the right edge (devlog 155). As in
+/// left-to-right text, a link holding nothing but the image is the image.
+#[test]
+fn rtl_inline_image_inside_a_link_is_laid_out_in_the_paragraph() {
+    for (doc, placed, what) in [
+        (
+            format!("{ENGLISH}\n\nשלום [קישור ![x](test://a.png) כאן](b.md) עולם\n"),
+            "קישור \u{FFFC}",
+            "text and image",
+        ),
+        (
+            format!("{ENGLISH}\n\nשלום [![x](test://a.png)](b.md) עולם\n"),
+            "שלום \u{FFFC}",
+            "image only",
+        ),
+    ] {
+        let (ctx, mut cache) = image_context();
+        let mut frame = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            frame = image_frame(&ctx, &mut cache, &doc, input());
+        }
+        let (texts, images) = frame;
+        let english = texts
+            .iter()
+            .find(|(t, _)| t.contains("Reference paragraph"))
+            .expect("reference paragraph")
+            .1;
+        let right = english.left() + COLUMN_WIDTH as f32;
+        let (text, rtl) = texts
+            .iter()
+            .find(|(t, _)| t.contains("שלום"))
+            .unwrap_or_else(|| panic!("{what}: the RTL paragraph"));
+        assert!(
+            text.contains("עולם") && (rtl.right() - right).abs() <= 4.0,
+            "{what}: {text:?} at {rtl:?} should be one galley ending at {right:.1}"
+        );
+        assert!(
+            text.contains(placed),
+            "{what}: the image's placeholder is not in its place in {text:?}"
+        );
+        let [image] = images[..] else {
+            panic!("{what}: expected one image, painted {images:?}")
+        };
+        assert!(
+            rtl.expand(0.5).contains_rect(image),
+            "{what}: the image {image:?} lies outside the paragraph {rtl:?}"
+        );
+        if what == "text and image" {
+            let spans = egui_commonmark_extended::rtl_link_spans_for_test();
+            let (_, ranges) = spans
+                .iter()
+                .rev()
+                .find(|(galley_text, _)| galley_text == text)
+                .unwrap_or_else(|| panic!("{what}: no link in {text:?}"));
+            for (index, chr) in text.chars().enumerate() {
+                if chr == '\u{FFFC}' {
+                    assert!(
+                        ranges.iter().any(|range| range.contains(&index)),
+                        "{what}: placeholder {index} lies outside the link {ranges:?}"
+                    );
+                }
+            }
+        }
+    }
+}
