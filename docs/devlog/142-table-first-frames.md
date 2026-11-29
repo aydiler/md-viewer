@@ -1,6 +1,6 @@
 # Feature: A new table measures its rows once
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `perf/table-first-frame`
 **Date:** 2026-11-29
 
@@ -51,6 +51,23 @@ A new table now measures each cell once while it settles.
   cells while a 300-row table settles, rows stacked, height equal to a fresh
   layout. `main` measures 2,408.
 - `row_heights_survive_a_width_change_below_the_tolerance` (unit).
+
+## Results
+
+The app on Xvfb, probe builds of `main` and the branch, three runs each, the
+first 8 frames after opening:
+
+| Table | `main` | Branch | Row-height cache misses |
+|---|---|---|---|
+| 200 KB | 301–311 ms | 162–167 ms | 4 → 1 |
+| 1 MB | 1270–1291 ms | 604–610 ms | 4 → 1 |
+
+The 470 ms frame 3 of the 1 MB table is gone; frame 1 drops from about 685 to
+580 ms. The document's extent after 8 frames is the same to the tenth of a
+point, and a screenshot of the 200 KB table is pixel-identical to `main`.
+
+Mutations, each caught: no body reuse, a zero tolerance, a tolerance of 1 pt,
+no item-spacing check, no column-count check.
 
 ## Future Improvements
 

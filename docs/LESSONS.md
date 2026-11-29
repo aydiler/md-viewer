@@ -2022,3 +2022,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** `prepare_show` installs egui_extras' loaders on the renderer's first frame, and egui asks the most recently added loader first. egui_extras' image loader answers a `test://` uri with `NoMatchingBytesLoader` rather than `NotSupported`, so a test loader added earlier is never reached and the image paints as ⚠ with no size.
 
 **Fix:** run one frame of the viewer first, then `ctx.add_image_loader` (`image_context` in `tests/rtl_alignment.rs`).
+
+### egui_extras hands stored column widths back a float ulp off
+**Context:** Devlog 142 — a new 1 MB table measured every row three times while it settled.
+
+**Root cause:** on a table's third and fourth frames, `body.widths()` returns the stored column widths a float ulp off (113.23887 → 113.23886). A cache keyed on the widths' exact bits misses, and every row is measured again: 470 ms for 8,536 rows.
+
+**Fix:** compare cached widths with a tolerance (`row_keys_match`, 0.01 pt). To find such misses, log the cache's misses with old and new keys in a probe build; the counts per frame (`table_cells_measured_for_test`) show the pattern headless too.
