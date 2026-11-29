@@ -1,6 +1,6 @@
 # Feature: Inline images in right-to-left text
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `fix/rtl-inline-images`
 **Date:** 2026-11-29
 
@@ -77,6 +77,20 @@ one frame first.
 - `clicking_an_rtl_inline_image_opens_it`.
 - `rtl_paragraph_with_remote_image_keeps_the_old_path`.
 
+## Xvfb comparison with `main`
+
+On `main` every right-to-left block with an image was drawn on the
+left-to-right path and its pieces overlapped at the left edge. On the branch
+the paragraph, heading, list item and a wrapped Arabic paragraph sit at the
+right edge with the image among the words; the English paragraph above is
+pixel-identical. The table cell with an image keeps the left-to-right path.
+
+The table below is 14 px wider on the branch. That comes from the heading: on
+`main`, any right-to-left heading (plain, or with a formula) makes a later
+table 14 px wider, ending past the column's right edge; the heading with an
+image now takes that path too. A separate fix.
+
 ## Future Improvements
 
 - Images inside links in right-to-left text.
+- A right-to-left heading widens a later table past the column (see above).
