@@ -210,6 +210,13 @@ pub fn forget_layout(&mut self);
   (5) render pixel for pixel the same. The one exception is 218 pixels on
   README's first screen, inside its shields.io badges, which each run fetched
   for itself.
+- After the rebase onto `main` 62e23a6, against a build of it: README and
+  CHANGELOG render pixel for pixel the same, and the click and find-bar
+  checks above give the same result. From KEYBOARD_SHORTCUTS' second screen
+  on, the Navigation and Search tables fill the column in some launches and
+  take their content's width in others, `main` against `main` too (3 of 7
+  launches of `main` filled it). Every launch of the branch took the
+  content's width, pixel for pixel like `main`'s launches that did.
 
 ## Future Improvements
 
