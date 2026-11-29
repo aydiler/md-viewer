@@ -37,6 +37,13 @@ outline to the row when it changes.
   document that does not scroll, or scrolls less than that at its top, keeps
   the reading line, so a short README starts with its first heading marked,
   not its last.
+- **Jumps**: a heading the reader jumps to (an outline click or a `#fragment`
+  link) stays marked until the scroll offset leaves where the jump landed
+  (`Tab::jumped_header`). Near the end of the document the jump's scroll is
+  clamped at the end of the range, where the bottom rule would mark a later
+  heading than the one just picked (found in the 0.3.16 release review: a
+  5000 pt document in a 600 pt view, headings at 100, 4450, 4650 and 4850; the
+  jump to the second lands at 4400 and the last heading was marked).
 - **Before the first heading**: nothing is marked.
 - **No position known** (the layout was reset by a reload, or the outline's
   headings do not match the rendered ones): the previous heading stays, unless
@@ -48,7 +55,8 @@ outline to the row when it changes.
   title, Expand All marks the heading again and scrolls the outline to it.
 - **Outline scrolling**: when the marked row changes (another heading, another
   tab), the outline scrolls just far enough to show it with one more row beyond
-  it. Otherwise the outline keeps whatever offset the user scrolled it to.
+  it, above the horizontal scroll bar that long titles bring. Otherwise the
+  outline keeps whatever offset the user scrolled it to.
 - **Fold toggles**: a click on − or + never moves the list. The mark still
   moves with it (to the collapsed heading, or back to the heading inside it),
   but the frame after a toggle records the new row without scrolling to it.
@@ -223,6 +231,7 @@ Unit tests (`src/main.rs`):
 - `a_hidden_active_heading_lights_its_collapsed_ancestor`: nested collapses and Collapse All, with the real `header_is_hidden`
 - `the_outline_scrolls_only_to_bring_the_active_row_into_view`: in view, below, above, clamped at both ends
 - `a_reload_keeps_the_active_heading_until_positions_return`: change detection, reload, a reload with fewer headings, another document
+- `a_heading_jumped_to_near_the_end_stays_active_until_the_reader_scrolls`: the review's case (without the pin the bottom rule marks the last heading), scrolling away, a jump still waiting for its heading's position, a `#fragment` jump, a reload
 
 Xvfb (`:101`, debug build, isolated XDG dirs), with generated documents
 (352-line `medium.md`, 12 chapters × 3 sections and a one-line final section;

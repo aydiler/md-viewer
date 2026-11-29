@@ -714,6 +714,19 @@ const OUTLINE_BOTTOM_BODY_LINES: f32 = 3.0;
 /// text than the rendered one) keeps the highlight instead of scanning.
 const ACTIVE_HEADING_LOOKUPS: usize = 64;
 
+/// A heading the reader jumped to (an outline click or a `#fragment` link).
+/// The outline keeps it active until the reader scrolls: near the end of the
+/// document the jump's scroll is clamped, and the reading-position rule would
+/// pick a later heading than the one just chosen (devlog 145).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JumpedHeader {
+    /// Its `outline_headers` index.
+    index: usize,
+    /// The scroll offset the jump landed at, once no jump or scroll is
+    /// pending any more.
+    landed_at: Option<f32>,
+}
+
 /// What the reading position says about the outline's active heading.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ActiveHeading {
@@ -1641,6 +1654,8 @@ struct Tab {
     /// The outline heading whose section is being read, recomputed after
     /// each document pass (`update_active_header`, devlog 145).
     active_header: Option<usize>,
+    /// The heading the reader jumped to, active until they scroll.
+    jumped_header: Option<JumpedHeader>,
     scroll_offset: f32,
     pending_scroll_offset: Option<f32>,
     /// A heading the outline click or a `#fragment` link wants to scroll to
@@ -1727,6 +1742,7 @@ impl Tab {
             outline_headers: parsed.outline_headers,
             collapsed_headers: HashSet::new(),
             active_header: None,
+            jumped_header: None,
             scroll_offset: 0.0,
             pending_scroll_offset: None,
             pending_header_jump: None,
@@ -1828,6 +1844,28 @@ impl Tab {
     /// heading changed. While no position is known, as right after a reload,
     /// the previous heading stays.
     fn update_active_header(&mut self, body_line_height: f32) -> bool {
+        // A heading the reader jumped to stays active until they scroll away
+        // from where the jump landed.
+        if let Some(jump) = self.jumped_header.as_mut() {
+            let settled =
+                self.pending_header_jump.is_none() && self.pending_scroll_offset.is_none();
+            match jump.landed_at {
+                None if settled => jump.landed_at = Some(self.scroll_offset),
+                Some(landed) if (self.scroll_offset - landed).abs() > 1.0 => {
+                    self.jumped_header = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(index) = self
+            .jumped_header
+            .map(|jump| jump.index)
+            .filter(|&index| index < self.outline_headers.len())
+        {
+            let changed = self.active_header != Some(index);
+            self.active_header = Some(index);
+            return changed;
+        }
         let headers = &self.outline_headers;
         // Headings before the end of the measured part have a position.
         let measured = match self.cache.measured_source_end(self.id) {
@@ -1866,6 +1904,8 @@ impl Tab {
         self.id = egui::Id::unique(&self.path);
         self.cache = CommonMarkCache::default();
         self.content_version = self.content_version.wrapping_add(1);
+        // The jumped-to heading may have moved or gone.
+        self.jumped_header = None;
         if reset_scroll {
             self.scroll_offset = 0.0;
             self.pending_scroll_offset = None;
@@ -2079,6 +2119,14 @@ fn apply_fragment_navigation(tab: &mut Tab, fragment: &str) -> bool {
             true
         }
         FragmentTarget::Header(header) => {
+            tab.jumped_header = tab
+                .outline_headers
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, header))
+                .map(|index| JumpedHeader {
+                    index,
+                    landed_at: None,
+                });
             let key = header_position_key(header.source_start);
             if let Some(y_pos) = tab.cache.get_header_position(&key) {
                 tab.pending_scroll_offset = Some((y_pos - 50.0).max(0.0));
@@ -4573,6 +4621,12 @@ impl MarkdownApp {
                     .map_or(0.0, |state| state.unclamped_offset().y);
                 let step = row_height + ui.spacing().item_spacing.y;
                 let view = ui.available_height();
+                // Titles wider than the panel bring a horizontal scroll bar,
+                // which covers the bottom of the view: reveal rows above it.
+                let bar = &ui.spacing().scroll;
+                let reveal_view = (view
+                    - (bar.bar_inner_margin + bar.bar_width + bar.bar_outer_margin))
+                    .max(step);
                 // A fold toggle moves the highlight with it (to a collapsed
                 // parent, or back to its child) but never scrolls the list.
                 let toggled = std::mem::take(&mut self.outline_toggled);
@@ -4585,7 +4639,7 @@ impl MarkdownApp {
                         row_height,
                         step,
                         outline_offset,
-                        view,
+                        reveal_view,
                     ) {
                         outline_offset = offset;
                     }
@@ -4755,6 +4809,10 @@ impl MarkdownApp {
         // Calculate scroll target if header was clicked
         if let Some(idx) = clicked_header_index {
             if let Some(header) = tab.outline_headers.get(idx) {
+                tab.jumped_header = Some(JumpedHeader {
+                    index: idx,
+                    landed_at: None,
+                });
                 // The renderer records the same source-stable key, so formatting
                 // and duplicate display titles cannot redirect the click.
                 let key = header_position_key(header.source_start);
@@ -8825,6 +8883,85 @@ mod tests {
         assert_eq!(pad(517.0 - 5.0 * 23.0, 30), 5);
         // Near the top of a long outline nothing is missing.
         assert_eq!(pad(0.0, 30), 0);
+    }
+
+    #[test]
+    fn a_heading_jumped_to_near_the_end_stays_active_until_the_reader_scrolls() {
+        // A 5000 pt document in a 600 pt view, headings at 100, 4450, 4650
+        // and 4850: the jump to the second heading asks for 4400, the end of
+        // the scroll range, where the bottom rule picks the last heading.
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-145-jump-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let document = root.join("doc.md");
+        fs::write(
+            &document,
+            "# One\n\ntext\n\n## Two\n\ntext\n\n## Three\n\ntext\n\n## Four\n\ntext\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(document).unwrap();
+        tab.last_viewport_height = 600.0;
+        tab.last_content_height = 5000.0;
+        for (header, y) in tab
+            .outline_headers
+            .iter()
+            .zip([100.0, 4450.0, 4650.0, 4850.0])
+        {
+            tab.cache
+                .record_header_content_y(&header_position_key(header.source_start), y);
+        }
+        tab.scroll_offset = 4400.0;
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(
+            tab.active_header,
+            Some(3),
+            "without a jump the bottom rule decides"
+        );
+
+        tab.jumped_header = Some(JumpedHeader {
+            index: 1,
+            landed_at: None,
+        });
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(
+            tab.active_header,
+            Some(1),
+            "the heading jumped to is active"
+        );
+        assert!(!tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, Some(1));
+
+        // Scrolling away hands it back to the reading position.
+        tab.scroll_offset = 4300.0;
+        assert!(tab.update_active_header(20.0));
+        assert_eq!(tab.active_header, Some(0));
+        assert_eq!(tab.jumped_header, None);
+
+        // While the jump waits for the heading to be measured, the heading
+        // is active already, and the landing offset is taken once it is done.
+        tab.jumped_header = Some(JumpedHeader {
+            index: 2,
+            landed_at: None,
+        });
+        tab.pending_header_jump = Some(PendingHeaderJump::new(&tab.outline_headers[2]));
+        tab.update_active_header(20.0);
+        assert_eq!(tab.active_header, Some(2));
+        assert_eq!(tab.jumped_header.unwrap().landed_at, None);
+        tab.pending_header_jump = None;
+        tab.scroll_offset = 4400.0;
+        tab.update_active_header(20.0);
+        assert_eq!(tab.jumped_header.unwrap().landed_at, Some(4400.0));
+        assert_eq!(tab.active_header, Some(2));
+
+        // A `#fragment` link to a heading pins it the same way, and a reload
+        // drops the pin.
+        assert!(apply_fragment_navigation(&mut tab, "four"));
+        assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(3));
+        tab.reload().unwrap();
+        assert_eq!(tab.jumped_header, None);
     }
 
     #[test]
