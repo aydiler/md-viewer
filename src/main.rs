@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui;
 use egui::Widget;
-use egui_commonmark_extended::{header_position_key, CommonMarkCache, CommonMarkViewer};
+use egui_commonmark_extended::{
+    header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, CommonMarkViewer,
+};
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
 use regex::Regex;
@@ -1237,6 +1239,141 @@ struct PendingExplorerScan {
     discarded: bool,
 }
 
+/// How many directory entries (files and folders, hidden ones included) a
+/// walk of the Explorer's folder for wikilink notes reads before it stops
+/// (devlog 149). A vault is far smaller; a home folder is not.
+const NOTE_WALK_BUDGET: usize = 50_000;
+
+/// Every note under the Explorer's folder, so that a wikilink finds notes in
+/// folders the Explorer has not loaded (devlog 149). Walked on a background
+/// thread the first time a document needs it (`request_folder_notes`).
+struct FolderNotes {
+    /// The folder walked.
+    root: PathBuf,
+    /// The notes, sorted by path.
+    notes: Vec<PathBuf>,
+    /// Indices into `notes` by lower-cased file name.
+    by_name: HashMap<String, Vec<usize>>,
+    /// Directory entries read.
+    entries_read: usize,
+    /// The walk ran out of budget before it read every folder.
+    truncated: bool,
+    /// Notes or folders were added or removed, or the Explorer refreshed,
+    /// since the walk: a note it does not list may exist, so the next note
+    /// that is not found walks again.
+    stale: bool,
+}
+
+/// A walk for [`FolderNotes`] in flight.
+struct PendingNoteWalk {
+    root: PathBuf,
+    receiver: Receiver<FolderNotes>,
+    /// Files changed under the root while it ran: its list starts stale.
+    stale: bool,
+}
+
+impl FolderNotes {
+    /// Walk `root` by the Explorer's rules: a note is a file
+    /// `FileExplorer::is_markdown_file` accepts, hidden entries are skipped,
+    /// and folders are entered down to `FileExplorer::MAX_EXPAND_DEPTH`
+    /// levels, as Expand All does. Stops after reading `budget` entries.
+    /// Breadth first, so a cut walk keeps the notes nearest the root, which
+    /// are also the ones a duplicate name resolves to.
+    fn walk(root: &Path, budget: usize) -> Self {
+        let mut notes = Vec::new();
+        let mut entries_read = 0;
+        let mut truncated = false;
+        let mut folders = VecDeque::from([(root.to_path_buf(), 0)]);
+        'walk: while let Some((folder, depth)) = folders.pop_front() {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entries_read == budget {
+                    truncated = true;
+                    break 'walk;
+                }
+                entries_read += 1;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                // The entry's type costs no system call; a link is followed,
+                // as `scan_directory_shallow`'s `is_dir` follows it.
+                let is_dir = match entry.file_type() {
+                    Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                    _ => entry.path().is_dir(),
+                };
+                if is_dir {
+                    if depth < FileExplorer::MAX_EXPAND_DEPTH {
+                        folders.push_back((entry.path(), depth + 1));
+                    }
+                } else if FileExplorer::is_markdown_file(Path::new(&name)) {
+                    notes.push(entry.path());
+                }
+            }
+        }
+        notes.sort_unstable();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, path) in notes.iter().enumerate() {
+            let name = path.file_name().unwrap_or_default();
+            by_name
+                .entry(name.to_string_lossy().to_lowercase())
+                .or_default()
+                .push(index);
+        }
+        Self {
+            root: root.to_path_buf(),
+            notes,
+            by_name,
+            entries_read,
+            truncated,
+            stale: false,
+        }
+    }
+
+    /// The notes whose lower-cased file name is `name`.
+    fn named<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a Path> + 'a {
+        let indices = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+        indices
+            .iter()
+            .map(move |&index| self.notes[index].as_path())
+    }
+
+    fn lists(&self, path: &Path) -> bool {
+        self.notes
+            .binary_search_by(|note| note.as_path().cmp(path))
+            .is_ok()
+    }
+
+    /// Whether a note lies inside `folder`. Paths order by component, so
+    /// those inside a folder follow it in one run.
+    fn lists_any_in(&self, folder: &Path) -> bool {
+        let first = self.notes.partition_point(|note| note.as_path() <= folder);
+        self.notes
+            .get(first)
+            .is_some_and(|note| note.starts_with(folder))
+    }
+
+    /// Whether the watcher's event for `path` may have added or removed a
+    /// note the walk lists (`None`: compared with no list, as for a walk
+    /// still in flight). Editing a listed note does not.
+    fn changed_by(path: &Path, notes: Option<&Self>) -> bool {
+        // A folder that appeared may hold notes.
+        if path.is_dir() {
+            return true;
+        }
+        let Some(notes) = notes else {
+            return FileExplorer::is_markdown_file(path) || !path.exists();
+        };
+        // A note that appeared or vanished, or a folder of notes that
+        // vanished. An edited note is listed before and after; a vanished
+        // image or temporary file held no notes.
+        (FileExplorer::is_markdown_file(path) && path.is_file() != notes.lists(path))
+            || notes.lists_any_in(path)
+    }
+}
+
 /// File explorer state
 #[derive(Default)]
 struct FileExplorer {
@@ -1246,6 +1383,14 @@ struct FileExplorer {
     sort_order: SortOrder,
     /// Receiver for asynchronous root-directory scan results.
     pending_scan: Option<PendingExplorerScan>,
+    /// Bumped whenever the root, the files in `tree` or `folder_notes` may
+    /// have changed, or a pending scan ended, so open documents know to
+    /// resolve their wikilinks again (devlog 149).
+    tree_version: u64,
+    /// The notes under `root`, once a wikilink needed them (devlog 149).
+    folder_notes: Option<FolderNotes>,
+    /// The walk that will replace `folder_notes`.
+    pending_note_walk: Option<PendingNoteWalk>,
 }
 
 impl FileExplorer {
@@ -1344,6 +1489,8 @@ impl FileExplorer {
             path
         };
         self.root = Some(path.clone());
+        self.tree_version += 1;
+        self.forget_folder_notes();
         if !self.start_root_scan(path.clone(), false) {
             self.tree = Self::scan_directory_shallow(&path, self.sort_order);
             Self::restore_expanded_children(&mut self.tree, &self.expanded_dirs, self.sort_order);
@@ -1353,6 +1500,8 @@ impl FileExplorer {
     fn close_root(&mut self) {
         self.root = None;
         self.tree.clear();
+        self.tree_version += 1;
+        self.forget_folder_notes();
         self.expanded_dirs.clear();
         self.pending_scan = None;
     }
@@ -1398,10 +1547,14 @@ impl FileExplorer {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
                 self.pending_scan = None;
+                self.tree_version += 1;
                 return None;
             }
         };
         self.pending_scan = None;
+        // A document whose wikilinks waited for the scan resolves again even
+        // when the scan is dropped (`request_folder_notes`).
+        self.tree_version += 1;
         if discarded || self.root.as_deref() != Some(result.root.as_path()) {
             return None;
         }
@@ -1422,6 +1575,8 @@ impl FileExplorer {
 
     /// Refresh the file tree in the background.
     fn refresh(&mut self) {
+        // The walked notes may miss files the watcher did not report.
+        self.folder_notes_changed();
         // A pending Expand All rescans the same root and replaces the tree
         // when it lands; a plain scan started now would drop it.
         if self
@@ -1437,6 +1592,7 @@ impl FileExplorer {
             }
             self.tree = Self::scan_directory_shallow(root, self.sort_order);
             Self::restore_expanded_children(&mut self.tree, &self.expanded_dirs, self.sort_order);
+            self.tree_version += 1;
         }
     }
 
@@ -1459,6 +1615,7 @@ impl FileExplorer {
         let Some(root) = self.root.as_ref() else {
             return;
         };
+        self.tree_version += 1;
         if directory == root {
             self.tree = Self::scan_directory_shallow(&root.clone(), self.sort_order);
         } else {
@@ -1504,6 +1661,7 @@ impl FileExplorer {
     /// Load children for a specific directory (lazy loading)
     fn load_children(&mut self, dir_path: &PathBuf) {
         Self::load_children_in_tree(&mut self.tree, dir_path, self.sort_order);
+        self.tree_version += 1;
     }
 
     /// Recursively find and load children for a directory in the tree
@@ -1765,6 +1923,143 @@ impl FileExplorer {
         let dirs = std::iter::once(root).chain(expanded).cloned().collect();
         (dirs, cut)
     }
+
+    /// The walked notes, if they are the current root's.
+    fn folder_notes(&self) -> Option<&FolderNotes> {
+        self.folder_notes
+            .as_ref()
+            .filter(|notes| self.root.as_deref() == Some(notes.root.as_path()))
+    }
+
+    /// Start walking the root for wikilink notes (devlog 149) unless its
+    /// notes are listed and not stale, a walk is running, or a scan is
+    /// loading the tree, which may hold the note: documents resolve again
+    /// when a scan ends. A remote (GVFS) folder is not walked. Returns
+    /// whether a walk started.
+    fn request_folder_notes(&mut self) -> bool {
+        let Some(root) = self.root.clone() else {
+            return false;
+        };
+        let listed = self.folder_notes().is_some_and(|notes| !notes.stale);
+        let walking = self
+            .pending_note_walk
+            .as_ref()
+            .is_some_and(|walk| walk.root == root);
+        if listed || walking || self.pending_scan.is_some() || is_gvfs_path(&root) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let walk_root = root.clone();
+        let spawned = std::thread::Builder::new()
+            .name("note-walk".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let notes = FolderNotes::walk(&walk_root, NOTE_WALK_BUDGET);
+                let elapsed = started.elapsed();
+                log::info!(
+                    "Walked {} for wikilinks: {} notes in {} entries, {elapsed:.0?}",
+                    walk_root.display(),
+                    notes.notes.len(),
+                    notes.entries_read,
+                );
+                if notes.truncated {
+                    log::warn!(
+                        "The walk of {} stopped after {NOTE_WALK_BUDGET} entries; \
+                         wikilinks find notes past them only in folders the Explorer loaded",
+                        walk_root.display()
+                    );
+                }
+                let _ = tx.send(notes);
+            });
+        match spawned {
+            Ok(_) => {
+                log::info!("Walking {} for wikilink notes", root.display());
+                self.pending_note_walk = Some(PendingNoteWalk {
+                    root,
+                    receiver: rx,
+                    stale: false,
+                });
+                true
+            }
+            Err(error) => {
+                log::error!("Unable to start the wikilink note walk: {error}");
+                false
+            }
+        }
+    }
+
+    /// Take a finished walk, unless the root changed meanwhile, and make
+    /// documents resolve their wikilinks again. Returns whether one landed.
+    fn poll_note_walk(&mut self) -> bool {
+        let Some(pending) = &self.pending_note_walk else {
+            return false;
+        };
+        let stale = pending.stale;
+        let received = pending.receiver.try_recv();
+        let mut notes = match received {
+            Ok(notes) => notes,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_note_walk = None;
+                return false;
+            }
+        };
+        self.pending_note_walk = None;
+        if self.root.as_deref() != Some(notes.root.as_path()) {
+            return false;
+        }
+        notes.stale = stale;
+        self.folder_notes = Some(notes);
+        self.tree_version += 1;
+        true
+    }
+
+    /// Drop the walked notes and any walk in flight: the root changed.
+    fn forget_folder_notes(&mut self) {
+        self.folder_notes = None;
+        self.pending_note_walk = None;
+    }
+
+    /// Files may have been added or removed anywhere under the root: the
+    /// walked notes, or the walk in flight, may miss some.
+    fn folder_notes_changed(&mut self) {
+        if let Some(notes) = &mut self.folder_notes {
+            notes.stale = true;
+        }
+        if let Some(walk) = &mut self.pending_note_walk {
+            walk.stale = true;
+        }
+    }
+
+    /// The watcher reported `path`: mark the walked notes stale if a note
+    /// or a folder the walk would list was added or removed there.
+    fn watched_path_changed(&mut self, path: &Path) {
+        let Some(inside) = self
+            .root
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root).ok())
+        else {
+            return;
+        };
+        // The walk skips hidden entries and does not go deeper than
+        // `MAX_EXPAND_DEPTH` folders.
+        let hidden = inside
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+        if hidden || inside.components().count() > Self::MAX_EXPAND_DEPTH + 1 {
+            return;
+        }
+        if let Some(notes) = &mut self.folder_notes {
+            if !notes.stale && FolderNotes::changed_by(path, Some(notes)) {
+                notes.stale = true;
+            }
+        }
+        if let Some(walk) = &mut self.pending_note_walk {
+            if !walk.stale && FolderNotes::changed_by(path, None) {
+                walk.stale = true;
+            }
+        }
+    }
 }
 
 /// File name of the pseudo path a document read from standard input gets, in
@@ -1820,6 +2115,12 @@ struct Tab {
     last_viewport_height: f32,
     content_lines: usize,
     local_links: Vec<String>,
+    /// The file each `[[wikilink]]` hook in `local_links` resolved to; a
+    /// wikilink that names no file found is missing (devlog 149).
+    wikilink_paths: HashMap<String, PathBuf>,
+    /// The `content_version` and Explorer `tree_version` that
+    /// `wikilink_paths` was resolved for (`resolve_wikilinks`).
+    wikilinks_resolved_for: Option<(u64, u64)>,
     /// Cached base URI for markdown image/link resolution (e.g. "file:///path/to/dir/")
     base_uri: String,
     history_back: Vec<PathBuf>,
@@ -1924,6 +2225,8 @@ impl Tab {
             last_viewport_height: 0.0,
             content_lines,
             local_links,
+            wikilink_paths: HashMap::new(),
+            wikilinks_resolved_for: None,
             base_uri,
             history_back: Vec::new(),
             history_forward: Vec::new(),
@@ -2212,6 +2515,49 @@ impl Tab {
         None
     }
 
+    /// Resolve this document's `[[wikilinks]]` (devlog 149) when it has been
+    /// parsed again or the Explorer's files have changed since the last
+    /// time. Called every frame, it otherwise returns at once. The
+    /// Explorer's folder is searched only for a document inside it. Returns
+    /// whether such a document has a note that was not found, so the caller
+    /// can have the folder walked for it (`request_folder_notes`).
+    fn resolve_wikilinks(&mut self, explorer: &FileExplorer) -> bool {
+        let stamp = (self.content_version, explorer.tree_version);
+        if self.wikilinks_resolved_for == Some(stamp) {
+            return false;
+        }
+        self.wikilinks_resolved_for = Some(stamp);
+        self.wikilink_paths.clear();
+        let notes: Vec<(&String, &str)> = self
+            .local_links
+            .iter()
+            .filter_map(|key| Some((key, split_wikilink(key)?.0)))
+            .filter(|(_, note)| !note.is_empty())
+            .collect();
+        if notes.is_empty() {
+            return false;
+        }
+        let index = explorer
+            .root
+            .as_deref()
+            .filter(|root| {
+                root.canonicalize()
+                    .is_ok_and(|root| self.path.starts_with(root))
+            })
+            .map(|root| NoteIndex::new(root, &explorer.tree, explorer.folder_notes()));
+        let document_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let mut missing = false;
+        for (key, note) in notes {
+            match resolve_wikilink(note, document_dir, index.as_ref()) {
+                Some(path) => {
+                    self.wikilink_paths.insert(key.clone(), path);
+                }
+                None => missing = true,
+            }
+        }
+        missing && index.is_some()
+    }
+
     fn can_go_back(&self) -> bool {
         !self.history_back.is_empty()
     }
@@ -2391,6 +2737,168 @@ fn handle_local_link_click(
     }
 }
 
+/// A click on a `[[wikilink]]` (devlog 149), in the two modes of
+/// [`handle_local_link_click`]: a plain click opens the note in this tab and
+/// lands on its heading, Ctrl/Cmd+click asks for a new tab. A note that was
+/// not found is reported like a broken Markdown link.
+fn handle_wikilink_click(
+    tab: &mut Tab,
+    key: &str,
+    open_in_new_tab: bool,
+) -> (Option<(PathBuf, Option<String>)>, Option<String>) {
+    let Some((note, heading)) = split_wikilink(key) else {
+        return (None, None);
+    };
+    let target = if note.is_empty() {
+        tab.path.clone()
+    } else if let Some(path) = tab.wikilink_paths.get(key).filter(|path| path.is_file()) {
+        path.clone()
+    } else {
+        let file = if has_markdown_extension(Path::new(note)) {
+            note.to_owned()
+        } else {
+            format!("{note}.md")
+        };
+        return (
+            None,
+            Some(format!(
+                "Unable to open {key}: {file} is not next to this document \
+                 or in the folder opened in the Explorer"
+            )),
+        );
+    };
+    let heading = heading.map(str::to_owned);
+    if open_in_new_tab {
+        return (Some((target, heading)), None);
+    }
+    if target != tab.path {
+        match tab.navigate_to_path(&target) {
+            Ok(true) => {}
+            Ok(false) => return (None, None),
+            Err(error) => return (None, Some(format!("Unable to open {key}: {error}"))),
+        }
+    }
+    if let Some(heading) = &heading {
+        apply_fragment_navigation(tab, heading);
+    }
+    (None, None)
+}
+
+/// The note and heading a `[[wikilink]]` hook key names (devlog 149):
+/// `[[note#Heading]]` gives `("note", Some("Heading"))`, and `[[#Heading]]`
+/// gives an empty note, the current document. `None` for any other link.
+fn split_wikilink(key: &str) -> Option<(&str, Option<&str>)> {
+    let target = wikilink_target(key)?;
+    // In a table the pipe before a label is written `\|`, which leaves its
+    // backslash on the target.
+    let target = target.strip_suffix('\\').unwrap_or(target);
+    let (note, heading) = match target.split_once('#') {
+        // `[[note#Parent#Child]]` lands on the last heading it names.
+        Some((note, heading)) => (note, heading.rsplit('#').next()),
+        None => (target, None),
+    };
+    let heading = heading.map(str::trim).filter(|heading| !heading.is_empty());
+    Some((note.trim(), heading))
+}
+
+/// Where a wikilink's note can be in the open folder (devlog 149): the
+/// Explorer's loaded files, plus every note a walk of the folder found
+/// (`FolderNotes`) once there is one. The loaded tree still counts: it can
+/// hold a folder expanded past the walk's depth or budget, or refreshed
+/// after the walk. Building the index reads nothing from disk.
+struct NoteIndex<'a> {
+    root: &'a Path,
+    /// The loaded tree's files by lower-cased file name.
+    by_name: HashMap<String, Vec<&'a Path>>,
+    walked: Option<&'a FolderNotes>,
+}
+
+impl<'a> NoteIndex<'a> {
+    fn new(root: &'a Path, tree: &'a [FileTreeNode], walked: Option<&'a FolderNotes>) -> Self {
+        fn add<'t>(nodes: &'t [FileTreeNode], by_name: &mut HashMap<String, Vec<&'t Path>>) {
+            for node in nodes {
+                match node {
+                    FileTreeNode::File { path, name, .. } => {
+                        by_name.entry(name.to_lowercase()).or_default().push(path);
+                    }
+                    FileTreeNode::Directory {
+                        children: Some(children),
+                        ..
+                    } => add(children, by_name),
+                    FileTreeNode::Directory { children: None, .. } => {}
+                }
+            }
+        }
+        let mut by_name = HashMap::new();
+        add(tree, &mut by_name);
+        Self {
+            root,
+            by_name,
+            walked,
+        }
+    }
+
+    /// The files whose path inside the folder ends with `relative`
+    /// (`name.md` or `folder/name.md`), ignoring case: the one the fewest
+    /// folders down first, then by path.
+    fn find(&self, relative: &str) -> Vec<&'a Path> {
+        fn lowercase_components(path: &Path) -> Vec<String> {
+            path.components()
+                .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                .collect()
+        }
+        let wanted = lowercase_components(Path::new(relative));
+        let Some(name) = wanted.last() else {
+            return Vec::new();
+        };
+        let loaded = self.by_name.get(name).into_iter().flatten().copied();
+        let walked = self.walked.into_iter().flat_map(|notes| notes.named(name));
+        let mut found: Vec<&'a Path> = loaded
+            .chain(walked)
+            .filter(|path| {
+                path.strip_prefix(self.root)
+                    .is_ok_and(|inside| lowercase_components(inside).ends_with(&wanted))
+            })
+            .collect();
+        found.sort_unstable_by_key(|path| (path.components().count(), *path));
+        found.dedup();
+        found
+    }
+}
+
+/// The file a wikilink's note resolves to, canonical (devlog 149):
+/// `note.md` or `note.markdown` (or `note` as written, when it has a
+/// Markdown extension) next to the document first, then that path from the
+/// open folder's root, then a match among the open folder's files
+/// ([`NoteIndex`]).
+fn resolve_wikilink(
+    note: &str,
+    document_dir: &Path,
+    index: Option<&NoteIndex<'_>>,
+) -> Option<PathBuf> {
+    let candidates = if has_markdown_extension(Path::new(note)) {
+        vec![note.to_owned()]
+    } else {
+        vec![format!("{note}.md"), format!("{note}.markdown")]
+    };
+    let folders = std::iter::once(document_dir).chain(index.map(|index| index.root));
+    for folder in folders {
+        for candidate in &candidates {
+            let path = folder.join(candidate);
+            if path.is_file() {
+                return path.canonicalize().ok();
+            }
+        }
+    }
+    let index = index?;
+    // A walked note can have been deleted since the walk: the next match
+    // stands in for it.
+    candidates
+        .iter()
+        .flat_map(|candidate| index.find(candidate))
+        .find_map(|path| path.canonicalize().ok())
+}
+
 /// Parse explicit links plus bare local Markdown file references, skipping code blocks.
 /// The app uses [`parse_document`]; this single pass is the tests' reference.
 #[cfg(test)]
@@ -2403,7 +2911,9 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
 }
 
 /// The outline and the link hooks of a document from one parse. Loading a
-/// document used to parse it once for each (devlog 110).
+/// document used to parse it once for each (devlog 110). `Options::all()`
+/// includes `ENABLE_WIKILINKS`, which the viewer turns on with
+/// `.wikilinks(true)`: both parses must find the same `[[…]]` links.
 fn parse_document(content: &str, document_path: &Path) -> (ParsedHeaders, Vec<String>) {
     let mut headers = HeaderCollector::new(content);
     let mut links = LinkCollector::new(document_path);
@@ -2442,6 +2952,23 @@ impl<'p> LinkCollector<'p> {
             }
             pulldown_cmark::Event::End(pulldown_cmark::TagEnd::CodeBlock) => {
                 self.in_code_block = false;
+            }
+            // `[[note]]`, and `![[note]]`, which the renderer shows as a link
+            // unless it names an image: hooked by the destination the renderer
+            // gives them, resolved by `Tab::resolve_wikilinks` (devlog 149).
+            pulldown_cmark::Event::Start(
+                pulldown_cmark::Tag::Link {
+                    link_type: pulldown_cmark::LinkType::WikiLink { .. },
+                    dest_url,
+                    ..
+                }
+                | pulldown_cmark::Tag::Image {
+                    link_type: pulldown_cmark::LinkType::WikiLink { .. },
+                    dest_url,
+                    ..
+                },
+            ) => {
+                self.links.insert(wikilink_destination(dest_url));
             }
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
                 let destination = dest_url.as_ref();
@@ -4473,6 +5000,9 @@ impl MarkdownApp {
         let active_path = self.tabs.get(self.active_tab).map(|t| t.path.clone());
 
         for path in changed_paths {
+            // A note added or removed under the root: the next wikilink not
+            // found walks the folder again (devlog 149).
+            self.file_explorer.watched_path_changed(&path);
             // Trigger flash effect for the changed file (use canonical path for consistent lookup)
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
             self.flashing_paths.insert(canonical, now);
@@ -5718,6 +6248,8 @@ impl MarkdownApp {
                             // key/value table rather than a thematic break plus a
                             // paragraph of raw `key: value` lines (#117).
                             .render_frontmatter(true)
+                            // `[[note]]` links between notes (devlog 149).
+                            .wikilinks(true)
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .show_alt_text_on_hover(true)
@@ -5868,10 +6400,19 @@ impl MarkdownApp {
             ui.ctx().request_repaint();
         }
 
-        // Check for clicked links
+        // Check for clicked links. Wikilinks are resolved first, which does
+        // nothing unless the document or the Explorer's files changed. A
+        // note not found in the Explorer's folder has the folder walked for
+        // its notes, once (devlog 149).
+        if tab.resolve_wikilinks(&self.file_explorer) && self.file_explorer.request_folder_notes() {
+            ui.ctx().request_repaint();
+        }
         if let Some(clicked_link) = tab.check_link_hooks() {
-            (open_in_new_tab, navigation_error) =
-                handle_local_link_click(tab, &clicked_link, ctrl_held);
+            (open_in_new_tab, navigation_error) = if wikilink_target(&clicked_link).is_some() {
+                handle_wikilink_click(tab, &clicked_link, ctrl_held)
+            } else {
+                handle_local_link_click(tab, &clicked_link, ctrl_held)
+            };
         }
 
         if let Some(error) = navigation_error {
@@ -7031,6 +7572,12 @@ impl eframe::App for MarkdownApp {
                 }
                 self.reconcile_explorer_watches();
             }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Poll for the walk of the Explorer's folder for wikilink notes.
+        if self.file_explorer.pending_note_walk.is_some() {
+            self.file_explorer.poll_note_walk();
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
@@ -9847,6 +10394,601 @@ mod tests {
         let (path, fragment) = new_tab.expect("ctrl+click resolves to a path");
         assert_eq!(path, guide.canonicalize().unwrap());
         assert_eq!(fragment.as_deref(), Some("setup"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A vault for the wikilink tests (devlog 149), and an Explorer on it
+    /// with every folder loaded, as after Expand All.
+    fn wikilink_vault(name: &str) -> (PathBuf, FileExplorer) {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-135-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        for (file, content) in [
+            ("home.md", "# Home\n"),
+            ("same.md", "# Same\n"),
+            ("other.markdown", "# Other\n"),
+            ("notes/Alpha.md", "# Alpha\n"),
+            (
+                "notes/deep/Gamma.md",
+                "# Gamma\n\ntext\n\n## Far Away\n\ntext\n",
+            ),
+            ("a/Dup.md", "# Dup in a\n"),
+            ("a/b/Dup.md", "# Dup in a/b\n"),
+            ("c/Dup.md", "# Dup in c\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let mut explorer = FileExplorer {
+            root: Some(root.clone()),
+            ..Default::default()
+        };
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        FileExplorer::expand_children(&mut explorer.tree, explorer.sort_order, &mut HashSet::new());
+        (root, explorer)
+    }
+
+    #[test]
+    fn wikilink_keys_name_a_note_and_a_heading() {
+        // (hook key, note and heading)
+        type Row<'a> = (&'a str, Option<(&'a str, Option<&'a str>)>);
+        let table: &[Row<'_>] = &[
+            ("[[name]]", Some(("name", None))),
+            ("[[name.md]]", Some(("name.md", None))),
+            ("[[folder/My Note]]", Some(("folder/My Note", None))),
+            ("[[name#Heading]]", Some(("name", Some("Heading")))),
+            // the current document
+            ("[[#Heading]]", Some(("", Some("Heading")))),
+            // a heading under another: the last one named
+            ("[[name#Parent#Child]]", Some(("name", Some("Child")))),
+            ("[[name#]]", Some(("name", None))),
+            ("[[ spaced # Heading ]]", Some(("spaced", Some("Heading")))),
+            // `[[name\|label]]` in a table leaves the backslash on the target
+            ("[[name\\]]", Some(("name", None))),
+            ("guide.md", None),
+            ("#heading", None),
+        ];
+        for (key, expected) in table {
+            assert_eq!(split_wikilink(key), *expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn wikilinks_resolve_next_to_the_document_then_in_the_explorer() {
+        let (root, explorer) = wikilink_vault("resolve");
+        let index = NoteIndex::new(&root, &explorer.tree, None);
+        let canonical_root = root.canonicalize().unwrap();
+        let found = |note: &str, folder: &str| {
+            resolve_wikilink(note, &root.join(folder), Some(&index))
+                .map(|path| path.strip_prefix(&canonical_root).unwrap().to_owned())
+        };
+        let file = |relative: &str| Some(PathBuf::from(relative));
+
+        // Next to the document, with or without an extension.
+        assert_eq!(found("same", "."), file("same.md"));
+        assert_eq!(found("same.md", "."), file("same.md"));
+        assert_eq!(found("other", "."), file("other.markdown"));
+        // Anywhere in the open folder, by name, ignoring case.
+        assert_eq!(found("Alpha", "."), file("notes/Alpha.md"));
+        assert_eq!(found("alpha.md", "."), file("notes/Alpha.md"));
+        assert_eq!(found("Gamma", "a"), file("notes/deep/Gamma.md"));
+        // A path from the open folder, or the end of one.
+        assert_eq!(found("notes/deep/Gamma", "a"), file("notes/deep/Gamma.md"));
+        assert_eq!(found("deep/gamma", "."), file("notes/deep/Gamma.md"));
+        // Of several, the one next to the document, else the one the fewest
+        // folders down, then the first by path.
+        assert_eq!(found("Dup", "a/b"), file("a/b/Dup.md"));
+        assert_eq!(found("Dup", "."), file("a/Dup.md"));
+        assert_eq!(found("Missing", "."), None);
+        // Without an open folder only the document's own folder counts.
+        assert!(resolve_wikilink("same", &root, None).is_some());
+        assert_eq!(resolve_wikilink("Alpha", &root, None), None);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wikilinks_resolve_again_when_the_explorer_loads_a_folder() {
+        let (root, mut explorer) = wikilink_vault("loaded");
+        // As right after opening the folder: only its top level is listed.
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        let home = root.join("home.md");
+        fs::write(&home, "[[Alpha]] and [[notes/Alpha]]\n").unwrap();
+        let alpha = root.join("notes/Alpha.md").canonicalize().unwrap();
+        let mut tab = Tab::new(home).unwrap();
+
+        // Until the folder's notes are walked, a name alone is looked for in
+        // the folders the Explorer has loaded, and the miss is reported; a
+        // path from the open folder is found without them.
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert_eq!(tab.wikilink_paths.get("[[Alpha]]"), None);
+        assert_eq!(tab.wikilink_paths.get("[[notes/Alpha]]"), Some(&alpha));
+
+        explorer.load_children(&root.join("notes"));
+        assert!(!tab.resolve_wikilinks(&explorer));
+        assert_eq!(tab.wikilink_paths.get("[[Alpha]]"), Some(&alpha));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wikilink_clicks_open_notes_in_place_or_in_a_new_tab() {
+        let (root, explorer) = wikilink_vault("clicks");
+        let home = root.join("home.md");
+        fs::write(
+            &home,
+            "# Home\n\n[[Alpha|the alpha note]], [[Gamma#Far Away]], [[#Tail]], [[Missing]].\n\n\
+             ## Tail\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(home.clone()).unwrap();
+        tab.resolve_wikilinks(&explorer);
+        let home = home.canonicalize().unwrap();
+        let alpha = root.join("notes/Alpha.md").canonicalize().unwrap();
+        let gamma = root.join("notes/deep/Gamma.md").canonicalize().unwrap();
+        // A label leaves the hook alone: it is the target's.
+        assert!(
+            tab.local_links.contains(&"[[Alpha]]".to_owned()),
+            "{:?}",
+            tab.local_links
+        );
+
+        // Ctrl+click asks for a new tab, heading included.
+        assert_eq!(
+            handle_wikilink_click(&mut tab, "[[Gamma#Far Away]]", true),
+            (Some((gamma.clone(), Some("Far Away".to_owned()))), None)
+        );
+        assert_eq!(tab.path, home);
+
+        // A note that is not found is reported, and the tab stays.
+        assert_eq!(
+            handle_wikilink_click(&mut tab, "[[Missing]]", false),
+            (
+                None,
+                Some(
+                    "Unable to open [[Missing]]: Missing.md is not next to this document \
+                     or in the folder opened in the Explorer"
+                        .to_owned()
+                )
+            )
+        );
+        assert_eq!(tab.path, home);
+
+        // A heading in the same document scrolls, without a history entry.
+        assert_eq!(
+            handle_wikilink_click(&mut tab, "[[#Tail]]", false),
+            (None, None)
+        );
+        assert_eq!(tab.path, home);
+        assert!(tab.history_back.is_empty());
+        assert!(tab.pending_header_jump.is_some() || tab.pending_scroll_offset.is_some());
+
+        // A plain click opens the note in this tab, and Back returns.
+        assert_eq!(
+            handle_wikilink_click(&mut tab, "[[Alpha]]", false),
+            (None, None)
+        );
+        assert_eq!(tab.path, alpha);
+        assert_eq!(tab.history_back, std::slice::from_ref(&home));
+        assert!(tab.navigate_back().unwrap());
+        assert_eq!(tab.path, home);
+
+        // A heading in another note: open it and land there.
+        tab.resolve_wikilinks(&explorer);
+        assert_eq!(
+            handle_wikilink_click(&mut tab, "[[Gamma#Far Away]]", false),
+            (None, None)
+        );
+        assert_eq!(tab.path, gamma);
+        assert!(tab.pending_header_jump.is_some());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wikilinks_are_hooked_by_their_brackets_not_by_prose_words() {
+        let document = std::env::temp_dir().join("md-viewer-135-hooks/index.md");
+        let content = "[[notes]], [[notes|Notes]], notes, `[[code]]`, ![[pic.png]], \
+                       ![[note#Part]]\n\n```\n[[block]]\n```\n";
+        // An embed is hooked too: the renderer shows one that names no image
+        // as a link.
+        assert_eq!(
+            parse_local_links(content, &document),
+            ["[[note#Part]]", "[[notes]]", "[[pic.png]]"]
+        );
+    }
+
+    /// A folder holding `files` (paths inside it), for the note walk tests
+    /// (devlog 149).
+    fn note_walk_folder(name: &str, files: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-135-walk-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::remove_dir_all(&root).ok();
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "# Note\n").unwrap();
+        }
+        root
+    }
+
+    /// The walked notes' paths inside the walked folder, in their order.
+    fn walked_inside(notes: &FolderNotes) -> Vec<PathBuf> {
+        notes
+            .notes
+            .iter()
+            .map(|path| path.strip_prefix(&notes.root).unwrap().to_owned())
+            .collect()
+    }
+
+    /// Poll until the Explorer's note walk lands.
+    fn wait_for_note_walk(explorer: &mut FileExplorer) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if explorer.poll_note_walk() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    #[test]
+    fn note_walk_lists_notes_by_the_explorer_rules() {
+        let deepest: PathBuf = (1..=FileExplorer::MAX_EXPAND_DEPTH)
+            .map(|level| format!("d{level}"))
+            .collect();
+        let deepest_note = deepest.join("deepest.md");
+        let too_deep_note = deepest.join("past").join("too-deep.md");
+        let root = note_walk_folder(
+            "rules",
+            &[
+                "top.md",
+                "readme.txt",
+                "Upper.MD",
+                "image.png",
+                "no-extension",
+                ".hidden.md",
+                ".git/HEAD.md",
+                "a/.obsidian/workspace.md",
+                "a/b/c/deep.md",
+                "folder.md/inner.md",
+                deepest_note.to_str().unwrap(),
+                too_deep_note.to_str().unwrap(),
+            ],
+        );
+
+        let notes = FolderNotes::walk(&root, NOTE_WALK_BUDGET);
+        // Nested folders down to the Explorer's depth limit; hidden entries,
+        // other files and deeper folders are left out.
+        let expected = [
+            PathBuf::from("Upper.MD"),
+            PathBuf::from("a/b/c/deep.md"),
+            deepest_note,
+            PathBuf::from("folder.md/inner.md"),
+            PathBuf::from("readme.txt"),
+            PathBuf::from("top.md"),
+        ];
+        assert_eq!(walked_inside(&notes), expected);
+        assert!(!notes.truncated);
+        assert!(!notes.stale);
+        assert_eq!(
+            notes.named("upper.md").collect::<Vec<_>>(),
+            [root.join("Upper.MD").as_path()]
+        );
+        assert!(notes.lists(&root.join("a/b/c/deep.md")));
+        assert!(!notes.lists(&root.join("image.png")));
+        assert!(notes.lists_any_in(&root.join("a")));
+        assert!(notes.lists_any_in(&root.join("a/b")));
+        assert!(!notes.lists_any_in(&root.join("a/.obsidian")));
+        assert!(!notes.lists_any_in(&root.join("top.md")));
+
+        // The files Expand All lists, by the same rules.
+        fn files(nodes: &[FileTreeNode], found: &mut Vec<PathBuf>) {
+            for node in nodes {
+                match node {
+                    FileTreeNode::File { path, .. } => found.push(path.clone()),
+                    FileTreeNode::Directory { children, .. } => {
+                        files(children.as_deref().unwrap_or_default(), found)
+                    }
+                }
+            }
+        }
+        let mut tree = FileExplorer::scan_directory_shallow(&root, SortOrder::NameAsc);
+        let cut = FileExplorer::expand_children(&mut tree, SortOrder::NameAsc, &mut HashSet::new());
+        assert!(!cut);
+        let mut listed = Vec::new();
+        files(&tree, &mut listed);
+        listed.sort();
+        assert_eq!(listed, notes.notes);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn note_walk_stops_at_its_budget_keeping_the_nearest_notes() {
+        // Entries: the root holds a.md, b.md and sub; sub holds c.md and
+        // deeper; deeper holds d.md.
+        let root = note_walk_folder("budget", &["a.md", "b.md", "sub/c.md", "sub/deeper/d.md"]);
+
+        let all = FolderNotes::walk(&root, 6);
+        assert!(!all.truncated);
+        assert_eq!(all.entries_read, 6);
+        assert_eq!(all.notes.len(), 4);
+
+        let cut = FolderNotes::walk(&root, 5);
+        assert!(cut.truncated);
+        assert_eq!(cut.entries_read, 5);
+        assert_eq!(
+            walked_inside(&cut),
+            ["a.md", "b.md", "sub/c.md"].map(PathBuf::from)
+        );
+
+        let top = FolderNotes::walk(&root, 3);
+        assert!(top.truncated);
+        assert_eq!(walked_inside(&top), ["a.md", "b.md"].map(PathBuf::from));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wikilinks_find_notes_in_folders_the_explorer_has_not_loaded() {
+        let (root, mut explorer) = wikilink_vault("walked");
+        // As right after opening the folder: only its top level is listed.
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        let home = root.join("home.md");
+        fs::write(
+            &home,
+            "[[Gamma#Far Away]], [[Dup]], [[b/Dup]], [[Missing]]\n",
+        )
+        .unwrap();
+        let canonical = |inside: &str| root.join(inside).canonicalize().unwrap();
+        let mut tab = Tab::new(home).unwrap();
+
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert!(tab.wikilink_paths.is_empty());
+        assert!(explorer.request_folder_notes());
+        // One walk at a time.
+        assert!(!explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
+
+        // The walk landed: documents resolve again, through every note.
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert_eq!(
+            tab.wikilink_paths.get("[[Gamma#Far Away]]"),
+            Some(&canonical("notes/deep/Gamma.md"))
+        );
+        // Of several, the one the fewest folders down, then by path.
+        assert_eq!(
+            tab.wikilink_paths.get("[[Dup]]"),
+            Some(&canonical("a/Dup.md"))
+        );
+        assert_eq!(
+            tab.wikilink_paths.get("[[b/Dup]]"),
+            Some(&canonical("a/b/Dup.md"))
+        );
+        assert_eq!(tab.wikilink_paths.get("[[Missing]]"), None);
+        // A note that is missing from a fresh walk does not walk again.
+        assert!(!explorer.request_folder_notes());
+        // The Explorer itself loaded nothing.
+        assert!(explorer.get_children(&root.join("notes")).is_none());
+
+        // A walked note deleted since: the next match stands in for it.
+        fs::remove_file(root.join("a/Dup.md")).unwrap();
+        explorer.tree_version += 1;
+        tab.resolve_wikilinks(&explorer);
+        assert_eq!(
+            tab.wikilink_paths.get("[[Dup]]"),
+            Some(&canonical("c/Dup.md"))
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_a_note_missing_from_the_open_folder_asks_for_a_walk() {
+        let (root, mut explorer) = wikilink_vault("lazy");
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        let outside = note_walk_folder("lazy-outside", &[]);
+        fs::create_dir_all(&outside).unwrap();
+        for (document, content, asks) in [
+            // No wikilinks.
+            (
+                root.join("plain.md"),
+                "# Plain\n\n[a link](same.md)\n",
+                false,
+            ),
+            // Next to the document, a path from the root, this document.
+            (
+                root.join("direct.md"),
+                "[[same]], [[other]], [[notes/Alpha]], [[#Top]]\n",
+                false,
+            ),
+            // A name only a walk finds.
+            (root.join("walk.md"), "[[same]] and [[Alpha]]\n", true),
+            // A document outside the open folder does not search it.
+            (outside.join("elsewhere.md"), "[[Alpha]]\n", false),
+        ] {
+            fs::write(&document, content).unwrap();
+            let mut tab = Tab::new(document.clone()).unwrap();
+            assert_eq!(tab.resolve_wikilinks(&explorer), asks, "{document:?}");
+            // Until the document or the Explorer's files change, nothing.
+            assert!(!tab.resolve_wikilinks(&explorer), "{document:?}");
+        }
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn walked_notes_of_another_folder_are_ignored() {
+        let (root, mut explorer) = wikilink_vault("another");
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        // Notes walked for a folder opened before, here a subfolder.
+        explorer.folder_notes = Some(FolderNotes::walk(&root.join("notes"), NOTE_WALK_BUDGET));
+        let home = root.join("home.md");
+        fs::write(&home, "[[Alpha]] and [[Dup]]\n").unwrap();
+        let mut tab = Tab::new(home).unwrap();
+
+        assert!(explorer.folder_notes().is_none());
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert_eq!(tab.wikilink_paths.get("[[Alpha]]"), None);
+        // They do not count as this folder's notes either.
+        assert!(explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
+        assert!(!tab.resolve_wikilinks(&explorer));
+        assert_eq!(tab.wikilink_paths.len(), 2);
+
+        // A walk that lands after the root changed is dropped.
+        let other = root.join("a");
+        let (tx, receiver) = mpsc::channel();
+        explorer.pending_note_walk = Some(PendingNoteWalk {
+            root: other.clone(),
+            receiver,
+            stale: false,
+        });
+        tx.send(FolderNotes::walk(&other, NOTE_WALK_BUDGET))
+            .unwrap();
+        let version = explorer.tree_version;
+        assert!(!explorer.poll_note_walk());
+        assert!(explorer.pending_note_walk.is_none());
+        assert_eq!(explorer.tree_version, version);
+        assert!(explorer.folder_notes().is_some());
+
+        // Closing the folder drops them.
+        explorer.close_root();
+        assert!(explorer.folder_notes.is_none());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn watched_changes_make_walked_notes_stale_only_when_notes_come_or_go() {
+        let root = note_walk_folder(
+            "watched",
+            &["note.md", "kept.md", "folder/inner.md", "image.png"],
+        );
+        let mut explorer = FileExplorer {
+            root: Some(root.clone()),
+            folder_notes: Some(FolderNotes::walk(&root, NOTE_WALK_BUDGET)),
+            ..Default::default()
+        };
+        /// Report `path`, and say whether that made the notes stale.
+        fn report(explorer: &mut FileExplorer, path: &Path) -> bool {
+            explorer.watched_path_changed(path);
+            let notes = explorer.folder_notes.as_mut().unwrap();
+            std::mem::replace(&mut notes.stale, false)
+        }
+
+        // A listed note edited, a file that is no note, a temporary file
+        // that came and went.
+        fs::write(root.join("note.md"), "# Edited\n").unwrap();
+        assert!(!report(&mut explorer, &root.join("note.md")));
+        fs::write(root.join("image.png"), "png").unwrap();
+        assert!(!report(&mut explorer, &root.join("image.png")));
+        assert!(!report(&mut explorer, &root.join("4913")));
+        // Hidden, outside the folder, deeper than the walk goes.
+        fs::write(root.join(".draft.md"), "# Draft\n").unwrap();
+        assert!(!report(&mut explorer, &root.join(".draft.md")));
+        assert!(!report(&mut explorer, &std::env::temp_dir().join("x.md")));
+        let too_deep: PathBuf = (0..=FileExplorer::MAX_EXPAND_DEPTH)
+            .map(|level| format!("d{level}"))
+            .collect();
+        assert!(!report(&mut explorer, &root.join(too_deep).join("x.md")));
+
+        // A note added or removed, a folder added, a folder of notes removed.
+        fs::write(root.join("new.md"), "# New\n").unwrap();
+        assert!(report(&mut explorer, &root.join("new.md")));
+        fs::remove_file(root.join("note.md")).unwrap();
+        assert!(report(&mut explorer, &root.join("note.md")));
+        fs::create_dir(root.join("added")).unwrap();
+        assert!(report(&mut explorer, &root.join("added")));
+        fs::remove_dir_all(root.join("folder")).unwrap();
+        assert!(report(&mut explorer, &root.join("folder")));
+
+        // A walk in flight cannot tell an edit from an addition.
+        let (_tx, receiver) = mpsc::channel();
+        explorer.pending_note_walk = Some(PendingNoteWalk {
+            root: root.clone(),
+            receiver,
+            stale: false,
+        });
+        fs::write(root.join("kept.md"), "# Edited\n").unwrap();
+        assert!(!report(&mut explorer, &root.join("kept.md")));
+        assert!(explorer.pending_note_walk.as_ref().unwrap().stale);
+
+        // Refresh may bring what the watcher did not report.
+        explorer.refresh();
+        assert!(explorer.folder_notes.as_ref().unwrap().stale);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_note_added_under_the_folder_resolves_once_the_watcher_reports_it() {
+        let (root, mut explorer) = wikilink_vault("added");
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        let home = root.join("home.md");
+        fs::write(&home, "[[Delta]]\n").unwrap();
+        let mut tab = Tab::new(home).unwrap();
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert!(explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert!(!explorer.request_folder_notes());
+
+        // A folder with a note appears; the root's watch reports the folder,
+        // and `reload_changed_tabs` refreshes the root.
+        fs::create_dir(root.join("inbox")).unwrap();
+        fs::write(root.join("inbox/Delta.md"), "# Delta\n").unwrap();
+        explorer.watched_path_changed(&root.join("inbox"));
+        explorer.refresh_directory(&root);
+        assert!(tab.resolve_wikilinks(&explorer));
+        assert!(explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
+        assert!(!tab.resolve_wikilinks(&explorer));
+        assert_eq!(
+            tab.wikilink_paths.get("[[Delta]]"),
+            Some(&root.join("inbox/Delta.md").canonicalize().unwrap())
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_loading_explorer_tree_defers_the_note_walk() {
+        let (root, mut explorer) = wikilink_vault("deferred");
+        let (tx, receiver) = mpsc::channel();
+        explorer.pending_scan = Some(PendingExplorerScan {
+            receiver,
+            expands_all: true,
+            discarded: false,
+        });
+        // The tree being loaded may hold the note.
+        assert!(!explorer.request_folder_notes());
+
+        // Collapse All drops the Expand All. When it lands anyway, documents
+        // resolve again, and may now walk.
+        explorer.collapse_all();
+        tx.send(ExplorerScanResult {
+            root: root.clone(),
+            sort_order: SortOrder::NameAsc,
+            tree: Vec::new(),
+            bulk_expansion: Some((HashSet::new(), false)),
+        })
+        .unwrap();
+        let version = explorer.tree_version;
+        assert_eq!(explorer.poll_pending_scan(), None);
+        assert!(explorer.tree_version > version);
+        assert!(explorer.request_folder_notes());
+        assert!(wait_for_note_walk(&mut explorer));
 
         fs::remove_dir_all(&root).ok();
     }
