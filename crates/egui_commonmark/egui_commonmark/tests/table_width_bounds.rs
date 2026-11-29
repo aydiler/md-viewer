@@ -13,8 +13,7 @@ use common::{FrameExt as _, PanelExt as _};
 
 use egui::{Context, Pos2, Rect, Shape};
 use egui_commonmark_extended::{
-    set_table_width_bounds_for_test, table_texts_shaped_for_test, CommonMarkCache,
-    CommonMarkViewer,
+    set_table_width_bounds_for_test, table_texts_shaped_for_test, CommonMarkCache, CommonMarkViewer,
 };
 
 /// Small enough for the height optimizer (4,096 cells), so the columns'
@@ -31,7 +30,15 @@ fn document(rows: usize) -> String {
         "# Table\n\nIntro paragraph.\n\n| Key | Date | Value | Note | Mixed |\n|---|---|---|---|---|\n",
     );
     let words = [
-        "alpha", "beta", "gamma", "delta", "façade", "Привет", "WWW", "iii", "naïve",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "façade",
+        "Привет",
+        "WWW",
+        "iii",
+        "naïve",
     ];
     for i in 0..rows {
         let word = words[i % words.len()];
@@ -53,7 +60,9 @@ fn document(rows: usize) -> String {
             _ => format!("m{i}"),
         };
         let date = format!("2026-{:02}-{:02}", i % 12 + 1, i % 28 + 1);
-        md.push_str(&format!("| key_{i} | {date} | {value} | {note} | {mixed} |\n"));
+        md.push_str(&format!(
+            "| key_{i} | {date} | {value} | {note} | {mixed} |\n"
+        ));
     }
     md.push_str("\n## After\n\nClosing paragraph.\n");
     md
@@ -67,7 +76,10 @@ struct Frame {
 fn render(ctx: &Context, cache: &mut CommonMarkCache, md: &str, offset: Option<f32>) -> Frame {
     let width = 640.0;
     let input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width + 40.0, 900.0))),
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            egui::vec2(width + 40.0, 900.0),
+        )),
         ..Default::default()
     };
     let mut height = 0.0;
@@ -125,7 +137,10 @@ fn a_table_lays_out_the_same_with_width_bounds() {
     let (bounded, bounded_shapes) = frames(true, ROWS);
     let (shaped, all_shapes) = frames(false, ROWS);
     for (index, (with, without)) in bounded.iter().zip(&shaped).enumerate() {
-        assert_eq!(with.height, without.height, "frame {index}: document height");
+        assert_eq!(
+            with.height, without.height,
+            "frame {index}: document height"
+        );
         assert_eq!(
             with.texts.len(),
             without.texts.len(),
@@ -138,15 +153,10 @@ fn a_table_lays_out_the_same_with_width_bounds() {
     }
     // The bottom of the table was painted, not only its top.
     assert!(
-        bounded
-            .last()
-            .unwrap()
-            .texts
-            .iter()
-            .any(|(text, _)| text
-                .strip_prefix("key_")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n >= ROWS / 2)),
+        bounded.last().unwrap().texts.iter().any(|(text, _)| text
+            .strip_prefix("key_")
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n >= ROWS / 2)),
         "the last frame painted no row near the end of the table"
     );
     // Most cells are settled by their bounds.
@@ -214,7 +224,11 @@ fn a_long_column_of_dates_is_not_shaped() {
     // Past the optimizer's 4,096 cells.
     let mut md = String::from("| Key | Date |\n|---|---|\n");
     for i in 0..2_100 {
-        md.push_str(&format!("| k{i} | 2026-{:02}-{:02} |\n", i % 12 + 1, i % 28 + 1));
+        md.push_str(&format!(
+            "| k{i} | 2026-{:02}-{:02} |\n",
+            i % 12 + 1,
+            i % 28 + 1
+        ));
     }
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
