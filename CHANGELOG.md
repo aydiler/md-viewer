@@ -4,6 +4,10 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-11-29
+
+Large documents scroll smoothly: long lists, list items, blockquotes and tables lay out only what is near the view, the find bar no longer freezes on large files, and a 1 MB table opens in half the time. Hebrew and Arabic text keeps its right-to-left layout with images, formulas in tables and links, and later paragraphs of list items.
+
 ### Fixed
 - **The find bar no longer freezes the window on a large document (#307).** Opening the find bar, every typed character, Enter and Shift+Enter laid out the whole document in one frame, even when the match had been laid out already: 0.36 s for 1 MB of prose, 1.9 s for 5 MB. md-viewer now lays out toward the match over the next frames while the window keeps responding, and jumps once the match is reached: on 5 MB, after 0.7–0.8 s for a match far down, and at once for one already laid out. The match lands where it did before, about a third of the way down the pane.
 - **Scrolling through a large table no longer stutters (#308).** While a table was on screen, every frame measured every one of its rows again, although only the rows in view are drawn: 49 ms per frame for a 200 KB table, 265 ms for 1 MB, against 0.4 ms for prose of the same size. A table now keeps its row heights and column widths until its text, the font or the column widths change; on a busy machine scrolling went from 92 to 7 ms per frame for 200 KB and from 470 to 37 ms for 1 MB. A column dragged narrower, a live edit that makes a row taller, and an edit elsewhere in the file look exactly as before.
