@@ -704,6 +704,96 @@ fn a_table_edited_above_the_row_being_read_keeps_that_row() {
     );
 }
 
+/// An intro paragraph, a code block of `lines` lines (fenced, or indented by
+/// four spaces) and a closing paragraph.
+fn code_document(lines: usize, fenced: bool) -> String {
+    let body: String = (0..lines)
+        .map(|i| {
+            let line = format!("code line {i} = compute({i});\n");
+            if fenced {
+                line
+            } else {
+                format!("    {line}")
+            }
+        })
+        .collect();
+    if fenced {
+        format!("Intro paragraph above the code.\n\n```\n{body}```\n\nClosing paragraph.\n")
+    } else {
+        format!("Intro paragraph above the code.\n\n{body}\nClosing paragraph.\n")
+    }
+}
+
+#[test]
+fn a_code_block_edited_above_the_line_being_read_keeps_that_line() {
+    for fenced in [true, false] {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let old = code_document(200, fenced);
+        render(&ctx, &mut cache, &old, ONE_SHOT);
+
+        // The lines tile the block, one unit each, each on its own line.
+        let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+        let code = blocks
+            .iter()
+            .find(|block| old[block.source.clone()].contains("code line 0 "))
+            .expect("the code block is a block");
+        let lines = cache.measured_units("doc", code.top..code.bottom);
+        assert_eq!(lines.len(), 200, "fenced {fenced}: one unit per line");
+        assert_eq!(lines[0].top, code.top);
+        assert_eq!(lines[199].bottom, code.bottom);
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top);
+            assert!(pair[1].bottom - pair[1].top > 5.0, "a line's height");
+        }
+        assert_eq!(
+            &old[lines[120].source.clone()],
+            "code line 120 = compute(120);"
+        );
+
+        // The reader a little past the top of line 120.
+        let offset = lines[120].top + 3.0;
+        let before = settle_at(&ctx, &mut cache, &old, ONE_SHOT, offset);
+        // The block is one galley: line 120 sits 120 rows below its top.
+        let row = lines[121].top - lines[120].top;
+        let y_before = before.y_of("code line 0 ").expect("the code is painted") + 120.0 * row;
+        let unit = cache
+            .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(old[unit.source.clone()].starts_with("code line 120 "));
+
+        // 20 lines inserted near the block's top: the block's top stays, the
+        // line moves down by 20 lines.
+        let at = old.find("code line 4 ").unwrap() - if fenced { 0 } else { 4 };
+        let insert: String = (0..20)
+            .map(|k| format!("{}new line {k}\n", if fenced { "" } else { "    " }))
+            .collect();
+        let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+        let mut cache = CommonMarkCache::default();
+        let after = render(
+            &ctx,
+            &mut cache,
+            &new,
+            View {
+                version: 2,
+                anchor: Some(ScrollAnchor::Source {
+                    source: unit.source.start + insert.len(),
+                    delta: before.offset() - unit.top,
+                }),
+                ..ONE_SHOT
+            },
+        );
+        // 20 more rows above line 120 now.
+        let y_after = after.y_of("code line 0 ").expect("the code is painted") + 140.0 * row;
+        assert!(
+            (y_after - y_before).abs() <= 1.0,
+            "fenced {fenced}: line 120 at {y_after:.1}, was at {y_before:.1}"
+        );
+    }
+}
+
 /// The reader at `offset` in `old`, then `insert` added at byte `at`, with
 /// the anchor the app takes: the first unit on screen. The text nearest the
 /// top of the pane stays where it was.

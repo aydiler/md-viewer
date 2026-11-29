@@ -226,8 +226,9 @@ or end is still bounded by the 50 ms timeout.
   for the reader. The same diff maps the anchor, so it runs once.
 - **`ScrollableCache` is `#[non_exhaustive]`.** It is built with `Default`
   only, and new fields no longer break code outside the crate.
-- **Still one unit:** a long code block or paragraph, and a table inside a
-  list item or quote. Lines inserted inside one above the reader move what
+- **Still one unit:** a long paragraph, and a table or code block inside a
+  list item or quote (a top-level code block's lines are units since devlog
+  162). Lines inserted inside one above the reader move what
   they read, as the pixel offset did. The status says `Placed`: the view is
   at the anchor, which there is the block.
 

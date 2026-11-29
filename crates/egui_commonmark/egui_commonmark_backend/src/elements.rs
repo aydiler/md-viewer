@@ -341,13 +341,15 @@ pub fn scrollbar_clear_id(block_id: egui::Id) -> egui::Id {
     block_id.with("scrollbar_clear")
 }
 
+/// Returns the rect of the code's text: one row per line, since code does
+/// not wrap.
 pub fn code_block(
     ui: &mut Ui,
     text: &str,
     layout_job: egui::text::LayoutJob,
     _max_width: f32,
     id: egui::Id,
-) {
+) -> egui::Rect {
     let text = text.strip_suffix('\n').unwrap_or(text);
 
     // Reserve space for background drawing
@@ -462,6 +464,7 @@ pub fn code_block(
     if copy_button.clicked() {
         ui.ctx().copy_text(text.to_owned());
     }
+    frame_response.inner.rect
 }
 
 // Stripped down version of egui's Checkbox. The only difference is that this
