@@ -1462,6 +1462,8 @@ pub struct CodeBlock {
 }
 
 impl CodeBlock {
+    /// Lays the block out; returns the rect of its text for a code block
+    /// (one row per line), `None` for a diagram.
     pub fn end(
         &self,
         ui: &mut Ui,
@@ -1469,11 +1471,11 @@ impl CodeBlock {
         options: &CommonMarkOptions,
         max_width: f32,
         id: egui::Id,
-    ) {
+    ) -> Option<egui::Rect> {
         #[cfg(feature = "mermaid")]
         if self.lang.as_deref() == Some("mermaid") {
             self.render_mermaid(ui, cache, options, max_width);
-            return;
+            return None;
         }
 
         ui.scope(|ui| {
@@ -1536,8 +1538,10 @@ impl CodeBlock {
             // Don't wrap code block text - use horizontal scroll instead
             job.wrap.max_width = f32::INFINITY;
 
-            crate::elements::code_block(ui, &self.content, job, max_width, id);
-        });
+            crate::elements::code_block(ui, &self.content, job, max_width, id)
+        })
+        .inner
+        .into()
     }
 }
 
@@ -3743,8 +3747,8 @@ impl CommonMarkCache {
             .unwrap_or_default()
     }
 
-    /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows in
-    /// place of the table, once its layout recorded them: the units a
+    /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows or
+    /// a code block's lines in its place, once its layout recorded them: the units a
     /// [`ScrollAnchor`](crate::pulldown::ScrollAnchor) keeps (md-viewer
     /// devlog 157).
     pub fn measured_units(

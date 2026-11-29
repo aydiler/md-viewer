@@ -1528,6 +1528,35 @@ fn one_line_cell(
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
 
+/// A code block's lines as its text events arrive (devlog 162).
+struct CodeLines {
+    /// The block's source start, which keys its rows.
+    start: usize,
+    /// Source bytes of each line, without its line ending.
+    lines: Vec<Range<usize>>,
+    /// The last line has no line ending yet: the next text continues it.
+    line_open: bool,
+}
+
+impl CodeLines {
+    /// The lines of `text`, whose source bytes are `span`. Code text maps to
+    /// its source byte for byte, line by line (indentation is outside the
+    /// span of an indented line).
+    fn add_text(&mut self, text: &str, span: &Range<usize>) {
+        let mut at = span.start;
+        for piece in text.split_inclusive('\n') {
+            let body = piece.strip_suffix('\n').unwrap_or(piece);
+            let end = (at + body.len()).min(span.end);
+            match self.lines.last_mut() {
+                Some(last) if self.line_open => last.end = end,
+                _ => self.lines.push(at.min(span.end)..end),
+            }
+            self.line_open = !piece.ends_with('\n');
+            at += piece.len();
+        }
+    }
+}
+
 /// The screen y of each row's top in a table body whose first row starts at
 /// `body_top`, as [`table_row_top`] gives them one at a time (devlog 157).
 fn table_row_tops(body_top: f32, heights: &[f32], spacing: f32) -> Vec<f32> {
@@ -3472,6 +3501,9 @@ pub struct CommonMarkViewerInternal {
     image: Option<Image>,
     line: Newline,
     code_block: Option<CodeBlock>,
+    /// The open code block's source start and the source bytes of each of
+    /// its lines so far, for a scroll anchor that keeps a line (devlog 162).
+    code_lines: Option<CodeLines>,
 
     /// Only populated if the html_fn option has been set
     html_block: String,
@@ -3573,6 +3605,7 @@ impl CommonMarkViewerInternal {
             is_list_item: false,
             def_list: Default::default(),
             code_block: None,
+            code_lines: None,
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
@@ -4885,7 +4918,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
@@ -4899,7 +4932,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
             }
@@ -4912,7 +4945,7 @@ impl CommonMarkViewerInternal {
                 sc.item_resumes.clear();
                 sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
-                sc.table_rows.clear();
+                sc.block_rows.clear();
                 sc.measure_frontier = None;
             }
             // An unknown navigation target may require painting every event
@@ -6257,9 +6290,9 @@ impl CommonMarkViewerInternal {
                                             let (origin, slice_start) =
                                                 (self.render_origin_y, self.slice_start_y);
                                             scroll_cache(cache, &source_id)
-                                                .table_rows
+                                                .block_rows
                                                 .entry(parsed.source_range.start)
-                                                .or_insert_with(|| TableRows {
+                                                .or_insert_with(|| BlockRows {
                                                     sources: table_row_sources(&parsed),
                                                     tops: tops
                                                         .into_iter()
@@ -6817,6 +6850,11 @@ impl CommonMarkViewerInternal {
         ui: &mut Ui,
         options: &CommonMarkOptions,
     ) {
+        if self.code_block.is_some() {
+            if let Some(lines) = self.code_lines.as_mut() {
+                lines.add_text(&text, span);
+            }
+        }
         // Existing Markdown links already own their text, while headings and
         // image alt text have specialized accumulation semantics. Auto-link
         // only ordinary visible prose whose bytes map exactly to source.
@@ -7016,6 +7054,11 @@ impl CommonMarkViewerInternal {
                         });
                     }
                 }
+                self.code_lines = Some(CodeLines {
+                    start: source_start,
+                    lines: Vec::new(),
+                    line_open: false,
+                });
                 self.line.try_insert_start(ui);
             }
 
@@ -7412,7 +7455,35 @@ impl CommonMarkViewerInternal {
                     self.scrollbar_gutter > 0.0,
                 )
             });
-            block.end(ui, cache, options, max_width, id);
+            let text_rect = block.end(ui, cache, options, max_width, id);
+            // Where each line lies, for a scroll anchor in the block (devlog
+            // 162): code does not wrap, so its lines split the text's rect
+            // evenly. Once per layout, like split points.
+            if let (Some(source_id), Some(rect), Some(lines)) =
+                (self.source_id, text_rect, self.code_lines.take())
+            {
+                let count = lines.lines.len();
+                if count > 0 && rect.height() > 0.0 {
+                    let row = rect.height() / count as f32;
+                    let (origin, slice_start) = (self.render_origin_y, self.slice_start_y);
+                    scroll_cache(cache, &source_id)
+                        .block_rows
+                        .entry(lines.start)
+                        .or_insert_with(|| BlockRows {
+                            tops: (0..count)
+                                .map(|line| {
+                                    content_relative_y(
+                                        rect.top() + row * line as f32,
+                                        origin,
+                                        slice_start,
+                                    )
+                                })
+                                .collect(),
+                            sources: lines.lines,
+                        });
+                }
+            }
+            self.code_lines = None;
             self.line.try_insert_end(ui);
         }
     }

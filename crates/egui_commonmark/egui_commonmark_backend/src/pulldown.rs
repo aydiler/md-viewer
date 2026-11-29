@@ -76,21 +76,23 @@ pub struct ScrollableCache {
     /// pass that starts there rebuilds both list levels and reopens the outer
     /// item's flow. Reset wherever `split_points` are.
     pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
-    /// Where the rows of each laid-out table lie, keyed by the table's
-    /// source start, so a scroll anchor inside a table keeps the row being
-    /// read (md-viewer devlog 157). Reset wherever `split_points` are.
-    pub table_rows: std::collections::BTreeMap<usize, TableRows>,
+    /// Where the rows of each laid-out table and the lines of each code
+    /// block lie, keyed by the block's source start, so a scroll anchor
+    /// inside one keeps the row or line being read (md-viewer devlogs 157,
+    /// 162). Reset wherever `split_points` are.
+    pub block_rows: std::collections::BTreeMap<usize, BlockRows>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
     /// devlog 157). Unlike the layout above it survives a content change:
     /// a reload is what it is for.
     pub anchor: Option<AnchorState>,
 }
 
-/// The rows of a table in a viewer's layout (md-viewer devlog 157).
+/// The rows of a table, or the lines of a code block, in a viewer's layout
+/// (md-viewer devlogs 157, 162).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TableRows {
-    /// Source bytes of each row, from its first cell to the end of its last
-    /// cell's text, on the row's own line.
+pub struct BlockRows {
+    /// Source bytes of each row, on the row's own line: from a table row's
+    /// first cell to the end of its last cell's text, or a code line.
     pub sources: Vec<Range<usize>>,
     /// Content y of each row's top.
     pub tops: Vec<f32>,
@@ -236,7 +238,7 @@ impl ScrollableCache {
     }
 
     /// Like [`measured_block_span`](Self::measured_block_span), but in a
-    /// table whose rows are recorded, the span of the row that holds
+    /// table or code block whose rows are recorded, the span of the row that holds
     /// `source_offset` (md-viewer devlog 157). The rows tile the table: the
     /// first starts at the block's top and the last ends at its bottom.
     pub fn measured_unit_span(&self, source_offset: usize) -> Option<(f32, f32)> {
@@ -325,9 +327,9 @@ impl ScrollableCache {
         })
     }
 
-    /// The recorded rows of the table that `block` is.
-    fn rows_of(&self, block: &MeasuredBlock) -> Option<&TableRows> {
-        self.table_rows
+    /// The recorded rows of the table or code block that `block` is.
+    fn rows_of(&self, block: &MeasuredBlock) -> Option<&BlockRows> {
+        self.block_rows
             .get(&block.source.start)
             .filter(|rows| !rows.tops.is_empty() && rows.tops.len() == rows.sources.len())
     }
@@ -371,9 +373,9 @@ impl ScrollableCache {
     }
 }
 
-/// Content y of the top and bottom of row `row` of the table `block`, as
+/// Content y of the top and bottom of row `row` of the table or code block `block`, as
 /// units that tile the block.
-fn row_span(rows: &TableRows, block: &MeasuredBlock, row: usize) -> (f32, f32) {
+fn row_span(rows: &BlockRows, block: &MeasuredBlock, row: usize) -> (f32, f32) {
     let top = if row == 0 {
         block.top
     } else {
