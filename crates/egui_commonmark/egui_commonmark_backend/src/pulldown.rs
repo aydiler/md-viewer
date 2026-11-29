@@ -9,6 +9,7 @@ use std::ops::Range;
 pub type ParsedEvents = std::sync::Arc<Vec<(pulldown_cmark::Event<'static>, Range<usize>)>>;
 
 #[derive(Default, Debug)]
+#[non_exhaustive]
 pub struct ScrollableCache {
     pub available_size: Vec2,
     pub page_size: Option<Vec2>,

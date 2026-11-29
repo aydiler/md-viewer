@@ -3702,6 +3702,16 @@ impl CommonMarkCache {
 
     /// How far a scrollable viewer got with the scroll anchor passed with
     /// `CommonMarkViewer::scroll_anchor`, or `None` when it has none.
+    /// Whether a scrollable viewer's scroll anchor has a move for its next
+    /// pass: the view is about to change although this pass ended where it
+    /// started (md-viewer devlog 157).
+    pub fn scroll_anchor_moving(&self, source_id: impl std::hash::Hash + std::fmt::Debug) -> bool {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .and_then(|sc| sc.anchor)
+            .is_some_and(|state| state.pending_move.is_some())
+    }
+
     pub fn scroll_anchor_status(
         &self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
