@@ -1,7 +1,7 @@
 # Feature: Collapsible `<details>` blocks
 
 **Status:** ✅ Complete
-**Branch:** `feature/details`
+**Branch:** `feature/details` (PR #338)
 **Date:** 2026-11-29
 
 ## Summary
