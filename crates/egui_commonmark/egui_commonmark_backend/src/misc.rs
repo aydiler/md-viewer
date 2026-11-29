@@ -3434,6 +3434,10 @@ pub struct CommonMarkCache {
     /// Byte ranges of search matches in the source content. Renderer paints a background
     /// color on overlapping text events. Sorted ascending by start.
     search_ranges: Vec<std::ops::Range<usize>>,
+    /// Source ranges a reload changed (md-viewer devlog 157); a viewer
+    /// paints a bar beside the blocks they touch, and an empty range marks
+    /// where text was removed.
+    change_marks: Vec<std::ops::Range<usize>>,
     /// Active match — gets a stronger highlight color.
     active_search_range: Option<std::ops::Range<usize>>,
     /// Content-relative y position recorded by the renderer when the active match
@@ -3540,6 +3544,7 @@ impl Default for CommonMarkCache {
             header_positions: HashMap::new(),
             current_scroll_offset: 0.0,
             search_ranges: Vec::new(),
+            change_marks: Vec::new(),
             active_search_range: None,
             active_search_y: None,
             layout_revision: 0,
@@ -3848,6 +3853,22 @@ impl CommonMarkCache {
     /// non-overlapping; the caller is responsible for that invariant.
     pub fn set_search_ranges(&mut self, ranges: Vec<std::ops::Range<usize>>) {
         self.search_ranges = ranges;
+    }
+
+    /// Mark the parts of the text a reload changed (md-viewer devlog 157): a
+    /// scrollable viewer paints a bar left of each measured block a range
+    /// overlaps, and a small wedge at the block boundary where an empty range
+    /// lies (text removed there). Sorted by start, like the search ranges.
+    pub fn set_change_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
+        self.change_marks = marks;
+    }
+
+    pub fn clear_change_marks(&mut self) {
+        self.change_marks.clear();
+    }
+
+    pub fn change_marks(&self) -> &[std::ops::Range<usize>] {
+        &self.change_marks
     }
 
     /// Set the currently active match. Renderer uses a stronger highlight color for it.

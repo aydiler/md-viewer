@@ -2752,6 +2752,83 @@ fn continue_budget(
     }
 }
 
+/// Width of a change bar and its gap to the content column (devlog 157). The
+/// app leaves an 8 pt margin left of the column, also at full width.
+const CHANGE_BAR_WIDTH: f32 = 3.0;
+const CHANGE_BAR_GAP: f32 = 3.0;
+
+/// Paint the bars and wedges of `marks` (sorted source ranges) for the
+/// measured `blocks` (on screen, and the one just above it):
+/// - a bar beside a block that a range overlaps, or that text was removed
+///   from inside of (an empty range within it);
+/// - a wedge at the top of the block that follows an empty range lying
+///   between two blocks.
+///
+/// `origin` is the screen y of content y 0.
+fn paint_change_marks(
+    ui: &Ui,
+    marks: &[Range<usize>],
+    blocks: &[MeasuredBlock],
+    content_left: f32,
+    origin: f32,
+) {
+    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+        return;
+    };
+    let dark = ui.visuals().dark_mode;
+    let bar = if dark {
+        egui::Color32::from_rgb(70, 160, 90)
+    } else {
+        egui::Color32::from_rgb(60, 170, 90)
+    };
+    let removed = if dark {
+        egui::Color32::from_rgb(200, 90, 90)
+    } else {
+        egui::Color32::from_rgb(210, 70, 70)
+    };
+    let right = content_left - CHANGE_BAR_GAP;
+    let left = right - CHANGE_BAR_WIDTH;
+    let painter = ui.painter();
+    for block in blocks {
+        let source = &block.source;
+        let from = marks.partition_point(|mark| mark.end <= source.start);
+        let touched = marks[from..]
+            .iter()
+            .take_while(|mark| mark.start < source.end)
+            .any(|mark| !mark.is_empty() || mark.start > source.start);
+        if touched {
+            let rect = egui::Rect::from_x_y_ranges(
+                left..=right,
+                origin + block.top..=origin + block.bottom,
+            );
+            painter.rect_filled(rect, 1.0, bar);
+        }
+    }
+    let from = marks.partition_point(|mark| mark.start < first.source.start);
+    for mark in marks[from..]
+        .iter()
+        .take_while(|mark| mark.start <= last.source.end)
+        .filter(|mark| mark.is_empty())
+    {
+        let next = blocks.partition_point(|block| block.source.start < mark.start);
+        // Inside the block before it: that block has a bar.
+        let between = next >= 1 && blocks[next - 1].source.end <= mark.start;
+        if !between {
+            continue;
+        }
+        let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(left - 2.0, y - 4.0),
+                egui::pos2(right, y),
+                egui::pos2(left - 2.0, y + 4.0),
+            ],
+            removed,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
 /// Cap for measuring toward a scroll anchor on a bootstrap pass. The
 /// block-count test hook scales by the same ratio as the time budget.
 fn anchor_budget(options: &CommonMarkOptions) -> MeasureBudget {
@@ -5236,6 +5313,22 @@ impl CommonMarkViewerInternal {
                     self.close_quote_frame(ui, false);
                 },
             );
+
+            // What the last reload changed (devlog 157): bars left of the
+            // column beside the blocks on screen that a change touches.
+            if !cache.change_marks().is_empty() {
+                // From a screen above, so the block before the first one on
+                // screen tells whether text was removed right above it.
+                let blocks = scroll_cache(cache, &source_id)
+                    .measured_blocks(viewport.min.y - viewport.height()..viewport.max.y);
+                paint_change_marks(
+                    ui,
+                    cache.change_marks(),
+                    &blocks,
+                    content_left,
+                    ui.max_rect().top(),
+                );
+            }
 
             // Progressive measurement: spend this frame's budget measuring on
             // from the frontier, then come back for more. A navigation target

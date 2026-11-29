@@ -19,6 +19,8 @@ pub struct TextChange {
     old_lines: Vec<usize>,
     /// The same for the new text.
     new_lines: Vec<usize>,
+    /// Whether each old line holds only whitespace.
+    old_blank: Vec<bool>,
     /// Whether each new line holds only whitespace.
     new_blank: Vec<bool>,
 }
@@ -44,12 +46,13 @@ impl TextChange {
             .algorithm(Algorithm::Patience)
             .timeout(DIFF_TIMEOUT)
             .diff_lines(old, new);
-        let (old_lines, _) = lines(diff.iter_old_slices());
+        let (old_lines, old_blank) = lines(diff.iter_old_slices());
         let (new_lines, new_blank) = lines(diff.iter_new_slices());
         Self {
             ops: diff.ops().to_vec(),
             old_lines,
             new_lines,
+            old_blank,
             new_blank,
         }
     }
@@ -136,10 +139,65 @@ impl TextChange {
         false
     }
 
+    /// The parts of the new text the reload changed, in order: the inserted
+    /// and replaced lines, and an empty range where text was only removed.
+    /// Stretches of blank lines alone are left out.
+    pub fn marks(&self) -> Vec<Range<usize>> {
+        let blank = |lines: &[bool], range: Range<usize>| range.into_iter().all(|line| lines[line]);
+        self.ops
+            .iter()
+            .filter_map(|op| {
+                let (tag, old_range, new_range) = op.as_tag_tuple();
+                let removed_text = !blank(&self.old_blank, old_range);
+                let added_text = !blank(&self.new_blank, new_range.clone());
+                let at = self.new_lines[new_range.start];
+                match tag {
+                    DiffTag::Equal => None,
+                    _ if added_text => Some(at..self.new_lines[new_range.end]),
+                    _ if removed_text => Some(at..at),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// `range` of the old text, mapped into the new text (for marks of an
+    /// earlier reload not seen yet).
+    pub fn map_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.map(range.start).offset;
+        if range.is_empty() {
+            return start..start;
+        }
+        start..self.map(range.end).offset.max(start)
+    }
+
     fn op_holding_old_line(&self, line: usize) -> DiffOp {
         let index = self.ops.partition_point(|op| op.old_range().end <= line);
         self.ops[index]
     }
+}
+
+/// Marks sorted by start, overlapping changes joined, and a removal inside a
+/// changed stretch dropped: what `CommonMarkCache::set_change_marks` takes,
+/// after marks of reloads the reader has not seen were mapped and added.
+pub fn merge_marks(mut marks: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    marks.sort_by_key(|mark| (mark.start, mark.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(marks.len());
+    for mark in marks {
+        if let Some(last) = merged.last_mut() {
+            if *last == mark
+                || (mark.is_empty() && last.start < mark.start && mark.start < last.end)
+            {
+                continue;
+            }
+            if !mark.is_empty() && last.start < last.end && mark.start <= last.end {
+                last.end = last.end.max(mark.end);
+                continue;
+            }
+        }
+        merged.push(mark);
+    }
+    merged
 }
 
 /// Line starts (with the total length last) and blank flags of a token list.
@@ -236,6 +294,20 @@ mod tests {
     }
 
     #[test]
+    fn marks_cover_what_changed_and_where_text_went() {
+        let old = "keep\n\ngone\n\nkeep 2\n\nedit me\n";
+        let new = "keep\n\nkeep 2\n\nedited\n\nadded\n";
+        let change = TextChange::new(old, new);
+        let marks = change.marks();
+        let texts: Vec<&str> = marks.iter().map(|mark| &new[mark.clone()]).collect();
+        assert_eq!(texts, ["", "edited\n\nadded\n"]);
+        assert_eq!(marks[0].start, new.find("keep 2").unwrap());
+        // Blank lines alone mark nothing.
+        let change = TextChange::new("a\nb\n", "a\n\n\nb\n");
+        assert!(change.marks().is_empty());
+    }
+
+    #[test]
     fn a_block_changed_only_where_its_lines_did() {
         let old = "para one\nstill one\n\npara two\n\npara three\n";
         let new = "para one\nstill one\n\npara two, edited\n\nadded\n\npara three\n";
@@ -254,5 +326,26 @@ mod tests {
         let change = TextChange::new("a\nb\n", "a\nnew\nb\n");
         assert!(change.changed(0..4));
         assert!(!change.changed(0..2));
+    }
+
+    #[test]
+    fn merged_marks_are_sorted_and_do_not_overlap() {
+        assert_eq!(
+            merge_marks(vec![10..20, 0..5, 15..30, 12..12, 40..40, 40..40, 5..8]),
+            [0..8, 10..30, 40..40]
+        );
+    }
+
+    #[test]
+    fn earlier_marks_follow_the_text() {
+        let old = "intro\n\nmarked\n\nend\n";
+        let new = "new top\n\nintro\n\nmarked\n\nend\n";
+        let change = TextChange::new(old, new);
+        let marked = old.find("marked").unwrap();
+        let moved = change.map_range(marked..marked + "marked\n".len());
+        assert_eq!(&new[moved], "marked\n");
+        let tick = change.map_range(marked..marked);
+        assert!(tick.is_empty());
+        assert_eq!(tick.start, new.find("marked").unwrap());
     }
 }

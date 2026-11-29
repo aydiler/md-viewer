@@ -23,7 +23,7 @@ use egui_commonmark_extended::{
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
 use regex::Regex;
-use reload_diff::TextChange;
+use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod reload_diff;
@@ -2338,6 +2338,14 @@ struct Tab {
     /// A body line's height in the last preview pass: the bottom rule of
     /// `reload_anchor_for` counts in it.
     last_body_line_height: f32,
+    /// What the last reload changed, painted as bars beside those blocks
+    /// until the next change (devlog 157). Kept here because a reload
+    /// replaces the cache that paints them.
+    change_marks: Vec<std::ops::Range<usize>>,
+    /// A preview pass ran since the last reload. Until then a reload adds its
+    /// marks to the earlier ones, so changes made while the tab was not shown
+    /// stay marked.
+    shown_since_reload: bool,
     last_content_height: f32,
     last_viewport_height: f32,
     content_lines: usize,
@@ -2450,6 +2458,8 @@ impl Tab {
             pending_search_jump: None,
             reload_anchor: None,
             last_body_line_height: 0.0,
+            change_marks: Vec::new(),
+            shown_since_reload: false,
             last_content_height: 0.0,
             last_viewport_height: 0.0,
             content_lines,
@@ -2480,6 +2490,8 @@ impl Tab {
             return;
         }
         self.reload_anchor = None;
+        self.change_marks.clear();
+        self.cache.clear_change_marks();
         // Scroll mapping across the mode switch: capture the current ratio
         // and restore it in the other surface (ratio * that surface's
         // content height).
@@ -2534,6 +2546,17 @@ impl Tab {
             .map(|jump| change.map(jump.source_start))
             .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
+        let mut marks = change.marks();
+        if !self.shown_since_reload {
+            marks.extend(
+                self.change_marks
+                    .iter()
+                    .map(|mark| change.map_range(mark.clone())),
+            );
+        }
+        self.change_marks = merge_marks(marks);
+        self.cache.set_change_marks(self.change_marks.clone());
+        self.shown_since_reload = false;
         self.pending_header_jump = header_jump.and_then(|mapped| {
             self.outline_headers
                 .iter()
@@ -2610,6 +2633,7 @@ impl Tab {
         self.last_viewport_height = output.inner_rect.height();
         self.last_content_height = output.content_size.y;
         self.last_body_line_height = body_line_height;
+        self.shown_since_reload = true;
         if self.cache.scroll_anchor_status(self.id) == Some(ScrollAnchorStatus::Released) {
             self.reload_anchor = None;
         }
@@ -2818,6 +2842,7 @@ impl Tab {
             self.scroll_offset = 0.0;
             self.pending_scroll_offset = None;
             self.reload_anchor = None;
+            self.change_marks.clear();
             // Another document; a reload keeps its heading until measured.
             self.active_header = None;
         }
@@ -13210,6 +13235,49 @@ mod tests {
         let change = tab.reload().unwrap().expect("the text changed");
         let active = tab.rebuild_search_after_reload("needle", active_start, &change);
         assert!(tab.content[tab.search_matches[active].byte_start..].starts_with("needle three"));
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_reload_marks_what_changed_until_a_change_the_reader_saw() {
+        let document = reload_test_folder("marks");
+        let old = numbered_paragraphs("Paragraph", 30);
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        let marked = |tab: &Tab| -> Vec<String> {
+            tab.change_marks
+                .iter()
+                .map(|mark| tab.content[mark.clone()].chars().take(12).collect())
+                .collect()
+        };
+        let edit = |text: &str, number: usize| {
+            text.replacen(
+                &format!("Paragraph {number} has"),
+                &format!("Paragraph {number} now has"),
+                1,
+            )
+        };
+
+        fs::write(&document, edit(&old, 3)).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert_eq!(marked(&tab), ["Paragraph 3 "]);
+        assert_eq!(tab.cache.change_marks(), tab.change_marks.as_slice());
+
+        // Not shown in between: the earlier change stays marked.
+        fs::write(&document, edit(&tab.content, 10)).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert_eq!(marked(&tab), ["Paragraph 3 ", "Paragraph 10"]);
+
+        // Shown, then changed again: only the new change is marked.
+        preview_pass(&ctx, &mut tab, 400.0);
+        fs::write(&document, edit(&tab.content, 20)).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert_eq!(marked(&tab), ["Paragraph 20"]);
+
+        // Edit mode, and another document, clear them.
+        tab.set_edit_mode(true);
+        assert!(tab.change_marks.is_empty() && tab.cache.change_marks().is_empty());
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 

@@ -38,6 +38,10 @@ struct Frame {
     out: egui::scroll_area::ScrollAreaOutput<()>,
     /// Painted texts and their screen y.
     texts: Vec<(String, f32)>,
+    /// Painted rectangles (`true`) and polygons, by their bounds.
+    filled: Vec<(bool, Rect)>,
+    /// Screen x of the leftmost painted text.
+    text_left: f32,
     passes: u32,
 }
 
@@ -87,12 +91,24 @@ fn render_with(
         });
     });
     let mut texts = Vec::new();
+    let mut filled = Vec::new();
     for clipped in &full.shapes {
         collect_texts(&clipped.shape, &mut texts);
+        collect_filled(&clipped.shape, &mut filled);
     }
+    let text_left = full
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) => Some(text.pos.x),
+            _ => None,
+        })
+        .fold(f32::INFINITY, f32::min);
     Frame {
         out: out.expect("the panel ran"),
         texts,
+        filled,
+        text_left,
         passes: full.platform_output.num_completed_passes as u32,
     }
 }
@@ -107,6 +123,19 @@ fn collect_texts(shape: &Shape, texts: &mut Vec<(String, f32)>) {
         Shape::Vec(shapes) => {
             for shape in shapes {
                 collect_texts(shape, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_filled(shape: &Shape, filled: &mut Vec<(bool, Rect)>) {
+    match shape {
+        Shape::Rect(rect) => filled.push((true, rect.rect)),
+        Shape::Path(path) => filled.push((false, Rect::from_points(&path.points))),
+        Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_filled(shape, filled);
             }
         }
         _ => {}
@@ -588,4 +617,58 @@ fn a_bootstrap_pass_measures_on_to_an_anchor_below_the_view() {
         (y_after - y_before).abs() <= 1.0,
         "{label:?} at {y_after:.1}, was at {y_before:.1}"
     );
+}
+
+#[test]
+fn change_marks_put_a_bar_beside_changed_blocks_and_a_wedge_where_text_went() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let md = document(6);
+    let changed = md.find("Paragraph 2").unwrap();
+    let changed_end = changed + md[changed..].find("\n\n").unwrap();
+    // Text removed between "Paragraph 4" and its heading.
+    let removed = md.find("## Heading 4").unwrap();
+    cache.set_change_marks(vec![changed..changed_end, removed..removed]);
+    let frame = render(&ctx, &mut cache, &md, ONE_SHOT);
+
+    let text_left = frame.text_left;
+    assert!(text_left.is_finite());
+    let left_of_column: Vec<(bool, Rect)> = frame
+        .filled
+        .iter()
+        .copied()
+        .filter(|(_, rect)| rect.max.x <= text_left)
+        .collect();
+    let bars: Vec<Rect> = left_of_column
+        .iter()
+        .filter(|(is_rect, _)| *is_rect)
+        .map(|(_, rect)| *rect)
+        .collect();
+    let wedges: Vec<Rect> = left_of_column
+        .iter()
+        .filter(|(is_rect, _)| !*is_rect)
+        .map(|(_, rect)| *rect)
+        .collect();
+    assert_eq!(bars.len(), 1, "{left_of_column:?}");
+    let y_changed = frame.y_of("Paragraph 2").unwrap();
+    assert!(bars[0].min.y <= y_changed && y_changed < bars[0].max.y);
+    let y_next = frame.y_of("Paragraph 3").unwrap();
+    assert!(
+        bars[0].max.y <= y_next,
+        "the bar ends before the next paragraph"
+    );
+
+    assert_eq!(wedges.len(), 1, "{left_of_column:?}");
+    let y_before = frame.y_of("Paragraph 4").unwrap();
+    let y_heading = frame.y_of("Heading 4").unwrap();
+    let wedge = wedges[0].center().y;
+    assert!(
+        y_before < wedge && wedge <= y_heading + 4.0,
+        "the wedge at {wedge:.1}, between {y_before:.1} and {y_heading:.1}"
+    );
+
+    // Without marks nothing is painted left of the column.
+    cache.clear_change_marks();
+    let frame = render(&ctx, &mut cache, &md, ONE_SHOT);
+    assert!(frame.filled.iter().all(|(_, rect)| rect.max.x > text_left));
 }
