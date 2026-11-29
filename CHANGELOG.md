@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Ctrl+P opens a file in the open folder by name (#334).** Type a few letters of a file's name and pick it from the list: Enter opens it in the current tab, Ctrl+Enter in a new one. Letters may be spread out (`instnot` finds `installation-notes.md`), and matches at word starts come first. With nothing typed the list starts with recent files, the one before the current document at the top, so Ctrl+P then Enter switches back. Also in File → Quick Open….
+
 ## [0.3.16] - 2026-11-29
 
 The outline follows the section you are reading and can copy a section as Markdown, `[[wikilinks]]` link notes, and `md-viewer` opens a folder or Markdown piped to it. Large documents scroll smoothly: long lists, list items, blockquotes and tables lay out only what is near the view, the find bar no longer freezes on large files, and a 1 MB table opens in half the time. Hebrew and Arabic text keeps its right-to-left layout with images, formulas in tables and links, and later paragraphs of list items.
