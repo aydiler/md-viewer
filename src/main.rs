@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -550,12 +550,21 @@ fn push_recent_folder(folders: &mut Vec<PathBuf>, path: &Path) {
     folders.truncate(RECENT_FOLDERS_CAP);
 }
 
+/// The Explorer's root at startup: a folder given on the command line, even
+/// after Close Folder; otherwise none if the folder was closed (#297), else
+/// the folder of the document given on the command line (a file, or the
+/// stdin document's pseudo path in the current directory), the saved root,
+/// the first restored tab's folder, or the current directory.
 fn initial_explorer_root(
     closed: bool,
+    cli_folder: Option<&Path>,
     cli_file: Option<&Path>,
     saved_root: Option<PathBuf>,
     first_tab: Option<&Path>,
 ) -> Option<PathBuf> {
+    if let Some(folder) = cli_folder {
+        return Some(folder.to_path_buf());
+    }
     if closed {
         return None;
     }
@@ -565,6 +574,26 @@ fn initial_explorer_root(
         .or_else(|| saved_root.filter(|path| path.exists()))
         .or_else(|| first_tab.and_then(Path::parent).map(Path::to_path_buf))
         .or_else(|| std::env::current_dir().ok())
+}
+
+/// The Explorer's root at startup for `target`. Standard input leaves the
+/// Explorer as a launch without a path does: on the saved folder, or empty
+/// after Close Folder. Its tab's pseudo path lies in the current directory,
+/// which would otherwise re-root the Explorer there (from `~`, the home
+/// folder, scanned and saved as the folder).
+fn startup_explorer_root(
+    target: &StartupTarget,
+    closed: bool,
+    saved_root: Option<PathBuf>,
+    first_tab: Option<&Path>,
+) -> Option<PathBuf> {
+    let (cli_folder, cli_file, first_tab) = match target {
+        StartupTarget::Folder(folder) => (Some(folder.as_path()), None, first_tab),
+        StartupTarget::File(path) => (None, Some(path.as_path()), first_tab),
+        StartupTarget::Stdin(_) => (None, None, None),
+        StartupTarget::Session => (None, None, first_tab),
+    };
+    initial_explorer_root(closed, cli_folder, cli_file, saved_root, first_tab)
 }
 
 /// Format an epoch-seconds timestamp as a short relative time ("3m ago").
@@ -645,6 +674,12 @@ fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
         .filter(|width| width.is_finite())
         .map(|width| width.max(SIDEBAR_MIN_WIDTH))
         .unwrap_or(default)
+}
+
+/// The active tab's index among the tabs the session saves (`saved` true per
+/// tab): the saved tabs before it. An unsaved active tab selects the next.
+fn saved_tab_index(saved: impl Iterator<Item = bool>, active: usize) -> usize {
+    saved.take(active).filter(|&saved| saved).count()
 }
 
 /// A pending scroll to a heading that has not been measured yet.
@@ -1646,6 +1681,18 @@ impl FileExplorer {
     }
 }
 
+/// File name of the pseudo path a document read from standard input gets, in
+/// the directory its relative links resolve against. No file of that name is
+/// read or written; `<` and `>` cannot occur in Windows file names, and a file
+/// called `<stdin>` is unlikely elsewhere.
+const STDIN_DOCUMENT_NAME: &str = "<stdin>";
+/// Tab and window title of a document read from standard input.
+const STDIN_TAB_TITLE: &str = "stdin";
+
+fn is_stdin_document(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(STDIN_DOCUMENT_NAME))
+}
+
 /// Per-tab state for a document
 struct Tab {
     id: egui::Id,
@@ -1719,6 +1766,10 @@ struct Tab {
     /// View-mode content height captured when entering edit mode; converts
     /// the edit scroll ratio back to an absolute offset when leaving edit.
     pre_edit_view_content_height: f32,
+    /// The Markdown of a tab opened from standard input (`md-viewer -`),
+    /// kept so Back can return to it after a link was followed: it exists
+    /// nowhere else. `None` for tabs opened from a file.
+    stdin_markdown: Option<String>,
 }
 
 impl Tab {
@@ -1732,6 +1783,31 @@ impl Tab {
         // Canonicalize path for consistent comparison with watcher events
         let path = path.canonicalize().unwrap_or(path);
         let content = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+        Ok(Self::with_content(path, content))
+    }
+
+    /// A tab for Markdown read from standard input (`md-viewer -`). Its
+    /// pseudo path `<base_dir>/<stdin>` makes relative links and images
+    /// resolve against `base_dir`; nothing is read from or written to it,
+    /// and it is not watched, saved in the session or added to Recent Files.
+    fn from_stdin(markdown: &str, base_dir: &Path) -> Self {
+        let mut tab = Self::with_content(base_dir.join(STDIN_DOCUMENT_NAME), markdown.to_owned());
+        tab.stdin_markdown = Some(markdown.to_owned());
+        tab
+    }
+
+    /// Whether the document shown is the one read from standard input.
+    fn is_stdin(&self) -> bool {
+        self.stdin_markdown.is_some() && is_stdin_document(&self.path)
+    }
+
+    /// Whether the document shown is a file that exists: those are watched
+    /// and saved in the session. Standard input and deleted files are not.
+    fn has_file(&self) -> bool {
+        !self.is_stdin() && self.path.exists()
+    }
+
+    fn with_content(path: PathBuf, content: String) -> Self {
         let (parsed, local_links) = parse_document(&content, &path);
         let content_lines = content.lines().count();
         let base_uri = Self::compute_base_uri(&path);
@@ -1742,7 +1818,7 @@ impl Tab {
         }
 
         let saved_content = content.clone();
-        Ok(Self {
+        Self {
             id: egui::Id::unique(&path),
             path,
             content,
@@ -1774,13 +1850,15 @@ impl Tab {
             pending_edit_offset: None,
             edit_focus: EditorFocus::default(),
             pre_edit_view_content_height: 0.0,
-        })
+            stdin_markdown: None,
+        }
     }
 
     /// Switch between rendered view and raw-edit mode, preserving the scroll
     /// ratio across the switch (DSH-better-sidebar-style mode toggle).
     fn set_edit_mode(&mut self, to_edit: bool) {
-        if self.is_editing == to_edit {
+        // Standard input has no file to edit and save.
+        if self.is_editing == to_edit || (to_edit && self.is_stdin()) {
             return;
         }
         // Scroll mapping across the mode switch: capture the current ratio
@@ -1801,6 +1879,9 @@ impl Tab {
     }
 
     fn title(&self) -> String {
+        if self.is_stdin() {
+            return STDIN_TAB_TITLE.to_string();
+        }
         self.path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1808,6 +1889,10 @@ impl Tab {
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        // Nothing on disk to reload standard input from.
+        if self.is_stdin() {
+            return Ok(());
+        }
         let content = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
         self.apply_loaded_content(self.path.clone(), content, false);
         Ok(())
@@ -1818,6 +1903,13 @@ impl Tab {
     /// On success `saved_content` is refreshed so the buffer is no longer
     /// dirty.
     fn save_to_disk(&mut self) -> io::Result<()> {
+        // Never create a `<stdin>` file next to the user's documents.
+        if self.is_stdin() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "standard input has no file to save to",
+            ));
+        }
         let tmp = PathBuf::from(format!(
             "{}.mdv-tmp-{}",
             self.path.display(),
@@ -1922,6 +2014,18 @@ impl Tab {
     }
 
     fn load_file(&mut self, path: &Path) -> io::Result<()> {
+        // Back to the document read from standard input: it is kept in
+        // memory, and it is read-only even if Back came from Edit mode.
+        if let Some(markdown) = self
+            .stdin_markdown
+            .as_ref()
+            .filter(|_| is_stdin_document(path))
+            .cloned()
+        {
+            self.apply_loaded_content(path.to_path_buf(), markdown, true);
+            self.is_editing = false;
+            return Ok(());
+        }
         let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
         self.apply_loaded_content(path.to_path_buf(), content, true);
         Ok(())
@@ -2793,7 +2897,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(version)]
 #[command(about = "A lightweight markdown viewer", long_about = None)]
 struct Args {
-    /// Markdown file to open
+    /// Markdown file or folder to open, or `-` to read Markdown from standard input
+    ///
+    /// A folder becomes the Explorer root and opens its README, if it has one.
+    /// Relative links and images in Markdown read from standard input resolve
+    /// against the current directory.
+    #[arg(value_name = "PATH")]
     file: Option<PathBuf>,
 
     /// Disable live reload (watching is enabled by default)
@@ -2809,10 +2918,108 @@ struct Args {
     no_detach: bool,
 }
 
+/// What the command line asks md-viewer to open.
+#[derive(Debug, PartialEq)]
+enum StartupTarget {
+    /// No path: the previous session's tabs.
+    Session,
+    /// A document. A path that does not exist ends up here too and fails to
+    /// open with the usual error.
+    File(PathBuf),
+    /// A folder, canonical: the Explorer root, its README the only tab.
+    Folder(PathBuf),
+    /// `-`: the Markdown read from standard input.
+    Stdin(String),
+}
+
+fn is_stdin_arg(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// Classify the command-line path; `stdin_markdown` is what `-` read.
+fn startup_target(path: Option<&Path>, stdin_markdown: Option<String>) -> StartupTarget {
+    match path {
+        None => StartupTarget::Session,
+        Some(path) if is_stdin_arg(path) => {
+            StartupTarget::Stdin(stdin_markdown.unwrap_or_default())
+        }
+        Some(path) if path.is_dir() => {
+            StartupTarget::Folder(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+        }
+        Some(path) => StartupTarget::File(path.to_path_buf()),
+    }
+}
+
+/// The README a folder given on the command line opens with: `README.md` or
+/// `README.markdown` in any letter case, `.md` first, and `README.md` before
+/// `Readme.md` before `readme.md` where names differ only in case.
+fn folder_readme(folder: &Path) -> Option<PathBuf> {
+    fs::read_dir(folder)
+        .ok()?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            let rank = if name.eq_ignore_ascii_case("readme.md") {
+                0
+            } else if name.eq_ignore_ascii_case("readme.markdown") {
+                1
+            } else {
+                return None;
+            };
+            path.is_file().then_some((rank, path))
+        })
+        .min()
+        .map(|(_, path)| path)
+}
+
+/// The directory relative links and images in Markdown read from standard
+/// input resolve against: the current one.
+fn stdin_base_dir() -> PathBuf {
+    std::env::current_dir()
+        .map(|dir| dir.canonicalize().unwrap_or(dir))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Keys that end input typed at a terminal.
+const EOF_KEYS: &str = if cfg!(windows) {
+    "Ctrl+Z, Enter"
+} else {
+    "Ctrl+D"
+};
+
+/// All of standard input, for `md-viewer -`, read to the end like a pipe:
+/// typed at a terminal it ends with `EOF_KEYS`. A read error ends md-viewer
+/// before it opens a window.
+fn read_stdin_markdown() -> String {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("md-viewer: reading Markdown from the terminal until end of input ({EOF_KEYS})");
+    }
+    match read_markdown(stdin.lock()) {
+        Ok(markdown) => markdown,
+        Err(error) => {
+            eprintln!("md-viewer: cannot read standard input: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Read Markdown the way a file is read: every byte, invalid UTF-8 replaced.
+fn read_markdown(mut reader: impl io::Read) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn should_detach(args: &Args, launched_from_terminal: bool) -> bool {
     launched_from_terminal && !args.foreground && !args.no_detach
 }
 
+/// Any standard stream on a terminal makes a terminal launch. That includes
+/// `cat x.md | md-viewer -` and `md-viewer - < x.md`: stdin is a pipe or a
+/// file there, but stdout and stderr are the terminal, so md-viewer detaches
+/// and gives the prompt back as for a file. `main` has read stdin by then and
+/// hands it to the detached child (`hand_off_markdown`).
 fn launched_from_terminal() -> bool {
     std::io::stdin().is_terminal()
         || std::io::stdout().is_terminal()
@@ -2832,14 +3039,20 @@ where
     child_args
 }
 
-fn spawn_detached_child() -> io::Result<()> {
+/// Respawn md-viewer detached from the terminal. `stdin_markdown` is what
+/// `-` read; the child gets it through a pipe as its own stdin.
+fn spawn_detached_child(stdin_markdown: Option<&str>) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let child_args = child_args_with_no_detach(std::env::args_os());
     let mut command = Command::new(exe);
 
     command
         .args(child_args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_markdown.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -2862,8 +3075,30 @@ fn spawn_detached_child() -> io::Result<()> {
         });
     }
 
-    command.spawn()?;
+    let mut child = command.spawn()?;
+    if let Some(markdown) = stdin_markdown {
+        if let Err(error) = hand_off_markdown(&mut child, markdown) {
+            // The caller falls back to the foreground: no second window.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
     Ok(())
+}
+
+/// Write `markdown` into the child's stdin pipe and close it. Returns once the
+/// child has read all but what the pipe buffers, which it does first thing in
+/// `main`; the rest stays in the pipe after this process exits. Nothing is
+/// written to disk, so nothing is left behind if the child dies.
+fn hand_off_markdown(child: &mut Child, markdown: &str) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("the child has no stdin pipe"))?;
+    stdin.write_all(markdown.as_bytes())
 }
 
 fn main() -> eframe::Result<()> {
@@ -2871,8 +3106,17 @@ fn main() -> eframe::Result<()> {
 
     let args = Args::parse();
 
+    // `-` reads the whole document while still attached to the terminal: a
+    // detached child must not read a terminal the shell has taken back, and
+    // a read error still reaches the user. The child is handed the text.
+    let stdin_markdown = args
+        .file
+        .as_deref()
+        .is_some_and(is_stdin_arg)
+        .then(read_stdin_markdown);
+
     if should_detach(&args, launched_from_terminal()) {
-        if let Err(err) = spawn_detached_child() {
+        if let Err(err) = spawn_detached_child(stdin_markdown.as_deref()) {
             eprintln!("Failed to detach md-viewer process: {err}. Running in foreground.");
         } else {
             return Ok(());
@@ -2880,14 +3124,14 @@ fn main() -> eframe::Result<()> {
     }
 
     fall_back_to_x11_if_wayland_socket_is_dead();
-    run_native_once(&args)
+    run_native_once(&args, stdin_markdown)
 }
 
 /// Build the native options and hand the app to eframe. Called once per
 /// process: if the event loop cannot be created, winit forbids a second
 /// attempt (`RecreationAttempt`), which is why backend selection is settled
 /// up front instead of via retry.
-fn run_native_once(args: &Args) -> eframe::Result<()> {
+fn run_native_once(args: &Args, stdin_markdown: Option<String>) -> eframe::Result<()> {
     // Calculate optimal window width assuming both sidebars are shown (the default)
     let optimal_width =
         CONTENT_OPTIMAL_WIDTH + EXPLORER_DEFAULT_WIDTH + OUTLINE_DEFAULT_WIDTH + PANEL_SEPARATORS;
@@ -2908,13 +3152,13 @@ fn run_native_once(args: &Args) -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let file = args.file.clone();
+    let target = startup_target(args.file.as_deref(), stdin_markdown);
     let watch = !args.no_watch;
 
     eframe::run_native(
         "md-viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(MarkdownApp::new(cc, file, watch)))),
+        Box::new(move |cc| Ok(Box::new(MarkdownApp::new(cc, target, watch)))),
     )
 }
 
@@ -3225,7 +3469,7 @@ struct MarkdownApp {
 type FontConfig = (Option<String>, FontPreset, TextSizeClass);
 
 impl MarkdownApp {
-    fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, watch: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, target: StartupTarget, watch: bool) -> Self {
         // Load persisted state (needed before font setup, which reads the
         // persisted font family, preset, and text-size class).
         let persisted: PersistedState = cc
@@ -3331,14 +3575,16 @@ impl MarkdownApp {
             .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a));
         let smooth_text_rendering = persisted.smooth_text_rendering.unwrap_or(false);
         let remote_images = persisted.remote_images.unwrap_or_default();
-        let show_explorer = persisted.show_explorer.unwrap_or(true);
+        // A folder on the command line shows the Explorer, as Open Folder does.
+        let show_explorer =
+            matches!(target, StartupTarget::Folder(_)) || persisted.show_explorer.unwrap_or(true);
         let explorer_width =
             restored_sidebar_width(persisted.explorer_width, EXPLORER_DEFAULT_WIDTH);
         let outline_width = restored_sidebar_width(persisted.outline_width, OUTLINE_DEFAULT_WIDTH);
 
         // Determine initial tabs
         let mut startup_error = None;
-        let initial_tabs: Vec<Tab> = if let Some(ref path) = file {
+        let initial_tabs: Vec<Tab> = if let StartupTarget::File(path) = &target {
             // CLI argument takes priority
             match Tab::new(path.clone()) {
                 Ok(tab) => vec![tab],
@@ -3347,6 +3593,21 @@ impl MarkdownApp {
                     Vec::new()
                 }
             }
+        } else if let StartupTarget::Folder(folder) = &target {
+            // A folder opens its README, if any, not the previous session.
+            let mut tabs = Vec::new();
+            if let Some(readme) = folder_readme(folder) {
+                match Tab::new(readme.clone()) {
+                    Ok(tab) => tabs.push(tab),
+                    Err(error) => {
+                        startup_error =
+                            Some(format!("Unable to open {}: {error}", readme.display()));
+                    }
+                }
+            }
+            tabs
+        } else if let StartupTarget::Stdin(markdown) = &target {
+            vec![Tab::from_stdin(markdown, &stdin_base_dir())]
         } else if let Some(paths) = persisted.open_tabs {
             // Restore previous session tabs
             paths
@@ -3380,9 +3641,9 @@ impl MarkdownApp {
             file_explorer.sort_order = sort_order;
         }
 
-        let explorer_root = initial_explorer_root(
+        let explorer_root = startup_explorer_root(
+            &target,
             persisted.explorer_closed.unwrap_or(false),
-            file.as_deref(),
             persisted.explorer_root,
             tabs.first().map(|tab| tab.path.as_path()),
         );
@@ -3489,9 +3750,20 @@ impl MarkdownApp {
 
         // Record a CLI-provided file as recent (an explicit open). Session-restored
         // tabs are not treated as explicit opens, so they are not recorded here.
-        if let Some(f) = &file {
-            let f = f.canonicalize().unwrap_or_else(|_| f.clone());
-            app.record_recent(&f);
+        match &target {
+            StartupTarget::File(f) => {
+                let f = f.canonicalize().unwrap_or_else(|_| f.clone());
+                app.record_recent(&f);
+            }
+            // As File → Open Folder… records it, and an Explorer click its README.
+            StartupTarget::Folder(folder) => {
+                push_recent_folder(&mut app.recent_folders, folder);
+                if let Some(readme) = app.tabs.first().map(|tab| tab.path.clone()) {
+                    app.record_recent(&readme);
+                }
+            }
+            // Standard input cannot be opened again, so it is not recent.
+            StartupTarget::Stdin(_) | StartupTarget::Session => {}
         }
 
         if watch {
@@ -3784,7 +4056,7 @@ impl MarkdownApp {
     fn get_open_tab_paths(&self) -> Vec<PathBuf> {
         self.tabs
             .iter()
-            .filter(|t| t.path.exists())
+            .filter(|t| t.has_file())
             .map(|t| t.path.clone())
             .collect()
     }
@@ -4049,7 +4321,9 @@ impl MarkdownApp {
         let Some(rx) = &self.watcher_rx else {
             // Attempt recovery if watching is enabled and there's something to watch
             // Check actual tabs and explorer root, not watched_paths (which may be empty after failure)
-            let has_watchable = !self.tabs.is_empty() || self.file_explorer.root.is_some();
+            // A stdin tab has no file: alone, it would only exhaust the retries.
+            let has_watchable =
+                self.tabs.iter().any(|tab| !tab.is_stdin()) || self.file_explorer.root.is_some();
             if self.watch_enabled && has_watchable {
                 if let Some(attempt) = next_watcher_retry(self.watcher_retry_count) {
                     self.watcher_retry_count = attempt;
@@ -4485,7 +4759,12 @@ impl MarkdownApp {
             // in the tab bar (DSH-better-sidebar editor-header placement).
             // Borderless on purpose: the tab bar strip already carries a
             // border, so only the filled active segment provides the frame.
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            // Standard input is read-only, so it has no toggle.
+            if let Some(tab) = self
+                .tabs
+                .get_mut(self.active_tab)
+                .filter(|tab| !tab.is_stdin())
+            {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -6583,7 +6862,12 @@ impl eframe::App for MarkdownApp {
             font_preset: Some(self.font_preset),
             text_size_class: Some(self.text_size_class),
             open_tabs: Some(self.get_open_tab_paths()),
-            active_tab: Some(self.active_tab),
+            // Counted among the saved tabs: a stdin tab or a deleted file is
+            // left out, and would otherwise shift the restored selection.
+            active_tab: Some(saved_tab_index(
+                self.tabs.iter().map(Tab::has_file),
+                self.active_tab,
+            )),
             show_explorer: Some(self.show_explorer),
             explorer_root: self.file_explorer.root.clone(),
             explorer_closed: Some(self.file_explorer.root.is_none()),
@@ -7272,7 +7556,9 @@ impl eframe::App for MarkdownApp {
                         "Edit Mode"
                     };
                     let edit_btn = ui.add_enabled(
-                        self.tabs.get(self.active_tab).is_some(),
+                        self.tabs
+                            .get(self.active_tab)
+                            .is_some_and(|tab| !tab.is_stdin()),
                         egui::Button::new(edit_text).shortcut_text("Ctrl+E"),
                     );
                     #[cfg(feature = "mcp")]
@@ -7934,6 +8220,7 @@ mod tests {
         assert_eq!(
             initial_explorer_root(
                 state.explorer_closed.unwrap_or(false),
+                None,
                 Some(&doc),
                 state.explorer_root,
                 Some(&doc),
@@ -7953,6 +8240,7 @@ mod tests {
         assert_eq!(
             initial_explorer_root(
                 legacy.explorer_closed.unwrap_or(false),
+                None,
                 None,
                 legacy.explorer_root,
                 Some(&doc),
@@ -8108,6 +8396,271 @@ mod tests {
             .expect("--version should be wired up")
             .to_string();
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+
+    fn cli_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "md-viewer-cli-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn help_describes_folder_and_stdin_paths() {
+        use clap::CommandFactory;
+
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("[PATH]"), "{help}");
+        assert!(help.contains("folder"), "{help}");
+        assert!(
+            help.contains("`-` to read Markdown from standard input"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn dash_is_the_path_argument_and_detaches_like_a_file() {
+        for argv in [
+            vec!["md-viewer", "-"],
+            vec!["md-viewer", "--no-watch", "-"],
+            vec!["md-viewer", "--", "-"],
+        ] {
+            let args = Args::try_parse_from(&argv).unwrap();
+            assert_eq!(args.file.as_deref(), Some(Path::new("-")), "{argv:?}");
+            assert!(is_stdin_arg(args.file.as_deref().unwrap()));
+            // Piped stdin with stdout on the terminal is a terminal launch.
+            assert!(should_detach(&args, true), "{argv:?}");
+        }
+        // `./-` is a file named `-`, the usual escape.
+        assert!(!is_stdin_arg(Path::new("./-")));
+
+        // The detached child reads the handed-off text as its own stdin.
+        let child_args =
+            child_args_with_no_detach([OsString::from("md-viewer"), OsString::from("-")]);
+        let child =
+            Args::try_parse_from(std::iter::once(OsString::from("md-viewer")).chain(child_args))
+                .unwrap();
+        assert_eq!(child.file.as_deref(), Some(Path::new("-")));
+        assert!(!should_detach(&child, true));
+    }
+
+    #[test]
+    fn startup_target_classifies_the_command_line_path() {
+        let root = cli_test_dir("classify");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file = root.join("notes.md");
+        fs::write(&file, "# Notes").unwrap();
+
+        assert_eq!(startup_target(None, None), StartupTarget::Session);
+        assert_eq!(
+            startup_target(Some(Path::new("-")), Some("# Piped".to_owned())),
+            StartupTarget::Stdin("# Piped".to_owned())
+        );
+        assert_eq!(
+            startup_target(Some(Path::new("-")), None),
+            StartupTarget::Stdin(String::new())
+        );
+        // A folder is canonical, however it was written.
+        let canonical_docs = docs.canonicalize().unwrap();
+        assert_eq!(
+            startup_target(Some(&docs), None),
+            StartupTarget::Folder(canonical_docs.clone())
+        );
+        assert_eq!(
+            startup_target(Some(&docs.join("..").join("docs")), None),
+            StartupTarget::Folder(canonical_docs)
+        );
+        assert_eq!(
+            startup_target(Some(&file), None),
+            StartupTarget::File(file.clone())
+        );
+        // A missing path stays a file and fails to open as before.
+        let missing = root.join("missing.md");
+        assert_eq!(
+            startup_target(Some(&missing), None),
+            StartupTarget::File(missing)
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn folder_readme_is_found_in_any_case_md_first() {
+        let root = cli_test_dir("readme");
+        let only_markdown = root.join("only-markdown");
+        fs::create_dir_all(&only_markdown).unwrap();
+        fs::write(only_markdown.join("notes.md"), "# Notes").unwrap();
+        fs::write(only_markdown.join("readme.MARKDOWN"), "# Readme").unwrap();
+        assert_eq!(
+            folder_readme(&only_markdown),
+            Some(only_markdown.join("readme.MARKDOWN"))
+        );
+
+        let both = root.join("both");
+        fs::create_dir_all(&both).unwrap();
+        fs::write(both.join("README.markdown"), "# Long").unwrap();
+        fs::write(both.join("readme.md"), "# Short").unwrap();
+        assert_eq!(folder_readme(&both), Some(both.join("readme.md")));
+
+        // A directory called README.md is no README; no README is no tab.
+        let none = root.join("none");
+        fs::create_dir_all(none.join("README.md")).unwrap();
+        fs::write(none.join("guide.md"), "# Guide").unwrap();
+        assert_eq!(folder_readme(&none), None);
+        assert_eq!(folder_readme(&root.join("missing")), None);
+
+        // Names that differ only in case need a case-sensitive file system.
+        #[cfg(target_os = "linux")]
+        {
+            let cases = root.join("cases");
+            fs::create_dir_all(&cases).unwrap();
+            for name in ["readme.md", "Readme.md", "README.md"] {
+                fs::write(cases.join(name), name).unwrap();
+            }
+            assert_eq!(folder_readme(&cases), Some(cases.join("README.md")));
+        }
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn explorer_root_follows_a_cli_folder_even_after_close_folder() {
+        let folder = Path::new("project");
+        let saved = Some(PathBuf::from("."));
+        for closed in [false, true] {
+            assert_eq!(
+                initial_explorer_root(closed, Some(folder), None, saved.clone(), None),
+                Some(folder.to_path_buf())
+            );
+        }
+
+        // A file roots it at the file's folder, as before.
+        assert_eq!(
+            initial_explorer_root(
+                false,
+                None,
+                Some(Path::new("docs/a.md")),
+                saved.clone(),
+                None
+            ),
+            Some(PathBuf::from("docs"))
+        );
+        // Standard input leaves the Explorer where a launch without a path
+        // would: the saved folder, or none after Close Folder.
+        let stdin = StartupTarget::Stdin("# Piped".to_owned());
+        let stdin_doc = Path::new("cwd").join(STDIN_DOCUMENT_NAME);
+        assert_eq!(
+            startup_explorer_root(&stdin, false, saved.clone(), Some(&stdin_doc)),
+            saved.clone(),
+            "standard input re-rooted the Explorer"
+        );
+        assert_eq!(
+            startup_explorer_root(&stdin, false, saved.clone(), Some(&stdin_doc)),
+            startup_explorer_root(&StartupTarget::Session, false, saved.clone(), None)
+        );
+        assert_eq!(
+            startup_explorer_root(&stdin, true, saved.clone(), Some(&stdin_doc)),
+            None
+        );
+        // With no saved folder, the current directory, as for a plain launch,
+        // not the stdin tab's pseudo path.
+        assert_eq!(
+            startup_explorer_root(&stdin, false, None, Some(&stdin_doc)),
+            std::env::current_dir().ok()
+        );
+        // No path on the command line: the saved root, as before.
+        assert_eq!(
+            initial_explorer_root(false, None, None, saved, None),
+            Some(PathBuf::from("."))
+        );
+    }
+
+    #[test]
+    fn stdin_tab_resolves_against_its_base_dir_and_stays_in_memory() {
+        let root = cli_test_dir("stdin-tab");
+        let guide = root.join("guide.md");
+        fs::write(&guide, "# Guide").unwrap();
+        let markdown = "# Piped\n\nSee [the guide](guide.md).\n\n![logo](logo.png)\n";
+
+        let mut tab = Tab::from_stdin(markdown, &root);
+        assert!(tab.is_stdin());
+        assert!(!tab.has_file());
+        assert_eq!(tab.title(), "stdin");
+        assert_eq!(tab.content, markdown);
+        assert_eq!(tab.document_title.as_deref(), Some("Piped"));
+        assert_eq!(tab.base_uri, format!("file://{}/", root.display()));
+        assert_eq!(tab.local_links, vec!["guide.md".to_owned()]);
+        assert_eq!(
+            tab.resolve_link("guide.md").unwrap(),
+            Some(guide.canonicalize().unwrap())
+        );
+
+        // Read-only: no Edit mode, nothing saved or reloaded from disk.
+        tab.set_edit_mode(true);
+        assert!(!tab.is_editing);
+        assert!(tab.save_to_disk().is_err());
+        tab.reload().unwrap();
+        assert_eq!(tab.content, markdown);
+        assert!(!root.join(STDIN_DOCUMENT_NAME).exists());
+
+        // Following a link and coming back restores the piped text.
+        assert!(tab.navigate_to_link("guide.md").unwrap());
+        assert!(!tab.is_stdin());
+        assert_eq!(tab.title(), "guide.md");
+        tab.set_edit_mode(true);
+        assert!(tab.navigate_back().unwrap());
+        assert!(tab.is_stdin());
+        assert!(!tab.is_editing, "Back from Edit mode must not edit stdin");
+        assert_eq!(tab.content, markdown);
+        assert_eq!(tab.title(), "stdin");
+        assert!(tab.navigate_forward().unwrap());
+        assert_eq!(tab.path, guide.canonicalize().unwrap());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn saved_tab_index_counts_only_saved_tabs() {
+        // [stdin, a, b]: b is the second saved tab.
+        assert_eq!(saved_tab_index([false, true, true].into_iter(), 2), 1);
+        // The active stdin tab selects the next saved tab.
+        assert_eq!(saved_tab_index([false, true, true].into_iter(), 0), 0);
+        assert_eq!(saved_tab_index([true, false, true].into_iter(), 2), 1);
+        assert_eq!(saved_tab_index([true, true, true].into_iter(), 2), 2);
+    }
+
+    #[test]
+    fn stdin_is_read_like_a_file() {
+        assert_eq!(read_markdown(&b"# Piped\n"[..]).unwrap(), "# Piped\n");
+        assert_eq!(read_markdown(&b""[..]).unwrap(), "");
+        assert_eq!(read_markdown(&b"# T\xff\n"[..]).unwrap(), "# T\u{fffd}\n");
+    }
+
+    /// The detached child of `md-viewer -` gets the text through its stdin
+    /// pipe. More than a pipe buffer (64 KiB on Linux) makes the write wait
+    /// for the reader; every byte must still arrive, followed by EOF.
+    #[cfg(unix)]
+    #[test]
+    fn stdin_hand_off_delivers_more_than_a_pipe_buffer() {
+        let root = cli_test_dir("hand-off");
+        let received = root.join("received.md");
+        let markdown: String = (0..20_000).map(|i| format!("- item {i} ü\n")).collect();
+        assert!(markdown.len() > 4 * 65_536);
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(fs::File::create(&received).unwrap())
+            .spawn()
+            .unwrap();
+        hand_off_markdown(&mut child, &markdown).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&received).unwrap(), markdown);
+
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

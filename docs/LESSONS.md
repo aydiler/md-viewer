@@ -710,6 +710,13 @@ but `egui_commonmark_extended` does not have that feature
 **Fix:** Detect terminal launch, respawn the same executable with a hidden child marker (`--no-detach`) and null stdio, run Unix children in a new session with `setsid()`, then let the parent exit. Keep a documented `--foreground` flag so startup errors, logs, and scripts can still use blocking behavior. Insert the hidden marker before `--` so clap does not treat it as a positional file argument.
 **Files:** `src/main.rs`, `README.md`
 
+### The detached child never sees the user's stdin
+**Context:** `md-viewer -` (devlog 147) reads Markdown from standard input.
+**Problem:** `cat x.md | md-viewer -` is a terminal launch: `launched_from_terminal()` is true when *any* standard stream is a terminal, and stdout and stderr still are. So md-viewer detaches, and the child is spawned with `Stdio::null()`: it reads an empty document, while the parent, the only process holding the pipe, exits. Letting the child inherit stdin instead is no fix either: when stdin is the terminal itself, a child in its own session would read keystrokes meant for the shell that just got its prompt back.
+**Fix:** read all of stdin in the parent before the detach decision, then give the child a piped stdin and write the text into it (`hand_off_markdown`); the child, started with the same `-`, reads it as usual. The parent's write returns once the child has read all but a pipe buffer (64 KiB on Linux), so the child must read stdin first thing in `main`. Nothing touches the disk, unlike a temp-file hand-off.
+**General lesson:** the detached child inherits the arguments, environment and working directory, but its stdio is replaced: whatever it needs from stdin has to be read in the parent and passed on before `spawn_detached_child`.
+**Files:** `src/main.rs` (`main`, `spawn_detached_child`, `hand_off_markdown`), `docs/devlog/140-cli-folder-stdin.md`
+
 ### `--talk-name=*portal*` is unnecessary for Flatpak XDG portals
 **Context:** First-pass Flatpak manifest included `--talk-name=org.freedesktop.portal.FileChooser` and `.Desktop`
 **Problem:** `flatpak-builder-lint` flags `finish-args-portal-talk-name`. Flatpak apps reach XDG portals through the standard sandbox mechanism without explicit D-Bus talk-name permissions.

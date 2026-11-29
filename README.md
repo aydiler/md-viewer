@@ -46,7 +46,8 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 - **Tab System** - Open multiple documents with tab bar (Ctrl+Click links to open in new tab)
 - **In-Document Search (Ctrl+F)** - Find bar with inline highlights, Enter/Shift+Enter to cycle matches
 - **File Explorer** - Hierarchical sidebar with lazy-loading directories, sorted by name or date; freely resizable, width remembered
-- **Open Folder** - Use File → Open Folder… to choose and persist the file explorer root
+- **Open Folder** - Use File → Open Folder… or `md-viewer <folder>` to choose and persist the file explorer root
+- **Standard Input** - `some-command | md-viewer -` shows Markdown piped in from another program
 - **Outline Sidebar** - Click-to-navigate table of contents from document headers; freely resizable, width remembered
 - **Navigation Buttons** - Back/forward buttons in title bar for quick history navigation
 - **Per-Tab History** - Independent back/forward navigation within each tab (Alt+Left/Right)
@@ -239,11 +240,20 @@ md-viewer --foreground README.md
 
 # Disable live reload
 md-viewer README.md --no-watch
+
+# Open a folder in the file explorer, with its README if it has one
+md-viewer docs/
+
+# Show Markdown from standard input; links and images resolve against the current directory
+git show HEAD:README.md | md-viewer -
+md-viewer - < notes.md
 ```
 
-Run `md-viewer` with no file to start on the welcome page, then choose Open File, Open Folder, or a recent document. Opening a file always creates or focuses its tab; use the `+` button, File → Open File in New Tab…, Ctrl+T, or Ctrl+O. Use File → Open Folder… to choose the file explorer root.
+Run `md-viewer` with no path to start where the last session left off, or on the welcome page, then choose Open File, Open Folder, or a recent document. Opening a file always creates or focuses its tab; use the `+` button, File → Open File in New Tab…, Ctrl+T, or Ctrl+O. Use File → Open Folder… to choose the file explorer root.
 
-When launched from a terminal, `md-viewer` detaches by default so the shell prompt is available while the window stays open. Use `--foreground` when you want terminal logs or blocking process behavior.
+A folder on the command line becomes the file explorer's root, like File → Open Folder…, and its `README.md` (or `README.markdown`, any letter case) opens as the only tab. `-` reads Markdown until the end of standard input and shows it in a read-only tab named "stdin"; it is not watched, not added to the recent files and not reopened at the next start.
+
+When launched from a terminal, `md-viewer` detaches by default so the shell prompt is available while the window stays open; with `-`, it reads standard input first. Use `--foreground` when you want terminal logs or blocking process behavior.
 
 ## Technical Details
 
