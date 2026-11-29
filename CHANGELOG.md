@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Ctrl+P opens a file in the open folder by name (#PR).** Type a few letters of a file's name and pick it from the list: Enter opens it in the current tab, Ctrl+Enter in a new one. Letters may be spread out (`instnot` finds `installation-notes.md`), and matches at word starts come first. With nothing typed the list starts with recent files, the one before the current document at the top, so Ctrl+P then Enter switches back. Also in File → Quick Open….
+- **Ctrl+P opens a file in the open folder by name (#334).** Type a few letters of a file's name and pick it from the list: Enter opens it in the current tab, Ctrl+Enter in a new one. Letters may be spread out (`instnot` finds `installation-notes.md`), and matches at word starts come first. With nothing typed the list starts with recent files, the one before the current document at the top, so Ctrl+P then Enter switches back. Also in File → Quick Open….
 
 ## [0.3.16] - 2026-11-29
 
