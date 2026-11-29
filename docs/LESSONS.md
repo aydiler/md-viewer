@@ -2099,3 +2099,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Context:** Devlog 151 — after probe builds of another worktree were built into `worktrees/main/target` (`CARGO_TARGET_DIR`), `cargo build --release` in `main` failed: "method `observe_image_size` is private", though `main`'s source had it public and `cargo metadata` resolved the right paths.
 
 **Fix:** `cargo clean --release -p egui_commonmark_backend_extended`, then build. Better: give probe builds their own target directory.
+
+### A slice's first row height matters for anything that starts with `end_row`
+**Context:** Devlog 153 — headings in a viewport slice that started at a heading sat one body row lower than one pass put them.
+
+**Root cause:** the measuring child starts on a row of no height, the viewport slice on a body-height row. Bottom-aligned text does not notice; `ui.end_row()`, which a heading starts with, adds the row's height.
+
+**Fix:** a slice whose first event is a heading (past event 0) starts on a row of no height. Moving the split point's recorded end to the row's top instead overshot by half a row: the measuring pass's row there is not the slice's first row.

@@ -1,6 +1,6 @@
 # Feature: A slice that starts with a heading lays it out where one pass does
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `fix/slice-heading`
 **Date:** 2026-11-29
 
@@ -40,6 +40,19 @@ slice's first row.
 every seventh split point (after paragraphs, lists, code blocks, quotes with
 headings inside) paint every unique text where one pass does, and the heading
 positions they record equal one pass's. Fails on `main` (314 texts differ).
+
+## Verification
+
+- Mutations, each caught: the body-height row restored for heading-first
+  slices; the guard for the document's top removed (the top of every document
+  then moves).
+- Suites: renderer (default and app features), app tests, clippy (no new
+  warnings), `visual-regression.sh`, `scroll-regression.sh`.
+- Xvfb against `main`: CHANGELOG and ARCHITECTURE pixel-identical at the top
+  and after 25 and 80 wheel steps (none of those slices starts at a heading).
+  On a document of alternating headings and paragraphs, slices that start at a
+  heading now sit about 11 pt higher, where one pass lays them out; spacing
+  inside the slice is unchanged.
 
 ## Known, not fixed here
 
