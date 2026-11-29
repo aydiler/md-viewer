@@ -137,6 +137,18 @@ bold paragraphs instead of headings until #329 (devlog 153) fixed that bug on
 open region and an `##` between regions, and passes; with #329's rule switched
 off it fails again, "Open heading 19" 7.4 pt low.
 
+### A click on a summary releases a scroll anchor
+
+After a live reload the view keeps a scroll anchor (#335, devlog 157) until
+the reader moves. Opening a region is the reader's move as well, but
+nothing released the anchor for it: anchored on a block after the region,
+the view kept that block where it was and pushed the summary just clicked
+up, away from the pointer, by the height of the opened body.
+`apply_details_changes` now says whether a click was applied, and
+`show_scrollable` releases the viewer's anchor then, as it does for a
+scroll (`a_click_on_a_summary_releases_a_scroll_anchor`: the summary stays
+at 108 pt; without the release it moves to 63).
+
 ## Architecture
 
 ```rust
