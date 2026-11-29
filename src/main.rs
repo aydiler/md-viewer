@@ -13321,6 +13321,9 @@ mod tests {
         let old = "intro\n\nneedle one\n\nneedle two\n\nneedle three\n";
         fs::write(&document, old).unwrap();
         let mut tabs = vec![Tab::new(document.clone()).unwrap()];
+        // The watcher reports the path the tab watches: canonical, which on
+        // Windows is not the path the test wrote to.
+        let path = tabs[0].path.clone();
         tabs[0].rebuild_search("needle");
         assert_eq!(tabs[0].search_matches.len(), 3);
         let mut search = SearchState {
@@ -13336,10 +13339,7 @@ mod tests {
             "needle zero\n\nintro\n\nneedle one\n\nmore text\n\nneedle two\n\nneedle three\n",
         )
         .unwrap();
-        assert_eq!(
-            reload_tabs_showing(&mut tabs, 0, &mut search, &document),
-            None
-        );
+        assert_eq!(reload_tabs_showing(&mut tabs, 0, &mut search, &path), None);
         let tab = &tabs[0];
         assert_eq!(tab.search_matches.len(), 4);
         assert_eq!(search.active_match_index, 2, "still on \"needle two\"");
@@ -13347,10 +13347,7 @@ mod tests {
 
         // The active match deleted: the next one takes its place.
         fs::write(&document, "needle zero\n\nintro\n\nneedle three\n").unwrap();
-        assert_eq!(
-            reload_tabs_showing(&mut tabs, 0, &mut search, &document),
-            None
-        );
+        assert_eq!(reload_tabs_showing(&mut tabs, 0, &mut search, &path), None);
         let tab = &tabs[0];
         let active = tab.search_matches[search.active_match_index].byte_start;
         assert!(tab.content[active..].starts_with("needle three"));
@@ -13377,6 +13374,7 @@ mod tests {
                 Tab::new(document.clone()).unwrap(),
                 Tab::new(document.clone()).unwrap(),
             ];
+            let path = tabs[0].path.clone();
             tabs[active_tab].rebuild_search("needle");
             let mut search = SearchState {
                 is_open: true,
@@ -13390,7 +13388,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                reload_tabs_showing(&mut tabs, active_tab, &mut search, &document),
+                reload_tabs_showing(&mut tabs, active_tab, &mut search, &path),
                 None
             );
             assert!(tabs
