@@ -1,4 +1,4 @@
-# Fix: a pass that starts inside a footnote definition
+# Fix: footnote definitions: one block, and their later blocks on their own rows
 
 **Status:** 🚧 In progress
 **Branch:** `fix/footnote-splits`
@@ -23,13 +23,41 @@ definition is one block. Quote boundaries are already kept out by #313's gate
 on the newline rules. A long footnote is now laid out whole whenever part of
 it is on screen; footnotes are short.
 
+## Found while verifying: a footnote's later blocks ran on in one row
+
+On Xvfb, the branch above laid the 300-line quote inside a footnote out in
+two columns at every scroll position. That is how one pass from the top lays
+it out on `main` too: the definition turns the newline rules off for its whole
+body, not only for the first paragraph that sits on the number's row, so
+every later paragraph and quoted line ran on in that row. `main` only looked
+right where a slice happened to start inside the footnote with fresh rules.
+Making slices agree with one pass would have made long footnotes consistently
+wrong, so this PR fixes the layout too:
+
+- `footnote_lead_done` is set when the definition's first paragraph ends
+  (outside a list). When the next block starts (paragraph, heading, quote,
+  code block, list, table, HTML), the newline rules come back and the lead's
+  row is ended, as its closing newline would; the block then lays out as it
+  would outside a footnote.
+- `TagEnd::FootnoteDefinition` ends the row only if no later block already
+  did, so a footnote of one paragraph is laid out exactly as before.
+- A quote inside a footnote keeps the collect-all path (`!self.in_footnote`
+  in `blockquote()`).
+
 ## Tests
 
-`tests/footnote_split_points.rs` (3): a slice inside a long footnote with a
+`tests/footnote_split_points.rs` (5): a slice inside a long footnote with a
 quote, a list and 300 paragraphs paints where one pass does; the same for a
 footnote holding a 400-line quote (failed on `main`); stepped measurement ends
 with the one-shot geometry (failed on `main`), with exactly one split point for
 the whole definition and the blocks after it split again.
 
+Plus: a footnote's second paragraph and its quote's lines each start on a row
+of their own (failed on `main`: the second paragraph shared the first's row),
+with positions pinned; footnotes of one paragraph keep the positions measured
+on `main`.
+
 Mutations, all caught: no gate on block splits, no gate on item boundaries,
-the flag not cleared at the definition's end.
+the flag not cleared at the definition's end, later blocks keep the rules off,
+the footnote's end always ends the row, the lead never marked done, a quote in
+a footnote not kept whole.

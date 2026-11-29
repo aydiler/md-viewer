@@ -371,3 +371,55 @@ fn a_slice_inside_a_long_quote_in_a_footnote_paints_where_one_pass_lays_out() {
         );
     }
 }
+
+/// Content y of a text in a one-pass layout.
+fn y_of(texts: &[(String, f32)], needle: &str) -> f32 {
+    reference_y(texts, needle)
+}
+
+/// A footnote definition turns the newline rules off so its first paragraph
+/// sits on the note number's row; its later blocks are laid out on rows of
+/// their own, as outside a footnote (devlog 138).
+#[test]
+fn a_footnotes_later_blocks_start_on_their_own_rows() {
+    let md = "Text with a note[^1].\n\n[^1]: First note paragraph.\n\n    Second note paragraph.\n\n    > quoted line one\n    >\n    > quoted line two\n\nAfter the note.\n";
+    let texts = one_pass(md, WIDTH);
+    let first = y_of(&texts, "First note");
+    let second = y_of(&texts, "Second note");
+    let quote_one = y_of(&texts, "quoted line one");
+    let quote_two = y_of(&texts, "quoted line two");
+    let after = y_of(&texts, "After the note");
+    assert!(
+        second > first + 10.0,
+        "the second paragraph ({second}) shares the first's row ({first})"
+    );
+    assert!(
+        quote_one > second + 10.0,
+        "the quote ({quote_one}) shares the second paragraph's row ({second})"
+    );
+    assert!(
+        quote_two > quote_one + 10.0,
+        "the quote's lines share a row ({quote_one}, {quote_two})"
+    );
+    assert!(after > quote_two + 10.0);
+    assert_eq!([first, second, quote_one, quote_two, after], PINNED_MULTI);
+}
+
+/// Measured on this branch and checked on screen (devlog 138): 30 pt between
+/// the note's paragraphs, as between top-level paragraphs.
+const PINNED_MULTI: [f32; 5] = [30.0, 60.0, 105.0, 135.0, 180.0];
+
+/// Footnotes of one paragraph are laid out as before (content y measured on
+/// `main`).
+#[test]
+fn single_paragraph_footnotes_keep_their_layout() {
+    let md = "Text with notes[^a] and[^b].\n\n[^a]: The first note.\n\n[^b]: The second note.\n\nAfter the notes.\n";
+    let texts = one_pass(md, WIDTH);
+    let ys: Vec<f32> = ["The first note", "The second note", "After the notes"]
+        .iter()
+        .map(|needle| y_of(&texts, needle))
+        .collect();
+    assert_eq!(ys, PINNED_SINGLE);
+}
+
+const PINNED_SINGLE: [f32; 3] = [30.0, 60.0, 90.0];
