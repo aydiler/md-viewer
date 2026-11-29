@@ -17,7 +17,7 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A document shorter than the window has no scrollbar (#319).** Hovering a short document showed a scrollbar beside it with nothing to scroll. The bar now appears only when the document is taller than the window, and the text keeps its width either way.
 
 ### Fixed
-- **Outline jumps land on the heading, and text no longer shifts when the view starts at a heading (#PR).** When the part of a document in view began with a heading, that part was laid out about a line lower than the rest of the document, and the heading positions it recorded sent outline clicks up to 15 pt off.
+- **Outline jumps land on the heading, and text no longer shifts when the view starts at a heading (#329).** When the part of a document in view began with a heading, that part was laid out about a line lower than the rest of the document, and the heading positions it recorded sent outline clicks up to 15 pt off.
 
 ## [0.3.16] - 2026-11-29
 
