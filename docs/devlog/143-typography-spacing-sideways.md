@@ -1,6 +1,6 @@
 # Feature: Heading and paragraph spacing no longer moves the cursor sideways
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `fix/heading-spacing-overflow`
 **Date:** 2026-11-29
 
@@ -52,3 +52,20 @@ and is a separate design decision.
   563);
 - a table after a right-to-left paragraph and after an English heading stays in
   the column.
+
+## Xvfb comparison with `main`
+
+- README.md, CHANGELOG.md and KEYBOARD_SHORTCUTS.md: pixel-identical.
+- The right-to-left test document (devlog 141): the only change is the table
+  after the right-to-left heading, which now ends at x = 967, inside the
+  column (`main`: 981). The headings and everything above are pixel-identical.
+
+Suites: renderer (default features and the app's), app tests, clippy (no new
+warnings), `visual-regression.sh`, `scroll-regression.sh`.
+
+## Future Improvements
+
+- The spacing settings are documented as vertical space and have never acted
+  as such in the document layout. Making them vertical would change every
+  document's spacing; md-viewer's values (2 em after paragraphs) were never
+  tuned against a working version of them.
