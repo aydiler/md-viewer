@@ -1,7 +1,7 @@
 # Fix: footnote definitions: one block, and their later blocks on their own rows
 
 **Status:** ✅ Complete
-**Branch:** `fix/footnote-splits`
+**Branch:** `fix/footnote-splits` (PR #316)
 **Date:** 2026-11-29
 
 ## Summary
