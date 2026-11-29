@@ -301,7 +301,6 @@ fn assert_same_geometry(progressive: &Geometry, reference: &Geometry, what: &str
     }
 }
 
-
 fn scrolled(ctx: &Context, cache: &mut CommonMarkCache, md: &str, y: f32) -> Frame {
     let view = View {
         offset: Some(y.max(0.0)),

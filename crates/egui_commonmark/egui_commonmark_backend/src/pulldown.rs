@@ -70,6 +70,28 @@ pub struct ScrollableCache {
     /// newline rules are split, so nothing else needs restoring. Reset
     /// wherever `split_points` are.
     pub quote_boundaries: std::collections::BTreeSet<usize>,
+    /// Renderer state at the split points that fall between two nested items
+    /// of a top-level list item, keyed like `item_resumes` (devlog 145). A
+    /// pass that starts there rebuilds both list levels and reopens the outer
+    /// item's flow. Reset wherever `split_points` are.
+    pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
+}
+
+/// What a pass needs to start between two nested items of a top-level list
+/// item (devlog 145).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NestedItemResume {
+    /// The outer list's next number, `None` for a bullet list.
+    pub outer_number: Option<u64>,
+    /// The nested list's next number, `None` for a bullet list.
+    pub nested_number: Option<u64>,
+    /// The outer item's flow's left edge, from the left of the ui the pass
+    /// lays out in.
+    pub flow_left: f32,
+    /// The renderer's `should_start_newline` at the boundary.
+    pub should_start_newline: bool,
+    /// The renderer's `should_end_newline` at the boundary.
+    pub should_end_newline: bool,
 }
 
 /// What a pass needs to start between two items of a top-level list: the

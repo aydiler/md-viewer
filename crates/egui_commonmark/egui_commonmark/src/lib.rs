@@ -693,6 +693,29 @@ impl List {
         }
     }
 
+    /// The state between two nested items of a top-level item, as a pass that
+    /// starts there needs it: two levels, numbered from `outer` and `nested`,
+    /// with the next nested item's row already open (devlog 145).
+    pub fn resumed_nested(outer: Option<u64>, nested: Option<u64>) -> Self {
+        Self {
+            items: vec![
+                ListLevel {
+                    current_number: outer,
+                },
+                ListLevel {
+                    current_number: nested,
+                },
+            ],
+            has_list_begun: false,
+            pending_markers: Vec::new(),
+        }
+    }
+
+    /// Number the next item of the outermost level gets, `None` for bullets.
+    pub fn outer_number(&self) -> Option<u64> {
+        self.items.first().and_then(|level| level.current_number)
+    }
+
     /// Number the next item of the innermost level gets, `None` for bullets.
     pub fn current_number(&self) -> Option<u64> {
         self.items.last().and_then(|level| level.current_number)

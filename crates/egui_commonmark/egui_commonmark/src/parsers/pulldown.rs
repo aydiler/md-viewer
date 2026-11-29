@@ -2949,6 +2949,15 @@ fn record_active_search_content_y(
 /// A top-level blockquote whose frame is open while its events are laid out
 /// one at a time (devlog 136). A pass that starts or stops between two of its
 /// top-level blocks opens or closes the frame there.
+/// A top-level list item whose wrapping flow is open while its events are
+/// laid out one at a time (devlog 145). A pass that starts or stops between
+/// two of its nested items opens or closes the flow there.
+struct OpenItem {
+    ui: Ui,
+    /// The flow's left edge, from the left of the ui it was opened in.
+    flow_left: f32,
+}
+
 struct OpenQuote {
     prepared: egui::containers::frame::Prepared,
     /// Placeholder for the bar, painted behind the content once the frame
@@ -3044,6 +3053,12 @@ pub struct CommonMarkViewerInternal {
     /// The top-level blockquote being laid out a block at a time: its frame
     /// stays open across events (devlog 136).
     open_quote: Option<OpenQuote>,
+    /// The top-level list item being laid out an event at a time: its flow
+    /// stays open across events (devlog 145).
+    open_item: Option<OpenItem>,
+    /// The open item ended with the last event: the boundary after it is
+    /// the one between two top-level items (devlog 132).
+    item_just_closed: bool,
     /// List-item and definition flows being laid out; a quote inside one is
     /// laid out in one piece.
     nested_flows: usize,
@@ -3124,6 +3139,8 @@ impl CommonMarkViewerInternal {
             in_footnote: false,
             footnote_lead_done: false,
             open_quote: None,
+            open_item: None,
+            item_just_closed: false,
             nested_flows: 0,
             checkbox_events: Vec::new(),
             frontmatter: None,
@@ -3156,6 +3173,91 @@ impl CommonMarkViewerInternal {
         self.line.should_start_newline = resume.should_start_newline;
         self.line.should_end_newline = resume.should_end_newline;
         self.line.should_not_start_newline_forced = false;
+    }
+
+    /// Continue a top-level item from a boundary between two of its nested
+    /// items, as recorded in `ScrollableCache::nested_item_resumes` (devlog
+    /// 145): both list levels, the newline rules, and the item's flow,
+    /// reopened at its left edge with the next nested item's row open.
+    fn resume_nested_item(&mut self, ui: &mut Ui, resume: NestedItemResume) {
+        self.list = List::resumed_nested(resume.outer_number, resume.nested_number);
+        self.line.should_start_newline = resume.should_start_newline;
+        self.line.should_end_newline = resume.should_end_newline;
+        self.line.should_not_start_newline_forced = false;
+        self.item_rtl = vec![false];
+        let left = ui.max_rect().left() + resume.flow_left;
+        self.open_item_flow(ui, left);
+    }
+
+    /// Open a top-level item's flow at `left`: the same rect and layout
+    /// `item_list_wrapping` gives a collected item. `scope_builder` is
+    /// `new_child`, the contents, then `advance_cursor_after_rect`;
+    /// `close_item_flow` does the last step.
+    fn open_item_flow(&mut self, ui: &mut Ui, left: f32) {
+        let flow_rect = egui::Rect::from_min_max(
+            egui::pos2(left, ui.cursor().top()),
+            egui::pos2(
+                self.column_right.min(ui.max_rect().right()).max(left),
+                ui.max_rect().bottom(),
+            ),
+        );
+        let child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(flow_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true)),
+        );
+        self.nested_flows += 1;
+        self.open_item = Some(OpenItem {
+            ui: child,
+            flow_left: left - ui.max_rect().left(),
+        });
+    }
+
+    /// Close the open item's flow: the parent's cursor goes on below it. The
+    /// item may go on in another pass.
+    fn close_item_flow(&mut self, ui: &mut Ui) {
+        if let Some(item) = self.open_item.take() {
+            ui.advance_cursor_after_rect(item.ui.min_rect());
+            self.nested_flows -= 1;
+        }
+    }
+
+    /// Lay out one event of the open item in its flow, as `item_list_wrapping`
+    /// lays out the events it collects. Nested items are collected and laid
+    /// out whole there, so the first `End(Item)` that reaches this is the open
+    /// item's own, and closes it.
+    #[allow(clippy::too_many_arguments)]
+    fn item_event<'e>(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        event: pulldown_cmark::Event,
+        src_span: Range<usize>,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        max_width: f32,
+    ) {
+        let Some(mut item) = self.open_item.take() else {
+            return;
+        };
+        let ends_item = matches!(
+            event,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Item)
+        );
+        self.process_event(
+            &mut item.ui,
+            events,
+            event,
+            src_span,
+            cache,
+            options,
+            max_width,
+        );
+        self.open_item = Some(item);
+        if ends_item {
+            self.close_item_flow(ui);
+            self.item_just_closed = true;
+        }
     }
 
     /// Continue a top-level blockquote from a boundary between two of its
@@ -3681,11 +3783,14 @@ impl CommonMarkViewerInternal {
         let content_y = |screen_y: f32| {
             (f64::from((screen_y - origin_screen_y).max(0.0)) + origin_content_y) as f32
         };
+        self.item_just_closed = false;
         while let Some((index, (e, src_span))) = events.next() {
-            // Inside an open quote, blocks are laid out in its frame.
-            let start_position = match &self.open_quote {
-                Some(quote) => quote.prepared.content_ui.next_widget_position(),
-                None => ui.next_widget_position(),
+            // Inside an open quote or item, blocks are laid out in its frame
+            // or flow.
+            let start_position = match (&self.open_item, &self.open_quote) {
+                (Some(item), _) => item.ui.next_widget_position(),
+                (None, Some(quote)) => quote.prepared.content_ui.next_widget_position(),
+                (None, None) => ui.next_widget_position(),
             };
             let src_end = src_span.end;
             // Add a viewport-skip waypoint at every block-level end (not
@@ -3749,13 +3854,32 @@ impl CommonMarkViewerInternal {
                 && !self.is_blockquote
                 && !self.in_footnote;
             // Between two items of a top-level list. A pass that starts here
-            // gets the list back from `item_resumes`; nested levels stay
-            // inside their top-level item, so only depth 1 qualifies.
-            let item_boundary = is_item_start
+            // gets the list back from `item_resumes`. An item laid out whole
+            // ends with its `Start(Item)`; an open item ends when its flow
+            // closes (devlog 145).
+            let item_done = (is_item_start && self.open_item.is_none())
+                || std::mem::take(&mut self.item_just_closed);
+            let item_boundary = item_done
+                && self.open_item.is_none()
                 && self.list.depth() == 1
                 && !self.is_table
                 && !self.is_blockquote
                 && !self.in_footnote
+                && matches!(
+                    events.peek(),
+                    Some((
+                        _,
+                        (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item), _)
+                    ))
+                );
+            // Between two nested items of an open top-level item: a pass that
+            // starts here rebuilds both list levels and reopens the item's
+            // flow (`nested_item_resumes`, devlog 145). Deeper levels stay
+            // inside their nested item.
+            let nested_item_boundary = is_item_start
+                && self.open_item.is_some()
+                && self.list.depth() == 2
+                && !self.is_table
                 && matches!(
                     events.peek(),
                     Some((
@@ -3790,21 +3914,30 @@ impl CommonMarkViewerInternal {
                     // `start_item`, so the boundary is that row's top.
                     self.list.open_next_item_row(ui);
                 }
-                if safe_for_split || item_boundary || quote_boundary {
+                if nested_item_boundary {
+                    if let Some(item) = self.open_item.as_mut() {
+                        self.list.open_next_item_row(&mut item.ui);
+                    }
+                }
+                let item_row_boundary = item_boundary || nested_item_boundary;
+                if safe_for_split || item_row_boundary || quote_boundary {
                     // An item has no leading newline: it starts at the top
                     // of the row opened for it, where a pass resuming there
                     // must start too. Other blocks open their own row, and
                     // their boundary is where the bootstrap's cursor stands.
-                    let end_position = if item_boundary {
-                        egui::pos2(ui.cursor().left(), ui.cursor().top())
-                    } else if let Some(quote) = &self.open_quote {
-                        // The quote's paragraphs keep their newlines, so the
-                        // boundary is where a top-level one's would be.
-                        quote.prepared.content_ui.next_widget_position()
-                    } else {
-                        ui.next_widget_position()
-                    };
-                    let split_index = if is_atomic_table || item_boundary {
+                    let end_position =
+                        if let (true, Some(item)) = (nested_item_boundary, &self.open_item) {
+                            egui::pos2(item.ui.cursor().left(), item.ui.cursor().top())
+                        } else if item_boundary {
+                            egui::pos2(ui.cursor().left(), ui.cursor().top())
+                        } else if let Some(quote) = &self.open_quote {
+                            // The quote's paragraphs keep their newlines, so the
+                            // boundary is where a top-level one's would be.
+                            quote.prepared.content_ui.next_widget_position()
+                        } else {
+                            ui.next_widget_position()
+                        };
+                    let split_index = if is_atomic_table || item_row_boundary {
                         events
                             .peek()
                             .map(|(next_index, _)| *next_index)
@@ -3832,6 +3965,18 @@ impl CommonMarkViewerInternal {
                     if quote_boundary {
                         scroll_cache.quote_boundaries.insert(split_index);
                     }
+                    if let (true, Some(item)) = (nested_item_boundary, &self.open_item) {
+                        scroll_cache.nested_item_resumes.insert(
+                            split_index,
+                            NestedItemResume {
+                                outer_number: self.list.outer_number(),
+                                nested_number: self.list.current_number(),
+                                flow_left: item.flow_left,
+                                should_start_newline: self.line.should_start_newline,
+                                should_end_newline: self.line.should_end_newline,
+                            },
+                        );
+                    }
                     if item_boundary {
                         scroll_cache.item_resumes.insert(
                             split_index,
@@ -3853,13 +3998,15 @@ impl CommonMarkViewerInternal {
                             // Inside a quote the next block continues the
                             // frame's row, not the outer ui's, which still
                             // stands where the quote began.
-                            let (row, min_rect) = match &self.open_quote {
-                                Some(quote) => (
+                            let (row, min_rect) = match (&self.open_item, &self.open_quote) {
+                                (Some(item), _) => (item.ui.cursor(), item.ui.min_rect()),
+                                (None, Some(quote)) => (
                                     quote.prepared.content_ui.cursor(),
                                     quote.prepared.content_ui.min_rect(),
                                 ),
-                                None => (ui.cursor(), ui.min_rect()),
+                                (None, None) => (ui.cursor(), ui.min_rect()),
                             };
+                            self.close_item_flow(ui);
                             self.close_quote_frame(ui, false);
                             return Some(MeasureFrontier {
                                 event_index: split_index,
@@ -3878,6 +4025,7 @@ impl CommonMarkViewerInternal {
                 self.line.should_not_start_newline_forced = false;
             }
         }
+        self.close_item_flow(ui);
         self.close_quote_frame(ui, false);
         None
     }
@@ -4161,6 +4309,19 @@ impl CommonMarkViewerInternal {
                     );
                 }
             }
+            if let Some(resume) = scroll_cache(cache, &source_id)
+                .nested_item_resumes
+                .get(&frontier.event_index)
+                .copied()
+            {
+                // Likewise for the item's flow (devlog 145).
+                measurer.resume_nested_item(&mut child, resume);
+                if let Some(item) = measurer.open_item.as_mut() {
+                    item.ui.expand_to_include_y(
+                        rect.top() + (frontier.min_rect_bottom - frontier.row_top) as f32,
+                    );
+                }
+            }
 
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
@@ -4264,6 +4425,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
             }
@@ -4276,6 +4438,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
                 sc.available_size = available_size;
@@ -4287,6 +4450,7 @@ impl CommonMarkViewerInternal {
                 sc.observed_extent_bottom = 0.0;
                 sc.split_points.clear();
                 sc.item_resumes.clear();
+                sc.nested_item_resumes.clear();
                 sc.quote_boundaries.clear();
                 sc.measure_frontier = None;
             }
@@ -4580,6 +4744,12 @@ impl CommonMarkViewerInternal {
             let resumes_quote = scroll_cache(cache, &source_id)
                 .quote_boundaries
                 .contains(&first_event_index);
+            // One that starts between two nested items of a top-level item
+            // continues that item (devlog 145).
+            let nested_item_resume = scroll_cache(cache, &source_id)
+                .nested_item_resumes
+                .get(&first_event_index)
+                .copied();
 
             // Match egui's show_rows strategy: size the parent to the full
             // document, then place only the visible slice in an absolute child.
@@ -4627,6 +4797,9 @@ impl CommonMarkViewerInternal {
                     if resumes_quote {
                         self.resume_quote(ui);
                     }
+                    if let Some(resume) = nested_item_resume {
+                        self.resume_nested_item(ui, resume);
+                    }
 
                     let (slice_events, slice_range) = &events_range;
                     let mut events =
@@ -4658,7 +4831,9 @@ impl CommonMarkViewerInternal {
                             self.line.should_not_start_newline_forced = false;
                         }
                     }
-                    // A slice that ends inside a quote closes its frame there.
+                    // A slice that ends inside a quote or item closes its
+                    // frame or flow there.
+                    self.close_item_flow(ui);
                     self.close_quote_frame(ui, false);
                 },
             );
@@ -4778,6 +4953,10 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if self.open_item.is_some() {
+            self.item_event(ui, events, event, src_span, cache, options, max_width);
+            return;
+        }
         if self.open_quote.is_some() {
             self.quote_event(ui, events, event, src_span, cache, options, max_width);
             return;
@@ -4887,6 +5066,24 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         ui: &mut Ui,
     ) {
+        // A left-to-right top-level item outside other flows keeps its flow
+        // open and is laid out an event at a time, so a pass can start or stop
+        // between its nested items (devlog 145).
+        if self.is_list_item
+            && self.list.depth() == 1
+            && self.nested_flows == 0
+            && !self.is_table
+            && !self.is_blockquote
+            && !self.in_footnote
+            && self.open_quote.is_none()
+            && self.rtl_item.is_none()
+            && self.item_rtl.last() == Some(&false)
+        {
+            self.is_list_item = false;
+            let left = ui.cursor().left();
+            self.open_item_flow(ui, left);
+            return;
+        }
         if self.is_list_item {
             self.is_list_item = false;
             self.nested_flows += 1;
