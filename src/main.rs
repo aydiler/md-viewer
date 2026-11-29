@@ -2494,14 +2494,21 @@ impl Tab {
             .unwrap_or_else(|| "Unknown".to_string())
     }
 
-    fn reload(&mut self) -> io::Result<()> {
+    /// Read the file again and show it, unless its text is the one shown:
+    /// an agent rewriting a file unchanged, or our own save echoing back
+    /// through the watcher, then keeps the layout, the outline's folds and
+    /// the scroll position (devlog 157). Returns whether the text changed.
+    fn reload(&mut self) -> io::Result<bool> {
         // Nothing on disk to reload standard input from.
         if self.is_stdin() {
-            return Ok(());
+            return Ok(false);
         }
         let content = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
+        if content == self.content {
+            return Ok(false);
+        }
         self.apply_loaded_content(self.path.clone(), content, false);
-        Ok(())
+        Ok(true)
     }
 
     /// Atomic save: write a temp file next to the target, then rename over
@@ -5299,18 +5306,21 @@ impl MarkdownApp {
                 if tab.path == path {
                     // Never clobber unsaved edit-mode edits with a disk
                     // reload (dirty-reload suppression, mirroring the
-                    // dsh-better-sidebar editor). A reload of identical
-                    // content (e.g. our own save echoing back through the
-                    // watcher) still proceeds.
+                    // dsh-better-sidebar editor). Identical content (e.g. our
+                    // own save echoing back through the watcher) is not
+                    // reloaded at all (`Tab::reload`).
                     if tab.is_editing && tab.content != tab.saved_content {
                         log::info!("Skipping reload of dirty edit tab: {:?}", path);
                         continue;
                     }
-                    log::info!("Reloading tab: {:?}", path);
-                    if let Err(error) = tab.reload() {
-                        self.error_message =
-                            Some(format!("Unable to reload {}: {error}", path.display()));
-                        continue;
+                    match tab.reload() {
+                        Err(error) => {
+                            self.error_message =
+                                Some(format!("Unable to reload {}: {error}", path.display()));
+                            continue;
+                        }
+                        Ok(false) => continue,
+                        Ok(true) => log::info!("Reloaded tab: {:?}", path),
                     }
                     if Some(&tab.path) == active_path.as_ref() {
                         active_was_reloaded = true;
@@ -10854,8 +10864,41 @@ mod tests {
         // drops the pin.
         assert!(apply_fragment_navigation(&mut tab, "four"));
         assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(3));
-        tab.reload().unwrap();
+        fs::write(&tab.path, format!("{}\nmore\n", tab.content)).unwrap();
+        assert!(tab.reload().unwrap());
         assert_eq!(tab.jumped_header, None);
+    }
+
+    /// A reload of the bytes already shown (an agent rewriting a file
+    /// unchanged, our own save echoing back) keeps the layout, the folds and
+    /// the version the renderer measured (devlog 157).
+    #[test]
+    fn a_reload_of_the_same_text_changes_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-157-same-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let document = root.join("doc.md");
+        fs::write(&document, "# Title\n\n## One\n\ntext\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let key = header_position_key(tab.outline_headers[1].source_start);
+        tab.cache.record_header_content_y(&key, 120.0);
+        tab.collapsed_headers.insert(0);
+        let version = tab.content_version;
+
+        fs::write(&document, "# Title\n\n## One\n\ntext\n").unwrap();
+        assert!(!tab.reload().unwrap());
+        assert_eq!(tab.content_version, version);
+        assert_eq!(tab.cache.get_header_position(&key), Some(120.0));
+        assert!(tab.collapsed_headers.contains(&0));
+
+        fs::write(&document, "# Title\n\n## One\n\ntext, edited\n").unwrap();
+        assert!(tab.reload().unwrap());
+        assert_ne!(tab.content_version, version);
+        assert_eq!(tab.cache.get_header_position(&key), None);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -10886,7 +10929,12 @@ mod tests {
 
         // A reload resets the layout; until the next pass records positions
         // the heading stays.
-        tab.reload().unwrap();
+        fs::write(
+            &document,
+            "# Title\n\ntext\n\n## One\n\ntext\n\n## Two\n\ntext, edited\n",
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
         assert!(!tab.update_active_header(20.0));
         assert_eq!(tab.active_header, Some(1));
         // Unless the reloaded document has no such heading any more.
