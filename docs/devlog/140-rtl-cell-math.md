@@ -1,7 +1,7 @@
 # Feature: inline math in right-to-left table cells; formulas on striped rows
 
 **Status:** ✅ Complete
-**Branch:** `fix/rtl-cell-math`
+**Branch:** `fix/rtl-cell-math` (PR #321)
 **Date:** 2026-11-29
 
 ## Summary
