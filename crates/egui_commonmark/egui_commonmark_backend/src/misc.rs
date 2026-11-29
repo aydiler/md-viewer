@@ -86,6 +86,11 @@ pub struct CommonMarkOptions<'f> {
     /// `render_frontmatter`: it changes how `[[…]]` is parsed. Such a link's
     /// destination is [`wikilink_destination`]`(target)`.
     pub wikilinks: bool,
+    /// Lay out GitHub-style `<details>` blocks as a summary row that opens
+    /// and closes the Markdown between `<details>` and `</details>`
+    /// (devlog 152). Off by default: other consumers keep seeing the HTML
+    /// blocks as before.
+    pub details: bool,
     /// Size of rendered formulas, as a multiple of the resolved Body font size.
     ///
     /// `1.0` renders math at the same point size as body text. Math glyphs and
@@ -131,6 +136,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             )
             .field("render_frontmatter", &self.render_frontmatter)
             .field("wikilinks", &self.wikilinks)
+            .field("details", &self.details)
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .finish()
@@ -161,6 +167,7 @@ impl Default for CommonMarkOptions<'_> {
             progressive_measure_blocks: None,
             render_frontmatter: false,
             wikilinks: false,
+            details: false,
             math_scale: 1.0,
             load_remote_images: true,
         }
@@ -3422,6 +3429,13 @@ pub struct CommonMarkCache {
     /// which may be alerts. Set together with `cached_events`. They are laid
     /// out in one piece, the others a block at a time (devlog 136).
     alert_quote_starts: std::collections::HashSet<usize>,
+    /// The `<details>` regions of the cached events (devlog 152). Set
+    /// together with `cached_events`.
+    details: std::sync::Arc<crate::details::DetailsMap>,
+    /// Summary clicks of this frame, applied when the next frame starts so
+    /// every pass of a frame sees one open or closed state: the egui temp
+    /// data id that holds a region's state, and its new state.
+    details_toggles: Vec<(egui::Id, bool)>,
     /// Tables parsed from the cached events, by table id, with the content
     /// hash they were parsed from. Emptied whenever the cached events change
     /// to another text, so it holds the current document's tables only.
@@ -3593,6 +3607,8 @@ impl Default for CommonMarkCache {
             cached_events: None,
             rtl_block_starts: Default::default(),
             alert_quote_starts: Default::default(),
+            details: Default::default(),
+            details_toggles: Vec::new(),
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
         }
@@ -4155,6 +4171,25 @@ impl CommonMarkCache {
     /// first text starts with `[!`.
     pub fn is_alert_quote(&self, source_start: usize) -> bool {
         self.alert_quote_starts.contains(&source_start)
+    }
+
+    pub fn set_details(&mut self, details: crate::details::DetailsMap) {
+        self.details = std::sync::Arc::new(details);
+    }
+
+    /// The `<details>` regions of the cached events (devlog 152).
+    pub fn details(&self) -> std::sync::Arc<crate::details::DetailsMap> {
+        std::sync::Arc::clone(&self.details)
+    }
+
+    /// Ask for a region's state to change when the next frame starts.
+    pub fn queue_details_toggle(&mut self, id: egui::Id, open: bool) {
+        self.details_toggles.push((id, open));
+    }
+
+    /// The state changes asked for since they were last taken.
+    pub fn take_details_toggles(&mut self) -> Vec<(egui::Id, bool)> {
+        std::mem::take(&mut self.details_toggles)
     }
 }
 

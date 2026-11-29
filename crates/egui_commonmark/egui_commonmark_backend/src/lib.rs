@@ -5,6 +5,8 @@
 #[doc(hidden)]
 pub mod alerts;
 #[doc(hidden)]
+pub mod details;
+#[doc(hidden)]
 pub mod elements;
 #[doc(hidden)]
 pub mod html_table;
