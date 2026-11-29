@@ -1,6 +1,6 @@
 # Fix: right-to-left paragraphs after a list item's first paragraph
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/rtl-item-paragraphs`
 **Date:** 2026-11-29
 
@@ -37,6 +37,17 @@ paragraph after a nested RTL item belongs to its LTR parent. All fail on
 
 Mutations, all caught: lead paragraph not excluded, item edge unused, stack
 not popped, depth ignored.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` (e6326ac) and the branch: on a document with
+  RTL and LTR items of several paragraphs, a task item, a numbered item and a
+  nested RTL item, the RTL later paragraphs end at the item text's edge (the
+  column's edge in an LTR item); every row keeps its height and position, and
+  the English text is unchanged.
 
 ## Key Discoveries
 
