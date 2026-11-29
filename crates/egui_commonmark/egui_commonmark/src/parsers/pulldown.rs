@@ -3501,6 +3501,10 @@ pub struct CommonMarkViewerInternal {
     current_heading_math: Vec<RtlMath>,
     /// `Some` while inside a right-to-left paragraph.
     rtl_paragraph: Option<RtlBlock>,
+    /// The ui and row top of a row that an inline image made taller than a
+    /// line of text. Text added to that row is top-aligned, where the text
+    /// before the image sits (`inline_text_valign`, devlog 150).
+    tall_image_row: Option<(Id, f32)>,
     /// The marker and depth of the right-to-left list item whose lead text is
     /// being collected in `rtl_paragraph`.
     rtl_item: Option<(
@@ -3573,6 +3577,7 @@ impl CommonMarkViewerInternal {
             link_has_math: false,
             current_heading_math: Vec::new(),
             rtl_paragraph: None,
+            tall_image_row: None,
             rtl_item: None,
             next_item_rtl: false,
             item_rtl: Vec::new(),
@@ -6615,6 +6620,21 @@ impl CommonMarkViewerInternal {
         self.emit_text(text, None, HighlightKind::None, ui, options);
     }
 
+    /// How a text label about to be added to `ui`'s current row is aligned
+    /// vertically: top in a row an inline image made taller than the text, so
+    /// the words after the image stay on the line of the words before it and
+    /// of links, else the ui's own (devlog 150). egui lays a label out in the
+    /// row's height so far, and the words before the image saw a one-line row.
+    /// A row that a formula made taller keeps the ui's alignment, which the
+    /// formula's baseline is placed for.
+    fn inline_text_valign(&self, ui: &Ui) -> egui::Align {
+        if self.tall_image_row == Some((ui.scope_id(), ui.cursor().top())) {
+            egui::Align::TOP
+        } else {
+            ui.text_valign()
+        }
+    }
+
     /// Render text while optionally retaining a different raw spelling for heading identity.
     fn emit_text(
         &mut self,
@@ -6669,7 +6689,15 @@ impl CommonMarkViewerInternal {
             // Drawn as one right-aligned galley at TagEnd::Paragraph.
             block.texts.push(rich_text);
         } else if self.is_table {
-            ui.add(egui::Label::new(rich_text).wrap());
+            // A cell's row wraps like prose (`inline_text_valign`).
+            let mut job = egui::text::LayoutJob::default();
+            rich_text.append_to(
+                &mut job,
+                ui.style(),
+                egui::FontSelection::Default,
+                self.inline_text_valign(ui),
+            );
+            ui.add(egui::Label::new(job).wrap());
         } else {
             // The item's first text decides where its deferred marker paints:
             // mirror exactly the job `ui.label` is about to build (same format,
@@ -6680,7 +6708,7 @@ impl CommonMarkViewerInternal {
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
-                ui.text_valign(),
+                self.inline_text_valign(ui),
             );
             let format = job.sections.first().map(|section| section.format.clone());
             self.list.flush_pending_markers(ui, format);
@@ -7302,6 +7330,13 @@ impl CommonMarkViewerInternal {
                         });
                     } else {
                         image.end(ui, cache, options);
+                        // egui grows a row only downward: the words before
+                        // a taller image keep the row's top, and the words
+                        // after it go there too (devlog 150).
+                        let row = ui.cursor();
+                        if row.height() > body_line_height(ui, options) + 0.5 {
+                            self.tall_image_row = Some((ui.scope_id(), row.top()));
+                        }
                     }
                 }
             }

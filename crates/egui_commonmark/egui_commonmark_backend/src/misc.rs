@@ -1273,13 +1273,19 @@ impl Link {
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache) {
         let Self { destination, text } = self;
 
+        // Top-aligned. A link has no extra line height (removed below), and
+        // body text puts its extra height below the baseline, so in a row as
+        // tall as the text both baselines are the font's ascent below the
+        // row's top only when the link is top-aligned. This used to read
+        // `Align::LEFT`, the same value. After a tall inline image the text is
+        // top-aligned too, so a link stays on its line there (devlog 150).
         let mut layout_job = LayoutJob::default();
         for t in text {
             t.append_to(
                 &mut layout_job,
                 ui.style(),
                 egui::FontSelection::Default,
-                egui::Align::LEFT,
+                egui::Align::TOP,
             );
         }
 
