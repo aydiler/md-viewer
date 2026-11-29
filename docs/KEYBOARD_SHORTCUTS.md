@@ -14,11 +14,24 @@
 
 | Shortcut | Action |
 |----------|--------|
+| Ctrl+P | Quick open: go to a file in the open folder by name |
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
 | Ctrl+S | Save the active tab (Edit mode) |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
+
+## Quick Open
+
+| Shortcut | Action |
+|----------|--------|
+| Ctrl+P | Open the palette (again: close it) |
+| ↑ / ↓ | Move the selection |
+| Enter | Open the selected file in the current tab |
+| Ctrl+Enter | Open the selected file in a new tab |
+| Esc | Close the palette |
+
+With nothing typed, the palette lists recent files (the one before the current document first), then the folder's files.
 
 ## Navigation
 
