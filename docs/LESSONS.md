@@ -2167,3 +2167,24 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** the height-aware column widths are keyed without the column budget, so a sidebar drag keeps what a reader arranged, and pane changes are noticed through a bound only visible passes store. Measuring passes lay a table out before its first paint, while the zoom and window size are still arriving, and the widths of such a passing width stayed: no visible bound existed to compare with.
 
 **Fix:** record the budget with the cached widths and fit again when it moved, until the table has been painted. To find such a race, log each pass of the table (visible or not, bound, stored values) and pin the app to two cores (`taskset -c 0,1`), which shifts how time-budgeted passes split.
+
+### A block that changes height on request invalidates its viewer, not `layout_revision`
+**Context:** Devlog 152 — opening or closing a `<details>` block moves everything after it.
+
+**Root cause:** `CommonMarkCache::mark_layout_changed` is how images, formulas and diagrams report a new size, but `layout_revision` also feeds both table cache keys (`table_style_key`, `table_layout_key`), so every table measures all its rows again, and every viewer sharing the cache re-measures.
+
+**Fix:** keep a digest of the state on the viewer's `ScrollableCache` (`details_digest`) and compare it where the other invalidations are checked; on a change `forget_layout` and clear the heading positions and active match. `a_toggle_measures_no_table_again` checks it with `table_cells_measured_for_test`.
+
+### State the measuring passes read changes only between frames
+**Context:** Devlog 152 — a summary click opens or closes a region.
+
+**Root cause:** one frame lays the document out several times (bootstrap or measuring chunks, the viewport slice, more measurement after it). A click lands in the slice; flipping the state there makes the later passes of the same frame measure the other state. Measuring passes are invisible but egui still hit-tests them.
+
+**Fix:** queue the change in the cache and apply it before anything reads the state in the next frame (`apply_details_changes` at the start of `show_scrollable`); passes only read (`get_temp(..).unwrap_or(default)`, never insert); `interact` only when `ui.is_visible()`; `request_repaint` on the click so the next frame comes.
+
+### A slice that starts at a heading paints it a few points low
+**Context:** Devlog 152 — a slice-versus-one-pass test failed by 7.5 pt from a `### heading` on.
+
+**Root cause:** not found yet. It is the drift devlog 145 measured (10.9 to 21.8 pt depending on the level), and it happens with plain paragraphs and headings only: a probe with no `<details>` and the option off drifted the same +7.5 pt at every slice that started at a heading.
+
+**Workaround for tests:** a test comparing slices with one pass for something else should keep headings away from slice starts (use bold paragraphs), and say so; check a suspect failure with a heading-only probe first.
