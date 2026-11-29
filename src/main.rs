@@ -3447,7 +3447,34 @@ fn find_matches(content: &str, query: &str) -> Vec<SearchMatch> {
     matches
 }
 
-/// Check if header at `index` should be hidden because an ancestor is collapsed
+/// Indices of the outline headings that no collapsed ancestor hides, in
+/// order. One forward pass: a collapsed heading that is shown hides every
+/// heading after it until one of its own level or higher. `header_is_hidden`
+/// walked back from every heading to its ancestors, which crossed all earlier
+/// siblings and made a long outline O(n²): 95 ms per frame for 16,654
+/// headings (devlog 156).
+fn visible_header_indices(headers: &[Header], collapsed: &HashSet<usize>) -> Vec<usize> {
+    let mut visible = Vec::with_capacity(headers.len());
+    // The level of the collapsed heading whose section is being skipped.
+    let mut hiding_below: Option<u8> = None;
+    for (index, header) in headers.iter().enumerate() {
+        if let Some(level) = hiding_below {
+            if header.level > level {
+                continue;
+            }
+            hiding_below = None;
+        }
+        visible.push(index);
+        if collapsed.contains(&index) {
+            hiding_below = Some(header.level);
+        }
+    }
+    visible
+}
+
+/// Check if header at `index` should be hidden because an ancestor is
+/// collapsed. The reference `visible_header_indices` is tested against.
+#[cfg(test)]
 fn header_is_hidden(headers: &[Header], index: usize, collapsed: &HashSet<usize>) -> bool {
     if index == 0 || index >= headers.len() {
         return false;
@@ -5615,9 +5642,8 @@ impl MarkdownApp {
                 // O(total-headers) per frame. On a 100k-line doc with ~15k
                 // headers this is the difference between visibly laggy and
                 // smooth outline interactions.
-                let visible_indices: Vec<usize> = (0..tab.outline_headers.len())
-                    .filter(|&i| !header_is_hidden(&tab.outline_headers, i, &tab.collapsed_headers))
-                    .collect();
+                let visible_indices =
+                    visible_header_indices(&tab.outline_headers, &tab.collapsed_headers);
                 let show_fold_indicators = any_header_has_children(&tab.outline_headers);
                 // Row height: fold indicator is 20px tall, fold-indicator-less
                 // rows fall back to the standard interact_size which is
@@ -8739,6 +8765,68 @@ impl eframe::App for MarkdownApp {
 mod tests {
     use super::*;
 
+    /// Outlines with random levels and collapse sets: the forward pass shows
+    /// exactly the headings the ancestor walk does (devlog 156).
+    #[test]
+    fn visible_header_indices_match_the_ancestor_walk() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        for _ in 0..500 {
+            let count = next(40) as usize;
+            let headers: Vec<Header> = (0..count)
+                .map(|i| Header {
+                    level: 1 + next(6) as u8,
+                    title: format!("h{i}"),
+                    source_start: i,
+                    line_number: i,
+                    section: 0..0,
+                })
+                .collect();
+            let collapsed: HashSet<usize> = (0..count).filter(|_| next(3) == 0).collect();
+            let walked: Vec<usize> = (0..count)
+                .filter(|&i| !header_is_hidden(&headers, i, &collapsed))
+                .collect();
+            let levels: Vec<u8> = headers.iter().map(|h| h.level).collect();
+            assert_eq!(
+                visible_header_indices(&headers, &collapsed),
+                walked,
+                "levels {levels:?}, collapsed {collapsed:?}"
+            );
+        }
+    }
+
+    /// 20,000 sibling headings: the ancestor walk crossed every earlier
+    /// sibling for each one, well over a second in a debug build; one pass is
+    /// about a millisecond.
+    #[test]
+    fn visible_header_indices_of_a_long_outline_take_one_pass() {
+        let headers: Vec<Header> = std::iter::once(1)
+            .chain(std::iter::repeat_n(2, 20_000))
+            .enumerate()
+            .map(|(i, level)| Header {
+                level,
+                title: format!("h{i}"),
+                source_start: i,
+                line_number: i,
+                section: 0..0,
+            })
+            .collect();
+        let collapsed = HashSet::new();
+        let started = std::time::Instant::now();
+        let visible = visible_header_indices(&headers, &collapsed);
+        let elapsed = started.elapsed();
+        assert_eq!(visible.len(), headers.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "the visible outline rows of 20,001 headings took {elapsed:?}"
+        );
+    }
+
     /// In-memory stand-in for eframe's key/value storage so persistence
     /// roundtrips run through the same RON encode/decode path as the app.
     struct MemoryStorage(HashMap<String, String>);
@@ -10192,9 +10280,7 @@ mod tests {
         let headers = parse_headers("# T\n## A\n### A1\n#### A1a\n## B\n### B1\n").outline_headers;
         let shown_row = |collapsed: &[usize], index: usize| {
             let collapsed: HashSet<usize> = collapsed.iter().copied().collect();
-            let visible: Vec<usize> = (0..headers.len())
-                .filter(|&i| !header_is_hidden(&headers, i, &collapsed))
-                .collect();
+            let visible = visible_header_indices(&headers, &collapsed);
             outline_row_of(&visible, index).map(|row| visible[row])
         };
         assert_eq!(shown_row(&[], 3), Some(3));
