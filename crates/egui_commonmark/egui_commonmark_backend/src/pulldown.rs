@@ -29,6 +29,13 @@ pub struct ScrollableCache {
     pub layout_signature: u64,
     /// Renderer-owned async content revision (for example completed math or images).
     pub layout_revision: u64,
+    /// Digest of the open state of the document's `<details>` regions
+    /// (devlog 152). A change invalidates the layout like `layout_revision`.
+    pub details_digest: u64,
+    /// Source bytes of the bodies of closed `<details>` regions, outermost
+    /// only, in order: they add no height, so the progressive extent
+    /// estimate does not count them (devlog 152).
+    pub details_closed: Vec<std::ops::Range<usize>>,
     /// Content geometry captured by the bootstrap pass that produced
     /// `page_size` and `split_points`: the content column's width, and its
     /// left edge as an offset from the scroll area's `max_rect().left()`.
@@ -159,6 +166,24 @@ impl AnchorState {
     /// Still steering the view.
     pub fn active(&self) -> bool {
         self.status != ScrollAnchorStatus::Released
+    }
+}
+
+impl ScrollableCache {
+    /// Forget every measured position, so the next frame measures the
+    /// document again from the top: the extent, its floor, the split points
+    /// with everything keyed by them, and the frontier. For when y positions
+    /// stop matching the layout: new content, a new width or zoom, async
+    /// content that changed size.
+    pub fn forget_layout(&mut self) {
+        self.page_size = None;
+        self.observed_extent_bottom = 0.0;
+        self.split_points.clear();
+        self.item_resumes.clear();
+        self.nested_item_resumes.clear();
+        self.quote_boundaries.clear();
+        self.block_rows.clear();
+        self.measure_frontier = None;
     }
 }
 

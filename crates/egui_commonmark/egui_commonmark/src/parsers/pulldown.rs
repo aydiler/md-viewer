@@ -2931,9 +2931,25 @@ fn progressive_budget(options: &CommonMarkOptions, ms: u64) -> MeasureBudget {
 
 /// Extent of a partly measured document, extrapolated from the measured part
 /// by source length. Never less than what is already measured.
-fn estimated_extent(frontier: MeasureFrontier, total_src_len: usize) -> f32 {
-    let measured_src = frontier.src_end.max(1) as f32;
-    let ratio = (total_src_len as f32 / measured_src).max(1.0);
+fn estimated_extent(
+    frontier: MeasureFrontier,
+    total_src_len: usize,
+    closed: &[Range<usize>],
+) -> f32 {
+    // The bodies of closed `<details>` regions have bytes but no height: the
+    // ratio counts the bytes that are shown, on both sides (devlog 152).
+    let hidden_before = |end: usize| -> usize {
+        closed
+            .iter()
+            .map(|range| range.end.min(end).saturating_sub(range.start.min(end)))
+            .sum()
+    };
+    let shown_total = total_src_len.saturating_sub(hidden_before(total_src_len));
+    let shown_measured = frontier
+        .src_end
+        .saturating_sub(hidden_before(frontier.src_end))
+        .max(1);
+    let ratio = (shown_total as f32 / shown_measured as f32).max(1.0);
     frontier.y * ratio
 }
 
@@ -3527,6 +3543,13 @@ pub struct CommonMarkViewerInternal {
     /// The open item ended with the last event: the boundary after it is
     /// the one between two top-level items (devlog 132).
     item_just_closed: bool,
+    /// The last event consumed a `<details>` unit (devlog 152): the source
+    /// end of what it took. The boundary after it is a block end, and its
+    /// split index is the next event's.
+    details_unit_end: Option<usize>,
+    /// Where `<details>` regions keep their open state in egui temp data
+    /// when there is no `source_id`: the ui `show()` started in.
+    details_base: Option<Id>,
     /// List-item and definition flows being laid out; a quote inside one is
     /// laid out in one piece.
     nested_flows: usize,
@@ -3614,6 +3637,8 @@ impl CommonMarkViewerInternal {
             open_quote: None,
             open_item: None,
             item_just_closed: false,
+            details_unit_end: None,
+            details_base: None,
             nested_flows: 0,
             checkbox_events: Vec::new(),
             frontmatter: None,
@@ -4228,6 +4253,10 @@ impl CommonMarkViewerInternal {
             );
         cache.set_rtl_block_starts(rtl_block_starts(&owned_events));
         cache.set_alert_quote_starts(alert_quote_starts(&owned_events));
+        cache.set_details(egui_commonmark_backend_extended::details::details_map(
+            &owned_events,
+            text,
+        ));
         let events = std::sync::Arc::new(owned_events);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
@@ -4272,6 +4301,8 @@ impl CommonMarkViewerInternal {
             (f64::from((screen_y - origin_screen_y).max(0.0)) + origin_content_y) as f32
         };
         self.item_just_closed = false;
+        self.details_unit_end = None;
+        let details = options.details.then(|| cache.details());
         while let Some((index, (e, src_span))) = events.next() {
             // Inside an open quote or item, blocks are laid out in its frame
             // or flow.
@@ -4311,6 +4342,23 @@ impl CommonMarkViewerInternal {
             }
 
             self.process_event(ui, events, e, src_span, cache, options, max_width);
+            // A `<details>` unit took its events, and a closed region its body
+            // too: the boundary after them is a block end (devlog 152).
+            let details_unit_end = self.details_unit_end.take();
+            let is_details_unit = details_unit_end.is_some();
+            let src_end = details_unit_end.unwrap_or(src_end);
+            // A block that only closes regions draws nothing, so a pass that
+            // started there would give the next block one row too many: no
+            // boundary before it.
+            let next_is_bare_closer = details.as_ref().is_some_and(|details| {
+                matches!(
+                    events.peek(),
+                    Some((
+                        _,
+                        (pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock), span)
+                    )) if details.unit(span.start).is_some_and(|unit| unit.is_bare_closer())
+                )
+            });
 
             // Defense in depth: only add a split point when we're at a
             // block end (or just consumed an atomic table) AND outside any
@@ -4336,7 +4384,8 @@ impl CommonMarkViewerInternal {
             // A footnote definition turns the newline rules off for its
             // body, which a pass starting inside it would not know: it is
             // one block (devlog 138).
-            let safe_for_split = (is_block_end || is_atomic_table)
+            let safe_for_split = (is_block_end || is_atomic_table || is_details_unit)
+                && !next_is_bare_closer
                 && !self.list.is_inside_a_list()
                 && !self.is_table
                 && !self.is_blockquote
@@ -4425,7 +4474,7 @@ impl CommonMarkViewerInternal {
                         } else {
                             ui.next_widget_position()
                         };
-                    let split_index = if is_atomic_table || item_row_boundary {
+                    let split_index = if is_atomic_table || item_row_boundary || is_details_unit {
                         events
                             .peek()
                             .map(|(next_index, _)| *next_index)
@@ -4530,6 +4579,14 @@ impl CommonMarkViewerInternal {
         text: &str,
         split_points_id: Option<Id>,
     ) -> (egui::InnerResponse<()>, Vec<CheckboxClickEvent>) {
+        if options.details {
+            // `<details>` state lives under the ui this frame starts in, and
+            // last frame's summary clicks apply before anything reads it.
+            if self.source_id.is_none() {
+                self.details_base = Some(ui.scope_id());
+            }
+            let _ = self.apply_details_changes(ui, cache, None);
+        }
         self.show_measuring(
             ui,
             cache,
@@ -4636,7 +4693,11 @@ impl CommonMarkViewerInternal {
 
                 if let Some(source_id) = split_points_id {
                     let content_height = match frontier {
-                        Some(frontier) => estimated_extent(frontier, text.len()),
+                        Some(frontier) => estimated_extent(
+                            frontier,
+                            text.len(),
+                            &scroll_cache(cache, &source_id).details_closed,
+                        ),
                         None => (ui.next_widget_position().y - content_origin_y).max(0.0),
                     };
                     let scroll_cache = scroll_cache(cache, &source_id);
@@ -4839,7 +4900,7 @@ impl CommonMarkViewerInternal {
                 Some(next) => {
                     sc.measure_frontier = Some(next);
                     if let Some(page_size) = &mut sc.page_size {
-                        page_size.y = estimated_extent(next, total_src_len);
+                        page_size.y = estimated_extent(next, total_src_len, &sc.details_closed);
                     }
                 }
                 None => {
@@ -4903,6 +4964,23 @@ impl CommonMarkViewerInternal {
             sc.events.is_empty() || sc.content_version != version
         }
         .then(|| Self::parsed_events(cache, options, text));
+        // `<details>` (devlog 152): last frame's summary clicks, and a jump
+        // target inside a closed region, change the open state now, before
+        // any pass of this frame reads it.
+        let (details_digest, details_closed, details_toggled) = if options.details {
+            self.apply_details_changes(ui, cache, measure_to_source)
+        } else {
+            (0, Vec::new(), false)
+        };
+        // A region the reader opened or closed is their move, as a scroll is:
+        // a scroll anchor lets go, or it would push the summary just clicked
+        // away from the pointer to keep its own block in place.
+        if details_toggled {
+            if let Some(state) = scroll_cache(cache, &source_id).anchor.as_mut() {
+                state.status = ScrollAnchorStatus::Released;
+                state.pending_move = None;
+            }
+        }
         {
             let sc = scroll_cache(cache, &source_id);
             if let Some(events) = new_events {
@@ -4912,41 +4990,29 @@ impl CommonMarkViewerInternal {
                 // Content changed — cached split_points y-coords are no
                 // longer valid for this content. Drop them so the first
                 // post-change frame falls into the bootstrap branch below.
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
             // new layout, even though parsed events are still good.
             if sc.layout_signature != layout_sig {
                 layout_invalidated = true;
                 sc.layout_signature = layout_sig;
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
                 sc.available_size = available_size;
             }
             if sc.layout_revision != layout_revision {
                 layout_invalidated = true;
                 sc.layout_revision = layout_revision;
-                sc.page_size = None;
-                sc.observed_extent_bottom = 0.0;
-                sc.split_points.clear();
-                sc.item_resumes.clear();
-                sc.nested_item_resumes.clear();
-                sc.quote_boundaries.clear();
-                sc.block_rows.clear();
-                sc.measure_frontier = None;
+                sc.forget_layout();
+            }
+            sc.details_closed = details_closed;
+            // A region opened or closed: what follows it moved. Not
+            // `mark_layout_changed`, which every table's cached measurements
+            // are keyed on.
+            if sc.details_digest != details_digest {
+                layout_invalidated = true;
+                sc.details_digest = details_digest;
+                sc.forget_layout();
             }
             // An unknown navigation target may require painting every event
             // so its precise position can be measured. Scrolling to an
@@ -5656,6 +5722,18 @@ impl CommonMarkViewerInternal {
         if self.open_quote.is_some() {
             self.quote_event(ui, events, event, src_span, cache, options, max_width);
             return;
+        }
+        if options.details
+            && matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+            )
+        {
+            let details = cache.details();
+            if let Some(unit) = details.unit(src_span.start).cloned() {
+                self.details_block(ui, events, &unit, &details, cache, options, max_width);
+                return;
+            }
         }
         let table_source_start = matches!(
             &event,
@@ -7403,21 +7481,8 @@ impl CommonMarkViewerInternal {
             }
             pulldown_cmark::TagEnd::HtmlBlock => {
                 if !self.html_block.is_empty() {
-                    if let Some(table) =
-                        egui_commonmark_backend_extended::html_table::parse_html_table(
-                            &self.html_block,
-                        )
-                    {
-                        self.render_html_table(ui, &table, options, max_width);
-                    } else if let Some(html_fn) = options.html_fn {
-                        html_fn(ui, &self.html_block);
-                    } else {
-                        // Render non-table HTML as plain text (existing fallback)
-                        let text: pulldown_cmark::CowStr =
-                            std::mem::take(&mut self.html_block).into();
-                        self.event_text(text, ui, options);
-                    }
-                    self.html_block.clear();
+                    let html = std::mem::take(&mut self.html_block);
+                    self.render_html_text(ui, html, options, max_width, false);
                 }
             }
 
@@ -7485,6 +7550,341 @@ impl CommonMarkViewerInternal {
             }
             self.code_lines = None;
             self.line.try_insert_end(ui);
+        }
+    }
+
+    /// Lay out one `<details>` unit (devlog 152). The caller took its
+    /// `Start(HtmlBlock)`; the rest of its events are consumed here and never
+    /// dispatched, so the HTML-block fallback does not print the tags.
+    ///
+    /// An open region follows the HTML-block rule (a newline before the
+    /// summary row, none after), so its body sits right under the summary. A
+    /// closed one is one block, like a paragraph: its body is skipped, and so
+    /// is a closing block that only closes.
+    #[allow(clippy::too_many_arguments)]
+    fn details_block<'e>(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        unit: &egui_commonmark_backend_extended::details::DetailsUnit,
+        details: &egui_commonmark_backend_extended::details::DetailsMap,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        max_width: f32,
+    ) {
+        if unit.event_count > 1 {
+            let last = events.nth(unit.event_count - 2);
+            debug_assert!(
+                matches!(
+                    last,
+                    Some((
+                        _,
+                        (
+                            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::HtmlBlock),
+                            _
+                        )
+                    ))
+                ),
+                "a <details> unit ended on {last:?}, not on its End(HtmlBlock)"
+            );
+        }
+        let mut consumed_end = unit.source_end;
+        if let Some(html) = &unit.trailing_html {
+            // HTML after `</details>`, outside the regions the block closes.
+            self.line.try_insert_start(ui);
+            self.render_html_text(ui, html.clone(), options, max_width, true);
+        }
+        if let Some(index) = unit.opens {
+            let region = &details.regions[index];
+            let open = self.details_open(ui, region);
+            self.line.try_insert_start(ui);
+            self.details_summary_row(ui, cache, region, open, options);
+            if open {
+                if let Some(raw) = &region.raw_body {
+                    // Not `try_insert_start`: a pass that starts at this
+                    // region still has its first-block flag set here.
+                    newline(ui);
+                    self.render_html_text(ui, raw.clone(), options, max_width, true);
+                    // The block holds the whole region, so it ends like a
+                    // closed one: GitHub gives every `<details>` the margin
+                    // of a paragraph.
+                    if events.peek().is_none() {
+                        self.line.should_end_newline_forced = false;
+                    }
+                    self.line.try_insert_end(ui);
+                }
+            } else {
+                let closer = region
+                    .closer
+                    .and_then(|start| details.unit(start))
+                    .filter(|closer| closer.is_bare_closer());
+                let skip = region.body_events + closer.map_or(0, |closer| closer.event_count);
+                if skip > 0 {
+                    let last = events.nth(skip - 1);
+                    debug_assert!(
+                        closer.is_none()
+                            || matches!(
+                                last,
+                                Some((
+                                    _,
+                                    (
+                                        pulldown_cmark::Event::End(
+                                            pulldown_cmark::TagEnd::HtmlBlock
+                                        ),
+                                        _
+                                    )
+                                ))
+                            ),
+                        "a closed <details> skip ended on {last:?}, not on its closer"
+                    );
+                    if let Some((_, (_, span))) = &last {
+                        consumed_end = consumed_end.max(span.end);
+                    }
+                }
+                if events.peek().is_none() {
+                    self.line.should_end_newline_forced = false;
+                }
+                self.line.try_insert_end(ui);
+            }
+        }
+        self.details_unit_end = Some(consumed_end);
+    }
+
+    /// The egui temp data id that holds a region's open state: under the
+    /// document's source id, which every pass of `show_scrollable` carries,
+    /// or under the ui `show()` started in.
+    fn details_id(&self, ui: &Ui, key: u64) -> Id {
+        self.source_id
+            .or(self.details_base)
+            .unwrap_or_else(|| ui.scope_id())
+            .with("_details")
+            .with(key)
+    }
+
+    /// Whether a region is open: the reader's choice, else the tag's `open`.
+    /// Only read during a frame, so every pass of a frame agrees; changes are
+    /// applied when the next frame starts (`apply_details_changes`).
+    fn details_open(
+        &self,
+        ui: &Ui,
+        region: &egui_commonmark_backend_extended::details::DetailsRegion,
+    ) -> bool {
+        let id = self.details_id(ui, region.key);
+        ui.ctx()
+            .data(|data| data.get_temp::<bool>(id))
+            .unwrap_or(region.default_open)
+    }
+
+    /// Apply last frame's summary clicks, and open every closed region whose
+    /// body holds `reveal` (a heading or find-bar target, so the jump lands on
+    /// visible text). Returns a digest of the regions' states, which makes the
+    /// measured layout stale when it changes, and the source bytes of the
+    /// outermost closed bodies, which have no height.
+    fn apply_details_changes(
+        &self,
+        ui: &Ui,
+        cache: &mut CommonMarkCache,
+        reveal: Option<usize>,
+    ) -> (u64, Vec<Range<usize>>, bool) {
+        let details = cache.details();
+        let toggles = cache.take_details_toggles();
+        let toggled = !toggles.is_empty();
+        if toggled {
+            ui.ctx().data_mut(|data| {
+                for (id, open) in toggles {
+                    data.insert_temp(id, open);
+                }
+            });
+        }
+        if details.regions.is_empty() {
+            return (0, Vec::new(), toggled);
+        }
+        if let Some(offset) = reveal {
+            for index in details.regions_holding(offset) {
+                let region = &details.regions[index];
+                if !self.details_open(ui, region) {
+                    let id = self.details_id(ui, region.key);
+                    ui.ctx().data_mut(|data| data.insert_temp(id, true));
+                }
+            }
+        }
+        let open: Vec<bool> = details
+            .regions
+            .iter()
+            .map(|region| self.details_open(ui, region))
+            .collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (region, open) in details.regions.iter().zip(&open) {
+            region.key.hash(&mut hasher);
+            open.hash(&mut hasher);
+        }
+        // A closed region inside a closed one adds nothing.
+        let closed = (0..details.regions.len())
+            .filter(|&index| {
+                !open[index]
+                    && details
+                        .with_ancestors(index)
+                        .skip(1)
+                        .all(|ancestor| open[ancestor])
+            })
+            .map(|index| details.regions[index].body.clone())
+            .collect();
+        (hasher.finish(), closed, toggled)
+    }
+
+    /// The summary row of a `<details>` region: a disclosure triangle and the
+    /// summary text, as one widget, because a selectable label would take
+    /// the clicks. Search matches in the summary are highlighted as in prose,
+    /// and the active one records its position.
+    fn details_summary_row(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        region: &egui_commonmark_backend_extended::details::DetailsRegion,
+        open: bool,
+        options: &CommonMarkOptions,
+    ) {
+        let font_size = TextStyle::Body.resolve(ui.style()).size;
+        let icon_width = (font_size * 0.6).round();
+        let gap = (font_size * 0.4).round();
+        let mut job = egui::text::LayoutJob::default();
+        let mut active = false;
+        {
+            let ranges = cache.search_ranges();
+            let active_range = cache.active_search_range();
+            let text_style = &self.text_style;
+            let mut push = |text: &str, highlight: HighlightKind| {
+                let mut rich = text_style.to_richtext_with_options(ui, text, options);
+                if let Some(background) = highlight.background_color(ui) {
+                    rich = rich.background_color(background);
+                }
+                active |= highlight == HighlightKind::Active;
+                rich.append_to(
+                    &mut job,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    ui.text_valign(),
+                );
+            };
+            for piece in &region.summary {
+                match (&piece.source, piece.verbatim) {
+                    (Some(span), true) => visit_highlight_segments(
+                        &piece.text,
+                        span,
+                        ranges,
+                        active_range,
+                        |text, highlight| push(text, highlight),
+                    ),
+                    (Some(span), false) => push(
+                        &piece.text,
+                        highlight_for_source_span(span, ranges, active_range),
+                    ),
+                    (None, _) => push(&piece.text, HighlightKind::None),
+                }
+            }
+        }
+        // Wrap at the reading column, as prose does, whatever width the pass
+        // hands down.
+        job.wrap.max_width =
+            (options.max_width(ui).min(ui.available_width()) - icon_width - gap).max(1.0);
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let size = egui::vec2(icon_width + gap + galley.size().x, galley.size().y);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let text_pos = egui::pos2(rect.left() + icon_width + gap, rect.top());
+
+        let mut hovered = false;
+        if ui.is_visible() {
+            // Measuring passes are invisible but still hit-tested: only the
+            // painted pass may take the click.
+            let id = self.details_id(ui, region.key);
+            let response = ui.interact(rect, id, egui::Sense::click());
+            let label = region.summary_text();
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), &label)
+            });
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+            hovered = response.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                cache.queue_details_toggle(id, !open);
+                ui.ctx().request_repaint();
+            }
+        }
+        if active {
+            record_active_search_content_y(
+                cache,
+                rect.top(),
+                self.render_origin_y,
+                self.slice_start_y,
+            );
+        }
+        if ui.is_rect_visible(rect) {
+            let color = if hovered {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().text_color()
+            };
+            // The triangle sits on the middle of the first line's lowercase
+            // letters, from its first glyph's baseline.
+            let baseline = galley
+                .rows
+                .first()
+                .and_then(|row| row.glyphs.first().map(|glyph| row.pos.y + glyph.pos.y))
+                .unwrap_or(font_size);
+            let center = egui::pos2(
+                rect.left() + icon_width * 0.5,
+                text_pos.y + baseline - font_size * 0.3,
+            );
+            let half = icon_width * 0.35;
+            let points = if open {
+                vec![
+                    center + egui::vec2(-half, -half * 0.6),
+                    center + egui::vec2(half, -half * 0.6),
+                    center + egui::vec2(0.0, half * 0.8),
+                ]
+            } else {
+                vec![
+                    center + egui::vec2(-half * 0.6, -half),
+                    center + egui::vec2(half * 0.8, 0.0),
+                    center + egui::vec2(-half * 0.6, half),
+                ]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                color,
+                egui::Stroke::NONE,
+            ));
+            ui.painter()
+                .galley(text_pos, galley, ui.visuals().text_color());
+        }
+    }
+
+    /// Draw an HTML block's source: a `<table>` as a table, otherwise through
+    /// the `html_fn` callback, otherwise as plain text: the source as it is,
+    /// or, with `as_text` (raw HTML inside a `<details>` region, devlog 152),
+    /// its text without the tags.
+    fn render_html_text(
+        &mut self,
+        ui: &mut Ui,
+        html: String,
+        options: &CommonMarkOptions,
+        max_width: f32,
+        as_text: bool,
+    ) {
+        if let Some(table) = egui_commonmark_backend_extended::html_table::parse_html_table(&html) {
+            self.render_html_table(ui, &table, options, max_width);
+        } else if let Some(html_fn) = options.html_fn {
+            html_fn(ui, &html);
+        } else if as_text {
+            let text = egui_commonmark_backend_extended::details::html_text(&html);
+            if !text.is_empty() {
+                self.event_text(text.into(), ui, options);
+            }
+        } else {
+            self.event_text(html.into(), ui, options);
         }
     }
 
@@ -7756,6 +8156,36 @@ mod tests {
         let mut plain = MeasureStop::new(50.0, MeasureBudget::Nothing);
         assert!(!plain.reached(10.0, 10_000));
         assert!(plain.reached(60.0, 0));
+    }
+
+    #[test]
+    fn closed_details_bodies_count_no_bytes_in_the_extent_estimate() {
+        use super::*;
+        // 1000 pt measured over the first 2000 of 10000 bytes.
+        let frontier = MeasureFrontier {
+            event_index: 0,
+            y: 1000.0,
+            src_end: 2000,
+            row_top: 0.0,
+            min_rect_bottom: 0.0,
+        };
+        assert_eq!(estimated_extent(frontier, 10_000, &[]), 5000.0);
+        // A closed body of 1500 bytes behind the frontier: the 1000 pt cover
+        // 500 shown bytes, and 8500 are shown in all.
+        assert_eq!(
+            estimated_extent(frontier, 10_000, &[100..1600]),
+            1000.0 * 8500.0 / 500.0
+        );
+        // One ahead of it: fewer shown bytes are still to come.
+        assert_eq!(
+            estimated_extent(frontier, 10_000, &[5000..9000]),
+            1000.0 * 6000.0 / 2000.0
+        );
+        // One the frontier ends inside.
+        assert_eq!(
+            estimated_extent(frontier, 10_000, &[1500..3500]),
+            1000.0 * 8000.0 / 1500.0
+        );
     }
 
     #[test]

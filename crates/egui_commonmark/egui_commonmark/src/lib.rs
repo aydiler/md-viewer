@@ -91,6 +91,9 @@ mod mime_svg_loader;
 mod parsers;
 
 pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
+/// `<details>` regions of a parse (devlog 152), for consumers that need
+/// to know which source bytes the renderer hides.
+pub use egui_commonmark_backend_extended::details;
 pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::misc::{
     header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, STRONG_FONT_FAMILY,
@@ -371,6 +374,24 @@ impl<'f> CommonMarkViewer<'f> {
     /// it changes how `[[…]]` is parsed.
     pub fn wikilinks(mut self, enabled: bool) -> Self {
         self.options.wikilinks = enabled;
+        self
+    }
+
+    /// Lay out GitHub-style `<details>` blocks: a summary row with a
+    /// disclosure triangle that opens and closes the Markdown between
+    /// `<details>` and `</details>`, closed unless the tag says `open`.
+    ///
+    /// Only blocks at the top level of the document (or of an open block's
+    /// body) are recognised; a `<details>` inside a list, quote, footnote or
+    /// table, and unbalanced tags, stay plain HTML. A reader's choice
+    /// survives a reload of the same text. With this on, a
+    /// [`Self::measure_to_source`] target inside a closed block opens it, so
+    /// a heading or find-bar jump lands on visible text.
+    ///
+    /// Off by default, so other consumers keep seeing the HTML blocks as
+    /// before.
+    pub fn details(mut self, enabled: bool) -> Self {
+        self.options.details = enabled;
         self
     }
 

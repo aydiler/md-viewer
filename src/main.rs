@@ -2418,6 +2418,9 @@ struct Tab {
     /// The `content_version` and Explorer `tree_version` that
     /// `wikilink_paths` was resolved for (`resolve_wikilinks`).
     wikilinks_resolved_for: Option<(u64, u64)>,
+    /// Source spans of `<details>` and `<summary>` tags the renderer hides
+    /// (devlog 152): the find bar does not count matches there.
+    details_hidden: Vec<std::ops::Range<usize>>,
     /// Cached base URI for markdown image/link resolution (e.g. "file:///path/to/dir/")
     base_uri: String,
     history_back: Vec<PathBuf>,
@@ -2492,7 +2495,7 @@ impl Tab {
     }
 
     fn with_content(path: PathBuf, content: String) -> Self {
-        let (parsed, local_links) = parse_document(&content, &path);
+        let (parsed, local_links, details_hidden) = parse_document(&content, &path);
         let content_lines = content.lines().count();
         let base_uri = Self::compute_base_uri(&path);
 
@@ -2528,6 +2531,7 @@ impl Tab {
             local_links,
             wikilink_paths: HashMap::new(),
             wikilinks_resolved_for: None,
+            details_hidden,
             base_uri,
             history_back: Vec::new(),
             history_forward: Vec::new(),
@@ -2827,7 +2831,7 @@ impl Tab {
 
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str) {
-        self.search_matches = find_matches(&self.content, query);
+        self.search_matches = find_matches(&self.content, query, &self.details_hidden);
     }
 
     /// The Markdown source of outline row `index`'s section, read from
@@ -2957,7 +2961,8 @@ impl Tab {
         }
         self.base_uri = Self::compute_base_uri(&self.path);
 
-        let (parsed, local_links) = parse_document(&self.content, &self.path);
+        let (parsed, local_links, details_hidden) = parse_document(&self.content, &self.path);
+        self.details_hidden = details_hidden;
         self.document_title = parsed.document_title;
         self.outline_headers = parsed.outline_headers;
         self.collapsed_headers.clear();
@@ -3433,17 +3438,22 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
 /// The outline and the link hooks of a document from one parse. Loading a
 /// document used to parse it once for each (devlog 110). The `[[…]]` hooks
 /// come from the renderer's parse instead, only when the text holds `[[`.
-fn parse_document(content: &str, document_path: &Path) -> (ParsedHeaders, Vec<String>) {
+fn parse_document(
+    content: &str,
+    document_path: &Path,
+) -> (ParsedHeaders, Vec<String>, Vec<std::ops::Range<usize>>) {
     let mut headers = HeaderCollector::new(content);
     let mut links = LinkCollector::new(document_path);
+    let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
     for (event, range) in
         pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
     {
         headers.event(&event, &range);
         links.event(&event);
+        details.event(&event, &range);
     }
     links.add_wikilinks(content);
-    (headers.finish(), links.finish())
+    (headers.finish(), links.finish(), details.finish().hidden)
 }
 
 /// The per-event half of [`parse_local_links`].
@@ -3879,7 +3889,9 @@ impl HeaderCollector {
 /// Without this, cycling lands on invisible matches: the user sees no visible
 /// highlight change and the scroll target points to a paragraph where the rendered
 /// text doesn't contain the searched bytes.
-fn find_matches(content: &str, query: &str) -> Vec<SearchMatch> {
+/// Matches of `query` in `content`, except where the text is never shown:
+/// link URLs, image alt text, and the `hidden` spans (`<details>` tags).
+fn find_matches(content: &str, query: &str, hidden: &[std::ops::Range<usize>]) -> Vec<SearchMatch> {
     if query.is_empty() || content.is_empty() {
         return Vec::new();
     }
@@ -3937,6 +3949,13 @@ fn find_matches(content: &str, query: &str) -> Vec<SearchMatch> {
         }
         if in_skip(byte_start, byte_end) {
             continue; // Skip matches inside image alt-text or URL portions of links/images
+        }
+        // A match that touches hidden tag text is not shown whole.
+        if hidden
+            .iter()
+            .any(|span| byte_start < span.end && span.start < byte_end)
+        {
+            continue;
         }
 
         matches.push(SearchMatch {
@@ -6777,6 +6796,8 @@ impl MarkdownApp {
                             .render_frontmatter(true)
                             // `[[note]]` links between notes (devlog 149).
                             .wikilinks(true)
+                            // `<details>` blocks open and close as on GitHub (devlog 152).
+                            .details(true)
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .show_alt_text_on_hover(true)
@@ -10339,18 +10360,34 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_skips_details_tags_but_not_their_summary_or_body() {
+        let content =
+            "<details>\n<summary>Details about details</summary>\n\nThe details body.\n\n</details>\n";
+        let (_, _, hidden) = parse_document(content, Path::new("/docs/doc.md"));
+        let found: Vec<&str> = find_matches(content, "details", &hidden)
+            .iter()
+            .map(|m| &content[m.byte_start..m.byte_end])
+            .collect();
+        // Two in the summary and one in the body; the tags' two are hidden.
+        assert_eq!(found, ["Details", "details", "details"]);
+        assert!(find_matches(content, "summary", &hidden).is_empty());
+        // Without the spans the tags count.
+        assert_eq!(find_matches(content, "details", &[]).len(), 5);
+    }
+
+    #[test]
     fn find_matches_empty_query_returns_none() {
-        assert_eq!(find_matches("hello world", ""), vec![]);
+        assert_eq!(find_matches("hello world", "", &[]), vec![]);
     }
 
     #[test]
     fn find_matches_empty_content_returns_none() {
-        assert_eq!(find_matches("", "hello"), vec![]);
+        assert_eq!(find_matches("", "hello", &[]), vec![]);
     }
 
     #[test]
     fn find_matches_single_ascii() {
-        let m = find_matches("hello world", "world");
+        let m = find_matches("hello world", "world", &[]);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].byte_start, 6);
         assert_eq!(m[0].byte_end, 11);
@@ -10359,7 +10396,7 @@ mod tests {
 
     #[test]
     fn find_matches_case_insensitive_ascii() {
-        let m = find_matches("Hello WORLD", "world");
+        let m = find_matches("Hello WORLD", "world", &[]);
         assert_eq!(m.len(), 1);
         assert_eq!(&"Hello WORLD"[m[0].byte_start..m[0].byte_end], "WORLD");
     }
@@ -10367,7 +10404,7 @@ mod tests {
     #[test]
     fn find_matches_multiple_per_line() {
         // "foo bar foo baz foo" → 3 matches, all on line 1
-        let m = find_matches("foo bar foo baz foo", "foo");
+        let m = find_matches("foo bar foo baz foo", "foo", &[]);
         assert_eq!(m.len(), 3);
         assert!(m.iter().all(|sm| sm.line_number == 1));
         let starts: Vec<_> = m.iter().map(|sm| sm.byte_start).collect();
@@ -10377,7 +10414,7 @@ mod tests {
     #[test]
     fn find_matches_line_numbers_one_based() {
         let content = "first line\nsecond match here\nthird\nmatch on four";
-        let m = find_matches(content, "match");
+        let m = find_matches(content, "match", &[]);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].line_number, 2);
         assert_eq!(m[1].line_number, 4);
@@ -10387,7 +10424,7 @@ mod tests {
     fn find_matches_preserves_byte_offsets_with_utf8() {
         // "café résumé naïve" — each accented char is 2 bytes in UTF-8
         let content = "café résumé naïve";
-        let m = find_matches(content, "café");
+        let m = find_matches(content, "café", &[]);
         assert_eq!(m.len(), 1);
         // Confirm byte range slices back to the original substring
         assert_eq!(&content[m[0].byte_start..m[0].byte_end], "café");
@@ -10397,14 +10434,14 @@ mod tests {
     fn find_matches_skips_cross_newline_matches() {
         // Query "oo\nb" theoretically spans two lines — should not be reported
         let content = "foo\nbar";
-        let m = find_matches(content, "oo\nb");
+        let m = find_matches(content, "oo\nb", &[]);
         assert_eq!(m, vec![]);
     }
 
     #[test]
     fn find_matches_overlapping_uses_match_indices_semantics() {
         // str::match_indices does NOT overlap matches: "aaaa" / "aa" → [0, 2]
-        let m = find_matches("aaaa", "aa");
+        let m = find_matches("aaaa", "aa", &[]);
         let starts: Vec<_> = m.iter().map(|sm| sm.byte_start).collect();
         assert_eq!(starts, vec![0, 2]);
     }
@@ -10415,7 +10452,7 @@ mod tests {
         // A match inside the alt portion of `![alt](url)` would have no visible target
         // for highlighting/scrolling — exclude it.
         let content = "See ![Syntax docs](pic.png) and the syntax guide.";
-        let m = find_matches(content, "syntax");
+        let m = find_matches(content, "syntax", &[]);
         let starts: Vec<_> = m.iter().map(|sm| sm.byte_start).collect();
         assert_eq!(m.len(), 1, "got {:?}", m);
         // The surviving match is "syntax" in "the syntax guide", not "Syntax" in alt
@@ -10426,7 +10463,7 @@ mod tests {
     fn find_matches_skips_image_url() {
         // Image URL isn't visibly rendered — exclude matches inside.
         let content = "![ok](path/syntax.png) more text";
-        let m = find_matches(content, "syntax");
+        let m = find_matches(content, "syntax", &[]);
         assert_eq!(m.len(), 0, "URL match should be filtered: {:?}", m);
     }
 
@@ -10434,7 +10471,7 @@ mod tests {
     fn find_matches_skips_link_url_keeps_link_text() {
         // Link text IS rendered (visible clickable text). Link URL is not.
         let content = "Click [syntax docs](https://example.com/syntax.html) here";
-        let m = find_matches(content, "syntax");
+        let m = find_matches(content, "syntax", &[]);
         // Two raw matches: "syntax" in link text (visible) + "syntax" in URL (invisible)
         assert_eq!(m.len(), 1, "should keep link text, drop URL: {:?}", m);
         let s = m[0].byte_start;
@@ -10447,13 +10484,13 @@ mod tests {
     #[test]
     fn find_matches_multiple_alt_text_images() {
         let content = "![a one](u.png) one ![two two](w.png) two";
-        let m = find_matches(content, "one");
+        let m = find_matches(content, "one", &[]);
         let starts: Vec<_> = m.iter().map(|sm| sm.byte_start).collect();
         // Two raw "one" matches in alt + 1 in visible text → only 1 survives
         assert_eq!(m.len(), 1);
         assert_eq!(&content[starts[0]..starts[0] + 3], "one");
 
-        let m2 = find_matches(content, "two");
+        let m2 = find_matches(content, "two", &[]);
         // Two raw "two" matches in alt + 1 in visible text → only 1 survives
         assert_eq!(m2.len(), 1);
     }
@@ -10461,7 +10498,7 @@ mod tests {
     #[test]
     fn shortcode_search_range_uses_raw_source_bytes() {
         let content = "before :pushpin: after";
-        let matches = find_matches(content, ":pushpin:");
+        let matches = find_matches(content, ":pushpin:", &[]);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].byte_start, 7);
         assert_eq!(matches[0].byte_end, 16);
@@ -10473,12 +10510,12 @@ mod tests {
 
     #[test]
     fn rendered_emoji_does_not_match_shortcode_only_source() {
-        assert!(find_matches("before :pushpin: after", "📌").is_empty());
+        assert!(find_matches("before :pushpin: after", "📌", &[]).is_empty());
     }
 
     #[test]
     fn literal_unicode_emoji_still_matches_raw_source() {
-        let matches = find_matches("before 📌 after", "📌");
+        let matches = find_matches("before 📌 after", "📌", &[]);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].byte_start, 7);
         assert_eq!(matches[0].byte_end, 11);
@@ -11527,7 +11564,7 @@ mod tests {
             parse_local_links(content, &document),
             ["[[note#Part]]", "[[notes]]"]
         );
-        let (_, links) = parse_document(content, &document);
+        let (_, links, _) = parse_document(content, &document);
         assert_eq!(links, ["[[note#Part]]", "[[notes]]"]);
     }
 
@@ -11542,10 +11579,10 @@ mod tests {
             "A formula \\([[a]]\\) and \\[[[b]]\\].",
             "![[pic.png]] and ![[Photo.JPEG|200]]",
         ] {
-            let (_, links) = parse_document(content, &document);
+            let (_, links, _) = parse_document(content, &document);
             assert!(links.is_empty(), "{content:?}: {links:?}");
         }
-        let (_, links) = parse_document("[[a.md]] and [[b]]", &document);
+        let (_, links, _) = parse_document("[[a.md]] and [[b]]", &document);
         assert_eq!(links, ["[[a.md]]", "[[b]]"]);
     }
 
@@ -14170,7 +14207,7 @@ mod tests {
                        Inline `notes.md` and https://example.com/a.md\n";
         let readme = include_str!("../README.md");
         for content in [fixture, readme] {
-            let (headers, links) = parse_document(content, &document);
+            let (headers, links, _) = parse_document(content, &document);
             let separate = parse_headers(content);
             assert_eq!(headers.document_title, separate.document_title);
             let key = |h: &Header| {
@@ -14188,7 +14225,7 @@ mod tests {
             );
             assert_eq!(links, parse_local_links(content, &document));
         }
-        let (headers, links) = parse_document(fixture, &document);
+        let (headers, links, _) = parse_document(fixture, &document);
         assert_eq!(
             headers.outline_headers.len(),
             4,
