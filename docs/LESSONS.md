@@ -2015,3 +2015,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **The trap:** state that one pass from the top carries across the boundary but a fresh pass does not. Here `is_list_item` / `is_def_list_def`, set by a list inside the quote and read only by flows the quote's events never reach, stayed set to the quote's end and made the rest of the document one item flow. A long fixture without that combination measured identically in steps and in one pass; the Xvfb document did not (607 split points against 583). Restoring the flag at the boundary was not enough (a split right after the quote resumed without it); clearing it inside the quote was the fix.
 
 **How to catch it:** compare stepped measurement with one pass on a document that mixes every nested construct, and compare `main` with the branch in the app (`MDV_PROBE_BLOCK` logs `content=` per frame): the extents differed by 65 pt while every test passed.
+
+### A test image loader added before the renderer's first frame is never asked
+**Context:** Devlog 141 — tests for images painted inside right-to-left galleys.
+
+**Root cause:** `prepare_show` installs egui_extras' loaders on the renderer's first frame, and egui asks the most recently added loader first. egui_extras' image loader answers a `test://` uri with `NoMatchingBytesLoader` rather than `NotSupported`, so a test loader added earlier is never reached and the image paints as ⚠ with no size.
+
+**Fix:** run one frame of the viewer first, then `ctx.add_image_loader` (`image_context` in `tests/rtl_alignment.rs`).
