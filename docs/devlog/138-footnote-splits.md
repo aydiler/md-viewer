@@ -1,6 +1,6 @@
 # Fix: footnote definitions: one block, and their later blocks on their own rows
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/footnote-splits`
 **Date:** 2026-11-29
 
@@ -61,3 +61,15 @@ Mutations, all caught: no gate on block splits, no gate on item boundaries,
 the flag not cleared at the definition's end, later blocks keep the rules off,
 the footnote's end always ends the row, the lead never marked done, a quote in
 a footnote not kept whole.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` and the branch: a document with 80
+  paragraphs and five one-paragraph footnotes is pixel-identical after
+  opening, wheel scrolling and two Page Down steps. A document with a footnote
+  holding a 300-line quote shows one quoted line per row at every scroll
+  position on the branch; on `main` the same lines ran on in two columns
+  unless the view started inside the footnote.
