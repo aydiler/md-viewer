@@ -329,8 +329,12 @@ fn render_frontmatter_table(ui: &mut Ui, raw: &str, options: &CommonMarkOptions,
     });
 }
 
+/// Inline code at most this many characters long is one label
+/// (`inline_code_wrap_segments`).
+const INLINE_CODE_SEGMENT_CHARS: usize = 56;
+
 fn inline_code_wrap_segments(text: &str) -> Vec<String> {
-    const MAX_SEGMENT_CHARS: usize = 56;
+    const MAX_SEGMENT_CHARS: usize = INLINE_CODE_SEGMENT_CHARS;
 
     if text.chars().count() <= MAX_SEGMENT_CHARS {
         return vec![text.to_owned()];
@@ -1479,6 +1483,52 @@ fn table_row_top(body_top: f32, heights: &[f32], spacing: f32, row: usize) -> f3
     (f64::from(body_top) + above) as f32
 }
 
+/// Whether the cell is plain text and inline code that the width bounds
+/// show fit on one row of `column_width`, both as one text
+/// (`wrapped_text_height`) and as its labels one after another
+/// (`cell_visual_lines`). Anything that can add a row or height (breaks,
+/// HTML, footnote references, task markers, formulas, images, code long
+/// enough to be split) is left to the measurement.
+fn one_line_cell(
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    ui: &Ui,
+    column_width: f32,
+    bounds: &mut TableWidthBounds,
+) -> bool {
+    let wrap_width = (column_width - 8.0).max(1.0);
+    let item_spacing = ui.spacing().item_spacing.x;
+    let mut as_text = 0.0;
+    let mut as_labels = 0.0;
+    let mut labels = 0usize;
+    for (event, _) in cell {
+        let (text, font) = match event {
+            pulldown_cmark::Event::Text(text) => (text, &mut bounds.body),
+            pulldown_cmark::Event::Code(code)
+                if code.chars().count() <= INLINE_CODE_SEGMENT_CHARS =>
+            {
+                (code, &mut bounds.code)
+            }
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => return false,
+            pulldown_cmark::Event::Start(_) | pulldown_cmark::Event::End(_) => continue,
+            _ => return false,
+        };
+        let Some(label) = font.bound(ui, text) else {
+            return false;
+        };
+        let Some(in_body) = bounds.body.bound(ui, text) else {
+            return false;
+        };
+        // The bounds' margin is added once per label; that only errs
+        // towards measuring.
+        as_text += in_body;
+        as_labels += label;
+        labels += 1;
+    }
+    as_text <= wrap_width
+        && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
+}
+
+#[cfg(test)]
 fn table_cell_height(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     line_height: f32,
@@ -1487,7 +1537,29 @@ fn table_cell_height(
     column_width: f32,
     options: &CommonMarkOptions,
 ) -> f32 {
+    let mut bounds = TableWidthBounds::new(ui);
+    bounded_table_cell_height(cell, line_height, cache, ui, column_width, options, &mut bounds)
+}
+
+/// `table_cell_height`, with the width bounds of the table's other cells,
+/// so a cell that certainly fits on one line is not shaped (devlog 160).
+fn bounded_table_cell_height(
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    line_height: f32,
+    cache: &CommonMarkCache,
+    ui: &Ui,
+    column_width: f32,
+    options: &CommonMarkOptions,
+    bounds: &mut TableWidthBounds,
+) -> f32 {
     TABLE_CELLS_MEASURED.with(|count| count.set(count.get() + 1));
+    if one_line_cell(cell, ui, column_width, bounds) {
+        // What `wrapped_text_height` (one row) and `cell_visual_lines` (one
+        // row, plus the item spacing) give such a cell; it has no formula
+        // or image to add.
+        return line_height + ui.spacing().item_spacing.y;
+    }
+    count_table_text_shaped();
     let text = markdown_cell_text(cell);
     let mut height = wrapped_text_height(ui, &text, column_width, line_height).max(
         line_height * cell_visual_lines(cell, ui, column_width) as f32
@@ -1702,6 +1774,177 @@ fn natural_text_width(ui: &Ui, text: &str) -> f32 {
         + 16.0
 }
 
+thread_local! {
+    /// Turns the table width bounds off on this thread, for tests that
+    /// compare against shaping every cell.
+    static TABLE_WIDTH_BOUNDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Table cell texts shaped to measure them on this thread, for tests.
+    static TABLE_TEXTS_SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Make tables on this thread shape every cell, as before the width bounds
+/// (devlog 160), so a test can compare the two.
+#[doc(hidden)]
+pub fn set_table_width_bounds_for_test(enabled: bool) {
+    TABLE_WIDTH_BOUNDS_OFF.with(|off| off.set(!enabled));
+}
+
+/// How many table cell texts this thread has shaped to measure a column's
+/// width or a row's height. A cell that a width bound settles is not shaped.
+#[doc(hidden)]
+pub fn table_texts_shaped_for_test() -> usize {
+    TABLE_TEXTS_SHAPED.with(std::cell::Cell::get)
+}
+
+fn count_table_text_shaped() {
+    TABLE_TEXTS_SHAPED.with(|count| count.set(count.get() + 1));
+}
+
+/// Characters whose unwrapped width is at most the sum of their advances:
+/// scripts that shape one glyph per character without reordering, joining or
+/// marks (Latin, Greek, Cyrillic, CJK, kana, Hangul syllables) and common
+/// punctuation. Symbols are left out on purpose: an emoji presentation can
+/// move them to another face (`crates/epaint/PATCH.md`).
+fn shapes_one_glyph_per_char(c: char) -> bool {
+    matches!(c,
+        ' '..='~'
+        | '\u{A0}'..='\u{AC}'
+        | '\u{AE}'..='\u{24F}'
+        | '\u{370}'..='\u{377}'
+        | '\u{37A}'..='\u{3FF}'
+        | '\u{400}'..='\u{482}'
+        | '\u{48A}'..='\u{52F}'
+        | '\u{2010}'..='\u{2027}'
+        | '\u{2030}'..='\u{205E}'
+        | '\u{3001}'..='\u{3029}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30A1}'..='\u{30FA}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{FF01}'..='\u{FF60}')
+}
+
+/// Whether a table's desired column widths are the largest of its cells'
+/// width bounds rather than of their shaped widths (devlog 160): when it is
+/// too large for the height optimizer (`optimize_fitted_widths` gives up
+/// below one measurement per column), so its widths are the fitted ones and
+/// a desired width at most `WIDTH_BOUND_SLACK` and `WIDTH_BOUND_MARGIN`
+/// higher moves them by about as much. A smaller table lays out as when
+/// every cell was shaped.
+fn bounded_desired_widths(table_rows: usize, columns: usize) -> bool {
+    MAX_TABLE_MEASURED_CELLS / table_rows.max(1) < columns
+}
+
+/// Relative and absolute slack of a width bound over the sum of advances:
+/// kerning, which shaping applies and the advances do not, and the rounding
+/// of glyph positions to pixels.
+const WIDTH_BOUND_SLACK: f32 = 0.01;
+const WIDTH_BOUND_MARGIN: f32 = 1.0;
+
+/// Upper bounds on the unwrapped width of text in one font, from the
+/// characters' advances, so that a table need not shape a cell to know it is
+/// narrower than something (devlog 160). Shaping a 1 MB table's every cell
+/// was most of the second it took to open.
+struct WidthBound {
+    font_id: egui::FontId,
+    /// Advance of each ASCII character; `NAN` until looked up.
+    ascii: [f32; 128],
+    /// Advance of other characters, `None` without a glyph.
+    other: HashMap<char, Option<f32>>,
+    enabled: bool,
+}
+
+impl WidthBound {
+    fn new(font_id: egui::FontId) -> Self {
+        Self {
+            font_id,
+            ascii: [f32::NAN; 128],
+            other: HashMap::new(),
+            enabled: !TABLE_WIDTH_BOUNDS_OFF.with(std::cell::Cell::get),
+        }
+    }
+
+    fn advance(&mut self, ui: &Ui, c: char) -> Option<f32> {
+        let look_up = |font_id: &egui::FontId| {
+            ui.fonts_mut(|fonts| {
+                fonts
+                    .has_glyph(font_id, c)
+                    .then(|| fonts.glyph_width(font_id, c))
+            })
+        };
+        if c.is_ascii() {
+            let slot = &mut self.ascii[c as usize];
+            if slot.is_nan() {
+                *slot = look_up(&self.font_id).unwrap_or(f32::INFINITY);
+            }
+            return slot.is_finite().then_some(*slot);
+        }
+        *self
+            .other
+            .entry(c)
+            .or_insert_with(|| look_up(&self.font_id))
+    }
+
+    /// At least the width `layout_no_wrap` gives `text` in this font, or
+    /// `None` when that cannot be bounded without shaping: several lines,
+    /// characters outside `shapes_one_glyph_per_char`, or one with no glyph.
+    fn bound(&mut self, ui: &Ui, text: &str) -> Option<f32> {
+        if !self.enabled {
+            return None;
+        }
+        let mut sum = 0.0;
+        for c in text.chars() {
+            if !shapes_one_glyph_per_char(c) {
+                return None;
+            }
+            sum += self.advance(ui, c)?;
+        }
+        Some(sum * (1.0 + WIDTH_BOUND_SLACK) + WIDTH_BOUND_MARGIN)
+    }
+}
+
+/// The width bounds a table's cells are measured with: body text, and code
+/// in the monospace family at body size (`cell_visual_lines`).
+struct TableWidthBounds {
+    body: WidthBound,
+    code: WidthBound,
+}
+
+impl TableWidthBounds {
+    fn new(ui: &Ui) -> Self {
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let code = egui::FontId::new(body.size, egui::FontFamily::Monospace);
+        Self {
+            body: WidthBound::new(body),
+            code: WidthBound::new(code),
+        }
+    }
+}
+
+/// The largest `exact` value over `items`, starting from `floor`, computing
+/// `exact` only for items whose `bound` (an upper bound on `exact`, `None`
+/// for unknown) exceeds the largest value found so far. Same result as
+/// computing every item.
+fn max_by_bounds<T>(
+    items: impl Iterator<Item = T>,
+    floor: f32,
+    mut bound: impl FnMut(&T) -> Option<f32>,
+    mut exact: impl FnMut(&T) -> f32,
+) -> f32 {
+    let mut bounded: Vec<(f32, T)> = items
+        .map(|item| (bound(&item).unwrap_or(f32::INFINITY), item))
+        .collect();
+    bounded.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut max = floor;
+    for (bound, item) in &bounded {
+        if *bound <= max {
+            break;
+        }
+        max = max.max(exact(item));
+    }
+    max
+}
+
 /// Width needed to keep the widest Unicode word on one line.
 ///
 /// Body content may wrap aggressively, but a short table header such as
@@ -1724,25 +1967,34 @@ const INLINE_CODE_FLOOR_CHARS: usize = 20;
 /// mid-identifier (`budget_` / `mb`). Measured the way the cell paints code:
 /// monospace family at body size (see `cell_visual_lines`), plus the same
 /// padding `natural_text_width` adds. Zero when the cell has no short code.
+#[cfg(test)]
 fn inline_code_floor(ui: &Ui, cell: &[(pulldown_cmark::Event, Range<usize>)]) -> f32 {
+    short_inline_code(cell)
+        .map(|code| inline_code_width(ui, code))
+        .fold(0.0, f32::max)
+}
+
+/// The cell's inline code spans short enough to set a column floor.
+fn short_inline_code<'c>(
+    cell: &'c [(pulldown_cmark::Event, Range<usize>)],
+) -> impl Iterator<Item = &'c str> + 'c {
+    cell.iter().filter_map(|(event, _)| match event {
+        pulldown_cmark::Event::Code(code) if code.chars().count() <= INLINE_CODE_FLOOR_CHARS => {
+            Some(code.as_ref())
+        }
+        _ => None,
+    })
+}
+
+/// The floor one short code span sets (`inline_code_floor`).
+fn inline_code_width(ui: &Ui, code: &str) -> f32 {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let code_font = egui::FontId::new(body.size, egui::FontFamily::Monospace);
-    cell.iter()
-        .filter_map(|(event, _)| match event {
-            pulldown_cmark::Event::Code(code)
-                if code.chars().count() <= INLINE_CODE_FLOOR_CHARS =>
-            {
-                Some(
-                    ui.painter()
-                        .layout_no_wrap(code.to_string(), code_font.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x
-                        + 16.0,
-                )
-            }
-            _ => None,
-        })
-        .fold(0.0, f32::max)
+    ui.painter()
+        .layout_no_wrap(code.to_owned(), code_font, egui::Color32::WHITE)
+        .size()
+        .x
+        + 16.0
 }
 
 fn wrapped_text_height(ui: &Ui, text: &str, column_width: f32, line_height: f32) -> f32 {
@@ -5322,12 +5574,20 @@ impl CommonMarkViewerInternal {
                     table_style_key(ui, line_h, cache.layout_revision(), options.math_scale),
                 )
             });
+            let mut width_bounds = TableWidthBounds::new(ui);
             let cached_column_widths = measurements
                 .as_ref()
                 .and_then(|measured| measured.column_widths.clone());
             let (minimum_widths, desired_widths) = match cached_column_widths {
                 Some(widths) => widths,
                 None => {
+                    // A cell is shaped only when its width bound says it may
+                    // be the widest so far (devlog 160).
+                    let column_cells = |column: usize| {
+                        std::iter::once(header.get(column))
+                            .chain(rows.iter().map(move |row| row.get(column)))
+                            .flatten()
+                    };
                     let minimum_widths: Vec<f32> = (0..num_cols)
                         .map(|column| {
                             let header_floor = header
@@ -5336,21 +5596,54 @@ impl CommonMarkViewerInternal {
                                 .unwrap_or(40.0);
                             // Short inline code anywhere in the column is a floor too,
                             // or a narrow column cuts identifiers mid-word.
-                            std::iter::once(header.get(column))
-                                .chain(rows.iter().map(|row| row.get(column)))
-                                .flatten()
-                                .map(|cell| inline_code_floor(ui, cell))
-                                .fold(header_floor, f32::max)
+                            max_by_bounds(
+                                column_cells(column).flat_map(|cell| short_inline_code(cell)),
+                                header_floor,
+                                |code| {
+                                    width_bounds
+                                        .code
+                                        .bound(ui, code)
+                                        .map(|width| width + 16.0)
+                                },
+                                |code| {
+                                    count_table_text_shaped();
+                                    inline_code_width(ui, code)
+                                },
+                            )
                         })
                         .collect();
                     // Every cell of the column, header included.
                     let desired_widths: Vec<f32> = (0..num_cols)
                         .map(|column| {
-                            std::iter::once(header.get(column))
-                                .chain(rows.iter().map(|row| row.get(column)))
-                                .flatten()
-                                .map(|cell| natural_text_width(ui, &markdown_cell_text(cell)))
-                                .fold(40.0, f32::max)
+                            // A long column takes each cell's bound as its
+                            // width: a column of dates or amounts has every
+                            // bound a little above the widest exact width, so
+                            // pruning shapes all of it.
+                            if bounded_desired_widths(table_rows.len(), num_cols) {
+                                return column_cells(column)
+                                    .map(|cell| {
+                                        let text = markdown_cell_text(cell);
+                                        width_bounds.body.bound(ui, &text).map_or_else(
+                                            || natural_text_width(ui, &text),
+                                            |width| width + 16.0,
+                                        )
+                                    })
+                                    .fold(40.0, f32::max);
+                            }
+                            max_by_bounds(
+                                column_cells(column).map(|cell| markdown_cell_text(cell)),
+                                40.0,
+                                |text| {
+                                    width_bounds
+                                        .body
+                                        .bound(ui, text)
+                                        .map(|width| width + 16.0)
+                                },
+                                |text| {
+                                    count_table_text_shaped();
+                                    natural_text_width(ui, text)
+                                },
+                            )
                         })
                         .collect();
                     if let Some(measured) = measurements.as_mut() {
@@ -5391,7 +5684,15 @@ impl CommonMarkViewerInternal {
                         .iter()
                         .map(|row| {
                             row.get(column).map_or(0.0, |cell| {
-                                table_cell_height(cell, line_h, cache, ui, width, options)
+                                bounded_table_cell_height(
+                                    cell,
+                                    line_h,
+                                    cache,
+                                    ui,
+                                    width,
+                                    options,
+                                    &mut width_bounds,
+                                )
                             })
                         })
                         .collect()
@@ -5477,13 +5778,14 @@ impl CommonMarkViewerInternal {
                             row.iter()
                                 .enumerate()
                                 .map(|(column, cell)| {
-                                    table_cell_height(
+                                    bounded_table_cell_height(
                                         cell,
                                         line_h,
                                         cache,
                                         ui,
                                         initial_widths.get(column).copied().unwrap_or(40.0),
                                         options,
+                                        &mut width_bounds,
                                     )
                                 })
                                 .fold(cell_h, f32::max)
@@ -5556,13 +5858,15 @@ impl CommonMarkViewerInternal {
                                                     .map(|measured| &mut measured.body_heights),
                                                 key,
                                                 || {
+                                                    let mut bounds =
+                                                        TableWidthBounds::new(measure_ui);
                                                     table_rows
                                                         .iter()
                                                         .map(|row| {
                                                             row.iter()
                                                                 .enumerate()
                                                                 .map(|(column, cell)| {
-                                                                    table_cell_height(
+                                                                    bounded_table_cell_height(
                                                                         cell,
                                                                         line_h,
                                                                         cache,
@@ -5572,6 +5876,7 @@ impl CommonMarkViewerInternal {
                                                                             .copied()
                                                                             .unwrap_or(40.0),
                                                                         options,
+                                                                        &mut bounds,
                                                                     )
                                                                 })
                                                                 .fold(cell_h, f32::max)
@@ -7709,6 +8014,209 @@ mod tests {
             fit_column_widths(&[100.0, 300.0, 240.0], 180.0, &minimums),
             minimums
         );
+    }
+
+    /// Text the width bounds accept, in the scripts the test fonts have.
+    const BOUNDED_TEXTS: &[&str] = &[
+        "",
+        " ",
+        "a",
+        "AVAWAYToTaWaVoyage Lt. Fy. P.J.",
+        "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+        "WWWWWWWWWWWWWWWWWWWWMMMMMMMMMMMMMMM",
+        "  leading and trailing spaces  ",
+        "0123456789 +-*/=<>()[]{} !\"#$%&'?@\\^_`|~",
+        "Ærøskøbing façade naïve coöperate ¿Qué? «quotes» ±§¶",
+        "Ŧħę łăżÿ ƒőχ ǅ",
+        "Γειά σου κόσμε ΑΒΓΔ",
+        "Привет мир ЖЩЫЮ",
+        "en–dash em—dash “curly” ‘single’ … †‡•",
+        "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod \
+         tempor incididunt ut labore et dolore magna aliqua Ut enim ad minim \
+         veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea \
+         commodo consequat Duis aute irure dolor in reprehenderit in voluptate",
+        "fn main() { let x_value = vec![1, 2, 3]; }",
+    ];
+
+    /// `__run_test_ui` with egui's default fonts (it installs none, so no
+    /// character has a glyph), at `pixels_per_point`.
+    fn run_ui_with_fonts(pixels_per_point: f32, add_contents: impl FnMut(&mut Ui)) {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(pixels_per_point);
+        let mut add_contents = add_contents;
+        ctx.run_ui(egui::RawInput::default(), |ui| add_contents(ui))
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn width_bound_is_at_least_the_unwrapped_width() {
+        for pixels_per_point in [1.0, 1.25, 1.5, 2.0] {
+            run_ui_with_fonts(pixels_per_point, |ui| {
+                let mut bounds = TableWidthBounds::new(ui);
+                let fonts = [bounds.body.font_id.clone(), bounds.code.font_id.clone()];
+                for (bound, font) in [&mut bounds.body, &mut bounds.code].into_iter().zip(fonts) {
+                    for text in BOUNDED_TEXTS {
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap((*text).to_owned(), font.clone(), egui::Color32::WHITE)
+                            .size()
+                            .x;
+                        let bounded = bound
+                            .bound(ui, text)
+                            .unwrap_or_else(|| panic!("no bound for {text:?}"));
+                        assert!(
+                            bounded >= width,
+                            "{text:?} in {font:?} at {pixels_per_point}x: bound {bounded} < {width}"
+                        );
+                        // Close enough to settle most cells.
+                        assert!(
+                            bounded <= width * 1.2 + 2.0,
+                            "{text:?} in {font:?}: bound {bounded} far above {width}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn width_bound_refuses_text_shaping_may_widen() {
+        run_ui_with_fonts(1.0, |ui| {
+            let mut bounds = TableWidthBounds::new(ui);
+            for text in [
+                "two\nlines",
+                "tab\there",
+                "שלום",
+                "مرحبا",
+                "e\u{301}",
+                "नमस्ते",
+                "สวัสดี",
+                "a 😀 b",
+                "❤\u{FE0F}",
+                "→ ✔ ★",
+                "zero\u{200B}width",
+                "soft\u{AD}hyphen",
+                // Allowed, but the test fonts have no glyph for it.
+                "中文",
+            ] {
+                assert_eq!(bounds.body.bound(ui, text), None, "{text:?}");
+            }
+            bounds.body.enabled = false;
+            assert_eq!(bounds.body.bound(ui, "plain"), None);
+        });
+        // The test fonts lack most of these scripts, so the refusal above
+        // may come from a missing glyph: check the character rule itself.
+        for c in [
+            '\n', '\t', 'ש', 'م', '\u{301}', 'न', '\u{94D}', 'ส', '😀', '\u{FE0F}', '→',
+            '✔', '\u{200B}', '\u{AD}', '\u{483}',
+        ] {
+            assert!(!shapes_one_glyph_per_char(c), "{c:?}");
+        }
+        for c in ['a', 'Z', ' ', '~', 'é', 'Ж', 'Ω', '—', '中', 'あ', 'ア', '한', '！'] {
+            assert!(shapes_one_glyph_per_char(c), "{c:?}");
+        }
+        run_ui_with_fonts(1.0, |_| {
+        });
+    }
+
+    #[test]
+    fn max_by_bounds_is_the_full_maximum() {
+        let values = [3.0_f32, 17.0, 9.0, 17.5, 1.0, 12.0];
+        let mut computed = Vec::new();
+        // Bounds above each value, one unknown.
+        let max = max_by_bounds(
+            values.iter().copied().enumerate(),
+            2.0,
+            |(index, value)| (*index != 4).then_some(value + 1.0),
+            |(index, value)| {
+                computed.push(*index);
+                *value
+            },
+        );
+        assert_eq!(max, 17.5);
+        // The unknown one, then the two whose bound beats 17.5.
+        assert_eq!(computed, vec![4, 3, 1]);
+        assert_eq!(
+            max_by_bounds(values.iter().copied(), 40.0, |v| Some(*v), |v| *v),
+            40.0
+        );
+        assert_eq!(
+            max_by_bounds(values.iter().copied(), 0.0, |_| None, |v| *v),
+            17.5
+        );
+    }
+
+    /// The cells of the first table in `markdown`, header first.
+    fn table_cells(markdown: &str) -> Vec<Vec<(Event<'static>, Range<usize>)>> {
+        let events: Vec<_> =
+            pulldown_cmark::Parser::new_ext(markdown, pulldown_cmark::Options::all())
+                .into_offset_iter()
+                .map(|(event, span)| (event.into_static(), span))
+                .collect();
+        let mut iter = events.into_iter().enumerate().peekable();
+        while let Some((_, (event, _))) = iter.next() {
+            if matches!(event, Event::Start(Tag::Table(_))) {
+                break;
+            }
+        }
+        let table = parse_table(&mut iter);
+        table
+            .header
+            .into_iter()
+            .chain(table.rows.into_iter().flatten())
+            .collect()
+    }
+
+    #[test]
+    fn bounded_cells_measure_like_shaped_cells() {
+        let markdown = "| a | b | c |\n|---|---|---|\n\
+            | short | | plain words that wrap in a narrow column |\n\
+            | `code` | `a` `b` `c` code pieces | **bold** and *em* and [a link](x.md) |\n\
+            | Ærøskøbing Привет Γειά | text then `code_at_the_end_of_a_long_cell_value_past_the_split_point_of_56` | ~~struck~~ words |\n\
+            | line<br>break | [x] task-like | soft\\\nbreak |\n\
+            | 😀 emoji | שלום | footnote[^1] |\n\
+            | WWWWWWWWWWWWWWWWWW | iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii | x |\n\n\
+            [^1]: note\n";
+        let cells = table_cells(markdown);
+        assert!(cells.len() >= 21, "fixture parsed {} cells", cells.len());
+        run_ui_with_fonts(1.0, |ui| {
+            let cache = CommonMarkCache::default();
+            let options = CommonMarkOptions::default();
+            let line_height = 20.0;
+            let mut bounds = TableWidthBounds::new(ui);
+            let mut unbounded = TableWidthBounds::new(ui);
+            unbounded.body.enabled = false;
+            unbounded.code.enabled = false;
+            let mut settled = 0;
+            for cell in &cells {
+                let mut width = 20.0;
+                while width <= 820.0 {
+                    let shaped_before = table_texts_shaped_for_test();
+                    let bounded = bounded_table_cell_height(
+                        cell,
+                        line_height,
+                        &cache,
+                        ui,
+                        width,
+                        &options,
+                        &mut bounds,
+                    );
+                    settled += usize::from(table_texts_shaped_for_test() == shaped_before);
+                    let shaped = bounded_table_cell_height(
+                        cell,
+                        line_height,
+                        &cache,
+                        ui,
+                        width,
+                        &options,
+                        &mut unbounded,
+                    );
+                    assert_eq!(bounded, shaped, "{cell:?} at width {width}");
+                    width += 3.5;
+                }
+            }
+            assert!(settled > 500, "only {settled} cell widths settled by bounds");
+        });
     }
 
     #[test]
