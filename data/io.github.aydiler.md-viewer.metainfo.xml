@@ -88,13 +88,15 @@
   <releases>
     <release version="0.3.16" date="2026-11-29">
       <description>
-        <p>Smooth scrolling in large documents and better right-to-left layout.</p>
+        <p>An outline that follows your reading, wikilinks, folders and piped input on the command line, and smooth scrolling in large documents.</p>
         <ul>
-          <li>Long lists, list items with many nested items, blockquotes and tables lay out only what is near the view</li>
+          <li>The outline highlights the section you are reading, and a section can be copied as Markdown</li>
+          <li>[[wikilinks]] link notes, as in Obsidian vaults</li>
+          <li>md-viewer opens a folder, or Markdown piped to it with md-viewer -</li>
+          <li>Long lists, list items, blockquotes and tables lay out only what is near the view; large tables open in half the time</li>
           <li>The find bar no longer freezes on large documents and jumps to matches deep inside tables</li>
-          <li>Large tables open in half the time</li>
           <li>Hebrew and Arabic text keeps its right-to-left layout with inline images, formulas in tables and links, and later paragraphs of list items</li>
-          <li>Footnotes with several paragraphs, and tables after right-to-left headings, are laid out correctly</li>
+          <li>Sidebars leave the document room in narrow windows, and Back and Forward update the Explorer</li>
         </ul>
       </description>
     </release>
