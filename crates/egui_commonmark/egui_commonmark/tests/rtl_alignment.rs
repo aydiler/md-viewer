@@ -893,44 +893,47 @@ fn image_frame(
 /// of the paragraph's galley, which ends at the column's right edge (devlog
 /// 141).
 #[test]
-fn rtl_paragraph_with_inline_image_reserves_the_image_box() {
-    let doc = format!("{ENGLISH}\n\nשלום ![x](test://a.png) עולם\n");
-    let (ctx, mut cache) = image_context();
-    for pass in 0..3 {
-        let (texts, images) = image_frame(&ctx, &mut cache, &doc, input());
-        let english = texts
-            .iter()
-            .find(|(t, _)| t.contains("Reference paragraph"))
-            .expect("reference paragraph")
-            .1;
-        let (left, right) = (english.left(), english.left() + COLUMN_WIDTH as f32);
-        let (text, rtl) = texts
-            .iter()
-            .find(|(t, _)| t.contains("שלום"))
-            .expect("the RTL paragraph");
-        assert!(
-            text.contains("עולם"),
-            "pass {pass}: the paragraph was not merged into one galley: {text:?}"
-        );
-        assert!(
+fn rtl_paragraph_and_heading_with_inline_image_reserve_the_image_box() {
+    for block in ["", "## "] {
+        let doc = format!("{ENGLISH}\n\n{block}שלום ![x](test://a.png) עולם\n");
+        let (ctx, mut cache) = image_context();
+        for pass in 0..3 {
+            let pass = format!("{block:?} {pass}");
+            let (texts, images) = image_frame(&ctx, &mut cache, &doc, input());
+            let english = texts
+                .iter()
+                .find(|(t, _)| t.contains("Reference paragraph"))
+                .expect("reference paragraph")
+                .1;
+            let (left, right) = (english.left(), english.left() + COLUMN_WIDTH as f32);
+            let (text, rtl) = texts
+                .iter()
+                .find(|(t, _)| t.contains("שלום"))
+                .expect("the RTL paragraph");
+            assert!(
+                text.contains("עולם"),
+                "pass {pass}: the paragraph was not merged into one galley: {text:?}"
+            );
+            assert!(
             rtl.right() > right - 4.0 && rtl.right() <= right + 0.5 && rtl.left() > left + 100.0,
             "pass {pass}: RTL paragraph with an image at {:.1}..{:.1}, column {left:.1}..{right:.1}",
             rtl.left(),
             rtl.right()
         );
-        let [image] = images[..] else {
-            panic!("pass {pass}: expected one image, painted {images:?}")
-        };
-        assert!(
+            let [image] = images[..] else {
+                panic!("pass {pass}: expected one image, painted {images:?}")
+            };
+            assert!(
             rtl.expand(0.5).contains_rect(image)
                 && (image.width() - IMAGE_SIZE[0] as f32).abs() < 0.5
                 && (image.height() - IMAGE_SIZE[1] as f32).abs() < 0.5,
             "pass {pass}: image {image:?} should lie inside the paragraph {rtl:?} at its own size"
         );
-        assert!(
-            (image.bottom() - rtl.bottom()).abs() < 1.0,
-            "pass {pass}: the image should sit on the row's bottom: {image:?} in {rtl:?}"
-        );
+            assert!(
+                (image.bottom() - rtl.bottom()).abs() < 1.0,
+                "pass {pass}: the image should sit on the row's bottom: {image:?} in {rtl:?}"
+            );
+        }
     }
 }
 
@@ -976,4 +979,37 @@ fn clicking_an_rtl_inline_image_opens_it() {
         Some(vec2(IMAGE_SIZE[0] as f32, IMAGE_SIZE[1] as f32)),
         "the click did not open the image"
     );
+}
+
+/// An image in a right-to-left list item sits inside the item's text, which
+/// ends left of the marker on the right.
+#[test]
+fn rtl_list_item_with_inline_image_reserves_the_image_box() {
+    let doc = format!("{ENGLISH}\n\n- שלום ![x](test://a.png) עולם\n");
+    let (ctx, mut cache) = image_context();
+    for pass in 0..3 {
+        let (texts, images) = image_frame(&ctx, &mut cache, &doc, input());
+        let english = texts
+            .iter()
+            .find(|(t, _)| t.contains("Reference paragraph"))
+            .expect("reference paragraph")
+            .1;
+        let right = english.left() + COLUMN_WIDTH as f32;
+        let (text, item) = texts
+            .iter()
+            .find(|(t, _)| t.contains("שלום"))
+            .expect("the RTL item");
+        assert!(
+            text.contains("עולם") && item.right() < right - 4.0 && item.right() > right - 60.0,
+            "pass {pass}: item text {text:?} at {item:?} should be one galley ending left of the marker"
+        );
+        let [image] = images[..] else {
+            panic!("pass {pass}: expected one image, painted {images:?}")
+        };
+        assert!(
+            item.expand(0.5).contains_rect(image)
+                && (image.width() - IMAGE_SIZE[0] as f32).abs() < 0.5,
+            "pass {pass}: image {image:?} should lie inside the item's text {item:?}"
+        );
+    }
 }

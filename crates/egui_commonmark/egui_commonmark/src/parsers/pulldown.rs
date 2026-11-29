@@ -6757,7 +6757,13 @@ mod tests {
             vec!["- [x] שלום"]
         );
         assert!(rtl_items_and_cells("- [ ] English\n").is_empty());
-        assert!(rtl_items_and_cells("- שלום ![x](a.png)\n").is_empty());
+        // A local image is reserved in the item's galley (devlog 141), a
+        // remote one is not.
+        assert_eq!(
+            rtl_items_and_cells("- שלום ![x](a.png)\n"),
+            vec!["- שלום ![x](a.png)"]
+        );
+        assert!(rtl_items_and_cells("- שלום ![x](https://e.com/a.png)\n").is_empty());
     }
 
     #[test]
