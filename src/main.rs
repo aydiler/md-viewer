@@ -2597,7 +2597,13 @@ impl Tab {
         }
         let change = TextChange::new(&self.content, &content);
         let held = self.reload_anchor.take();
-        let anchor = self.reload_anchor_for(&change, &content, held);
+        // An anchor sitting on a guess keeps the text the reader was reading
+        // (devlog 157): what changed for them is the diff from there.
+        let from_base = held
+            .as_ref()
+            .and_then(|held| held.base.as_ref())
+            .map(|base| TextChange::new(&base.text, &content));
+        let anchor = self.reload_anchor_for(&change, from_base.as_ref(), held);
         // A jump in progress survives when the line it goes to did; it then
         // decides where the view goes. Their offsets are for the old text.
         let header_jump = self
@@ -2616,14 +2622,21 @@ impl Tab {
             .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
-        let mut marks = change.marks();
-        if !self.shown_since_reload {
-            marks.extend(
-                self.change_marks
-                    .iter()
-                    .map(|mark| change.map_range(mark.clone())),
-            );
-        }
+        // Against the reader's text when a staged rewrite is under way: the
+        // stages in between (an empty file) would mark everything.
+        let marks = match &from_base {
+            Some(from_base) => from_base.marks(),
+            None if self.shown_since_reload => change.marks(),
+            None => {
+                let mut marks = change.marks();
+                marks.extend(
+                    self.change_marks
+                        .iter()
+                        .map(|mark| change.map_range(mark.clone())),
+                );
+                marks
+            }
+        };
         self.change_marks = merge_marks(marks);
         self.cache.set_change_marks(self.change_marks.clone());
         self.shown_since_reload = false;
@@ -2719,12 +2732,12 @@ impl Tab {
         }
     }
 
-    /// Where to keep the reader across a reload whose line diff is `change`
-    /// (into `new_text`), from the layout of the text still shown (devlog
-    /// 157):
+    /// Where to keep the reader across a reload whose line diff is `change`,
+    /// from the layout of the text still shown (devlog 157):
     /// - an anchor the viewer has not released (`held`) is mapped on: the
     ///   view may not have reached it yet. One that sits on a guess is
-    ///   mapped from the text it was taken from exactly;
+    ///   mapped from the text it was taken from exactly (`from_base`, the
+    ///   diff from its base to the new text);
     /// - at the top of the document, none, so text inserted at the top shows;
     /// - at the end of a fully measured document taller than the pane, the
     ///   end, so appended text shows;
@@ -2734,25 +2747,22 @@ impl Tab {
     fn reload_anchor_for(
         &self,
         change: &TextChange,
-        new_text: &str,
+        from_base: Option<&TextChange>,
         held: Option<ReloadAnchor>,
     ) -> Option<ReloadAnchor> {
         if self.is_editing {
             return None;
         }
         if let Some(held) = held {
-            return Some(match (held.anchor, held.base) {
-                (ScrollAnchor::Source { .. }, Some(base)) => ReloadAnchor::mapped(
-                    &TextChange::new(&base.text, new_text),
-                    base.source,
-                    base.delta,
-                    || base,
-                ),
-                (ScrollAnchor::Source { source, delta }, None) => {
+            return Some(match (held.anchor, held.base, from_base) {
+                (ScrollAnchor::Source { .. }, Some(base), Some(from_base)) => {
+                    ReloadAnchor::mapped(from_base, base.source, base.delta, || base)
+                }
+                (ScrollAnchor::Source { source, delta }, None, _) => {
                     ReloadAnchor::mapped(change, source, delta, || self.base_at(source, delta))
                 }
                 // The end, or an anchor this build does not know: as it is.
-                (anchor, base) => ReloadAnchor { anchor, base },
+                (anchor, base, _) => ReloadAnchor { anchor, base },
             });
         }
         let offset = self.pending_scroll_offset.unwrap_or(self.scroll_offset);
@@ -2861,9 +2871,13 @@ impl Tab {
         // A heading the reader jumped to stays active until they scroll away
         // from where the jump landed.
         if let Some(jump) = self.jumped_header.as_mut() {
+            // A reload anchor still measuring, or with a move for the next
+            // pass, moves the view on: the pass that found the move is
+            // discarded, and settling there pinned the old offset.
             let settled = self.pending_header_jump.is_none()
                 && self.pending_scroll_offset.is_none()
-                && self.cache.scroll_anchor_status(self.id) != Some(ScrollAnchorStatus::Measuring);
+                && self.cache.scroll_anchor_status(self.id) != Some(ScrollAnchorStatus::Measuring)
+                && !self.cache.scroll_anchor_moving(self.id);
             match jump.landed_at {
                 None if settled => jump.landed_at = Some(self.scroll_offset),
                 Some(landed) if (self.scroll_offset - landed).abs() > 1.0 => {
@@ -13072,6 +13086,39 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// `preview_pass`, with the outline's active heading updated inside each
+    /// pass as `render_tab_content` does: also in a pass egui discards and
+    /// runs again within the same frame.
+    fn preview_pass_with_outline(ctx: &egui::Context, tab: &mut Tab, height: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, height),
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (pending, measure_target) = tab.take_scroll_requests();
+                    let output = CommonMarkViewer::new()
+                        .default_width(Some(600))
+                        .progressive_measure(true)
+                        .content_version(tab.content_version)
+                        .pending_scroll_offset(pending)
+                        .measure_to_source(measure_target)
+                        .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
+                        .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
+                    let body = ui.text_style_height(&egui::TextStyle::Body);
+                    tab.record_preview_pass(&output, body);
+                    tab.update_active_header(body);
+                });
+            });
+        });
+        out.textures_delta.clear();
+    }
+
     /// `count` wrapping paragraphs, each with its number.
     fn numbered_paragraphs(word: &str, count: usize) -> String {
         (0..count)
@@ -13437,6 +13484,13 @@ mod tests {
                 "{name}: {text:?} is {:.1} above the pane, was {delta:.1}",
                 distance_above_pane(&tab, &text)
             );
+            // The marks compare with the text the reader was reading: the
+            // same text is back, so nothing is marked.
+            assert!(
+                tab.change_marks.is_empty(),
+                "{name}: {} marks",
+                tab.change_marks.len()
+            );
             fs::remove_dir_all(document.parent().unwrap()).ok();
         }
     }
@@ -13534,6 +13588,52 @@ mod tests {
             "{:.1} into the code block, was {delta:.1}",
             distance_above_pane(&tab, "code line 0")
         );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_outline_pin_survives_the_move_a_reload_anchor_makes() {
+        // The reader clicked "Target" in the outline; an agent then adds text
+        // above it. The anchor moves the view in a pass it discards, and the
+        // pin settles where the view ends up, not where that pass started.
+        let document = reload_test_folder("pin-move");
+        let old = format!(
+            "{}## Target\n\n{}",
+            numbered_paragraphs("Paragraph", 30),
+            numbered_paragraphs("After", 30)
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+        let index = tab
+            .outline_headers
+            .iter()
+            .position(|header| header.title == "Target")
+            .unwrap();
+        tab.jumped_header = Some(JumpedHeader {
+            index,
+            landed_at: Some(tab.scroll_offset),
+        });
+        let before = tab.scroll_offset;
+        fs::write(
+            &document,
+            format!("{}{old}", numbered_paragraphs("Inserted", 8)),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        for _ in 0..4 {
+            preview_pass_with_outline(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            tab.scroll_offset > before + 100.0,
+            "the anchor moved the view"
+        );
+        assert_eq!(
+            tab.jumped_header.map(|jump| jump.index),
+            Some(index),
+            "still pinned"
+        );
+        assert_eq!(tab.active_header, Some(index));
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
