@@ -2006,3 +2006,12 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Fix:** compute it as egui_extras places rows: the body's top (`body.ui_mut().available_rect_before_wrap().top()` before any row) plus `height + item_spacing.y` for each row above. Record it before the rows, so a row that is laid out overwrites it with its text's exact position. Don't use `TableBuilder::scroll_to_row`: it calls `ui.scroll_to_rect`, which scrolls the outer document itself.
 
 **Testing gotcha:** after scrolling to the computed position, require the match's text to be painted before reading `active_search_y` again. Otherwise the test compares the computed value with itself; that let a version without the row spacing pass.
+
+### Splitting a container means every flag it can leave set must be the same for a pass that starts inside it
+**Context:** Devlog 136 — split points between the top-level blocks of a blockquote.
+
+**What worked:** keep the quote's `egui::Frame` open across events with `Frame::begin` / `Prepared::end` (exactly what `Frame::show` does), route the quote's events to `content_ui`, and reopen the frame where a pass starts inside the quote. Paint the bar per pass, with no inset where a pass starts or stops inside the quote, or a 5 pt gap shows when the viewport starts just below a boundary.
+
+**The trap:** state that one pass from the top carries across the boundary but a fresh pass does not. Here `is_list_item` / `is_def_list_def`, set by a list inside the quote and read only by flows the quote's events never reach, stayed set to the quote's end and made the rest of the document one item flow. A long fixture without that combination measured identically in steps and in one pass; the Xvfb document did not (607 split points against 583). Restoring the flag at the boundary was not enough (a split right after the quote resumed without it); clearing it inside the quote was the fix.
+
+**How to catch it:** compare stepped measurement with one pass on a document that mixes every nested construct, and compare `main` with the branch in the app (`MDV_PROBE_BLOCK` logs `content=` per frame): the extents differed by 65 pt while every test passed.
