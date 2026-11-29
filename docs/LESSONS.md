@@ -21,6 +21,15 @@ cache.add_link_hook("#section");
 ```
 **Files:** `src/main.rs`
 
+### A scroll move found inside a scroll area applies one pass later: discard the pass
+**Context:** the scroll anchor of a live reload (devlog 157).
+**Gotcha:** `ScrollArea::begin` fixes the pass's offset before the content closure measures anything, so an offset computed from the new layout can only apply to the next pass, and the pass at the old offset would be shown. `ctx.request_discard(reason)` runs the next pass at once (egui's default `max_passes` is 2) and never shows the first; that pass gets no input events. The next pass can itself be a bootstrap: images first seen in the pass before (in invisible measuring children too) bump `layout_revision`. The renderer's `pending_clamp` is taken only on non-bootstrap passes, so a move must not ride on it; the anchor has its own `pending_move`, and clears a left-over `pending_clamp` when it applies on a bootstrap pass.
+**Also:**
+- `MeasureStop`'s budget is a minimum ("reach `min_y`, then spend at least this"). To measure toward a target without overrunning, the budget must be a cap: `MeasureStop::to_source`.
+- A line diff of Markdown with Myers can pair a deleted paragraph with the next one across the blank lines between them (equal-length edit scripts); patience diff (`similar::Algorithm::Patience`) pairs unique lines first and gets it right.
+- An anchor kept by an absolute target fights a reader who scrolls unless the renderer releases it when a pass ends away from where it started.
+**Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/reload_diff.rs`, `src/main.rs`, `docs/devlog/157-reload-anchor.md`
+
 ### A link hook is also an auto-link pattern
 **Context:** `[[wikilinks]]` (devlog 149).
 **Gotcha:** the renderer links every prose occurrence of a registered hook (`registered_auto_link_ranges`) and inline code equal to one (`registered_exact_auto_link`); that is how a bare `guide.md` mention becomes clickable. Registering a hook for a wikilink target such as `notes` would link every word "notes". Wikilinks therefore carry the destination `[[notes]]` (`wikilink_destination`), which both auto-link paths skip.
