@@ -18,12 +18,15 @@ use eframe::egui;
 use egui::Widget;
 use egui_commonmark_extended::{
     header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
+    ScrollAnchor, ScrollAnchorStatus,
 };
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
 use regex::Regex;
+use reload_diff::TextChange;
 use serde::{Deserialize, Serialize};
 
+mod reload_diff;
 mod system_fonts;
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
@@ -2328,6 +2331,13 @@ struct Tab {
     /// while `active_search_y` stays populated fought the user's wheel input
     /// and locked the view to the match (issue #19, devlog 031).
     pending_search_jump: Option<PendingSearchJump>,
+    /// Where to keep the reader after a reload (devlog 157). Passed to the
+    /// viewer until it releases it: the reader scrolled, the app scrolled the
+    /// view, or the tab left the preview.
+    reload_anchor: Option<ScrollAnchor>,
+    /// A body line's height in the last preview pass: the bottom rule of
+    /// `reload_anchor_for` counts in it.
+    last_body_line_height: f32,
     last_content_height: f32,
     last_viewport_height: f32,
     content_lines: usize,
@@ -2438,6 +2448,8 @@ impl Tab {
             pending_header_jump: None,
             remote_images_allowed: false,
             pending_search_jump: None,
+            reload_anchor: None,
+            last_body_line_height: 0.0,
             last_content_height: 0.0,
             last_viewport_height: 0.0,
             content_lines,
@@ -2467,6 +2479,7 @@ impl Tab {
         if self.is_editing == to_edit || (to_edit && self.is_stdin()) {
             return;
         }
+        self.reload_anchor = None;
         // Scroll mapping across the mode switch: capture the current ratio
         // and restore it in the other surface (ratio * that surface's
         // content height).
@@ -2507,8 +2520,132 @@ impl Tab {
         if content == self.content {
             return Ok(false);
         }
+        let change = TextChange::new(&self.content, &content);
+        let anchor = self.reload_anchor_for(&change);
+        // A jump in progress survives when the line it goes to did; it then
+        // decides where the view goes. Their offsets are for the old text.
+        let header_jump = self
+            .pending_header_jump
+            .map(|jump| change.map(jump.source_start))
+            .filter(|mapped| mapped.unchanged);
+        let search_jump = self
+            .pending_search_jump
+            .map(|jump| change.map(jump.source_start))
+            .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
+        self.pending_header_jump = header_jump.and_then(|mapped| {
+            self.outline_headers
+                .iter()
+                .find(|header| header.source_start == mapped.offset)
+                .map(PendingHeaderJump::new)
+        });
+        self.pending_search_jump = search_jump.map(|mapped| PendingSearchJump {
+            source_start: mapped.offset,
+            line_number: mapped.line + 1,
+            located: false,
+        });
+        self.reload_anchor =
+            if self.pending_header_jump.is_some() || self.pending_search_jump.is_some() {
+                None
+            } else {
+                anchor
+            };
+        // A pixel offset asked for in the old layout would release the anchor
+        // and land in the wrong place; the anchor holds where it meant to go.
+        if self.reload_anchor.is_some() {
+            self.pending_scroll_offset = None;
+        }
         Ok(true)
+    }
+
+    /// This frame's scroll requests for the preview: an offset asked for,
+    /// and the source offset of a heading or find-bar jump in progress
+    /// (devlogs 115, 130). Either wins over the reload anchor (devlog 157).
+    fn take_scroll_requests(&mut self) -> (Option<f32>, Option<usize>) {
+        let measure_target = [
+            self.pending_header_jump.map(|jump| jump.source_start),
+            self.pending_search_jump.map(|jump| jump.source_start),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let pending = self.pending_scroll_offset.take();
+        if pending.is_some() || measure_target.is_some() {
+            self.reload_anchor = None;
+        }
+        (pending, measure_target)
+    }
+
+    /// What a preview pass left: the scroll position and sizes, and whether
+    /// the viewer released the reload anchor (devlog 157).
+    fn record_preview_pass(
+        &mut self,
+        output: &egui::scroll_area::ScrollAreaOutput<()>,
+        body_line_height: f32,
+    ) {
+        self.scroll_offset = output.state.unclamped_offset().y;
+        self.last_viewport_height = output.inner_rect.height();
+        self.last_content_height = output.content_size.y;
+        self.last_body_line_height = body_line_height;
+        if self.cache.scroll_anchor_status(self.id) == Some(ScrollAnchorStatus::Released) {
+            self.reload_anchor = None;
+        }
+    }
+
+    /// Where to keep the reader across a reload whose line diff is `change`
+    /// (devlog 157), from the layout of the text still shown:
+    /// - an anchor the viewer has not released is mapped on: the view may
+    ///   not have reached it yet;
+    /// - at the top of the document, none, so text inserted at the top shows;
+    /// - at the end of a fully measured document taller than the pane, the
+    ///   end, so appended text shows;
+    /// - otherwise the first block on screen the reload left unchanged, at
+    ///   its distance from the top of the pane (the top block when every
+    ///   block on screen changed).
+    fn reload_anchor_for(&self, change: &TextChange) -> Option<ScrollAnchor> {
+        if self.is_editing {
+            return None;
+        }
+        if let Some(anchor) = self.reload_anchor {
+            return Some(match anchor {
+                ScrollAnchor::End => ScrollAnchor::End,
+                ScrollAnchor::Source { source, delta } => {
+                    let mapped = change.map(source);
+                    ScrollAnchor::Source {
+                        source: mapped.offset,
+                        delta: if mapped.unchanged { delta } else { 0.0 },
+                    }
+                }
+            });
+        }
+        let offset = self.pending_scroll_offset.unwrap_or(self.scroll_offset);
+        if offset <= 0.5 {
+            return None;
+        }
+        let deepest = self.last_content_height - self.last_viewport_height;
+        let fully_measured = self.cache.measured_source_end(self.id).is_none();
+        if fully_measured
+            && deepest > 0.0
+            && offset >= deepest - OUTLINE_BOTTOM_BODY_LINES * self.last_body_line_height
+        {
+            return Some(ScrollAnchor::End);
+        }
+        let blocks = self
+            .cache
+            .measured_blocks(self.id, offset..offset + self.last_viewport_height.max(1.0));
+        let block = blocks
+            .iter()
+            .find(|block| !change.changed(block.source.clone()))
+            .or_else(|| blocks.first())?;
+        let mapped = change.map(block.source.start);
+        Some(ScrollAnchor::Source {
+            source: mapped.offset,
+            delta: if mapped.unchanged {
+                offset - block.top
+            } else {
+                0.0
+            },
+        })
     }
 
     /// Atomic save: write a temp file next to the target, then rename over
@@ -2657,6 +2794,7 @@ impl Tab {
         if reset_scroll {
             self.scroll_offset = 0.0;
             self.pending_scroll_offset = None;
+            self.reload_anchor = None;
             // Another document; a reload keeps its heading until measured.
             self.active_header = None;
         }
@@ -6481,14 +6619,7 @@ impl MarkdownApp {
                     // Heading and find-bar jumps never force a full layout:
                     // the renderer measures toward their target instead
                     // (devlogs 115, 130).
-                    let measure_target = [
-                        tab.pending_header_jump.map(|jump| jump.source_start),
-                        tab.pending_search_jump.map(|jump| jump.source_start),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                    let pending = tab.pending_scroll_offset.take();
+                    let (pending, measure_target) = tab.take_scroll_requests();
                     let default_width = content_default_width(self.full_width_content);
                     let content_width =
                         content_width_limit(self.full_width_content, content_rect.width());
@@ -6532,6 +6663,7 @@ impl MarkdownApp {
                             .content_version(tab.content_version)
                             .pending_scroll_offset(pending)
                             .measure_to_source(measure_target)
+                            .scroll_anchor(tab.reload_anchor)
                             .scroll_source(egui::scroll_area::ScrollSource {
                                 scroll_bar: true,
                                 drag: egui::scroll_area::DragScroll::Never,
@@ -6541,12 +6673,10 @@ impl MarkdownApp {
                     );
 
                     if let Some(so) = scroll_output.as_ref() {
-                        tab.scroll_offset = so.state.unclamped_offset().y;
-                        tab.last_viewport_height = so.inner_rect.height();
-                        tab.last_content_height = so.content_size.y;
+                        let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
+                        tab.record_preview_pass(so, body_line_height);
                         // The outline was drawn before this pass: show a
                         // new active heading on the next frame.
-                        let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
                         }
@@ -12745,6 +12875,281 @@ mod tests {
         assert_eq!(capped(true).chosen_after(404.0, 250.0), 250.0);
         // Never below the minimum, even where egui squeezed the panel.
         assert_eq!(capped(true).chosen_after(404.0, 30.0), SIDEBAR_MIN_WIDTH);
+    }
+
+    /// One preview pass of `tab` in a pane `height` points tall, wired like
+    /// `render_tab_content`: its scroll requests, the reload anchor, and
+    /// `record_preview_pass` after it (devlog 157).
+    fn preview_pass(ctx: &egui::Context, tab: &mut Tab, height: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, height),
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (pending, measure_target) = tab.take_scroll_requests();
+                    let output = CommonMarkViewer::new()
+                        .default_width(Some(600))
+                        .progressive_measure(true)
+                        .content_version(tab.content_version)
+                        .pending_scroll_offset(pending)
+                        .measure_to_source(measure_target)
+                        .scroll_anchor(tab.reload_anchor)
+                        .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
+                    let body = ui.text_style_height(&egui::TextStyle::Body);
+                    tab.record_preview_pass(&output, body);
+                });
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    /// `count` wrapping paragraphs, each with its number.
+    fn numbered_paragraphs(word: &str, count: usize) -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "{word} {i} has enough words in it to wrap onto a second line \
+                     in a pane this narrow, and then some more.\n\n"
+                )
+            })
+            .collect()
+    }
+
+    /// A tab on `content` scrolled to `offset`, after enough passes that
+    /// nothing moves.
+    fn tab_at(ctx: &egui::Context, document: &Path, offset: f32) -> Tab {
+        let mut tab = Tab::new(document.to_path_buf()).unwrap();
+        for _ in 0..3 {
+            preview_pass(ctx, &mut tab, 400.0);
+        }
+        tab.pending_scroll_offset = Some(offset);
+        for _ in 0..4 {
+            preview_pass(ctx, &mut tab, 400.0);
+        }
+        tab
+    }
+
+    /// The text of the block at the top of the pane and its distance above it.
+    fn top_of_pane(tab: &Tab) -> (String, f32) {
+        let block = tab
+            .cache
+            .measured_blocks(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .expect("a block at the top");
+        let text = tab.content[block.source.clone()].chars().take(14).collect();
+        (text, tab.scroll_offset - block.top)
+    }
+
+    /// Where the block holding `text` starts, relative to the top of the pane.
+    fn distance_above_pane(tab: &Tab, text: &str) -> f32 {
+        let source = tab.content.find(text).expect("in the text");
+        let top = tab
+            .cache
+            .measured_block_top(tab.id, source)
+            .expect("measured");
+        tab.scroll_offset - top
+    }
+
+    fn reload_test_folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-157-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root.join("doc.md")
+    }
+
+    #[test]
+    fn a_reload_keeps_the_text_at_the_top_of_the_pane() {
+        let document = reload_test_folder("keep");
+        let old = numbered_paragraphs("Paragraph", 60);
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+        let (text, delta) = top_of_pane(&tab);
+
+        // An agent writes text above the reader.
+        fs::write(
+            &document,
+            format!("{}{old}", numbered_paragraphs("Inserted", 15)),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
+        assert!(matches!(
+            tab.reload_anchor,
+            Some(ScrollAnchor::Source { .. })
+        ));
+        preview_pass(&ctx, &mut tab, 400.0);
+        assert!(
+            (distance_above_pane(&tab, &text) - delta).abs() <= 1.0,
+            "{text:?} is {:.1} above the pane, was {delta:.1}",
+            distance_above_pane(&tab, &text)
+        );
+        assert!(tab.scroll_offset > 1500.0);
+
+        // Another reload before the view got there maps the same anchor on.
+        let older = tab.content.clone();
+        fs::write(
+            &document,
+            format!("{}{older}", numbered_paragraphs("Again", 5)),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
+        fs::write(
+            &document,
+            format!("{}{}", numbered_paragraphs("Twice", 5), tab.content),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
+        for _ in 0..2 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!((distance_above_pane(&tab, &text) - delta).abs() <= 1.0);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_changed_top_block_anchors_the_first_unchanged_one() {
+        let document = reload_test_folder("changed-top");
+        let old = numbered_paragraphs("Paragraph", 60);
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+        let (top, _) = top_of_pane(&tab);
+        // The next block on screen, and where it sits relative to the pane.
+        let blocks = tab
+            .cache
+            .measured_blocks(tab.id, tab.scroll_offset..tab.scroll_offset + 400.0);
+        let next = &blocks[1];
+        let next_text: String = tab.content[next.source.clone()].chars().take(14).collect();
+        let next_delta = tab.scroll_offset - next.top;
+        assert!(next_delta < 0.0, "it starts below the top of the pane");
+
+        // The block at the top is rewritten longer, with text inserted above.
+        let edited = old.replacen(&top, &format!("{top} rewritten, now a good deal longer"), 1);
+        fs::write(
+            &document,
+            format!("{}{edited}", numbered_paragraphs("Inserted", 4)),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
+        preview_pass(&ctx, &mut tab, 400.0);
+        assert!(
+            (distance_above_pane(&tab, &next_text) - next_delta).abs() <= 1.0,
+            "{next_text:?} is {:.1} from the pane's top, was {next_delta:.1}",
+            distance_above_pane(&tab, &next_text)
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn at_the_top_a_reload_stays_at_the_top_and_at_the_end_follows_it() {
+        let document = reload_test_folder("ends");
+        let old = numbered_paragraphs("Paragraph", 40);
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        fs::write(
+            &document,
+            format!("{}{old}", numbered_paragraphs("Inserted", 3)),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap());
+        assert_eq!(tab.reload_anchor, None, "text inserted at the top shows");
+        preview_pass(&ctx, &mut tab, 400.0);
+        assert_eq!(tab.scroll_offset, 0.0);
+
+        // At the end, measured to the end: appended text comes into view.
+        for _ in 0..20 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let deepest = tab.last_content_height - tab.last_viewport_height;
+        tab.pending_scroll_offset = Some(deepest);
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let grown = format!("{}{}", tab.content, numbered_paragraphs("Appended", 6));
+        fs::write(&document, grown).unwrap();
+        assert!(tab.reload().unwrap());
+        assert_eq!(tab.reload_anchor, Some(ScrollAnchor::End));
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let new_deepest = tab.last_content_height - tab.last_viewport_height;
+        assert!(
+            new_deepest > deepest + 200.0,
+            "the end moved from {deepest:.1} to {new_deepest:.1}"
+        );
+        assert!(
+            new_deepest - tab.scroll_offset <= 2.0 * tab.last_body_line_height,
+            "at {:.1}, the end is at {new_deepest:.1}",
+            tab.scroll_offset
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn edit_mode_scrolls_and_jumps_take_over_from_the_reload_anchor() {
+        let document = reload_test_folder("takeover");
+        let old = format!(
+            "{}## Target\n\n{}",
+            numbered_paragraphs("Paragraph", 30),
+            numbered_paragraphs("After", 30)
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+
+        // Edit mode keeps the editor where it is: no anchor.
+        tab.set_edit_mode(true);
+        fs::write(&document, format!("Top.\n\n{old}")).unwrap();
+        assert!(tab.reload().unwrap());
+        assert_eq!(tab.reload_anchor, None);
+        tab.set_edit_mode(false);
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+
+        // An offset the app asks for drops an armed anchor.
+        let text = tab.content.clone();
+        fs::write(&document, format!("More.\n\n{text}")).unwrap();
+        assert!(tab.reload().unwrap());
+        assert!(tab.reload_anchor.is_some());
+        tab.pending_scroll_offset = Some(100.0);
+        let (pending, _) = tab.take_scroll_requests();
+        assert_eq!(pending, Some(100.0));
+        assert_eq!(tab.reload_anchor, None);
+
+        // A heading jump in progress survives when its heading does, and the
+        // anchor gives way to it.
+        let target = tab
+            .outline_headers
+            .iter()
+            .find(|header| header.title == "Target")
+            .unwrap();
+        tab.pending_header_jump = Some(PendingHeaderJump::new(target));
+        let text = tab.content.clone();
+        fs::write(&document, format!("Even more.\n\n{text}")).unwrap();
+        assert!(tab.reload().unwrap());
+        let moved = tab
+            .outline_headers
+            .iter()
+            .find(|header| header.title == "Target")
+            .unwrap();
+        assert_eq!(
+            tab.pending_header_jump.map(|jump| jump.source_start),
+            Some(moved.source_start)
+        );
+        assert_eq!(tab.reload_anchor, None);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     /// One frame of a window `width` points wide holding a resizable left

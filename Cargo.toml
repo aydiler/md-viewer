@@ -75,6 +75,8 @@ sys-locale = "0.3.2"
 ttf-parser = "0.25"
 url = "2.5"
 percent-encoding = "2.3"
+# Line diff of a reloaded document: keeps the reader in place, marks changes (devlog 157).
+similar = "3.2"
 
 # In-process XDG portal probe for the file picker (#206). zbus is already in the
 # graph via accesskit_unix; this only adds the blocking API on top.
