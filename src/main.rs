@@ -853,6 +853,68 @@ struct JumpedHeader {
     landed_at: Option<f32>,
 }
 
+/// Where a reload keeps the reader (devlog 157): the anchor the viewer gets,
+/// and the text it was last taken from exactly.
+#[derive(Clone, Debug, PartialEq)]
+struct ReloadAnchor {
+    anchor: ScrollAnchor,
+    /// Set while the anchor sits where a reload could only guess, because
+    /// the text under it was removed or rewritten: the text it was taken
+    /// from and its place there. The next reload maps it from that text,
+    /// not from the guess, so a file rewritten in stages (emptied first, or
+    /// written in parts) brings the reader back to where they were.
+    base: Option<AnchorBase>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AnchorBase {
+    text: String,
+    source: usize,
+    delta: f32,
+}
+
+impl ReloadAnchor {
+    /// Keep the end of the document at the bottom of the pane.
+    fn end() -> Self {
+        Self {
+            anchor: ScrollAnchor::End,
+            base: None,
+        }
+    }
+
+    /// The unit at byte `source`, `delta` points above the top of the pane,
+    /// mapped through `change`: exact on an unchanged line. Otherwise where
+    /// its text went, with `base` (the text it was taken from) kept to map
+    /// from next time:
+    /// - removed: what came after it at the top of the pane;
+    /// - rewritten: the same distance into what replaced it, as the pixel
+    ///   offset alone would keep it.
+    fn mapped(
+        change: &TextChange,
+        source: usize,
+        delta: f32,
+        base: impl FnOnce() -> AnchorBase,
+    ) -> Self {
+        let mapped = change.map(source);
+        if mapped.unchanged {
+            return Self {
+                anchor: ScrollAnchor::Source {
+                    source: mapped.offset,
+                    delta,
+                },
+                base: None,
+            };
+        }
+        Self {
+            anchor: ScrollAnchor::Source {
+                source: mapped.offset,
+                delta: if mapped.removed { 0.0 } else { delta },
+            },
+            base: Some(base()),
+        }
+    }
+}
+
 /// What the reading position says about the outline's active heading.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ActiveHeading {
@@ -2334,7 +2396,7 @@ struct Tab {
     /// Where to keep the reader after a reload (devlog 157). Passed to the
     /// viewer until it releases it: the reader scrolled, the app scrolled the
     /// view, or the tab left the preview.
-    reload_anchor: Option<ScrollAnchor>,
+    reload_anchor: Option<ReloadAnchor>,
     /// A body line's height in the last preview pass: the bottom rule of
     /// `reload_anchor_for` counts in it.
     last_body_line_height: f32,
@@ -2534,7 +2596,8 @@ impl Tab {
             return Ok(None);
         }
         let change = TextChange::new(&self.content, &content);
-        let anchor = self.reload_anchor_for(&change);
+        let held = self.reload_anchor.take();
+        let anchor = self.reload_anchor_for(&change, &content, held);
         // A jump in progress survives when the line it goes to did; it then
         // decides where the view goes. Their offsets are for the old text.
         let header_jump = self
@@ -2544,6 +2607,13 @@ impl Tab {
         let search_jump = self
             .pending_search_jump
             .map(|jump| change.map(jump.source_start))
+            .filter(|mapped| mapped.unchanged);
+        // The heading the reader jumped to stays pinned in the outline when
+        // its line did (devlog 145).
+        let jumped = self
+            .jumped_header
+            .and_then(|jump| self.outline_headers.get(jump.index))
+            .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
         let mut marks = change.marks();
@@ -2567,6 +2637,16 @@ impl Tab {
             source_start: mapped.offset,
             line_number: mapped.line + 1,
             located: false,
+        });
+        // Where it lands is decided anew: the view may move with the anchor.
+        self.jumped_header = jumped.and_then(|mapped| {
+            self.outline_headers
+                .iter()
+                .position(|header| header.source_start == mapped.offset)
+                .map(|index| JumpedHeader {
+                    index,
+                    landed_at: None,
+                })
         });
         self.reload_anchor =
             if self.pending_header_jump.is_some() || self.pending_search_jump.is_some() {
@@ -2640,29 +2720,39 @@ impl Tab {
     }
 
     /// Where to keep the reader across a reload whose line diff is `change`
-    /// (devlog 157), from the layout of the text still shown:
-    /// - an anchor the viewer has not released is mapped on: the view may
-    ///   not have reached it yet;
+    /// (into `new_text`), from the layout of the text still shown (devlog
+    /// 157):
+    /// - an anchor the viewer has not released (`held`) is mapped on: the
+    ///   view may not have reached it yet. One that sits on a guess is
+    ///   mapped from the text it was taken from exactly;
     /// - at the top of the document, none, so text inserted at the top shows;
     /// - at the end of a fully measured document taller than the pane, the
     ///   end, so appended text shows;
-    /// - otherwise the first block on screen the reload left unchanged, at
-    ///   its distance from the top of the pane (the top block when every
-    ///   block on screen changed).
-    fn reload_anchor_for(&self, change: &TextChange) -> Option<ScrollAnchor> {
+    /// - otherwise the first unit on screen (a table row, else a block) the
+    ///   reload left unchanged, at its distance from the top of the pane
+    ///   (the top unit when every unit on screen changed).
+    fn reload_anchor_for(
+        &self,
+        change: &TextChange,
+        new_text: &str,
+        held: Option<ReloadAnchor>,
+    ) -> Option<ReloadAnchor> {
         if self.is_editing {
             return None;
         }
-        if let Some(anchor) = self.reload_anchor {
-            return Some(match anchor {
-                ScrollAnchor::End => ScrollAnchor::End,
-                ScrollAnchor::Source { source, delta } => {
-                    let mapped = change.map(source);
-                    ScrollAnchor::Source {
-                        source: mapped.offset,
-                        delta: if mapped.unchanged { delta } else { 0.0 },
-                    }
+        if let Some(held) = held {
+            return Some(match (held.anchor, held.base) {
+                (ScrollAnchor::Source { .. }, Some(base)) => ReloadAnchor::mapped(
+                    &TextChange::new(&base.text, new_text),
+                    base.source,
+                    base.delta,
+                    || base,
+                ),
+                (ScrollAnchor::Source { source, delta }, None) => {
+                    ReloadAnchor::mapped(change, source, delta, || self.base_at(source, delta))
                 }
+                // The end, or an anchor this build does not know: as it is.
+                (anchor, base) => ReloadAnchor { anchor, base },
             });
         }
         let offset = self.pending_scroll_offset.unwrap_or(self.scroll_offset);
@@ -2675,24 +2765,28 @@ impl Tab {
             && deepest > 0.0
             && offset >= deepest - OUTLINE_BOTTOM_BODY_LINES * self.last_body_line_height
         {
-            return Some(ScrollAnchor::End);
+            return Some(ReloadAnchor::end());
         }
-        let blocks = self
+        let units = self
             .cache
-            .measured_blocks(self.id, offset..offset + self.last_viewport_height.max(1.0));
-        let block = blocks
+            .measured_units(self.id, offset..offset + self.last_viewport_height.max(1.0));
+        let unit = units
             .iter()
-            .find(|block| !change.changed(block.source.clone()))
-            .or_else(|| blocks.first())?;
-        let mapped = change.map(block.source.start);
-        Some(ScrollAnchor::Source {
-            source: mapped.offset,
-            delta: if mapped.unchanged {
-                offset - block.top
-            } else {
-                0.0
-            },
-        })
+            .find(|unit| !change.changed(unit.source.clone()))
+            .or_else(|| units.first())?;
+        let (source, delta) = (unit.source.start, offset - unit.top);
+        Some(ReloadAnchor::mapped(change, source, delta, || {
+            self.base_at(source, delta)
+        }))
+    }
+
+    /// The shown text as the base of an anchor at `source` (devlog 157).
+    fn base_at(&self, source: usize, delta: f32) -> AnchorBase {
+        AnchorBase {
+            text: self.content.clone(),
+            source,
+            delta,
+        }
     }
 
     /// Atomic save: write a temp file next to the target, then rename over
@@ -2767,8 +2861,9 @@ impl Tab {
         // A heading the reader jumped to stays active until they scroll away
         // from where the jump landed.
         if let Some(jump) = self.jumped_header.as_mut() {
-            let settled =
-                self.pending_header_jump.is_none() && self.pending_scroll_offset.is_none();
+            let settled = self.pending_header_jump.is_none()
+                && self.pending_scroll_offset.is_none()
+                && self.cache.scroll_anchor_status(self.id) != Some(ScrollAnchorStatus::Measuring);
             match jump.landed_at {
                 None if settled => jump.landed_at = Some(self.scroll_offset),
                 Some(landed) if (self.scroll_offset - landed).abs() > 1.0 => {
@@ -5447,10 +5542,6 @@ impl MarkdownApp {
     fn reload_changed_tabs(&mut self, changed_paths: Vec<PathBuf>) {
         let now = Instant::now();
         let mut refresh_directories = HashSet::new();
-        // If the active tab gets reloaded while the find bar is open, its
-        // `search_matches` will be cleared by `Tab::reload`. Force a rebuild
-        // on the next frame by invalidating the cache-validity shadow state.
-        let active_path = self.tabs.get(self.active_tab).map(|t| t.path.clone());
 
         for path in changed_paths {
             // A note added or removed under the root: the next wikilink not
@@ -5486,43 +5577,10 @@ impl MarkdownApp {
                 }
             }
 
-            // Reload the tab content
-            for tab in &mut self.tabs {
-                if tab.path == path {
-                    // Never clobber unsaved edit-mode edits with a disk
-                    // reload (dirty-reload suppression, mirroring the
-                    // dsh-better-sidebar editor). Identical content (e.g. our
-                    // own save echoing back through the watcher) is not
-                    // reloaded at all (`Tab::reload`).
-                    if tab.is_editing && tab.content != tab.saved_content {
-                        log::info!("Skipping reload of dirty edit tab: {:?}", path);
-                        continue;
-                    }
-                    let searched = self.search.is_open && Some(&tab.path) == active_path.as_ref();
-                    let active_start = searched
-                        .then(|| tab.search_matches.get(self.search.active_match_index))
-                        .flatten()
-                        .map(|found| found.byte_start);
-                    match tab.reload() {
-                        Err(error) => {
-                            self.error_message =
-                                Some(format!("Unable to reload {}: {error}", path.display()));
-                        }
-                        Ok(None) => {}
-                        Ok(Some(change)) => {
-                            log::info!("Reloaded tab: {:?}", path);
-                            // The matches follow the text, without the jump
-                            // `maybe_rebuild_search` makes for a new query.
-                            if searched {
-                                self.search.active_match_index = tab.rebuild_search_after_reload(
-                                    &self.search.query,
-                                    active_start,
-                                    &change,
-                                );
-                            }
-                        }
-                    }
-                }
+            if let Some(error) =
+                reload_tabs_showing(&mut self.tabs, self.active_tab, &mut self.search, &path)
+            {
+                self.error_message = Some(error);
             }
         }
 
@@ -6718,7 +6776,7 @@ impl MarkdownApp {
                             .content_version(tab.content_version)
                             .pending_scroll_offset(pending)
                             .measure_to_source(measure_target)
-                            .scroll_anchor(tab.reload_anchor)
+                            .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
                             .scroll_source(egui::scroll_area::ScrollSource {
                                 scroll_bar: true,
                                 drag: egui::scroll_area::DragScroll::Never,
@@ -8114,6 +8172,49 @@ fn edit_scrollbar_strip(inner_rect: egui::Rect, scroll: &egui::style::ScrollStyl
 const SELFTEST_SETTLE_FRAME: usize = 30;
 const SELFTEST_DUMP_FRAME: usize = 120;
 const SELFTEST_EXIT_FRAME: usize = 140;
+
+/// Reload every tab of `tabs` that shows `path`; returns the error of a reload
+/// that failed. A tab with unsaved Edit-mode edits is left alone
+/// (dirty-reload suppression, mirroring the dsh-better-sidebar editor), and
+/// identical content, such as our own save echoing back through the watcher,
+/// is not reloaded at all (`Tab::reload`). With the find bar open, the active
+/// tab's matches follow the text and keep the active one, without the jump
+/// `maybe_rebuild_search` makes for a new query (devlog 157). Another tab on
+/// the same file is not the find bar's.
+fn reload_tabs_showing(
+    tabs: &mut [Tab],
+    active_tab: usize,
+    search: &mut SearchState,
+    path: &Path,
+) -> Option<String> {
+    let mut failed = None;
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        if tab.path != path {
+            continue;
+        }
+        if tab.is_editing && tab.content != tab.saved_content {
+            log::info!("Skipping reload of dirty edit tab: {:?}", path);
+            continue;
+        }
+        let searched = search.is_open && index == active_tab;
+        let active_start = searched
+            .then(|| tab.search_matches.get(search.active_match_index))
+            .flatten()
+            .map(|found| found.byte_start);
+        match tab.reload() {
+            Err(error) => failed = Some(format!("Unable to reload {}: {error}", path.display())),
+            Ok(None) => {}
+            Ok(Some(change)) => {
+                log::info!("Reloaded tab: {:?}", path);
+                if searched {
+                    search.active_match_index =
+                        tab.rebuild_search_after_reload(&search.query, active_start, &change);
+                }
+            }
+        }
+    }
+    failed
+}
 
 impl eframe::App for MarkdownApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -11045,13 +11146,20 @@ mod tests {
         assert_eq!(tab.jumped_header.unwrap().landed_at, Some(4400.0));
         assert_eq!(tab.active_header, Some(2));
 
-        // A `#fragment` link to a heading pins it the same way, and a reload
-        // drops the pin.
+        // A `#fragment` link to a heading pins it the same way. A reload
+        // keeps the pin while the heading's line is unchanged, and it lands
+        // anew (devlog 157).
         assert!(apply_fragment_navigation(&mut tab, "four"));
         assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(3));
         fs::write(&tab.path, format!("{}\nmore\n", tab.content)).unwrap();
         assert!(tab.reload().unwrap().is_some());
-        assert_eq!(tab.jumped_header, None);
+        assert_eq!(
+            tab.jumped_header,
+            Some(JumpedHeader {
+                index: 3,
+                landed_at: None
+            })
+        );
     }
 
     /// A reload of the bytes already shown (an agent rewriting a file
@@ -12954,7 +13062,7 @@ mod tests {
                         .content_version(tab.content_version)
                         .pending_scroll_offset(pending)
                         .measure_to_source(measure_target)
-                        .scroll_anchor(tab.reload_anchor)
+                        .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
                         .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
                     let body = ui.text_style_height(&egui::TextStyle::Body);
                     tab.record_preview_pass(&output, body);
@@ -13039,7 +13147,7 @@ mod tests {
         .unwrap();
         assert!(tab.reload().unwrap().is_some());
         assert!(matches!(
-            tab.reload_anchor,
+            tab.reload_anchor.as_ref().map(|held| held.anchor),
             Some(ScrollAnchor::Source { .. })
         ));
         preview_pass(&ctx, &mut tab, 400.0);
@@ -13134,7 +13242,7 @@ mod tests {
         let grown = format!("{}{}", tab.content, numbered_paragraphs("Appended", 6));
         fs::write(&document, grown).unwrap();
         assert!(tab.reload().unwrap().is_some());
-        assert_eq!(tab.reload_anchor, Some(ScrollAnchor::End));
+        assert_eq!(tab.reload_anchor, Some(ReloadAnchor::end()));
         for _ in 0..3 {
             preview_pass(&ctx, &mut tab, 400.0);
         }
@@ -13212,10 +13320,15 @@ mod tests {
         let document = reload_test_folder("find");
         let old = "intro\n\nneedle one\n\nneedle two\n\nneedle three\n";
         fs::write(&document, old).unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        tab.rebuild_search("needle");
-        assert_eq!(tab.search_matches.len(), 3);
-        let active_start = Some(tab.search_matches[1].byte_start);
+        let mut tabs = vec![Tab::new(document.clone()).unwrap()];
+        tabs[0].rebuild_search("needle");
+        assert_eq!(tabs[0].search_matches.len(), 3);
+        let mut search = SearchState {
+            is_open: true,
+            query: "needle".into(),
+            active_match_index: 1,
+            ..Default::default()
+        };
 
         // A match is added above the active one, and text in between.
         fs::write(
@@ -13223,18 +13336,251 @@ mod tests {
             "needle zero\n\nintro\n\nneedle one\n\nmore text\n\nneedle two\n\nneedle three\n",
         )
         .unwrap();
-        let change = tab.reload().unwrap().expect("the text changed");
-        let active = tab.rebuild_search_after_reload("needle", active_start, &change);
+        assert_eq!(
+            reload_tabs_showing(&mut tabs, 0, &mut search, &document),
+            None
+        );
+        let tab = &tabs[0];
         assert_eq!(tab.search_matches.len(), 4);
-        assert_eq!(active, 2, "still on \"needle two\"");
-        assert!(tab.content[tab.search_matches[active].byte_start..].starts_with("needle two"));
+        assert_eq!(search.active_match_index, 2, "still on \"needle two\"");
+        assert!(tab.content[tab.search_matches[2].byte_start..].starts_with("needle two"));
 
         // The active match deleted: the next one takes its place.
-        let active_start = Some(tab.search_matches[2].byte_start);
         fs::write(&document, "needle zero\n\nintro\n\nneedle three\n").unwrap();
-        let change = tab.reload().unwrap().expect("the text changed");
-        let active = tab.rebuild_search_after_reload("needle", active_start, &change);
-        assert!(tab.content[tab.search_matches[active].byte_start..].starts_with("needle three"));
+        assert_eq!(
+            reload_tabs_showing(&mut tabs, 0, &mut search, &document),
+            None
+        );
+        let tab = &tabs[0];
+        let active = tab.search_matches[search.active_match_index].byte_start;
+        assert!(tab.content[active..].starts_with("needle three"));
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_second_tab_on_the_same_file_leaves_the_find_bar_alone() {
+        let document = reload_test_folder("two-tabs");
+        fs::write(
+            &document,
+            "intro\n\nneedle one\n\nneedle two\n\nneedle three\n",
+        )
+        .unwrap();
+        // The active tab first or second: the other one's reload must not
+        // set the bar's active match from its own matches.
+        for active_tab in [0, 1] {
+            fs::write(
+                &document,
+                "intro\n\nneedle one\n\nneedle two\n\nneedle three\n",
+            )
+            .unwrap();
+            let mut tabs = vec![
+                Tab::new(document.clone()).unwrap(),
+                Tab::new(document.clone()).unwrap(),
+            ];
+            tabs[active_tab].rebuild_search("needle");
+            let mut search = SearchState {
+                is_open: true,
+                query: "needle".into(),
+                active_match_index: 1,
+                ..Default::default()
+            };
+            fs::write(
+                &document,
+                "needle zero\n\nintro\n\nneedle one\n\nneedle two\n\nneedle three\n",
+            )
+            .unwrap();
+            assert_eq!(
+                reload_tabs_showing(&mut tabs, active_tab, &mut search, &document),
+                None
+            );
+            assert!(tabs
+                .iter()
+                .all(|tab| tab.content.starts_with("needle zero")));
+            assert_eq!(
+                search.active_match_index, 2,
+                "active tab {active_tab}: still on \"needle two\""
+            );
+        }
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_file_rewritten_in_stages_brings_the_reader_back() {
+        // An agent empties the file before writing it, or writes it in
+        // parts: the reader comes back to the text they were reading.
+        for (name, part) in [("emptied", 0), ("a quarter first", 4)] {
+            let document = reload_test_folder("stages");
+            let full = numbered_paragraphs("Paragraph", 60);
+            fs::write(&document, &full).unwrap();
+            let ctx = egui::Context::default();
+            let mut tab = tab_at(&ctx, &document, 1200.0);
+            let (text, delta) = top_of_pane(&tab);
+            let partial = if part == 0 {
+                String::new()
+            } else {
+                full[..full.len() / part].to_owned()
+            };
+            assert!(
+                !partial.contains(&text),
+                "{name}: the reader's text is gone"
+            );
+            fs::write(&document, &partial).unwrap();
+            assert!(tab.reload().unwrap().is_some());
+            for _ in 0..2 {
+                preview_pass(&ctx, &mut tab, 400.0);
+            }
+            fs::write(&document, &full).unwrap();
+            assert!(tab.reload().unwrap().is_some());
+            for _ in 0..3 {
+                preview_pass(&ctx, &mut tab, 400.0);
+            }
+            assert!(
+                (distance_above_pane(&tab, &text) - delta).abs() <= 1.0,
+                "{name}: {text:?} is {:.1} above the pane, was {delta:.1}",
+                distance_above_pane(&tab, &text)
+            );
+            fs::remove_dir_all(document.parent().unwrap()).ok();
+        }
+    }
+
+    /// How far above the top of the pane the unit (a table row, else a block)
+    /// whose text starts with `text` starts.
+    fn unit_above_pane(tab: &Tab, text: &str) -> f32 {
+        let unit = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| tab.content[unit.source.clone()].starts_with(text))
+            .expect("measured");
+        tab.scroll_offset - unit.top
+    }
+
+    #[test]
+    fn a_table_edited_while_reading_deep_in_it_keeps_the_row() {
+        let document = reload_test_folder("table");
+        let rows: String = (0..150)
+            .map(|i| format!("| row {i} cell | value {i} |\n"))
+            .collect();
+        let old = format!(
+            "Intro paragraph.\n\n| Name | Value |\n|---|---|\n{rows}\nClosing paragraph.\n"
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 2000.0);
+        let unit = tab
+            .cache
+            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .expect("a row at the top");
+        let row: String = tab.content[unit.source.clone()].chars().take(14).collect();
+        assert!(row.starts_with("| row "), "{row:?}");
+        let delta = unit_above_pane(&tab, &row);
+
+        // The header row edited: the rows on screen are unchanged.
+        let edited = old.replace("| Name | Value |", "| Name (edited) | Value |");
+        fs::write(&document, &edited).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (unit_above_pane(&tab, &row) - delta).abs() <= 1.0,
+            "header edited: {row:?} is {:.1} above the pane, was {delta:.1}",
+            unit_above_pane(&tab, &row)
+        );
+
+        // 20 rows inserted near the table's top.
+        let at = edited.find("| row 4 cell").unwrap();
+        let insert: String = (0..20)
+            .map(|k| format!("| new row {k} | added {k} |\n"))
+            .collect();
+        fs::write(
+            &document,
+            format!("{}{insert}{}", &edited[..at], &edited[at..]),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (unit_above_pane(&tab, &row) - delta).abs() <= 1.0,
+            "rows inserted: {row:?} is {:.1} above the pane, was {delta:.1}",
+            unit_above_pane(&tab, &row)
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_rewritten_block_the_reader_is_inside_keeps_the_reader_there() {
+        // A code block taller than the pane, with the reader deep inside it:
+        // no unit on screen is unchanged once its first line changes. The
+        // reader stays as far into it as before, as the pixel offset alone
+        // would keep them, rather than going to its top.
+        let document = reload_test_folder("inside");
+        let lines: String = (0..200).map(|i| format!("code line {i}\n")).collect();
+        let old = format!("Intro paragraph.\n\n```\n{lines}```\n\nAfter the code.\n");
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1500.0);
+        let delta = distance_above_pane(&tab, "code line 0");
+        assert!(delta > 1000.0, "deep inside the code block");
+        fs::write(&document, old.replacen("```\n", "```text\n", 1)).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (distance_above_pane(&tab, "code line 0") - delta).abs() <= 1.0,
+            "{:.1} into the code block, was {delta:.1}",
+            distance_above_pane(&tab, "code line 0")
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_heading_jump_that_survives_a_reload_keeps_its_outline_highlight() {
+        let document = reload_test_folder("pin");
+        let old = format!(
+            "{}## Target\n\n{}",
+            numbered_paragraphs("Paragraph", 30),
+            numbered_paragraphs("After", 30)
+        );
+        fs::write(&document, &old).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let index = tab
+            .outline_headers
+            .iter()
+            .position(|header| header.title == "Target")
+            .unwrap();
+        tab.jumped_header = Some(JumpedHeader {
+            index,
+            landed_at: Some(500.0),
+        });
+        tab.pending_header_jump = Some(PendingHeaderJump::new(&tab.outline_headers[index]));
+
+        // Headings added above: the pin follows its heading, and where it
+        // lands is decided anew.
+        fs::write(&document, format!("# New title\n\n## New section\n\n{old}")).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        let moved = tab
+            .outline_headers
+            .iter()
+            .position(|header| header.title == "Target")
+            .unwrap();
+        assert_eq!(moved, index + 2);
+        assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(moved));
+        assert_eq!(tab.jumped_header.and_then(|jump| jump.landed_at), None);
+
+        // Its line changed: not pinned any more.
+        fs::write(
+            &document,
+            tab.content.replace("## Target", "## Target, renamed"),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert!(tab.jumped_header.is_none());
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
