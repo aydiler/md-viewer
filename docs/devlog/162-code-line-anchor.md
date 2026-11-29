@@ -1,7 +1,7 @@
 # Feature: A reload keeps the code line being read
 
 **Status:** ✅ Complete
-**Branch:** `fix/code-line-anchor`
+**Branch:** `fix/code-line-anchor` (PR #343)
 **Date:** 2026-11-29
 
 ## Summary
