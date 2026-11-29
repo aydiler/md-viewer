@@ -2510,15 +2510,16 @@ impl Tab {
     /// Read the file again and show it, unless its text is the one shown:
     /// an agent rewriting a file unchanged, or our own save echoing back
     /// through the watcher, then keeps the layout, the outline's folds and
-    /// the scroll position (devlog 157). Returns whether the text changed.
-    fn reload(&mut self) -> io::Result<bool> {
+    /// the scroll position (devlog 157). Returns the change when the text
+    /// changed.
+    fn reload(&mut self) -> io::Result<Option<TextChange>> {
         // Nothing on disk to reload standard input from.
         if self.is_stdin() {
-            return Ok(false);
+            return Ok(None);
         }
         let content = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
         if content == self.content {
-            return Ok(false);
+            return Ok(None);
         }
         let change = TextChange::new(&self.content, &content);
         let anchor = self.reload_anchor_for(&change);
@@ -2555,7 +2556,29 @@ impl Tab {
         if self.reload_anchor.is_some() {
             self.pending_scroll_offset = None;
         }
-        Ok(true)
+        Ok(Some(change))
+    }
+
+    /// After a reload with the find bar open: the matches of `query` in the
+    /// new text, and the index of the one to keep active, the first at or
+    /// after where the active match (at `active_start` in the old text) is
+    /// now. The bar keeps its place instead of jumping to the first match
+    /// while the reload anchor keeps the view (devlog 157).
+    fn rebuild_search_after_reload(
+        &mut self,
+        query: &str,
+        active_start: Option<usize>,
+        change: &TextChange,
+    ) -> usize {
+        self.rebuild_search(query);
+        let Some(start) = active_start else {
+            return 0;
+        };
+        let now = change.map(start).offset;
+        self.search_matches
+            .iter()
+            .position(|found| found.byte_start >= now)
+            .unwrap_or(0)
     }
 
     /// This frame's scroll requests for the preview: an offset asked for,
@@ -5439,7 +5462,6 @@ impl MarkdownApp {
             }
 
             // Reload the tab content
-            let mut active_was_reloaded = false;
             for tab in &mut self.tabs {
                 if tab.path == path {
                     // Never clobber unsaved edit-mode edits with a disk
@@ -5451,23 +5473,31 @@ impl MarkdownApp {
                         log::info!("Skipping reload of dirty edit tab: {:?}", path);
                         continue;
                     }
+                    let searched = self.search.is_open && Some(&tab.path) == active_path.as_ref();
+                    let active_start = searched
+                        .then(|| tab.search_matches.get(self.search.active_match_index))
+                        .flatten()
+                        .map(|found| found.byte_start);
                     match tab.reload() {
                         Err(error) => {
                             self.error_message =
                                 Some(format!("Unable to reload {}: {error}", path.display()));
-                            continue;
                         }
-                        Ok(false) => continue,
-                        Ok(true) => log::info!("Reloaded tab: {:?}", path),
-                    }
-                    if Some(&tab.path) == active_path.as_ref() {
-                        active_was_reloaded = true;
+                        Ok(None) => {}
+                        Ok(Some(change)) => {
+                            log::info!("Reloaded tab: {:?}", path);
+                            // The matches follow the text, without the jump
+                            // `maybe_rebuild_search` makes for a new query.
+                            if searched {
+                                self.search.active_match_index = tab.rebuild_search_after_reload(
+                                    &self.search.query,
+                                    active_start,
+                                    &change,
+                                );
+                            }
+                        }
                     }
                 }
-            }
-            if active_was_reloaded && self.search.is_open {
-                // Invalidate maybe_rebuild_search's "cached for" shadow
-                self.search.last_tab = None;
             }
         }
 
@@ -10995,7 +11025,7 @@ mod tests {
         assert!(apply_fragment_navigation(&mut tab, "four"));
         assert_eq!(tab.jumped_header.map(|jump| jump.index), Some(3));
         fs::write(&tab.path, format!("{}\nmore\n", tab.content)).unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert_eq!(tab.jumped_header, None);
     }
 
@@ -11019,13 +11049,13 @@ mod tests {
         let version = tab.content_version;
 
         fs::write(&document, "# Title\n\n## One\n\ntext\n").unwrap();
-        assert!(!tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_none());
         assert_eq!(tab.content_version, version);
         assert_eq!(tab.cache.get_header_position(&key), Some(120.0));
         assert!(tab.collapsed_headers.contains(&0));
 
         fs::write(&document, "# Title\n\n## One\n\ntext, edited\n").unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert_ne!(tab.content_version, version);
         assert_eq!(tab.cache.get_header_position(&key), None);
         fs::remove_dir_all(&root).ok();
@@ -11064,7 +11094,7 @@ mod tests {
             "# Title\n\ntext\n\n## One\n\ntext\n\n## Two\n\ntext, edited\n",
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert!(!tab.update_active_header(20.0));
         assert_eq!(tab.active_header, Some(1));
         // Unless the reloaded document has no such heading any more.
@@ -12982,7 +13012,7 @@ mod tests {
             format!("{}{old}", numbered_paragraphs("Inserted", 15)),
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert!(matches!(
             tab.reload_anchor,
             Some(ScrollAnchor::Source { .. })
@@ -13002,13 +13032,13 @@ mod tests {
             format!("{}{older}", numbered_paragraphs("Again", 5)),
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         fs::write(
             &document,
             format!("{}{}", numbered_paragraphs("Twice", 5), tab.content),
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         for _ in 0..2 {
             preview_pass(&ctx, &mut tab, 400.0);
         }
@@ -13040,7 +13070,7 @@ mod tests {
             format!("{}{edited}", numbered_paragraphs("Inserted", 4)),
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         preview_pass(&ctx, &mut tab, 400.0);
         assert!(
             (distance_above_pane(&tab, &next_text) - next_delta).abs() <= 1.0,
@@ -13062,7 +13092,7 @@ mod tests {
             format!("{}{old}", numbered_paragraphs("Inserted", 3)),
         )
         .unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert_eq!(tab.reload_anchor, None, "text inserted at the top shows");
         preview_pass(&ctx, &mut tab, 400.0);
         assert_eq!(tab.scroll_offset, 0.0);
@@ -13078,7 +13108,7 @@ mod tests {
         }
         let grown = format!("{}{}", tab.content, numbered_paragraphs("Appended", 6));
         fs::write(&document, grown).unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert_eq!(tab.reload_anchor, Some(ScrollAnchor::End));
         for _ in 0..3 {
             preview_pass(&ctx, &mut tab, 400.0);
@@ -13111,7 +13141,7 @@ mod tests {
         // Edit mode keeps the editor where it is: no anchor.
         tab.set_edit_mode(true);
         fs::write(&document, format!("Top.\n\n{old}")).unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert_eq!(tab.reload_anchor, None);
         tab.set_edit_mode(false);
         for _ in 0..4 {
@@ -13121,7 +13151,7 @@ mod tests {
         // An offset the app asks for drops an armed anchor.
         let text = tab.content.clone();
         fs::write(&document, format!("More.\n\n{text}")).unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         assert!(tab.reload_anchor.is_some());
         tab.pending_scroll_offset = Some(100.0);
         let (pending, _) = tab.take_scroll_requests();
@@ -13138,7 +13168,7 @@ mod tests {
         tab.pending_header_jump = Some(PendingHeaderJump::new(target));
         let text = tab.content.clone();
         fs::write(&document, format!("Even more.\n\n{text}")).unwrap();
-        assert!(tab.reload().unwrap());
+        assert!(tab.reload().unwrap().is_some());
         let moved = tab
             .outline_headers
             .iter()
@@ -13149,6 +13179,37 @@ mod tests {
             Some(moved.source_start)
         );
         assert_eq!(tab.reload_anchor, None);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_find_bar_keeps_its_match_across_a_reload() {
+        let document = reload_test_folder("find");
+        let old = "intro\n\nneedle one\n\nneedle two\n\nneedle three\n";
+        fs::write(&document, old).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.rebuild_search("needle");
+        assert_eq!(tab.search_matches.len(), 3);
+        let active_start = Some(tab.search_matches[1].byte_start);
+
+        // A match is added above the active one, and text in between.
+        fs::write(
+            &document,
+            "needle zero\n\nintro\n\nneedle one\n\nmore text\n\nneedle two\n\nneedle three\n",
+        )
+        .unwrap();
+        let change = tab.reload().unwrap().expect("the text changed");
+        let active = tab.rebuild_search_after_reload("needle", active_start, &change);
+        assert_eq!(tab.search_matches.len(), 4);
+        assert_eq!(active, 2, "still on \"needle two\"");
+        assert!(tab.content[tab.search_matches[active].byte_start..].starts_with("needle two"));
+
+        // The active match deleted: the next one takes its place.
+        let active_start = Some(tab.search_matches[2].byte_start);
+        fs::write(&document, "needle zero\n\nintro\n\nneedle three\n").unwrap();
+        let change = tab.reload().unwrap().expect("the text changed");
+        let active = tab.rebuild_search_after_reload("needle", active_start, &change);
+        assert!(tab.content[tab.search_matches[active].byte_start..].starts_with("needle three"));
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
