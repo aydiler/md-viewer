@@ -4967,11 +4967,20 @@ impl CommonMarkViewerInternal {
         // `<details>` (devlog 152): last frame's summary clicks, and a jump
         // target inside a closed region, change the open state now, before
         // any pass of this frame reads it.
-        let (details_digest, details_closed) = if options.details {
+        let (details_digest, details_closed, details_toggled) = if options.details {
             self.apply_details_changes(ui, cache, measure_to_source)
         } else {
-            (0, Vec::new())
+            (0, Vec::new(), false)
         };
+        // A region the reader opened or closed is their move, as a scroll is:
+        // a scroll anchor lets go, or it would push the summary just clicked
+        // away from the pointer to keep its own block in place.
+        if details_toggled {
+            if let Some(state) = scroll_cache(cache, &source_id).anchor.as_mut() {
+                state.status = ScrollAnchorStatus::Released;
+                state.pending_move = None;
+            }
+        }
         {
             let sc = scroll_cache(cache, &source_id);
             if let Some(events) = new_events {
@@ -7676,10 +7685,11 @@ impl CommonMarkViewerInternal {
         ui: &Ui,
         cache: &mut CommonMarkCache,
         reveal: Option<usize>,
-    ) -> (u64, Vec<Range<usize>>) {
+    ) -> (u64, Vec<Range<usize>>, bool) {
         let details = cache.details();
         let toggles = cache.take_details_toggles();
-        if !toggles.is_empty() {
+        let toggled = !toggles.is_empty();
+        if toggled {
             ui.ctx().data_mut(|data| {
                 for (id, open) in toggles {
                     data.insert_temp(id, open);
@@ -7687,7 +7697,7 @@ impl CommonMarkViewerInternal {
             });
         }
         if details.regions.is_empty() {
-            return (0, Vec::new());
+            return (0, Vec::new(), toggled);
         }
         if let Some(offset) = reveal {
             for index in details.regions_holding(offset) {
@@ -7719,7 +7729,7 @@ impl CommonMarkViewerInternal {
             })
             .map(|index| details.regions[index].body.clone())
             .collect();
-        (hasher.finish(), closed)
+        (hasher.finish(), closed, toggled)
     }
 
     /// The summary row of a `<details>` region: a disclosure triangle and the

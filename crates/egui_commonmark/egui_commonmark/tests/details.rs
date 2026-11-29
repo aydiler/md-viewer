@@ -11,7 +11,10 @@ use common::{FrameExt as _, PanelExt as _};
 
 use egui::{Context, Pos2, Rect, Shape};
 use egui_commonmark_backend_extended::misc::header_position_key;
-use egui_commonmark_extended::{table_cells_measured_for_test, CommonMarkCache, CommonMarkViewer};
+use egui_commonmark_extended::{
+    table_cells_measured_for_test, CommonMarkCache, CommonMarkViewer, ScrollAnchor,
+    ScrollAnchorStatus,
+};
 
 const WIDTH: f32 = 520.0;
 const VIEWPORT_HEIGHT: f32 = 600.0;
@@ -25,6 +28,7 @@ struct View {
     progressive: bool,
     details: bool,
     measure_to: Option<usize>,
+    anchor: Option<ScrollAnchor>,
 }
 
 const VIEW: View = View {
@@ -33,6 +37,7 @@ const VIEW: View = View {
     progressive: false,
     details: true,
     measure_to: None,
+    anchor: None,
 };
 
 struct Painted {
@@ -96,6 +101,7 @@ fn render_with(
                     .progressive_measure_blocks(view.progressive.then_some(2))
                     .pending_scroll_offset(view.offset)
                     .measure_to_source(view.measure_to)
+                    .scroll_anchor(view.anchor)
                     .show_scrollable("doc", ui, cache, md),
             );
         });
@@ -469,4 +475,61 @@ fn slices_and_stepwise_measurement_lay_regions_out_as_one_pass_does() {
         offset += VIEWPORT_HEIGHT * 0.37;
     }
     assert!(compared > 200, "only {compared} texts compared");
+}
+
+#[test]
+fn a_click_on_a_summary_releases_a_scroll_anchor() {
+    // After a live reload the view keeps an anchor until the reader moves.
+    // Opening a region is the reader's move too: anchored on the paragraph
+    // after it, the view would push the summary just clicked up and away.
+    let mut md = String::new();
+    for i in 0..30 {
+        md.push_str(&format!("Paragraph {i} before the region.\n\n"));
+    }
+    md.push_str(SIMPLE);
+    for i in 0..30 {
+        md.push_str(&format!("Paragraph {i} after the region.\n\n"));
+    }
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    settle(&ctx, &mut cache, &md, VIEW);
+    let region = md.find("<details>").unwrap();
+    let offset = cache.measured_block_top("doc", region).unwrap() - 100.0;
+    settle(
+        &ctx,
+        &mut cache,
+        &md,
+        View {
+            offset: Some(offset),
+            ..VIEW
+        },
+    );
+    let after = md.find("After paragraph").unwrap();
+    let after_top = cache.measured_block_top("doc", after).unwrap();
+    let view = View {
+        anchor: Some(ScrollAnchor::Source {
+            source: after,
+            delta: offset - after_top,
+        }),
+        ..VIEW
+    };
+    let before = settle(&ctx, &mut cache, &md, view);
+    assert_eq!(
+        cache.scroll_anchor_status("doc"),
+        Some(ScrollAnchorStatus::Placed)
+    );
+    let at = before.find("Summary title").rect;
+    let opened = click(&ctx, &mut cache, &md, view, at.center());
+    assert!(opened.has("Hidden body text."), "the region opened");
+    assert_eq!(
+        cache.scroll_anchor_status("doc"),
+        Some(ScrollAnchorStatus::Released)
+    );
+    let now = opened.find("Summary title").rect;
+    assert!(
+        (now.top() - at.top()).abs() <= 1.0,
+        "the summary moved from {:.1} to {:.1}",
+        at.top(),
+        now.top()
+    );
 }
