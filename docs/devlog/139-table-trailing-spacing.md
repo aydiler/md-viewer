@@ -1,6 +1,6 @@
 # Fix: the block after a long table has one position at every scroll offset
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/table-trailing-spacing`
 **Date:** 2026-11-29
 
@@ -39,3 +39,16 @@ the same position at offsets 0, 2000, 5000 and 8200 (8480 vs 8477 on `main`).
 allows 1.
 
 Mutations, all caught: no correction, correction always, flag never set.
+
+## Verification
+
+- Renderer suites with default features and with the app's feature set,
+  backend unit tests, app tests, clippy (no new warnings),
+  `visual-regression.sh` and `scroll-regression.sh`: all pass.
+- Xvfb, release builds of `main` (883677b) and the branch on a 400-row table:
+  the document pane is pixel-identical after opening, dragging a column,
+  wheel scrolling, Page Down, a find jump and a live edit. Scrolled to the end,
+  the layout from the table's last row down is the same on both; the view sits
+  3 pt lower on the branch because the document is 3 pt shorter (the measuring
+  pass, laid out below the window, skipped the last row and counted the
+  spacing on `main`).
