@@ -201,10 +201,10 @@ fn rtl_heading_sits_at_the_right_edge() {
 }
 
 #[test]
-fn rtl_paragraph_with_inline_image_keeps_the_old_path() {
-    // An image cannot live inside one galley, so this paragraph is not merged:
-    // its first text piece still starts at the left edge.
-    let doc = format!("{ENGLISH}\n\nשלום ![x](missing.png) עולם\n");
+fn rtl_paragraph_with_remote_image_keeps_the_old_path() {
+    // A remote image may be blocked, which draws a button: this paragraph is
+    // not merged, its first text piece still starts at the left edge.
+    let doc = format!("{ENGLISH}\n\nשלום ![x](https://example.com/a.png) עולם\n");
     let [painted, _] = render(&doc);
     let (left, _) = column(&painted);
     let first = find(&painted, "שלום");
@@ -809,4 +809,207 @@ fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
         patch_with(&third, faint_bg, third_at).is_some(),
         "the third row's formula needs the stripe over its patch; steps {steps:#?}"
     );
+}
+
+/// Serves `test://` images of `IMAGE_SIZE` texels, so tests need no decoder.
+struct TestImages;
+
+const IMAGE_SIZE: [usize; 2] = [40, 24];
+
+impl egui::load::ImageLoader for TestImages {
+    fn id(&self) -> &str {
+        "rtl_alignment::TestImages"
+    }
+    fn load(
+        &self,
+        _ctx: &Context,
+        uri: &str,
+        _size_hint: egui::load::SizeHint,
+    ) -> egui::load::ImageLoadResult {
+        if !uri.starts_with("test://") {
+            return Err(egui::load::LoadError::NotSupported);
+        }
+        Ok(egui::load::ImagePoll::Ready {
+            image: Arc::new(egui::ColorImage::filled(IMAGE_SIZE, egui::Color32::RED)),
+        })
+    }
+    fn forget(&self, _uri: &str) {}
+    fn forget_all(&self) {}
+    fn byte_size(&self) -> usize {
+        0
+    }
+}
+
+/// Texts and textured rectangles (images) of a frame, in screen space.
+fn texts_and_images(shapes: Vec<egui::epaint::ClippedShape>) -> (Vec<(String, Rect)>, Vec<Rect>) {
+    fn walk(shape: &Shape, texts: &mut Vec<(String, Rect)>, images: &mut Vec<Rect>) {
+        match shape {
+            Shape::Text(t) => texts.push((
+                t.galley.job.text.clone(),
+                t.galley.rect.translate(t.pos.to_vec2()),
+            )),
+            Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() => {
+                images.push(r.rect)
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, texts, images)),
+            _ => {}
+        }
+    }
+    let (mut texts, mut images) = (Vec::new(), Vec::new());
+    for clipped in shapes {
+        walk(&clipped.shape, &mut texts, &mut images);
+    }
+    (texts, images)
+}
+
+/// A context and cache whose image loaders serve `test://` images. The
+/// renderer installs egui_extras' loaders on its first frame, and the last
+/// loader added is asked first, so the test's goes in after that frame.
+fn image_context() -> (Context, CommonMarkCache) {
+    let ctx = context();
+    let mut cache = CommonMarkCache::default();
+    image_frame(&ctx, &mut cache, "", input());
+    ctx.add_image_loader(Arc::new(TestImages));
+    (ctx, cache)
+}
+
+fn image_frame(
+    ctx: &Context,
+    cache: &mut CommonMarkCache,
+    markdown: &str,
+    input: RawInput,
+) -> (Vec<(String, Rect)>, Vec<Rect>) {
+    let full = ctx.run_frame(input, |ctx| {
+        egui::CentralPanel::default().show_ctx(ctx, |ui| {
+            CommonMarkViewer::new()
+                .default_width(Some(COLUMN_WIDTH))
+                .show_scrollable("rtl-doc", ui, cache, markdown);
+        });
+    });
+    texts_and_images(full.shapes)
+}
+
+/// A local image in a right-to-left paragraph takes its place among the words
+/// of the paragraph's galley, which ends at the column's right edge (devlog
+/// 141).
+#[test]
+fn rtl_paragraph_and_heading_with_inline_image_reserve_the_image_box() {
+    for block in ["", "## "] {
+        let doc = format!("{ENGLISH}\n\n{block}שלום ![x](test://a.png) עולם\n");
+        let (ctx, mut cache) = image_context();
+        for pass in 0..3 {
+            let pass = format!("{block:?} {pass}");
+            let (texts, images) = image_frame(&ctx, &mut cache, &doc, input());
+            let english = texts
+                .iter()
+                .find(|(t, _)| t.contains("Reference paragraph"))
+                .expect("reference paragraph")
+                .1;
+            let (left, right) = (english.left(), english.left() + COLUMN_WIDTH as f32);
+            let (text, rtl) = texts
+                .iter()
+                .find(|(t, _)| t.contains("שלום"))
+                .expect("the RTL paragraph");
+            assert!(
+                text.contains("עולם"),
+                "pass {pass}: the paragraph was not merged into one galley: {text:?}"
+            );
+            assert!(
+            rtl.right() > right - 4.0 && rtl.right() <= right + 0.5 && rtl.left() > left + 100.0,
+            "pass {pass}: RTL paragraph with an image at {:.1}..{:.1}, column {left:.1}..{right:.1}",
+            rtl.left(),
+            rtl.right()
+        );
+            let [image] = images[..] else {
+                panic!("pass {pass}: expected one image, painted {images:?}")
+            };
+            assert!(
+            rtl.expand(0.5).contains_rect(image)
+                && (image.width() - IMAGE_SIZE[0] as f32).abs() < 0.5
+                && (image.height() - IMAGE_SIZE[1] as f32).abs() < 0.5,
+            "pass {pass}: image {image:?} should lie inside the paragraph {rtl:?} at its own size"
+        );
+            assert!(
+                (image.bottom() - rtl.bottom()).abs() < 1.0,
+                "pass {pass}: the image should sit on the row's bottom: {image:?} in {rtl:?}"
+            );
+        }
+    }
+}
+
+/// Clicking an image in a right-to-left paragraph opens the image viewer, as
+/// it does elsewhere.
+#[test]
+fn clicking_an_rtl_inline_image_opens_it() {
+    let doc = format!("{ENGLISH}\n\nשלום ![x](test://a.png) עולם\n");
+    let (ctx, mut cache) = image_context();
+    let mut image = None;
+    for _ in 0..3 {
+        image = image_frame(&ctx, &mut cache, &doc, input())
+            .1
+            .first()
+            .copied();
+    }
+    let at = image.expect("the image").center();
+    let event = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let moved = RawInput {
+        events: vec![egui::Event::PointerMoved(at)],
+        ..input()
+    };
+    image_frame(&ctx, &mut cache, &doc, moved);
+    assert!(cache.take_clicked_image().is_none());
+    let press = RawInput {
+        events: vec![event(true)],
+        ..input()
+    };
+    image_frame(&ctx, &mut cache, &doc, press);
+    let release = RawInput {
+        events: vec![event(false)],
+        ..input()
+    };
+    image_frame(&ctx, &mut cache, &doc, release);
+    let clicked = cache.take_clicked_image();
+    assert_eq!(
+        clicked.map(|(_, size)| size),
+        Some(vec2(IMAGE_SIZE[0] as f32, IMAGE_SIZE[1] as f32)),
+        "the click did not open the image"
+    );
+}
+
+/// An image in a right-to-left list item sits inside the item's text, which
+/// ends left of the marker on the right.
+#[test]
+fn rtl_list_item_with_inline_image_reserves_the_image_box() {
+    let doc = format!("{ENGLISH}\n\n- שלום ![x](test://a.png) עולם\n");
+    let (ctx, mut cache) = image_context();
+    for pass in 0..3 {
+        let (texts, images) = image_frame(&ctx, &mut cache, &doc, input());
+        let english = texts
+            .iter()
+            .find(|(t, _)| t.contains("Reference paragraph"))
+            .expect("reference paragraph")
+            .1;
+        let right = english.left() + COLUMN_WIDTH as f32;
+        let (text, item) = texts
+            .iter()
+            .find(|(t, _)| t.contains("שלום"))
+            .expect("the RTL item");
+        assert!(
+            text.contains("עולם") && item.right() < right - 4.0 && item.right() > right - 60.0,
+            "pass {pass}: item text {text:?} at {item:?} should be one galley ending left of the marker"
+        );
+        let [image] = images[..] else {
+            panic!("pass {pass}: expected one image, painted {images:?}")
+        };
+        assert!(
+            item.expand(0.5).contains_rect(image)
+                && (image.width() - IMAGE_SIZE[0] as f32).abs() < 0.5,
+            "pass {pass}: image {image:?} should lie inside the item's text {item:?}"
+        );
+    }
 }

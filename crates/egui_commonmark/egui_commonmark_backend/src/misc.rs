@@ -3612,6 +3612,12 @@ impl CommonMarkCache {
 
     /// Take the clicked image texture id and size (if any). Returns `Some` once per click.
     /// The texture is owned by egui's loader; the id is valid for as long as it stays loaded.
+    /// Open the image viewer on an image the renderer painted itself.
+    #[doc(hidden)]
+    pub fn set_clicked_image(&mut self, texture: egui::TextureId, size: egui::Vec2) {
+        self.clicked_image = Some((texture, size));
+    }
+
     pub fn take_clicked_image(&mut self) -> Option<(egui::TextureId, egui::Vec2)> {
         self.clicked_image.take()
     }
@@ -3871,7 +3877,10 @@ impl CommonMarkCache {
         self.layout_revision = self.layout_revision.wrapping_add(1);
     }
 
-    fn observe_image_size(&mut self, uri: &str, size: egui::Vec2) {
+    /// Record the size an image painted at. The renderer calls it for images
+    /// it paints itself (right-to-left text, devlog 141).
+    #[doc(hidden)]
+    pub fn observe_image_size(&mut self, uri: &str, size: egui::Vec2) {
         match self.image_sizes.insert(uri.to_owned(), size) {
             // A later size change invalidates measurements taken against the
             // previous one.
