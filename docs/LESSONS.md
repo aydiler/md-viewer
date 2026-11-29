@@ -21,6 +21,13 @@ cache.add_link_hook("#section");
 ```
 **Files:** `src/main.rs`
 
+### Code in a pass egui discards still runs: don't latch a position there
+**Context:** Devlog 157 — the outline's pinned heading was dropped when a reload anchor moved the view.
+
+**Root cause:** the anchor's move is found inside the scroll area, so it applies on the next pass, and the pass that found it is discarded (`request_discard`). The app's code still ran in that pass: the outline settled its pin at the old offset, and the rerun's new offset unpinned it. A test that updated the outline once per frame, after both passes, never saw that pass.
+
+**Fix:** settle only when no move is pending (`scroll_anchor_moving`). In tests, run per-pass app logic inside the pass closure, as the app does.
+
 ### A test that looks a tab up by path must use the tab's own path
 **Context:** Devlog 157 — two reload tests passed on Linux and failed on windows-latest, with nothing reloaded.
 

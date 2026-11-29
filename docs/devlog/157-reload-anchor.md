@@ -209,6 +209,28 @@ or end is still bounded by the 50 ms timeout.
   last block's last event: text removed before the first block or after the
   last left no mark. Both get a wedge now.
 
+### Second review
+
+- **The pin settled in a discarded pass.** The anchor's move is found inside
+  the scroll area and applies on the next pass, and the pass that found it
+  is discarded. The app's code still runs in that pass, so the outline
+  settled the pin at the old offset, and the rerun's offset unpinned it: a
+  reader who clicked a heading lost its highlight when an agent added text
+  above it. The pin now settles only when the anchor has no move pending
+  (`CommonMarkCache::scroll_anchor_moving`). My first test updated the
+  outline once per frame, after both passes, and passed without the fix;
+  the test now updates it inside each pass, as `render_tab_content` does.
+- **Marks after a staged rewrite.** They came from the stage in between, so
+  a file emptied and written back had every block marked. While the anchor
+  has a base, the marks are the base's diff to the new text: what changed
+  for the reader. The same diff maps the anchor, so it runs once.
+- **`ScrollableCache` is `#[non_exhaustive]`.** It is built with `Default`
+  only, and new fields no longer break code outside the crate.
+- **Still one unit:** a long code block or paragraph, and a table inside a
+  list item or quote. Lines inserted inside one above the reader move what
+  they read, as the pixel offset did. The status says `Placed`: the view is
+  at the anchor, which there is the block.
+
 ## Architecture
 
 ```rust
@@ -310,7 +332,10 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
     inside it: as far in as before;
   - review: the find bar through `reload_tabs_showing`, also with a second
     tab on the same file, before or after the active one;
-  - review: a surviving heading jump keeps its outline pin.
+  - review: a surviving heading jump keeps its outline pin;
+  - second review: the pin survives the move the anchor makes (the outline
+    updated inside each pass); after a staged rewrite back to the same text
+    nothing is marked.
 - **Mutants, each caught:**
   - renderer, by one test each: no discard, no move on a bootstrap pass,
     no release on a moved offset, no measure-through on a bootstrap pass,
@@ -320,7 +345,9 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
   - review fixes: rows resolved per block, no wedge before the first block,
     none after the last (renderer); no base kept, the delta zeroed for a
     rewritten unit, blocks instead of rows, the find bar's tab by path, the
-    pin not kept (app).
+    pin not kept (app);
+  - second review: settling while a move is pending; the marks from the
+    stage in between.
 - The two find-bar tests first failed on windows-latest: they handed
   `reload_tabs_showing` the path they wrote to, while `Tab::new` keeps the
   canonical one (`\\?\C:\…` there). They use the tab's path now; with
@@ -371,8 +398,9 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
 - Keep the math, diagram and image caches across a reload of the same file
   (with pruning by generation): the layout would not have to settle again
   after every reload, and formulas would not flicker.
-- Lines as units inside long code blocks and long paragraphs: each is one
-  unit, so text changed inside it above the reader still moves what they
-  read, as the pixel offset alone did.
+- Lines as units inside long code blocks and long paragraphs, and the rows
+  of a table inside a list item or quote: each is one unit, so text changed
+  inside it above the reader still moves what they read, as the pixel
+  offset alone did.
 - Mark changed sections in the outline, and a key to jump to the next mark.
 - Tint the changed words inside a block, where blocks are large.
