@@ -86,6 +86,18 @@
   </provides>
 
   <releases>
+    <release version="0.3.17" date="2026-11-30">
+      <description>
+        <p>A live reload keeps your place, quick open, and collapsible details blocks.</p>
+        <ul>
+          <li>When the open document is rewritten, the text you are reading stays in place, down to the table row or code line, and the changed blocks are marked</li>
+          <li>Ctrl+P opens a file in the open folder by name</li>
+          <li>&lt;details&gt; blocks open and close, as on GitHub</li>
+          <li>Tables further down a document fill the column, and large tables of short values open faster</li>
+          <li>Words beside an inline image taller than the line stay on one line</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.16" date="2026-11-29">
       <description>
         <p>An outline that follows your reading, wikilinks, folders and piped input on the command line, and smooth scrolling in large documents.</p>
