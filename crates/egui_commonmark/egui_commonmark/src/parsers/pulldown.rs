@@ -5011,9 +5011,14 @@ impl CommonMarkViewerInternal {
                 + f32::from(group_frame.inner_margin.bottom)
                 + group_frame.stroke.width * 2.0;
             table_scope_rect.max.y = table_scope_rect.min.y + reserved_height;
-            let _ = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(table_scope_rect), |ui| {
-                    let scroll_out = egui::ScrollArea::horizontal()
+            // Whether egui_extras lays out the table's last row this pass.
+            let last_row_laid_out = std::cell::Cell::new(false);
+            // `scope_builder`, but with the cursor advanced by the table's own
+            // height: see below.
+            let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_scope_rect));
+            {
+                let ui = &mut table_ui;
+                egui::ScrollArea::horizontal()
                         .id_salt(id.with("_scroll"))
                         .max_width(table_bound)
                         .auto_shrink([false, true])
@@ -5108,6 +5113,9 @@ impl CommonMarkViewerInternal {
                                             );
                                         }
                                         body.heterogeneous_rows(heights.iter().copied(), |mut row_ui| {
+                                            if row_ui.index() + 1 == table_rows.len() {
+                                                last_row_laid_out.set(true);
+                                            }
                                             let row = &table_rows[row_ui.index()];
                                                 for col in row {
                                                     row_ui.col(|ui| {
@@ -5193,9 +5201,17 @@ impl CommonMarkViewerInternal {
                                 });
                             });
                         });
-                    scroll_out
-                })
-                .inner;
+            }
+            // egui_extras' `heterogeneous_rows` adds one item spacing after the
+            // last row when it skips that row and none when it lays it out, so
+            // the table took 3 pt more whenever its last row was off screen and
+            // the block after it moved with the scroll position. Allocate what
+            // the laid-out table takes (devlog 139).
+            let mut table_rect = table_ui.min_rect();
+            if !last_row_laid_out.get() && !table_rows.is_empty() {
+                table_rect.max.y -= ui.spacing().item_spacing.y;
+            }
+            ui.advance_cursor_after_rect(table_rect);
             if let Some(measured) = measurements {
                 ui.data_mut(|data| data.insert_temp(measurements_id, measured));
             }

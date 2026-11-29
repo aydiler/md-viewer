@@ -194,12 +194,10 @@ fn a_match_in_the_first_rows_or_the_header_lands_there() {
 fn a_match_after_the_table_is_not_claimed_by_it() {
     let md = document();
     let (computed, laid_out) = computed_and_laid_out(&md, "needle", true);
-    // Text after a long table moves by one item spacing (3 px) with the
-    // scroll position: egui_extras adds the spacing after the last row when
-    // it skips that row, not when it lays it out. That predates this fix;
-    // what matters here is that the table does not record this match.
+    // Text after a long table used to move by one item spacing (3 px) with
+    // the scroll position (egui_extras' trailing row spacing, devlog 139).
     assert!(
-        (computed - laid_out).abs() <= 3.5,
+        (computed - laid_out).abs() <= 1.0,
         "the paragraph after the table: computed {computed:.1}, laid out {laid_out:.1}"
     );
 }
