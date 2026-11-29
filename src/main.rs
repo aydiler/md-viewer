@@ -576,6 +576,26 @@ fn initial_explorer_root(
         .or_else(|| std::env::current_dir().ok())
 }
 
+/// The Explorer's root at startup for `target`. Standard input leaves the
+/// Explorer as a launch without a path does: on the saved folder, or empty
+/// after Close Folder. Its tab's pseudo path lies in the current directory,
+/// which would otherwise re-root the Explorer there (from `~`, the home
+/// folder, scanned and saved as the folder).
+fn startup_explorer_root(
+    target: &StartupTarget,
+    closed: bool,
+    saved_root: Option<PathBuf>,
+    first_tab: Option<&Path>,
+) -> Option<PathBuf> {
+    let (cli_folder, cli_file, first_tab) = match target {
+        StartupTarget::Folder(folder) => (Some(folder.as_path()), None, first_tab),
+        StartupTarget::File(path) => (None, Some(path.as_path()), first_tab),
+        StartupTarget::Stdin(_) => (None, None, None),
+        StartupTarget::Session => (None, None, first_tab),
+    };
+    initial_explorer_root(closed, cli_folder, cli_file, saved_root, first_tab)
+}
+
 /// Format an epoch-seconds timestamp as a short relative time ("3m ago").
 fn format_relative_time(epoch_secs: u64, now: u64) -> String {
     let diff = now.saturating_sub(epoch_secs);
@@ -3621,17 +3641,9 @@ impl MarkdownApp {
             file_explorer.sort_order = sort_order;
         }
 
-        let (cli_folder, cli_file) = match &target {
-            StartupTarget::Folder(folder) => (Some(folder.as_path()), None),
-            StartupTarget::File(path) => (None, Some(path.as_path())),
-            // Its pseudo path lies in the directory its links resolve against.
-            StartupTarget::Stdin(_) => (None, tabs.first().map(|tab| tab.path.as_path())),
-            StartupTarget::Session => (None, None),
-        };
-        let explorer_root = initial_explorer_root(
+        let explorer_root = startup_explorer_root(
+            &target,
             persisted.explorer_closed.unwrap_or(false),
-            cli_folder,
-            cli_file,
             persisted.explorer_root,
             tabs.first().map(|tab| tab.path.as_path()),
         );
@@ -8537,16 +8549,28 @@ mod tests {
             ),
             Some(PathBuf::from("docs"))
         );
-        // Standard input's pseudo path roots the Explorer at its base
-        // directory, like a file's folder, unless the folder was closed.
+        // Standard input leaves the Explorer where a launch without a path
+        // would: the saved folder, or none after Close Folder.
+        let stdin = StartupTarget::Stdin("# Piped".to_owned());
         let stdin_doc = Path::new("cwd").join(STDIN_DOCUMENT_NAME);
         assert_eq!(
-            initial_explorer_root(false, None, Some(&stdin_doc), saved.clone(), None),
-            Some(PathBuf::from("cwd"))
+            startup_explorer_root(&stdin, false, saved.clone(), Some(&stdin_doc)),
+            saved.clone(),
+            "standard input re-rooted the Explorer"
         );
         assert_eq!(
-            initial_explorer_root(true, None, Some(&stdin_doc), saved.clone(), None),
+            startup_explorer_root(&stdin, false, saved.clone(), Some(&stdin_doc)),
+            startup_explorer_root(&StartupTarget::Session, false, saved.clone(), None)
+        );
+        assert_eq!(
+            startup_explorer_root(&stdin, true, saved.clone(), Some(&stdin_doc)),
             None
+        );
+        // With no saved folder, the current directory, as for a plain launch,
+        // not the stdin tab's pseudo path.
+        assert_eq!(
+            startup_explorer_root(&stdin, false, None, Some(&stdin_doc)),
+            std::env::current_dir().ok()
         );
         // No path on the command line: the saved root, as before.
         assert_eq!(

@@ -58,7 +58,7 @@ Explorer highlight and tab dedupe all compare it. Making it an
 are editing.
 
 Instead the stdin tab gets the pseudo path `<cwd>/<stdin>`. Its parent is the
-current directory, so links, images and the Explorer root work unchanged, and
+current directory, so links and images work unchanged, and
 it never exists on disk (`<` and `>` are not allowed in Windows file names,
 and nobody names a file `<stdin>` elsewhere). The text itself is kept in
 `Tab::stdin_markdown`:
@@ -117,10 +117,12 @@ read error is printed to the terminal (exit status 1).
 
 - **Empty stdin** opens an empty "stdin" tab, like an empty file. The welcome
   page would look as if `-` had been ignored.
-- **The Explorer root for stdin** is the current directory, unless the folder
-  was closed: the stdin document's pseudo path goes in as the "CLI file" of
-  `initial_explorer_root`, so stdin behaves like a file in the cwd. That is
-  also where its relative links point.
+- **The Explorer for stdin** stays as a launch without a path leaves it: on
+  the saved folder, or empty after Close Folder (`startup_explorer_root`).
+  The first version rooted it at the current directory, like a file there;
+  piped from `~`, that scanned the home folder ten levels deep and saved it
+  as the folder. The user chose to keep the saved folder (0.3.16 review).
+  Relative links and images still resolve against the current directory.
 - **The README** is `README.md` or `README.markdown` in any letter case,
   `.md` first; among names that differ only in case, byte order picks
   `README.md`, then `Readme.md`, then `readme.md`. A directory named
