@@ -1,15 +1,19 @@
 //! What a live reload changed, line by line (devlog 157): where a place in
 //! the old text lies in the new one, and which parts of the new text changed.
-//! `similar` diffs the lines, and its own tokens give the line starts, so a
-//! lone `\r` ends a line here exactly as it does there.
+//! A line ends at `\n`, `\r\n` or a lone `\r`, as in `similar`, and lines
+//! are compared without their line ending, so converting the line endings
+//! changes nothing. The lines both texts start and end with are paired
+//! before the diff, which sees only the stretch between them: appending to
+//! or editing part of a long document costs a pass over its bytes, not a
+//! diff of every line.
 
-use similar::{Algorithm, DiffOp, DiffTag, TextDiff};
+use similar::{Algorithm, DiffOp, DiffTag};
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How long a reload may spend diffing. Past it a valid but coarser diff
-/// comes back (longer replaced stretches), which `map` handles
-/// proportionally.
+/// How long a reload may spend diffing the stretch between the common start
+/// and end. Past it a valid but coarser diff comes back (longer replaced
+/// stretches), which `map` handles proportionally.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The line diff between the text a tab showed and the text it reloaded.
@@ -34,26 +38,60 @@ pub struct Mapped {
     pub line: usize,
     /// The line it lies on is unchanged, so the offset is exact.
     pub unchanged: bool,
+    /// The line it lies on was deleted: the offset is the text after it.
+    pub removed: bool,
 }
 
 impl TextChange {
     pub fn new(old: &str, new: &str) -> Self {
+        let (old_lines, old_ends) = split_lines(old);
+        let (new_lines, new_ends) = split_lines(new);
+        let old_text = line_texts(old, &old_lines, &old_ends);
+        let new_text = line_texts(new, &new_lines, &new_ends);
+        let prefix = old_text
+            .iter()
+            .zip(&new_text)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = old_text[prefix..]
+            .iter()
+            .rev()
+            .zip(new_text[prefix..].iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let (old_end, new_end) = (old_text.len() - suffix, new_text.len() - suffix);
         // Patience pairs the lines that occur once on each side first. Myers
         // breaks ties between equally short edit scripts as they come, and
         // across the blank lines between paragraphs it paired a deleted
         // paragraph with the next one, so an unchanged block was marked.
-        let diff = TextDiff::configure()
-            .algorithm(Algorithm::Patience)
-            .timeout(DIFF_TIMEOUT)
-            .diff_lines(old, new);
-        let (old_lines, old_blank) = lines(diff.iter_old_slices());
-        let (new_lines, new_blank) = lines(diff.iter_new_slices());
+        let middle = similar::capture_diff_slices_deadline(
+            Algorithm::Patience,
+            &old_text[prefix..old_end],
+            &new_text[prefix..new_end],
+            Some(Instant::now() + DIFF_TIMEOUT),
+        );
+        let mut ops = Vec::with_capacity(middle.len() + 2);
+        if prefix > 0 {
+            ops.push(DiffOp::Equal {
+                old_index: 0,
+                new_index: 0,
+                len: prefix,
+            });
+        }
+        ops.extend(middle.into_iter().map(|op| shifted(op, prefix)));
+        if suffix > 0 {
+            ops.push(DiffOp::Equal {
+                old_index: old_end,
+                new_index: new_end,
+                len: suffix,
+            });
+        }
         Self {
-            ops: diff.ops().to_vec(),
+            ops,
+            old_blank: blank_lines(&old_text),
+            new_blank: blank_lines(&new_text),
             old_lines,
             new_lines,
-            old_blank,
-            new_blank,
         }
     }
 
@@ -61,10 +99,12 @@ impl TextChange {
     ///
     /// - An unchanged line keeps its column.
     /// - A line in a replaced stretch maps to the line at the same fraction
-    ///   of the stretch that replaced it. A line-ending conversion or a
-    ///   reformat replaces the whole document, and its start is the top.
+    ///   of the stretch that replaced it. A reformat replaces the whole
+    ///   document, and its start is the top.
     /// - A deleted line maps to the next line with text after the deletion,
     ///   so the block found there is the one that follows it.
+    /// - The end maps to the end, unchanged only when nothing was added
+    ///   after it.
     pub fn map(&self, offset: usize) -> Mapped {
         let old_count = self.old_lines.len() - 1;
         let line = line_index(&self.old_lines, offset);
@@ -73,7 +113,8 @@ impl TextChange {
             return Mapped {
                 offset: self.new_lines[new_count],
                 line: new_count,
-                unchanged: true,
+                unchanged: self.ops.last().is_none_or(|op| op.tag() == DiffTag::Equal),
+                removed: false,
             };
         }
         let column = offset - self.old_lines[line];
@@ -87,6 +128,7 @@ impl TextChange {
                     offset: start + column.min(length),
                     line: new_line,
                     unchanged: true,
+                    removed: false,
                 }
             }
             DiffTag::Replace => {
@@ -96,6 +138,7 @@ impl TextChange {
                     offset: self.new_lines[new_line],
                     line: new_line,
                     unchanged: false,
+                    removed: false,
                 }
             }
             DiffTag::Delete | DiffTag::Insert => {
@@ -106,6 +149,7 @@ impl TextChange {
                     offset: self.new_lines[new_line],
                     line: new_line,
                     unchanged: false,
+                    removed: tag == DiffTag::Delete,
                 }
             }
         }
@@ -200,15 +244,89 @@ pub fn merge_marks(mut marks: Vec<Range<usize>>) -> Vec<Range<usize>> {
     merged
 }
 
-/// Line starts (with the total length last) and blank flags of a token list.
-fn lines<'a>(slices: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<bool>) {
+/// Each line's start (with the text's length last) and the end of its text
+/// before the line ending: `\n`, `\r\n` or a lone `\r`, as `similar` splits
+/// lines.
+fn split_lines(text: &str) -> (Vec<usize>, Vec<usize>) {
+    let bytes = text.as_bytes();
     let mut starts = vec![0];
-    let mut blank = Vec::new();
-    for slice in slices {
-        starts.push(starts[starts.len() - 1] + slice.len());
-        blank.push(slice.trim().is_empty());
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while let Some(found) = bytes[at..]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+    {
+        let end = at + found;
+        ends.push(end);
+        at = if bytes[end..].starts_with(b"\r\n") {
+            end + 2
+        } else {
+            end + 1
+        };
+        starts.push(at);
     }
-    (starts, blank)
+    if at < bytes.len() {
+        ends.push(bytes.len());
+        starts.push(bytes.len());
+    }
+    (starts, ends)
+}
+
+/// The text of each line, without its line ending.
+fn line_texts<'a>(text: &'a str, starts: &[usize], ends: &[usize]) -> Vec<&'a str> {
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, &end)| &text[start..end])
+        .collect()
+}
+
+fn blank_lines(texts: &[&str]) -> Vec<bool> {
+    texts.iter().map(|text| text.trim().is_empty()).collect()
+}
+
+/// `op` of the stretch after the first `by` lines, in whole-text lines.
+fn shifted(op: DiffOp, by: usize) -> DiffOp {
+    match op {
+        DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } => DiffOp::Equal {
+            old_index: old_index + by,
+            new_index: new_index + by,
+            len,
+        },
+        DiffOp::Delete {
+            old_index,
+            old_len,
+            new_index,
+        } => DiffOp::Delete {
+            old_index: old_index + by,
+            old_len,
+            new_index: new_index + by,
+        },
+        DiffOp::Insert {
+            old_index,
+            new_index,
+            new_len,
+        } => DiffOp::Insert {
+            old_index: old_index + by,
+            new_index: new_index + by,
+            new_len,
+        },
+        DiffOp::Replace {
+            old_index,
+            old_len,
+            new_index,
+            new_len,
+        } => DiffOp::Replace {
+            old_index: old_index + by,
+            old_len,
+            new_index: new_index + by,
+            new_len,
+        },
+    }
 }
 
 /// The line holding byte `offset`; the line count at or past the end.
@@ -257,18 +375,35 @@ mod tests {
         let new = "a\n\nnext\n";
         let (map, there) = mapped(old, new, "gone");
         assert!(!map.unchanged);
+        assert!(map.removed);
         assert_eq!(there, "next");
+        let (map, _) = mapped(old, new, "next");
+        assert!(map.unchanged && !map.removed);
+    }
+
+    #[test]
+    fn a_line_ending_conversion_changes_nothing() {
+        let old: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        for new in [old.replace('\n', "\r\n"), old.replace('\n', "\r")] {
+            let change = TextChange::new(&old, &new);
+            let (map, there) = mapped(&old, &new, "line 7");
+            assert!(map.unchanged);
+            assert_eq!(map.line, 7);
+            assert_eq!(there, "line 7");
+            assert!(change.marks().is_empty());
+            assert!(!change.changed(0..old.len()));
+        }
     }
 
     #[test]
     fn a_replaced_stretch_maps_proportionally() {
-        // A line-ending conversion replaces every line.
+        // Every line rewritten.
         let old: String = (0..10).map(|i| format!("line {i}\n")).collect();
-        let new = old.replace('\n', "\r\n");
+        let new = old.replace("line", "LINE");
         let (map, there) = mapped(&old, &new, "line 7");
-        assert!(!map.unchanged);
+        assert!(!map.unchanged && !map.removed);
         assert_eq!(map.line, 7);
-        assert_eq!(there, "line 7");
+        assert_eq!(there, "LINE 7");
         // A stretch rewritten shorter: the middle maps to the middle.
         let old = "keep\nold 1\nold 2\nold 3\nold 4\nkeep too\n";
         let new = "keep\nnew 1\nnew 2\nkeep too\n";
@@ -286,11 +421,68 @@ mod tests {
         let (map, there) = mapped("a\nlast", "a\nlast\nmore", "last");
         assert_eq!(there, "last");
         assert_eq!(map.line, 1);
-        // The end of the old text is the end of the new one.
+        // The end of the old text is the end of the new one, unchanged only
+        // when nothing was added after it.
         let change = TextChange::new("a\n", "a\nb\n");
         assert_eq!(change.map(2).offset, 4);
+        assert!(!change.map(2).unchanged);
         let change = TextChange::new("", "a\n");
         assert_eq!(change.map(0).offset, 2);
+        assert!(!change.map(0).unchanged);
+        let change = TextChange::new("a\nb\n", "x\nb\n");
+        assert!(change.map(4).unchanged);
+        assert!(TextChange::new("", "").map(0).unchanged);
+    }
+
+    #[test]
+    fn the_common_start_and_end_are_paired_before_the_diff() {
+        let lines: Vec<String> = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let old = lines.concat();
+        // Appended: one Equal for all old lines, then the insertion.
+        let appended = format!("{old}appended\n");
+        let change = TextChange::new(&old, &appended);
+        assert_eq!(change.ops.len(), 2);
+        assert_eq!(change.marks(), [old.len()..appended.len()]);
+        // Edited in the middle: equal start and end around the edit only.
+        let edited = old.replace("line 1000\n", "line one thousand\n");
+        let change = TextChange::new(&old, &edited);
+        assert_eq!(change.ops.len(), 3);
+        let at = edited.find("line one thousand").unwrap();
+        assert_eq!(change.marks(), [at..at + "line one thousand\n".len()]);
+        let (map, there) = mapped(&old, &edited, "line 1500");
+        assert!(map.unchanged);
+        assert_eq!(there, "line 1500");
+        // A line repeated at the edit is still paired once.
+        let doubled = old.replace("line 5\n", "line 5\nline 5\n");
+        let change = TextChange::new(&old, &doubled);
+        let at = doubled.find("line 5\nline 5\n").unwrap() + "line 5\n".len();
+        assert_eq!(change.marks(), [at..at + "line 5\n".len()]);
+    }
+
+    /// The costs the review measured (devlog 157), on a 1.9 MB document of
+    /// 50,000 lines: `cargo test --release -- --ignored --nocapture diff_cost`.
+    #[test]
+    #[ignore]
+    fn diff_cost() {
+        let old: String = (0..50_000)
+            .map(|i| format!("Line {i} of a long document, with words enough to be typical.\n"))
+            .collect();
+        let cases = [
+            ("one line appended", format!("{old}One more line.\n")),
+            (
+                "one line edited",
+                old.replace("Line 25000 ", "Line 25000 (edited) "),
+            ),
+            ("LF to CRLF", old.replace('\n', "\r\n")),
+            ("every line changed", old.replace("Line", "Row")),
+        ];
+        println!("{} bytes, {} lines", old.len(), 50_000);
+        for (name, new) in cases {
+            let start = Instant::now();
+            let change = TextChange::new(&old, &new);
+            let marks = change.marks().len();
+            println!("{name}: {:?} ({marks} marks)", start.elapsed());
+        }
     }
 
     #[test]
