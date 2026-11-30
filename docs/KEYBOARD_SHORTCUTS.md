@@ -39,8 +39,12 @@ With nothing typed, the palette lists recent files (the one before the current d
 |----------|--------|
 | Alt+Left | Navigate back in history |
 | Alt+Right | Navigate forward in history |
+| F7 | Go to the next change the last live reload marked |
+| Shift+F7 | Go to the previous change |
 | Click link | Navigate in current tab |
 | Ctrl+Click link | Open link in new tab |
+
+After a live reload, the count beside LIVE ("3 changes") goes to the next change on a click, and a dot marks the outline headings whose text changed.
 
 ## Search
 
