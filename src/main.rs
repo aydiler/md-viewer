@@ -3015,6 +3015,33 @@ impl Tab {
 
     /// Replace this tab's document and record a browser-like history entry.
     /// Returns whether navigation happened; failures leave history untouched.
+    /// Jump to outline heading `idx`, as an outline click does, and pin it
+    /// as the active heading.
+    fn jump_to_header(&mut self, idx: usize) {
+        let Some(header) = self.outline_headers.get(idx) else {
+            return;
+        };
+        self.jumped_header = Some(JumpedHeader {
+            index: idx,
+            landed_at: None,
+        });
+        // The renderer records the same source-stable key, so formatting
+        // and duplicate display titles cannot redirect the click.
+        let key = header_position_key(header.source_start);
+        // A recorded position scrolls at once. A heading the
+        // progressive measurement has not reached yet is measured
+        // toward over the next frames, and the post-render step jumps
+        // when its position is recorded (devlog 115). Jumping to a
+        // line-ratio estimate first would ask for an offset past the
+        // measured part, which lays out the whole document in one
+        // frame.
+        if let Some(y_pos) = self.cache.get_header_position(&key) {
+            self.pending_scroll_offset = Some((y_pos - 50.0).max(0.0));
+        } else {
+            self.pending_header_jump = Some(PendingHeaderJump::new(header));
+        }
+    }
+
     fn navigate_to_path(&mut self, target_path: &Path) -> io::Result<bool> {
         let Ok(target_path) = target_path.canonicalize() else {
             return Ok(false);
@@ -6366,27 +6393,7 @@ impl MarkdownApp {
 
         // Calculate scroll target if header was clicked
         if let Some(idx) = clicked_header_index {
-            if let Some(header) = tab.outline_headers.get(idx) {
-                tab.jumped_header = Some(JumpedHeader {
-                    index: idx,
-                    landed_at: None,
-                });
-                // The renderer records the same source-stable key, so formatting
-                // and duplicate display titles cannot redirect the click.
-                let key = header_position_key(header.source_start);
-                // A recorded position scrolls at once. A heading the
-                // progressive measurement has not reached yet is measured
-                // toward over the next frames, and the post-render step jumps
-                // when its position is recorded (devlog 115). Jumping to a
-                // line-ratio estimate first would ask for an offset past the
-                // measured part, which lays out the whole document in one
-                // frame.
-                if let Some(y_pos) = tab.cache.get_header_position(&key) {
-                    tab.pending_scroll_offset = Some((y_pos - 50.0).max(0.0));
-                } else {
-                    tab.pending_header_jump = Some(PendingHeaderJump::new(header));
-                }
-            }
+            tab.jump_to_header(idx);
         }
 
         if let Some(idx) = copy_section_index {
