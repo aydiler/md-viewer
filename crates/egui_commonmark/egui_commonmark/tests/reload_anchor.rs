@@ -1114,7 +1114,9 @@ fn a_table_in_a_list_item_keeps_the_row_being_read() {
     assert!(old[unit.source.clone()].starts_with("| row 69 cell"));
 
     let at = old.find("  | row 4 cell").unwrap();
-    let insert: String = (0..20).map(|k| format!("  | new row {k} | added {k} |\n")).collect();
+    let insert: String = (0..20)
+        .map(|k| format!("  | new row {k} | added {k} |\n"))
+        .collect();
     let new = format!("{}{insert}{}", &old[..at], &old[at..]);
     let mut cache = CommonMarkCache::default();
     let after = render(

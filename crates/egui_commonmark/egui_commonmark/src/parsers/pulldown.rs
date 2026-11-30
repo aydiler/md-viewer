@@ -6537,8 +6537,11 @@ impl CommonMarkViewerInternal {
             if let (Some(source_id), Some((key, mut rows))) =
                 (self.source_id, row_record.into_inner())
             {
-                rows.bottom =
-                    content_relative_y(table_rect.bottom(), self.render_origin_y, self.slice_start_y);
+                rows.bottom = content_relative_y(
+                    table_rect.bottom(),
+                    self.render_origin_y,
+                    self.slice_start_y,
+                );
                 scroll_cache(cache, &source_id)
                     .block_rows
                     .entry(key)
@@ -10838,7 +10841,7 @@ mod tests {
                         classes: Vec::new(),
                         attrs: Vec::new(),
                     },
-                    source_start,
+                    source_start..source_start + 16,
                     &options,
                 );
                 renderer.event(
