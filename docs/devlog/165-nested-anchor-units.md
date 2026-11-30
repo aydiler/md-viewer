@@ -1,6 +1,6 @@
 # Fix: A reload keeps the row or line being read inside list items and quotes
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `fix/nested-anchor-units`
 **Date:** 2026-11-30
 
@@ -51,3 +51,22 @@ record that starts inside an item was never used.
 - The top-level table and code tests pass unchanged.
 - Mutants: the old key lookup, no lead unit, and no trail unit each fail the
   tests.
+- Xvfb (`scratchpad/anchor/scenario-nested.sh`): a 300-line code block under
+  a list step and a 300-row table in a list item, read deep inside, with 20
+  lines or rows inserted near their tops. On `main` the top of the pane
+  jumps from line 213 to line 193, and from row 155 to row 135; on the branch
+  it stays on line 213 and row 155. The remaining differing pixels are the
+  change bar beside the changed item.
+
+## Key Discoveries
+
+- `start_tag` took only the span's start; a code block's record needs its
+  end too, so it now takes the span (one call site and one unit test).
+- An earlier crop of the scenario script's screenshots lay inside the code
+  block's background: 0 differing pixels for both binaries. Check that a
+  pixel comparison covers text before trusting a zero.
+
+## Future Improvements
+
+- Long paragraphs: their source lines are not display rows, so a unit per
+  wrapped row needs the galley's row breaks mapped to source bytes.
