@@ -10376,6 +10376,18 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_skips_details_tags_inside_list_items_and_quotes() {
+        // Devlog 164: regions inside a list item and a quote.
+        let content = "- Step\n  <details>\n  <summary>Details in item</summary>\n\n  Item details body.\n\n  </details>\n\n> <details>\n> <summary>Details in quote</summary>\n>\n> Quote details body.\n>\n> </details>\n";
+        let (_, _, hidden) = parse_document(content, Path::new("/docs/doc.md"));
+        let found = find_matches(content, "details", &hidden);
+        // Summary and body of each; the four `details` tags are hidden.
+        assert_eq!(found.len(), 4);
+        assert!(find_matches(content, "summary", &hidden).is_empty());
+        assert_eq!(find_matches(content, "details", &[]).len(), 8);
+    }
+
+    #[test]
     fn find_matches_empty_query_returns_none() {
         assert_eq!(find_matches("hello world", "", &[]), vec![]);
     }

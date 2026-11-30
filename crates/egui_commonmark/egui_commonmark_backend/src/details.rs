@@ -164,14 +164,24 @@ pub struct DetailsCollector<'s> {
     index: usize,
     /// Tags open outside HTML blocks.
     depth: usize,
-    /// The top-level HTML block being collected.
+    /// The list items and blockquotes whose blocks pair into regions, the
+    /// innermost last: an id and the depth their child blocks sit at. The
+    /// document itself is container 0 at depth 0 and is not on the stack.
+    containers: Vec<(usize, usize)>,
+    /// Containers seen so far, the document included.
+    container_count: usize,
+    /// The HTML block being collected.
     pending: Option<HtmlBlock>,
     blocks: Vec<HtmlBlock>,
 }
 
-/// A top-level HTML block: its events, its text and where the text came from.
+/// An HTML block that is a child block of the document, a list item or a
+/// blockquote: its events, its text and where the text came from.
 #[derive(Clone, Debug)]
 struct HtmlBlock {
+    /// The container it is a child block of. Only blocks of one container
+    /// pair, so a region's body lies inside that container.
+    container: usize,
     /// Event index of its `Start(HtmlBlock)`.
     start_index: usize,
     /// Event index of its `End(HtmlBlock)`.
@@ -221,17 +231,56 @@ impl<'s> DetailsCollector<'s> {
             source,
             index: 0,
             depth: 0,
+            containers: Vec::new(),
+            container_count: 1,
             pending: None,
             blocks: Vec::new(),
         }
+    }
+
+    /// The innermost container and the depth its child blocks sit at.
+    fn container(&self) -> (usize, usize) {
+        self.containers.last().copied().unwrap_or((0, 0))
+    }
+
+    /// A tag opens: a list item of a list that is a child block of the
+    /// innermost container, or a blockquote that is one, becomes the
+    /// innermost container. Blocks inside footnote and definition list
+    /// bodies and tables belong to none, and stay plain HTML.
+    fn open_tag(&mut self, tag: &Tag<'_>) {
+        let (_, child_depth) = self.container();
+        let container = match tag {
+            Tag::Item => self.depth == child_depth + 1,
+            Tag::BlockQuote(_) => self.depth == child_depth,
+            _ => false,
+        };
+        self.depth += 1;
+        if container {
+            self.containers.push((self.container_count, self.depth));
+            self.container_count += 1;
+        }
+    }
+
+    fn close_tag(&mut self) {
+        if self
+            .containers
+            .last()
+            .is_some_and(|&(_, child_depth)| child_depth == self.depth)
+        {
+            self.containers.pop();
+        }
+        self.depth = self.depth.saturating_sub(1);
     }
 
     pub fn event(&mut self, event: &Event<'_>, span: &Range<usize>) {
         let index = self.index;
         self.index += 1;
         match event {
-            Event::Start(Tag::HtmlBlock) if self.depth == 0 && self.pending.is_none() => {
+            Event::Start(Tag::HtmlBlock)
+                if self.depth == self.container().1 && self.pending.is_none() =>
+            {
                 self.pending = Some(HtmlBlock {
+                    container: self.container().0,
                     start_index: index,
                     end_index: index,
                     source: span.clone(),
@@ -251,14 +300,22 @@ impl<'s> DetailsCollector<'s> {
                 block.source.end = block.source.end.max(span.end);
                 self.blocks.push(block);
             }
-            Event::Start(_) => self.depth += 1,
-            Event::End(_) => self.depth = self.depth.saturating_sub(1),
+            Event::Start(tag) => self.open_tag(tag),
+            Event::End(_) => self.close_tag(),
             _ => {}
         }
     }
 
     pub fn finish(self) -> DetailsMap {
-        pair_blocks(&self.blocks)
+        let mut by_container: Vec<Vec<HtmlBlock>> = vec![Vec::new(); self.container_count];
+        for block in self.blocks {
+            by_container[block.container].push(block);
+        }
+        let mut pairing = Pairing::default();
+        for blocks in by_container.iter().filter(|blocks| !blocks.is_empty()) {
+            pair_blocks(blocks, &mut pairing);
+        }
+        pairing.finish()
     }
 }
 
@@ -643,19 +700,77 @@ fn region_key(summary: &str, occurrence: usize) -> u64 {
     hasher.finish()
 }
 
-fn pair_blocks(blocks: &[HtmlBlock]) -> DetailsMap {
+/// The regions of every container, as [`pair_blocks`] finds them.
+#[derive(Default)]
+struct Pairing {
+    map: DetailsMap,
+    /// The unit that opens each region, by region index.
+    head_unit: Vec<usize>,
+    /// The hidden spans of each unit.
+    hidden_by_unit: HashMap<usize, Vec<Range<usize>>>,
+    /// Regions that never closed: plain HTML.
+    unclosed: Vec<usize>,
+}
+
+impl Pairing {
+    fn finish(mut self) -> DetailsMap {
+        let map = &mut self.map;
+        // A region in a list item or quote inside another region's body:
+        // pairing saw only its own container, so give it the innermost
+        // region whose body holds it as its parent.
+        for index in 0..map.regions.len() {
+            if map.regions[index].parent.is_some() || self.unclosed.contains(&index) {
+                continue;
+            }
+            let start = self.head_unit[index];
+            map.regions[index].parent = map
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|&(other, region)| {
+                    other != index
+                        && !self.unclosed.contains(&other)
+                        && region.body.start <= start
+                        && start < region.body.end
+                })
+                .min_by_key(|(_, region)| region.body.end - region.body.start)
+                .map(|(other, _)| other);
+        }
+        // Keys: the summary and its occurrence, in document order.
+        let mut order: Vec<usize> = (0..map.regions.len())
+            .filter(|index| !self.unclosed.contains(index))
+            .collect();
+        order.sort_by_key(|&index| self.head_unit[index]);
+        let mut occurrences: HashMap<String, usize> = HashMap::new();
+        for index in order {
+            let summary = map.regions[index].summary_text();
+            let occurrence = occurrences.entry(summary.clone()).or_default();
+            map.regions[index].key = region_key(&summary, *occurrence);
+            *occurrence += 1;
+        }
+        let mut hidden: Vec<Range<usize>> = self.hidden_by_unit.into_values().flatten().collect();
+        hidden.sort_by_key(|span| (span.start, span.end));
+        hidden.dedup();
+        self.map.hidden = hidden;
+        self.map
+    }
+}
+
+/// Pair the HTML blocks of one container into regions.
+fn pair_blocks(blocks: &[HtmlBlock], pairing: &mut Pairing) {
     struct Open {
         region: usize,
         /// Event index of the last event of the opening unit.
         head_end_index: usize,
         head_end_source: usize,
     }
-    let mut map = DetailsMap::default();
+    let Pairing {
+        map,
+        head_unit,
+        hidden_by_unit,
+        unclosed: all_unclosed,
+    } = pairing;
     let mut stack: Vec<Open> = Vec::new();
-    // The unit that opens each region, and the hidden spans of each unit.
-    let mut head_unit: Vec<usize> = Vec::new();
-    let mut hidden_by_unit: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
-    let mut occurrences: HashMap<String, usize> = HashMap::new();
     // The region opened by the previous block, still waiting for a summary.
     let mut awaiting_summary: Option<(usize, usize)> = None;
 
@@ -770,27 +885,12 @@ fn pair_blocks(blocks: &[HtmlBlock]) -> DetailsMap {
 
     // A region that never closed is plain HTML: drop the unit that opens it.
     // Regions nested inside it that did close keep working.
-    let unclosed: Vec<usize> = stack.iter().map(|open| open.region).collect();
-    for region in &unclosed {
-        let unit_start = head_unit[*region];
+    for open in &stack {
+        let unit_start = head_unit[open.region];
         map.units.remove(&unit_start);
         hidden_by_unit.remove(&unit_start);
+        all_unclosed.push(open.region);
     }
-    // Keys: the summary and its occurrence, in document order.
-    for index in 0..map.regions.len() {
-        if unclosed.contains(&index) {
-            continue;
-        }
-        let summary = map.regions[index].summary_text();
-        let occurrence = occurrences.entry(summary.clone()).or_default();
-        map.regions[index].key = region_key(&summary, *occurrence);
-        *occurrence += 1;
-    }
-    let mut hidden: Vec<Range<usize>> = hidden_by_unit.into_values().flatten().collect();
-    hidden.sort_by_key(|span| (span.start, span.end));
-    hidden.dedup();
-    map.hidden = hidden;
-    map
 }
 
 #[cfg(test)]
@@ -988,15 +1088,9 @@ mod tests {
             map("<details>\n<summary>S</summary>\n\nBody\n\n</details>\n\n</details>\n");
         assert_eq!(found.regions.len(), 1);
         assert_eq!(found.units.len(), 2);
-        // In a code fence, a list or a quote.
-        for source in [
-            "```\n<details>\n<summary>S</summary>\n\nBody\n\n</details>\n```\n",
-            "- <details>\n  <summary>S</summary>\n\n  Body\n\n  </details>\n",
-            "> <details>\n> <summary>S</summary>\n>\n> Body\n>\n> </details>\n",
-        ] {
-            let (found, _) = map(source);
-            assert!(found.is_empty(), "{source:?}");
-        }
+        // In a code fence.
+        let (found, _) = map("```\n<details>\n<summary>S</summary>\n\nBody\n\n</details>\n```\n");
+        assert!(found.is_empty());
         // Other HTML first, an unclosed summary, a self-closing tag.
         for source in [
             "<p>x</p>\n<details>\n\nBody\n\n</details>\n",
@@ -1006,6 +1100,129 @@ mod tests {
             let (found, _) = map(source);
             assert!(found.is_empty(), "{source:?}");
         }
+    }
+
+    /// The regions of `source`, each as its summary and its body's events
+    /// in order, with all of md-viewer's parse options.
+    fn regions_of(source: &str) -> Vec<(String, Vec<String>)> {
+        let events: Vec<_> = Parser::new_ext(source, Options::all())
+            .into_offset_iter()
+            .collect();
+        let map = details_map(&events, source);
+        let mut opened: Vec<usize> = map.units.values().filter_map(|unit| unit.opens).collect();
+        opened.sort_by_key(|&region| map.regions[region].body.start);
+        opened
+            .into_iter()
+            .map(|region| {
+                let body = skipped(&map, &events, region)
+                    .iter()
+                    .filter_map(|(event, _)| match event {
+                        Event::Text(text) => Some(text.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                (summary(&map, region), body)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn regions_pair_inside_list_items_and_quotes() {
+        let tight =
+            "- Step\n  <details>\n  <summary>Log</summary>\n\n  line one\n\n  </details>\n- Next\n";
+        assert_eq!(
+            regions_of(tight),
+            [("Log".to_owned(), vec!["line one".to_owned()])]
+        );
+        let first_block = "- <details>\n  <summary>S</summary>\n\n  Body\n\n  </details>\n";
+        assert_eq!(
+            regions_of(first_block),
+            [("S".to_owned(), vec!["Body".to_owned()])]
+        );
+        let nested_item = "- Outer\n  - Inner\n    <details>\n    <summary>Deep</summary>\n\n    x\n\n    </details>\n";
+        assert_eq!(
+            regions_of(nested_item),
+            [("Deep".to_owned(), vec!["x".to_owned()])]
+        );
+        let quote = "> <details>\n> <summary>Q</summary>\n>\n> Body\n>\n> </details>\n";
+        assert_eq!(
+            regions_of(quote),
+            [("Q".to_owned(), vec!["Body".to_owned()])]
+        );
+        let quote_in_item =
+            "- Item\n\n  > <details>\n  > <summary>QI</summary>\n  >\n  > y\n  >\n  > </details>\n";
+        assert_eq!(
+            regions_of(quote_in_item),
+            [("QI".to_owned(), vec!["y".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn blocks_of_different_containers_never_pair() {
+        // An opener in one item and a closer in the next.
+        let across_items = "- <details>\n  <summary>S</summary>\n\n  Body\n- </details>\n";
+        assert!(regions_of(across_items).is_empty());
+        // An opener at the top level and a closer in a quote.
+        let into_quote = "<details>\n<summary>S</summary>\n\nBody\n\n> </details>\n";
+        assert!(regions_of(into_quote).is_empty());
+        // Two items, each with its own region, and the summaries' occurrences
+        // counted across them.
+        let two = "- <details>\n  <summary>S</summary>\n\n  a\n\n  </details>\n- <details>\n  <summary>S</summary>\n\n  b\n\n  </details>\n";
+        assert_eq!(
+            regions_of(two),
+            [
+                ("S".to_owned(), vec!["a".to_owned()]),
+                ("S".to_owned(), vec!["b".to_owned()])
+            ]
+        );
+        let events: Vec<_> = Parser::new_ext(two, Options::all())
+            .into_offset_iter()
+            .collect();
+        let map = details_map(&events, two);
+        assert_ne!(map.regions[0].key, map.regions[1].key);
+    }
+
+    #[test]
+    fn footnote_and_definition_bodies_stay_plain() {
+        let footnote = "Text[^1]\n\n[^1]: <details><summary>S</summary>Body</details>\n";
+        assert!(regions_of(footnote).is_empty());
+        let definition = "Term\n: <details>\n  <summary>S</summary>\n\n  Body\n\n  </details>\n";
+        assert!(regions_of(definition).is_empty());
+        // Both hold HTML blocks that would pair at the top level.
+        for (source, blocks) in [(footnote, 1), (definition, 2)] {
+            let html_blocks = Parser::new_ext(source, Options::all())
+                .filter(|event| matches!(event, Event::Start(Tag::HtmlBlock)))
+                .count();
+            assert_eq!(html_blocks, blocks, "{source:?}");
+        }
+        assert_eq!(
+            regions_of("<details><summary>S</summary>Body</details>\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_region_in_an_item_inside_another_region_has_it_as_parent() {
+        let source = "<details>\n<summary>Outer</summary>\n\n- Item\n  <details>\n  <summary>Inner</summary>\n\n  deep\n\n  </details>\n\n</details>\n";
+        let events: Vec<_> = Parser::new_ext(source, Options::all())
+            .into_offset_iter()
+            .collect();
+        let map = details_map(&events, source);
+        let outer = map
+            .regions
+            .iter()
+            .position(|r| r.summary_text() == "Outer")
+            .unwrap();
+        let inner = map
+            .regions
+            .iter()
+            .position(|r| r.summary_text() == "Inner")
+            .unwrap();
+        assert_eq!(map.regions[inner].parent, Some(outer));
+        assert_eq!(map.regions[outer].parent, None);
+        // A find match in the inner body opens both, innermost first.
+        let deep = source.find("deep").unwrap();
+        assert_eq!(map.regions_holding(deep), [inner, outer]);
     }
 
     #[test]

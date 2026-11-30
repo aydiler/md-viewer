@@ -436,8 +436,14 @@ fn slices_and_stepwise_measurement_lay_regions_out_as_one_pass_does() {
         );
     }
 
-    // Measured two blocks at a time, every region boundary is a frontier
-    // somewhere; then slices start at split points all over the document.
+    assert_slices_match(&md, &reference, extent, 200);
+}
+
+/// Measured two blocks at a time, every region boundary is a frontier
+/// somewhere; then slices start at split points all over the document, and
+/// each text they paint sits where one pass lays it out.
+fn assert_slices_match(md: &str, reference: &[(String, f32)], extent: f32, at_least: usize) {
+    let md = md.to_owned();
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
     let view = View {
@@ -474,7 +480,7 @@ fn slices_and_stepwise_measurement_lay_regions_out_as_one_pass_does() {
         }
         offset += VIEWPORT_HEIGHT * 0.37;
     }
-    assert!(compared > 200, "only {compared} texts compared");
+    assert!(compared > at_least, "only {compared} texts compared");
 }
 
 #[test]
@@ -532,4 +538,205 @@ fn a_click_on_a_summary_releases_a_scroll_anchor() {
         at.top(),
         now.top()
     );
+}
+
+// Devlog 164: regions inside list items and blockquotes.
+
+/// `body` indented as the child blocks of a container whose continuation
+/// lines start with `prefix`.
+fn nested_region(prefix: &str, summary: &str, body: &str, open: bool) -> String {
+    let tag = if open { "<details open>" } else { "<details>" };
+    [
+        tag,
+        &format!("<summary>{summary}</summary>"),
+        "",
+        body,
+        "",
+        "</details>",
+    ]
+    .iter()
+    .map(|line| {
+        if line.is_empty() {
+            prefix.trim_end().to_owned()
+        } else {
+            format!("{prefix}{line}")
+        }
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// Documents with one closed region inside a container, by where it sits.
+fn nested_cases() -> Vec<(&'static str, String)> {
+    let region = |prefix: &str| nested_region(prefix, "Nested summary", "Nested body text.", false);
+    vec![
+        (
+            "a list item",
+            format!(
+                "Intro.\n\n- First item\n{}\n- Second item\n\nAfter all.\n",
+                region("  ")
+            ),
+        ),
+        (
+            "a nested list item",
+            format!(
+                "Intro.\n\n- Outer item\n  - Inner item\n{}\n  - Inner next\n- Outer next\n\nAfter all.\n",
+                region("    ")
+            ),
+        ),
+        (
+            "a blockquote",
+            format!(
+                "Intro.\n\n> Quote lead.\n>\n{}\n>\n> Quote tail.\n\nAfter all.\n",
+                region("> ")
+            ),
+        ),
+        (
+            "a right-to-left list item",
+            format!(
+                "Intro.\n\n- نص عربي في البند\n{}\n- البند التالي\n\nAfter all.\n",
+                region("  ")
+            ),
+        ),
+        (
+            "a quote inside a list item",
+            format!(
+                "Intro.\n\n- Item lead\n\n  > Quote lead.\n  >\n{}\n  >\n  > Quote tail.\n- Item next\n\nAfter all.\n",
+                region("  > ")
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn a_region_inside_a_list_item_or_quote_opens_and_closes() {
+    for (place, md) in nested_cases() {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let closed = settle(&ctx, &mut cache, &md, VIEW);
+        assert!(closed.has("Nested summary"), "{place}: no summary row");
+        assert!(
+            !closed.has("Nested body"),
+            "{place}: the closed body was painted"
+        );
+        assert!(
+            !closed.has("details>") && !closed.has("summary>"),
+            "{place}: tags painted as HTML"
+        );
+        let after_closed = closed.find("After all").y;
+
+        let at = closed.find("Nested summary").rect.center();
+        let opened = click(&ctx, &mut cache, &md, VIEW, at);
+        assert!(
+            opened.has("Nested body"),
+            "{place}: the click did not open it"
+        );
+        let summary = opened.find("Nested summary");
+        let body = opened.find("Nested body");
+        assert!(summary.y < body.y, "{place}: body above its summary");
+        assert!(
+            opened.find("After all").y > after_closed + 10.0,
+            "{place}: opening moved nothing below"
+        );
+
+        let at = summary.rect.center();
+        let closed_again = click(&ctx, &mut cache, &md, VIEW, at);
+        assert!(!closed_again.has("Nested body"), "{place}: did not close");
+        assert!(
+            (closed_again.find("After all").y - after_closed).abs() < 0.5,
+            "{place}: closing again left the layout moved"
+        );
+
+        // Without the option the tags stay plain HTML, as before.
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let plain = settle(
+            &ctx,
+            &mut cache,
+            &md,
+            View {
+                details: false,
+                ..VIEW
+            },
+        );
+        assert!(
+            plain.has("Nested body"),
+            "{place}: body hidden without the option"
+        );
+    }
+}
+
+#[test]
+fn a_jump_target_inside_a_nested_closed_region_opens_it() {
+    for (place, md) in nested_cases() {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        settle(&ctx, &mut cache, &md, VIEW);
+        let target = md.find("Nested body").unwrap();
+        let frame = settle(
+            &ctx,
+            &mut cache,
+            &md,
+            View {
+                measure_to: Some(target),
+                ..VIEW
+            },
+        );
+        assert!(
+            frame.has("Nested body"),
+            "{place}: the jump did not open the region"
+        );
+    }
+}
+
+#[test]
+fn a_region_around_a_nested_quote_in_a_quote_laid_out_whole_stays_html() {
+    // The quote inside the item is laid out from its events up to the first
+    // `End(BlockQuote)`, the nested quote's, so the region runs past them.
+    let md = "- Item\n\n  > <details>\n  > <summary>Around</summary>\n  >\n  > > Nested quote text.\n  >\n  > Tail inside.\n  >\n  > </details>\n\nAfter all.\n";
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let frame = settle(&ctx, &mut cache, md, VIEW);
+    assert!(frame.has("Nested quote text"));
+    assert!(frame.has("After all"));
+    assert!(
+        frame.has("<details>"),
+        "the region was drawn though its events run past the collected quote"
+    );
+}
+
+#[test]
+fn slices_and_stepwise_measurement_lay_nested_regions_out_as_one_pass_does() {
+    let mut md = String::from("Intro paragraph.\n\n");
+    for i in 0..16 {
+        for (_, case) in nested_cases() {
+            md.push_str(
+                &case
+                    .replace("Intro.\n\n", "")
+                    .replace("After all.", &format!("Between {i}.")),
+            );
+            md.push('\n');
+        }
+        md.push_str(&format!(
+            "- Open item {i}\n{}\n- Item after open {i}\n\n",
+            nested_region(
+                "  ",
+                &format!("Open nested {i}"),
+                &format!(
+                    "Open nested body {i} with words enough to wrap at this width, twice over."
+                ),
+                true
+            )
+        ));
+    }
+    md.push_str("Closing paragraph.\n");
+    let reference = one_pass(&md);
+    assert!(!reference
+        .iter()
+        .any(|(text, _)| text.contains("Nested body")));
+    assert!(reference
+        .iter()
+        .any(|(text, _)| text.contains("Open nested body 3")));
+    let extent = reference.iter().map(|(_, y)| *y).fold(0.0, f32::max);
+    assert_slices_match(&md, &reference, extent, 100);
 }
