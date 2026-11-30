@@ -1,7 +1,7 @@
 # Fix: A reload keeps the row or line being read inside list items and quotes
 
 **Status:** ✅ Complete
-**Branch:** `fix/nested-anchor-units`
+**Branch:** `fix/nested-anchor-units` (PR #348)
 **Date:** 2026-11-30
 
 ## Summary
