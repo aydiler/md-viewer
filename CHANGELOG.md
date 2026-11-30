@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **A live reload keeps the line you are reading inside a long bullet point too (#353).** A list item without blank lines around it (most of an agent's plans and logs) was one piece for the reload, as a paragraph was before 0.3.20: text added early in a long bullet moved the line you were on. Each wrapped line of an item's text is now kept on its own, also when a nested list follows it.
+
 ## [0.3.20] - 2026-11-30
 
 Ctrl+P goes to headings across the open folder and marks the letters that matched, and a live reload keeps the line you are reading inside a long paragraph.
