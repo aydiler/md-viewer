@@ -1,6 +1,6 @@
 # Feature: `<details>` inside list items and blockquotes
 
-**Status:** 🚧 In progress
+**Status:** ✅ Complete
 **Branch:** `feature/nested-details`
 **Date:** 2026-11-30
 
@@ -56,6 +56,10 @@ closed body is skipped with `nth` in whatever stream lays the container out.
 - `details_unit_end` (the split point after a unit) is set only for a unit
   outside lists and quotes: inside them the unit is part of the block
   `run_events` is laying out, and its end is not that block's.
+- In a tight list item the HTML block follows the item's text with no
+  paragraph end between, so the summary row came out on the text's row
+  ("Reproduced the failure ▸ Test output"). `details_block` starts a new row
+  first when the cursor is not at the ui's left edge.
 
 ## Testing
 
@@ -72,5 +76,16 @@ closed body is skipped with `nth` in whatever stream lays the container out.
   HTML; slices and stepwise measurement lay a long document of nested
   regions out as one pass does.
 - App: the find bar skips the tags of regions in items and quotes.
-- Mutants: pairing at the top level only, no dispatch in the open quote, and
-  no fit check each fail these tests.
+- Xvfb, an agent-style run log with regions in a tight item, a nested item
+  and a quote: `main` shows the tags as text; the branch shows summary rows on
+  their own lines, and clicking each opens its body under it.
+  `scripts/scroll-regression.sh` and `scripts/visual-regression.sh` pass.
+- Mutants: pairing at the top level only, no dispatch in the open quote, no
+  fit check, and no new row in a tight item each fail these tests.
+
+## Future Improvements
+
+- Inline `<details>` (in a paragraph or a table cell), and footnote and
+  definition bodies.
+- A region in a quote laid out whole whose body holds a nested quote: lay
+  such quotes out from the full event stream instead of `delayed_events`.
