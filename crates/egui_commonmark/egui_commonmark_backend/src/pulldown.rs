@@ -84,9 +84,10 @@ pub struct ScrollableCache {
     /// item's flow. Reset wherever `split_points` are.
     pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
     /// Where the rows of each laid-out table, the lines of each code block
-    /// and the wrapped rows of each paragraph lie, keyed by the block's
-    /// source start, so a scroll anchor inside one keeps the row or line
-    /// being read (md-viewer devlogs 157, 162, 167). Reset wherever
+    /// and the wrapped rows of each paragraph and list item's lead text lie,
+    /// keyed by the block's source start, so a scroll anchor inside one
+    /// keeps the row or line being read (md-viewer devlogs 157, 162, 167,
+    /// 168). Reset wherever
     /// `split_points` are.
     pub block_rows: std::collections::BTreeMap<usize, BlockRows>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
@@ -96,12 +97,14 @@ pub struct ScrollableCache {
 }
 
 /// The rows of a table, the lines of a code block, or the wrapped rows of a
-/// paragraph, in a viewer's layout (md-viewer devlogs 157, 162, 167).
+/// paragraph or a list item's lead text, in a viewer's layout (md-viewer
+/// devlogs 157, 162, 167, 168).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockRows {
     /// Source bytes of each row, on the row's own line: from a table row's
     /// first cell to the end of its last cell's text, a code line, or a
-    /// paragraph's text from its row's first character to the next row's.
+    /// paragraph's or item's text from its row's first character to the
+    /// next row's.
     pub sources: Vec<Range<usize>>,
     /// Content y of each row's top.
     pub tops: Vec<f32>,
