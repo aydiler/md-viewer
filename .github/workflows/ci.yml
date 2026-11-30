@@ -85,6 +85,19 @@ jobs:
           cargo test --manifest-path crates/egui_commonmark/Cargo.toml -p egui_commonmark_backend_extended --all-features
           cargo test --manifest-path crates/egui_commonmark/Cargo.toml -p egui_commonmark_macros_extended
 
+      # The steps above build against crates.io epaint, which crates.io users
+      # of the fork get. The app ships the vendored epaint with its bidi layout
+      # (crates/epaint), so the renderer's tests run once more on it: tests
+      # that need it (`common::require_bidi`) run here instead of skipping, and
+      # fail if the patch did not apply (devlog 173). Last, because the patch
+      # rewrites the renderer's lockfile.
+      - name: Test renderer crates on the vendored epaint
+        env:
+          MDV_BIDI_EPAINT: "1"
+        run: |
+          cargo test --manifest-path crates/egui_commonmark/Cargo.toml -p egui_commonmark_extended --features "$RENDERER_FEATURES" \
+            --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/crates/epaint'"
+
   version-sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
