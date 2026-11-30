@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Ctrl+P goes to headings too, and marks the letters that matched (#350).** Type `#` and a few letters of a heading to list the matching headings of every file in the open folder, the current document's first; Enter opens the file at that heading, Ctrl+Enter in a new tab. The letters that matched are now marked in each row, in the file name, its folder or the heading, so it shows why a row is there. The headings are read in the background when you first type `#`, and again only for files that changed since.
+
 ## [0.3.19] - 2026-11-30
 
 Agent output with nested blocks reads better: `<details>` blocks inside list items and quotes open and close, and a live reload keeps the code line or table row you are reading inside them.
