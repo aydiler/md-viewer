@@ -45,6 +45,7 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 ### Navigation
 - **Tab System** - Open multiple documents with tab bar (Ctrl+Click links to open in new tab)
 - **In-Document Search (Ctrl+F)** - Find bar with inline highlights, Enter/Shift+Enter to cycle matches
+- **Quick Open (Ctrl+P)** - Go to a file in the open folder by a few letters of its name, or type `#` to go to a heading in any of its files; the matched letters are marked
 - **File Explorer** - Hierarchical sidebar with lazy-loading directories, sorted by name or date; freely resizable, width remembered
 - **Open Folder** - Use File → Open Folder… or `md-viewer <folder>` to choose and persist the file explorer root
 - **Standard Input** - `some-command | md-viewer -` shows Markdown piped in from another program

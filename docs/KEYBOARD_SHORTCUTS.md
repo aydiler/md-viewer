@@ -14,7 +14,7 @@
 
 | Shortcut | Action |
 |----------|--------|
-| Ctrl+P | Quick open: go to a file in the open folder by name |
+| Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
 | Ctrl+S | Save the active tab (Edit mode) |
@@ -27,11 +27,11 @@
 |----------|--------|
 | Ctrl+P | Open the palette (again: close it) |
 | ↑ / ↓ | Move the selection |
-| Enter | Open the selected file in the current tab |
-| Ctrl+Enter | Open the selected file in a new tab |
+| Enter | Open the selected file (or heading) in the current tab |
+| Ctrl+Enter | Open the selected file (or heading) in a new tab |
 | Esc | Close the palette |
 
-With nothing typed, the palette lists recent files (the one before the current document first), then the folder's files.
+With nothing typed, the palette lists recent files (the one before the current document first), then the folder's files. A query that starts with `#` lists headings instead: the current document's first, then those of every file in the folder. The letters that matched are marked.
 
 ## Navigation
 
