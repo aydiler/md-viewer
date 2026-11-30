@@ -4,6 +4,10 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-11-30
+
+Agent output with nested blocks reads better: `<details>` blocks inside list items and quotes open and close, and a live reload keeps the code line or table row you are reading inside them.
+
 ### Added
 - **A live reload keeps the code line or table row you are reading inside list items and quotes too (#348).** A code block or table nested in a list item or a blockquote, such as a build log under a step of an agent's plan, counted as one piece with the whole item: lines added inside it above where you read pushed what you were reading down. The reload now keeps that line or row in place, as it does for a code block or table on its own.
 - **`<details>` blocks inside list items and quotes open and close too (#347).** A `<details>` block nested in a list item or a blockquote, as in an agent's step-by-step log with its output folded under a step, used to show its tags as text. It now shows the same summary row as a top-level block: a click opens or closes it, the find bar, outline headings and `#links` inside a closed one open it, and it stays as you left it across a reload. `<details>` in a table cell, a footnote or a definition still shows as HTML.
