@@ -1528,6 +1528,110 @@ fn one_line_cell(
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
 
+/// A paragraph's wrapped rows as its labels are laid out (md-viewer devlog
+/// 167): the screen top of each row and the source byte of its first
+/// character, so a scroll anchor in a long paragraph keeps the row being
+/// read.
+struct ParagraphRows {
+    /// The paragraph's source start, which keys its rows.
+    start: usize,
+    /// The paragraph's source end.
+    end: usize,
+    /// Each row's screen top and the source byte it starts at.
+    rows: Vec<(f32, usize)>,
+    /// The lowest row bottom so far, on screen.
+    bottom: f32,
+}
+
+impl ParagraphRows {
+    /// Record the rows of a label's `galley`, painted at `galley_pos`, whose
+    /// text came from source bytes `source`. A row on the top of the last
+    /// one recorded continues it (the label began after other text there).
+    /// A character maps to its source byte exactly when the text is as long
+    /// as its source, else in proportion.
+    fn add_label(&mut self, galley_pos: Pos2, galley: &egui::Galley, source: &Range<usize>) {
+        let text = galley.text();
+        let exact = text.len() == source.len();
+        let mut chars = 0usize;
+        let mut byte_of = text.char_indices().map(|(at, _)| at).chain([text.len()]);
+        let mut seen = 0usize;
+        let mut byte = 0usize;
+        for placed in &galley.rows {
+            // Advance to the byte offset of character `chars`.
+            while seen <= chars {
+                match byte_of.next() {
+                    Some(at) => byte = at,
+                    None => break,
+                }
+                seen += 1;
+            }
+            let top = galley_pos.y + placed.rect().top();
+            let bottom = galley_pos.y + placed.rect().bottom();
+            let at = if exact || text.is_empty() {
+                source.start + byte
+            } else {
+                source.start + byte * source.len() / text.len()
+            }
+            .min(source.end);
+            let continues = self
+                .rows
+                .last()
+                .is_some_and(|&(last_top, _)| (top - last_top).abs() <= 0.5);
+            if !continues && at < self.end {
+                self.rows.push((top, at.max(self.start)));
+            }
+            self.bottom = self.bottom.max(bottom);
+            chars += placed.char_count_including_newline().0;
+        }
+    }
+}
+
+/// The source bytes of `piece`, a slice of `text`, whose source is `span`
+/// byte for byte.
+fn piece_span(text: &str, piece: &str, span: &Range<usize>) -> Option<Range<usize>> {
+    let offset = (piece.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
+    (text.len() == span.len() && offset + piece.len() <= text.len())
+        .then(|| span.start + offset..span.start + offset + piece.len())
+}
+
+/// What `ui.add(egui::Label::new(job))` does (egui 0.37's `Label::ui`),
+/// returning the galley and where it was painted, so a paragraph can record
+/// its wrapped rows (md-viewer devlog 167). Prose labels are never elided,
+/// so the elided tooltip is left out.
+fn add_prose_label(
+    ui: &mut Ui,
+    job: egui::text::LayoutJob,
+) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
+    let (galley_pos, galley, response) = egui::Label::new(job).layout_in_ui(ui);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
+    });
+    if ui.is_rect_visible(response.rect) {
+        let color = ui.style().visuals.text_color();
+        let underline = if response.has_focus() || response.highlighted() {
+            egui::Stroke::new(1.0, color)
+        } else {
+            egui::Stroke::NONE
+        };
+        if ui.style().interaction.selectable_labels {
+            egui::text_selection::LabelSelectionState::label_text_selection(
+                ui,
+                &response,
+                galley_pos,
+                galley.clone(),
+                color,
+                underline,
+            );
+        } else {
+            ui.painter().add(
+                egui::epaint::TextShape::new(galley_pos, galley.clone(), color)
+                    .with_underline(underline),
+            );
+        }
+    }
+    (response, galley_pos, galley)
+}
+
 /// A code block's lines as its text events arrive (devlog 162).
 struct CodeLines {
     /// The block's source start, which keys its rows.
@@ -3522,6 +3626,10 @@ pub struct CommonMarkViewerInternal {
     /// The open code block's source start and the source bytes of each of
     /// its lines so far, for a scroll anchor that keeps a line (devlog 162).
     code_lines: Option<CodeLines>,
+    /// The open paragraph's wrapped rows so far, for a scroll anchor that
+    /// keeps a row (md-viewer devlog 167); `None` when they are recorded
+    /// already or not recorded for this paragraph.
+    paragraph_rows: Option<ParagraphRows>,
 
     /// Only populated if the html_fn option has been set
     html_block: String,
@@ -3631,6 +3739,7 @@ impl CommonMarkViewerInternal {
             def_list: Default::default(),
             code_block: None,
             code_lines: None,
+            paragraph_rows: None,
             html_block: String::new(),
             is_table: false,
             is_blockquote: false,
@@ -6587,7 +6696,26 @@ impl CommonMarkViewerInternal {
                 }
                 self.next_item_rtl =
                     matches!(tag, pulldown_cmark::Tag::Item) && cache.is_rtl_block(src_span.start);
+                let paragraph = matches!(tag, pulldown_cmark::Tag::Paragraph);
                 self.start_tag(ui, tag, src_span.clone(), options);
+                // A left-to-right paragraph of prose records its wrapped rows
+                // once per layout (devlog 167), like a code block's lines.
+                self.paragraph_rows = None;
+                if paragraph && !rtl && !self.is_table && self.rtl_paragraph.is_none() {
+                    let recorded = self.source_id.is_some_and(|source_id| {
+                        scroll_cache(cache, &source_id)
+                            .block_rows
+                            .contains_key(&src_span.start)
+                    });
+                    if self.source_id.is_some() && !recorded {
+                        self.paragraph_rows = Some(ParagraphRows {
+                            start: src_span.start,
+                            end: src_span.end,
+                            rows: Vec::new(),
+                            bottom: f32::NEG_INFINITY,
+                        });
+                    }
+                }
                 if rtl {
                     if is_heading {
                         self.current_heading_rtl = true;
@@ -6784,7 +6912,7 @@ impl CommonMarkViewerInternal {
     }
 
     fn event_text(&mut self, text: CowStr, ui: &mut Ui, options: &CommonMarkOptions) {
-        self.emit_text(text, None, HighlightKind::None, ui, options);
+        self.emit_text(text, None, None, HighlightKind::None, ui, options);
     }
 
     /// How a text label about to be added to `ui`'s current row is aligned
@@ -6807,6 +6935,7 @@ impl CommonMarkViewerInternal {
         &mut self,
         text: CowStr,
         raw_heading_text: Option<&str>,
+        source: Option<Range<usize>>,
         hl: HighlightKind,
         ui: &mut Ui,
         options: &CommonMarkOptions,
@@ -6883,7 +7012,10 @@ impl CommonMarkViewerInternal {
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            ui.add(egui::Label::new(job));
+            let (_, galley_pos, galley) = add_prose_label(ui, job);
+            if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
+                rows.add_label(galley_pos, &galley, &source);
+            }
         }
     }
 
@@ -6907,7 +7039,8 @@ impl CommonMarkViewerInternal {
                 if hl == HighlightKind::Active {
                     active_y = Some(ui.cursor().top());
                 }
-                self.emit_text(segment_text.into(), None, hl, ui, options);
+                let source = piece_span(&text, segment_text, span);
+                self.emit_text(segment_text.into(), None, source, hl, ui, options);
             },
         );
         if let Some(y) = active_y {
@@ -7056,7 +7189,14 @@ impl CommonMarkViewerInternal {
                 if hl == HighlightKind::Active {
                     active_y = Some(ui.cursor().top());
                 }
-                self.emit_text(segment.rendered.into(), Some(segment.raw), hl, ui, options);
+                self.emit_text(
+                    segment.rendered.into(),
+                    Some(segment.raw),
+                    Some(segment.source_range.clone()),
+                    hl,
+                    ui,
+                    options,
+                );
                 return;
             }
 
@@ -7070,7 +7210,8 @@ impl CommonMarkViewerInternal {
                     if hl == HighlightKind::Active {
                         active_y = Some(ui.cursor().top());
                     }
-                    self.emit_text(segment_text.into(), None, hl, ui, options);
+                    let source = piece_span(segment.rendered, segment_text, &segment.source_range);
+                    self.emit_text(segment_text.into(), None, source, hl, ui, options);
                 },
             );
         });
@@ -7298,6 +7439,7 @@ impl CommonMarkViewerInternal {
                     };
                     render_rtl_block(ui, cache, block, right, max_width, options);
                 }
+                self.finish_paragraph_rows(cache);
                 self.line.try_insert_end(ui);
                 // Add extra paragraph spacing if configured
                 paragraph_end_spacing(ui, &options.typography);
@@ -7538,6 +7680,36 @@ impl CommonMarkViewerInternal {
             | pulldown_cmark::TagEnd::DefinitionListDefinition => {}
             pulldown_cmark::TagEnd::Superscript | pulldown_cmark::TagEnd::Subscript => {}
         }
+    }
+
+    /// Store the closing paragraph's wrapped rows (devlog 167) when it has
+    /// two or more: a one-row paragraph is a unit already.
+    fn finish_paragraph_rows(&mut self, cache: &mut CommonMarkCache) {
+        let (Some(rows), Some(source_id)) = (self.paragraph_rows.take(), self.source_id) else {
+            return;
+        };
+        if rows.rows.len() < 2 {
+            return;
+        }
+        let (origin, slice_start) = (self.render_origin_y, self.slice_start_y);
+        let mut sources = Vec::with_capacity(rows.rows.len());
+        for (index, &(_, at)) in rows.rows.iter().enumerate() {
+            let next = rows.rows.get(index + 1).map_or(rows.end, |&(_, next)| next);
+            sources.push(at..next.max(at));
+        }
+        scroll_cache(cache, &source_id)
+            .block_rows
+            .entry(rows.start)
+            .or_insert_with(|| BlockRows {
+                tops: rows
+                    .rows
+                    .iter()
+                    .map(|&(top, _)| content_relative_y(top, origin, slice_start))
+                    .collect(),
+                sources,
+                end: rows.end,
+                bottom: content_relative_y(rows.bottom, origin, slice_start),
+            });
     }
 
     fn end_code_block(

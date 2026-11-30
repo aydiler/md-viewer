@@ -6,6 +6,11 @@
 //! before the diff, which sees only the stretch between them: appending to
 //! or editing part of a long document costs a pass over its bytes, not a
 //! diff of every line.
+//!
+//! A replaced stretch keeps the bytes its old and new text start and end
+//! with (devlog 167): an agent that writes a paragraph as one line and adds
+//! a sentence to it replaces the line, but the text before and after the
+//! sentence is unchanged, and `map` and `changed` say so to the byte.
 
 use similar::{Algorithm, DiffOp, DiffTag};
 use std::ops::Range;
@@ -19,6 +24,10 @@ const DIFF_TIMEOUT: Duration = Duration::from_millis(50);
 /// The line diff between the text a tab showed and the text it reloaded.
 pub struct TextChange {
     ops: Vec<DiffOp>,
+    /// For each op: the bytes a replaced stretch's old and new text start
+    /// with and end with in common, each cut to a character boundary and
+    /// together no longer than the shorter text; `(0, 0)` for other ops.
+    kept: Vec<(usize, usize)>,
     /// Byte offset of each old line's start, then the old text's length.
     old_lines: Vec<usize>,
     /// The same for the new text.
@@ -36,8 +45,11 @@ pub struct Mapped {
     pub offset: usize,
     /// Its line, counted from 0.
     pub line: usize,
-    /// The line it lies on is unchanged, so the offset is exact.
+    /// The line it lies on is unchanged.
     pub unchanged: bool,
+    /// The offset is exact: its line is unchanged, or it lies in what a
+    /// replaced stretch kept at its start or end (devlog 167).
+    pub exact: bool,
     /// The line it lies on was deleted: the offset is the text after it.
     pub removed: bool,
 }
@@ -86,8 +98,24 @@ impl TextChange {
                 len: suffix,
             });
         }
+        let kept = ops
+            .iter()
+            .map(|op| match *op {
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => kept_ends(
+                    &old[old_lines[old_index]..old_lines[old_index + old_len]],
+                    &new[new_lines[new_index]..new_lines[new_index + new_len]],
+                ),
+                _ => (0, 0),
+            })
+            .collect();
         Self {
             ops,
+            kept,
             old_blank: blank_lines(&old_text),
             new_blank: blank_lines(&new_text),
             old_lines,
@@ -98,9 +126,12 @@ impl TextChange {
     /// Where byte `offset` of the old text lies in the new text.
     ///
     /// - An unchanged line keeps its column.
-    /// - A line in a replaced stretch maps to the line at the same fraction
-    ///   of the stretch that replaced it. A reformat replaces the whole
-    ///   document, and its start is the top.
+    /// - In a replaced stretch, the bytes its old and new text start and end
+    ///   with in common keep their place, exactly (devlog 167): `exact`, but
+    ///   not `unchanged`, since their line changed. Any other
+    ///   line maps to the line at the same fraction of the stretch that
+    ///   replaced it. A reformat replaces the whole document, and its start
+    ///   is the top.
     /// - A deleted line maps to the next line with text after the deletion,
     ///   so the block found there is the one that follows it.
     /// - The end maps to the end, unchanged only when nothing was added
@@ -114,6 +145,7 @@ impl TextChange {
                 offset: self.new_lines[new_count],
                 line: new_count,
                 unchanged: self.ops.last().is_none_or(|op| op.tag() == DiffTag::Equal),
+                exact: self.ops.last().is_none_or(|op| op.tag() == DiffTag::Equal),
                 removed: false,
             };
         }
@@ -128,16 +160,44 @@ impl TextChange {
                     offset: start + column.min(length),
                     line: new_line,
                     unchanged: true,
+                    exact: true,
                     removed: false,
                 }
             }
             DiffTag::Replace => {
+                let index = self.ops.partition_point(|op| op.old_range().end <= line);
+                let (prefix, suffix) = self.kept[index];
+                let (old_start, old_end) = (
+                    self.old_lines[old_range.start],
+                    self.old_lines[old_range.end],
+                );
+                let (new_start, new_end) = (
+                    self.new_lines[new_range.start],
+                    self.new_lines[new_range.end],
+                );
+                let kept_at = if offset < old_start + prefix {
+                    Some(new_start + (offset - old_start))
+                } else if offset >= old_end - suffix {
+                    Some(new_end - (old_end - offset))
+                } else {
+                    None
+                };
+                if let Some(at) = kept_at {
+                    return Mapped {
+                        offset: at,
+                        line: line_index(&self.new_lines, at),
+                        unchanged: false,
+                        exact: true,
+                        removed: false,
+                    };
+                }
                 let at = (line - old_range.start) * new_range.len() / old_range.len();
                 let new_line = new_range.start + at.min(new_range.len() - 1);
                 Mapped {
                     offset: self.new_lines[new_line],
                     line: new_line,
                     unchanged: false,
+                    exact: false,
                     removed: false,
                 }
             }
@@ -149,6 +209,7 @@ impl TextChange {
                     offset: self.new_lines[new_line],
                     line: new_line,
                     unchanged: false,
+                    exact: false,
                     removed: tag == DiffTag::Delete,
                 }
             }
@@ -156,8 +217,9 @@ impl TextChange {
     }
 
     /// Whether the reload changed the old text's bytes `range`: a line they
-    /// lie on was replaced or deleted, or text was inserted between two of
-    /// those lines.
+    /// lie on was replaced (unless they lie in what the replaced stretch
+    /// kept at its start or end) or deleted, or text was inserted between
+    /// two of those lines.
     pub fn changed(&self, range: Range<usize>) -> bool {
         let first = line_index(&self.old_lines, range.start);
         let last = line_index(
@@ -165,7 +227,7 @@ impl TextChange {
             range.end.saturating_sub(1).max(range.start),
         );
         let from = self.ops.partition_point(|op| op.old_range().end <= first);
-        for op in &self.ops[from..] {
+        for (op, &(prefix, suffix)) in self.ops[from..].iter().zip(&self.kept[from..]) {
             let (tag, old_range, _) = op.as_tag_tuple();
             if old_range.start > last {
                 break;
@@ -177,7 +239,18 @@ impl TextChange {
                         return true;
                     }
                 }
-                DiffTag::Delete | DiffTag::Replace => return true,
+                DiffTag::Replace => {
+                    let (start, end) = (
+                        self.old_lines[old_range.start],
+                        self.old_lines[old_range.end],
+                    );
+                    let inside = range.start.max(start)..range.end.min(end);
+                    let kept = inside.end <= start + prefix || inside.start >= end - suffix;
+                    if !inside.is_empty() && !kept {
+                        return true;
+                    }
+                }
+                DiffTag::Delete => return true,
             }
         }
         false
@@ -327,6 +400,28 @@ fn shifted(op: DiffOp, by: usize) -> DiffOp {
             new_len,
         },
     }
+}
+
+/// How many bytes `old` and `new` start with in common, and how many they
+/// end with in common after that, each cut back to a character boundary.
+fn kept_ends(old: &str, new: &str) -> (usize, usize) {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let room = a.len().min(b.len()) - prefix;
+    let mut suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(room)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    (prefix, suffix)
 }
 
 /// The line holding byte `offset`; the line count at or past the end.
@@ -518,6 +613,66 @@ mod tests {
         let change = TextChange::new("a\nb\n", "a\nnew\nb\n");
         assert!(change.changed(0..4));
         assert!(!change.changed(0..2));
+    }
+
+    /// A sentence added inside a paragraph written as one line: the text
+    /// before and after it keeps its place to the byte and counts as
+    /// unchanged; text that spans the insertion does not.
+    #[test]
+    fn a_replaced_line_keeps_the_text_it_starts_and_ends_with() {
+        let sentence = |i: usize| format!("Sentence number {i} of the paragraph. ");
+        let line: String = (0..40).map(sentence).collect();
+        let old = format!("# Title\n\n{}\n\nAfter.\n", line.trim_end());
+        let at = old.find("Sentence number 5 ").unwrap();
+        let added = "A new sentence the agent wrote. ";
+        let new = format!("{}{added}{}", &old[..at], &old[at..]);
+        let change = TextChange::new(&old, &new);
+        let (map, there) = mapped(&old, &new, "number 3 ");
+        assert!(map.exact && !map.unchanged, "exact, on a changed line");
+        assert_eq!(there, "number 3 ");
+        let (map, there) = mapped(&old, &new, "number 30 ");
+        assert!(map.exact, "after the insertion");
+        assert_eq!(there, "number 30 ");
+        let range = |text: &str| {
+            let start = old.find(text).unwrap();
+            start..start + text.len()
+        };
+        assert!(!change.changed(range("Sentence number 2 of the paragraph. ")));
+        assert!(!change.changed(range("Sentence number 31 of the paragraph. ")));
+        // Across the insertion point.
+        assert!(change.changed(range("number 4 of the paragraph. Sentence number 5")));
+        // The bar still marks the line.
+        let line_start = new.find("Sentence number 0").unwrap();
+        assert_eq!(change.marks().len(), 1);
+        assert_eq!(change.marks()[0].start, line_start);
+        // Rewritten in the middle: the ends keep, the middle maps
+        // proportionally and counts as changed.
+        let rewritten = old.replace("number 20 ", "NUMBER TWENTY ");
+        let change = TextChange::new(&old, &rewritten);
+        let (map, there) = mapped(&old, &rewritten, "number 35 ");
+        assert!(map.exact);
+        assert_eq!(there, "number 35 ");
+        assert!(change.changed(range("number 20 ")));
+    }
+
+    #[test]
+    fn kept_ends_stop_at_character_boundaries_and_do_not_overlap() {
+        // "é" and "è" share their first byte.
+        assert_eq!(kept_ends("café au lait", "cafè au lait"), (3, 8));
+        // An emoji differing in its last byte.
+        assert_eq!(kept_ends("a😀b", "a😁b"), (1, 1));
+        // A repeated text: prefix and suffix together fit the shorter one.
+        assert_eq!(kept_ends("aaaa", "aaaaaa"), (4, 0));
+        assert_eq!(kept_ends("abcabc", "abc"), (3, 0));
+        assert_eq!(kept_ends("", "new"), (0, 0));
+        // Over several lines: what the stretch kept maps exactly.
+        let old = "a\none two three\nfour five\nz\n";
+        let new = "a\none TWO three\nfour five six\nz\n";
+        let (map, there) = mapped(old, new, "one");
+        assert!(map.exact);
+        assert_eq!(there, "one");
+        let (map, _) = mapped(old, new, "four");
+        assert!(!map.exact, "between the two edits");
     }
 
     #[test]

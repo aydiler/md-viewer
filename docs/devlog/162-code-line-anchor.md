@@ -41,6 +41,6 @@ at the top of the pane stays there.
 
 ## Future Improvements
 
-- Long paragraphs (wrapped, so source lines are not rows) are still one
-  unit. A table or code block inside a list item or quote is split since
-  devlog 165.
+- ~~Long paragraphs (wrapped, so source lines are not rows) are still one
+  unit~~: their wrapped rows are units since devlog 167. A table or code
+  block inside a list item or quote is split since devlog 165.

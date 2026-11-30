@@ -884,7 +884,8 @@ impl ReloadAnchor {
     }
 
     /// The unit at byte `source`, `delta` points above the top of the pane,
-    /// mapped through `change`: exact on an unchanged line. Otherwise where
+    /// mapped through `change`: exact on an unchanged line, or in the text a
+    /// replaced line kept at its start or end (devlog 167). Otherwise where
     /// its text went, with `base` (the text it was taken from) kept to map
     /// from next time:
     /// - removed: what came after it at the top of the pane;
@@ -897,7 +898,8 @@ impl ReloadAnchor {
         base: impl FnOnce() -> AnchorBase,
     ) -> Self {
         let mapped = change.map(source);
-        if mapped.unchanged {
+        // Exact also where a replaced line kept the text (devlog 167).
+        if mapped.exact {
             return Self {
                 anchor: ScrollAnchor::Source {
                     source: mapped.offset,
@@ -14586,6 +14588,92 @@ mod tests {
             unit_above_pane(&tab, &line)
         );
         fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// The pane-relative distance of the row that holds byte `source`.
+    fn row_above_pane(tab: &Tab, source: usize) -> f32 {
+        let row = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&source))
+            .expect("measured");
+        tab.scroll_offset - row.top
+    }
+
+    /// Reads deep inside the long paragraph of `old`, adds `insert` at
+    /// `at`, reloads, and checks the row holding the word that started the
+    /// top row stays where it was (devlog 167).
+    fn keeps_the_row_in_a_long_paragraph(name: &str, old: &str, at: usize, insert: &str) {
+        let document = reload_test_folder(name);
+        fs::write(&document, old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1500.0);
+        let row = tab
+            .cache
+            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .expect("a row at the top");
+        assert!(
+            row.bottom - row.top < 30.0,
+            "{name}: the unit at the top is one row, not the paragraph"
+        );
+        let word = row.source.start;
+        let delta = row_above_pane(&tab, word);
+
+        let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+        fs::write(&document, &new).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert!(
+            matches!(
+                tab.reload_anchor.as_ref().map(|held| held.anchor),
+                Some(ScrollAnchor::Source { .. })
+            ),
+            "{name}: the reader is not at the end"
+        );
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let moved = if word >= at {
+            word + insert.len()
+        } else {
+            word
+        };
+        let now = row_above_pane(&tab, moved);
+        assert!(
+            (now - delta).abs() <= 1.0,
+            "{name}: the row is {now:.1} above the pane, was {delta:.1}"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_sentence_added_earlier_in_a_long_paragraph_keeps_the_line_being_read() {
+        // A paragraph written as one line, as agents write them: the
+        // sentence replaces the line in the line diff, which keeps what the
+        // line started and ended with (devlog 167).
+        let words: Vec<String> = (0..1500).map(|i| format!("w{i:04} alpha beta.")).collect();
+        let old = format!(
+            "Intro paragraph.\n\n{}\n\nClosing paragraph.\n",
+            words.join(" ")
+        );
+        let at = old.find("w0010 ").unwrap();
+        let sentence = "The agent added a sentence here, long enough to wrap the rows below it. ";
+        keeps_the_row_in_a_long_paragraph("one-line", &old, at, &sentence.repeat(3));
+        // Wrapped in the source, as people write them: new lines of their own.
+        let wrapped: String = words
+            .chunks(4)
+            .map(|chunk| chunk.join(" ") + "\n")
+            .collect();
+        let old = format!("Intro paragraph.\n\n{wrapped}\nClosing paragraph.\n");
+        let at = old.find("w0012 ").unwrap();
+        keeps_the_row_in_a_long_paragraph(
+            "hard-wrapped",
+            &old,
+            at,
+            "An added line of words,\nand another one the agent wrote.\n",
+        );
     }
 
     #[test]
