@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -1198,9 +1199,12 @@ struct QuickOpenEntry {
     /// The folder shown after the name: relative to the Explorer's root, or
     /// the whole parent path for a file outside it.
     folder: String,
+    /// The path relative to the root, or the whole path for a file outside
+    /// it: `folder`, a separator, then `name`.
+    shown_path: String,
     /// `name`, lower-cased, as characters.
     name_lower: Vec<char>,
-    /// The path relative to the root (or the whole path), lower-cased.
+    /// `shown_path`, lower-cased.
     path_lower: Vec<char>,
 }
 
@@ -1221,15 +1225,87 @@ impl QuickOpenEntry {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
-        let shown_path = relative.unwrap_or(&path).to_string_lossy().to_lowercase();
+        let shown_path = relative.unwrap_or(&path).to_string_lossy().into_owned();
         Self {
-            name_lower: name.to_lowercase().chars().collect(),
-            path_lower: shown_path.chars().collect(),
+            name_lower: lowered(&name).0,
+            path_lower: lowered(&shown_path).0,
             path,
             name,
             folder,
+            shown_path,
         }
     }
+
+    /// The letters `query` (lower-cased characters) matched, for the row:
+    /// in the name when it matches there, as `quick_open_rank` ranks it,
+    /// else in the folder and the name of the path (devlog 166).
+    fn marks(&self, query: &[char]) -> RowMarks {
+        if let Some(name) = marked_ranges(query, &self.name) {
+            return RowMarks {
+                title: name,
+                detail: Vec::new(),
+            };
+        }
+        let mut marks = RowMarks::default();
+        let Some(ranges) = marked_ranges(query, &self.shown_path) else {
+            return marks;
+        };
+        // `shown_path` is `folder`, a separator and `name`; a match on the
+        // separator marks nothing.
+        let name_start = self
+            .shown_path
+            .ends_with(&self.name)
+            .then(|| self.shown_path.len() - self.name.len());
+        for range in ranges {
+            if range.end <= self.folder.len() && self.shown_path.starts_with(&self.folder) {
+                marks.detail.push(range);
+            } else if let Some(start) = name_start.filter(|&start| range.start >= start) {
+                marks.title.push(range.start - start..range.end - start);
+            }
+        }
+        marks
+    }
+}
+
+/// The byte ranges a quick-open row draws in the mark colour: in its title
+/// (a file name or a heading) and its detail (the folder), each sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RowMarks {
+    title: Vec<std::ops::Range<usize>>,
+    detail: Vec<std::ops::Range<usize>>,
+}
+
+/// `text` lower-cased as characters, and for each of them the byte range of
+/// the character of `text` it came from. One character may lower-case to
+/// more than one (`İ` to `i̇`), so the two do not line up by index.
+fn lowered(text: &str) -> (Vec<char>, Vec<std::ops::Range<usize>>) {
+    let mut chars = Vec::with_capacity(text.len());
+    let mut sources = Vec::with_capacity(text.len());
+    for (at, original) in text.char_indices() {
+        for lower in original.to_lowercase() {
+            chars.push(lower);
+            sources.push(at..at + original.len_utf8());
+        }
+    }
+    (chars, sources)
+}
+
+/// The byte ranges of `text` whose characters the best alignment of `query`
+/// (lower-cased characters) takes, one per character, or `None` if `query`
+/// does not match.
+fn marked_ranges(query: &[char], text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let (chars, sources) = lowered(text);
+    let (_, positions) = fuzzy_match(query, &chars)?;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for position in positions {
+        let source = sources[position].clone();
+        match ranges.last_mut() {
+            // Two lower-cased characters of one original character.
+            Some(last) if last.end > source.start => last.end = last.end.max(source.end),
+            _ => ranges.push(source),
+        }
+    }
+    Some(ranges)
 }
 
 /// The palette's files: recent files first, then the folder's notes, each
@@ -1255,6 +1331,14 @@ fn quick_open_entries(
 /// at most 10. The best alignment counts, so "rd" in "red-dog" pairs the two
 /// word starts rather than the first `d`.
 fn fuzzy_score(query: &[char], text: &[char]) -> Option<i32> {
+    fuzzy_match(query, text).map(|(score, _)| score)
+}
+
+/// [`fuzzy_score`] and the positions in `text` of the alignment that scores
+/// it, one per character of `query`, ascending (devlog 166). Each step keeps
+/// the earlier position its best score came from; on a tie the nearer one,
+/// so the marked letters sit together.
+fn fuzzy_match(query: &[char], text: &[char]) -> Option<(i32, Vec<usize>)> {
     const NONE: i32 = i32::MIN / 2;
     const MAX_GAP: usize = 10;
     let is_separator = |c: char| matches!(c, '/' | '\\' | '-' | '_' | ' ' | '.');
@@ -1270,47 +1354,63 @@ fn fuzzy_score(query: &[char], text: &[char]) -> Option<i32> {
     let mut best: Vec<i32> = (0..text.len())
         .map(|j| if text[j] == first { bonus(j) } else { NONE })
         .collect();
+    // from[i][j]: where query character i (from the second on) at j found
+    // the previous character.
+    let mut from: Vec<Vec<usize>> = Vec::with_capacity(query.len().saturating_sub(1));
     for &wanted in &query[1..] {
         let mut next = vec![NONE; text.len()];
-        // The best earlier score more than MAX_GAP characters back.
+        let mut step_from = vec![0; text.len()];
+        // The best earlier score more than MAX_GAP characters back, and where.
         let mut far = NONE;
+        let mut far_at = 0;
         for j in 0..text.len() {
-            if j > MAX_GAP {
-                far = far.max(best[j - MAX_GAP - 1]);
+            if j > MAX_GAP && best[j - MAX_GAP - 1] > far {
+                far = best[j - MAX_GAP - 1];
+                far_at = j - MAX_GAP - 1;
             }
             if text[j] != wanted {
                 continue;
             }
-            let mut score = if far > NONE {
-                far - MAX_GAP as i32
+            let (mut score, mut score_from) = if far > NONE {
+                (far - MAX_GAP as i32, far_at)
             } else {
-                NONE
+                (NONE, 0)
             };
             let near = j.saturating_sub(MAX_GAP);
             for (k, &earlier) in best.iter().enumerate().take(j).skip(near) {
                 if earlier > NONE {
                     let step = if k + 1 == j { 5 } else { -((j - k - 1) as i32) };
-                    score = score.max(earlier + step);
+                    if earlier + step >= score {
+                        score = earlier + step;
+                        score_from = k;
+                    }
                 }
             }
             if score > NONE {
                 next[j] = score + bonus(j);
+                step_from[j] = score_from;
             }
         }
         best = next;
+        from.push(step_from);
     }
-    best.into_iter().filter(|&score| score > NONE).max()
+    let (end, score) = best
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, score)| score > NONE)
+        .max_by_key(|&(_, score)| score)?;
+    let mut positions = vec![end; query.len()];
+    for i in (0..from.len()).rev() {
+        positions[i] = from[i][positions[i + 1]];
+    }
+    Some((score, positions))
 }
 
 /// The entries matching `query`, best first: a match in the file name before
 /// one in the path, then by score, then the shorter name, then the path. An
 /// empty query keeps the entries' order (devlog 158).
 fn quick_open_rank(query: &str, entries: &[QuickOpenEntry]) -> Vec<usize> {
-    let query: Vec<char> = query
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let query = quick_open_query_chars(query);
     if query.is_empty() {
         return (0..entries.len()).collect();
     }
@@ -1335,6 +1435,231 @@ fn quick_open_rank(query: &str, entries: &[QuickOpenEntry]) -> Vec<usize> {
     scored.into_iter().map(|(_, _, _, index)| index).collect()
 }
 
+/// The query as the matcher takes it: lower-cased, without whitespace.
+fn quick_open_query_chars(query: &str) -> Vec<char> {
+    query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// The heading query of a palette query that starts with `#`, or `None`
+/// for a file query (devlog 166).
+fn heading_query(query: &str) -> Option<&str> {
+    query.trim_start().strip_prefix('#')
+}
+
+/// A file larger than this is left out of the heading index.
+const HEADING_SCAN_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A heading the quick-open palette can go to (devlog 166).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexedHeading {
+    level: u8,
+    title: String,
+    /// The heading's position in the file's `outline_headers`.
+    index: usize,
+}
+
+/// One file's headings, and the length and modification time of the file
+/// they were read from.
+#[derive(Debug)]
+struct IndexedFile {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    headings: Vec<IndexedHeading>,
+}
+
+/// The heading index: each file's headings by path.
+type HeadingFiles = HashMap<PathBuf, Arc<IndexedFile>>;
+
+/// The headings of `paths`, as the outline lists them. A file `previous`
+/// read at the same length and modification time keeps its headings
+/// unread; others are read and parsed. Files that cannot be read, and files
+/// over `HEADING_SCAN_MAX_BYTES`, are left out. Runs on the `heading-scan`
+/// thread.
+fn scan_headings(paths: &[PathBuf], previous: &HeadingFiles) -> HeadingFiles {
+    let mut files = HashMap::with_capacity(paths.len());
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > HEADING_SCAN_MAX_BYTES {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        if let Some(known) = previous.get(path) {
+            if modified.is_some() && known.modified == modified && known.len == meta.len() {
+                files.insert(path.clone(), Arc::clone(known));
+                continue;
+            }
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let headings = parse_headers(&String::from_utf8_lossy(&bytes))
+            .outline_headers
+            .into_iter()
+            .enumerate()
+            .map(|(index, header)| IndexedHeading {
+                level: header.level,
+                title: header.title,
+                index,
+            })
+            .collect();
+        files.insert(
+            path.clone(),
+            Arc::new(IndexedFile {
+                modified,
+                len: meta.len(),
+                headings,
+            }),
+        );
+    }
+    files
+}
+
+/// One heading row of the palette.
+#[derive(Clone, Debug)]
+struct QuickOpenHeading {
+    path: PathBuf,
+    title: String,
+    /// The heading's position in the file's `outline_headers`.
+    index: usize,
+    /// `title`, lower-cased, as characters.
+    title_lower: Vec<char>,
+    /// The file's name and folder, shown after the title.
+    detail: Arc<str>,
+}
+
+/// The palette's headings: the current document's first, in document
+/// order, then every other file's, by path.
+fn quick_open_headings(
+    root: Option<&Path>,
+    current: Option<&Path>,
+    files: &HeadingFiles,
+) -> Vec<QuickOpenHeading> {
+    let mut paths: Vec<&PathBuf> = files.keys().collect();
+    paths.sort_by_key(|path| (Some(path.as_path()) != current, *path));
+    let mut headings = Vec::new();
+    for path in paths {
+        let file = &files[path];
+        if file.headings.is_empty() {
+            continue;
+        }
+        let entry = QuickOpenEntry::new(path.clone(), root);
+        let detail: Arc<str> = if entry.folder.is_empty() {
+            entry.name.into()
+        } else {
+            format!("{} \u{b7} {}", entry.name, entry.folder).into()
+        };
+        for heading in &file.headings {
+            headings.push(QuickOpenHeading {
+                path: path.clone(),
+                title: heading.title.clone(),
+                index: heading.index,
+                title_lower: lowered(&heading.title).0,
+                detail: Arc::clone(&detail),
+            });
+        }
+    }
+    headings
+}
+
+/// The headings matching `query`, best first: by score, then the shorter
+/// title, then the given order. An empty query keeps the given order.
+fn quick_open_heading_rank(query: &str, headings: &[QuickOpenHeading]) -> Vec<usize> {
+    let query = quick_open_query_chars(query);
+    if query.is_empty() {
+        return (0..headings.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize, usize)> = headings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, heading)| {
+            fuzzy_score(&query, &heading.title_lower)
+                .map(|score| (score, heading.title_lower.len(), index))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().map(|(_, _, index)| index).collect()
+}
+
+/// What a heading index was read for: it is read again when any of these
+/// changes, so a file edited since the palette last opened shows its new
+/// headings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeadingScanKey {
+    root: Option<PathBuf>,
+    tree_version: u64,
+    /// `QuickOpenState::openings` when it was read.
+    opening: u64,
+    current: Option<PathBuf>,
+}
+
+struct HeadingIndex {
+    key: HeadingScanKey,
+    files: HeadingFiles,
+}
+
+/// A `heading-scan` thread in flight.
+struct PendingHeadingScan {
+    key: HeadingScanKey,
+    receiver: Receiver<HeadingFiles>,
+}
+
+/// Where a palette row leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QuickOpenTarget {
+    File(PathBuf),
+    /// A heading: its file, its position in the file's outline when the
+    /// index read it, and its title, which finds it if the file changed.
+    Heading {
+        path: PathBuf,
+        index: usize,
+        title: String,
+    },
+}
+
+/// Append `text` to `job`, the bytes in `marks` (sorted, on character
+/// boundaries) in `mark` colour and underlined, the rest in `format`.
+fn append_marked(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    leading_space: f32,
+    marks: &[std::ops::Range<usize>],
+    format: egui::TextFormat,
+    mark: egui::Color32,
+) {
+    let marked = egui::TextFormat {
+        color: mark,
+        underline: egui::Stroke::new(1.0, mark),
+        ..format.clone()
+    };
+    let mut leading_space = leading_space;
+    let mut at = 0;
+    let mut push = |job: &mut egui::text::LayoutJob, range: std::ops::Range<usize>, format| {
+        if !range.is_empty() {
+            job.append(&text[range], leading_space, format);
+            leading_space = 0.0;
+        }
+    };
+    for range in marks {
+        let range = range.start.max(at).min(text.len())..range.end.min(text.len());
+        if range.is_empty()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        push(job, at..range.start, format.clone());
+        push(job, range.clone(), marked.clone());
+        at = range.end;
+    }
+    push(job, at..text.len(), format);
+}
+
 /// The quick-open palette (Ctrl+P, devlog 158).
 #[derive(Default)]
 struct QuickOpenState {
@@ -1353,12 +1678,94 @@ struct QuickOpenState {
     ranked: Vec<usize>,
     /// The query `ranked` was computed for; `None` forces a ranking.
     ranked_query: Option<String>,
+    /// The marked letters of the first `QUICK_OPEN_ROWS` rows of `ranked`.
+    marks: Vec<RowMarks>,
+    /// `ranked` indexes `headings`, not `entries`: the query starts with
+    /// `#` (devlog 166).
+    heading_mode: bool,
+    headings: Vec<QuickOpenHeading>,
+    /// The `heading_index_version` the headings were built from.
+    headings_key: Option<u64>,
+    heading_index: Option<HeadingIndex>,
+    /// Bumped when a heading index lands.
+    heading_index_version: u64,
+    pending_heading_scan: Option<PendingHeadingScan>,
+    /// Bumped each time the palette opens.
+    openings: u64,
+}
+
+impl QuickOpenState {
+    /// How many rows the palette shows.
+    fn rows(&self) -> usize {
+        self.ranked.len().min(QUICK_OPEN_ROWS)
+    }
+
+    /// Row `row`'s title and detail.
+    fn row_text(&self, row: usize) -> Option<(&str, &str)> {
+        let index = *self.ranked.get(row)?;
+        if self.heading_mode {
+            let heading = self.headings.get(index)?;
+            Some((&heading.title, &heading.detail))
+        } else {
+            let entry = self.entries.get(index)?;
+            Some((&entry.name, &entry.folder))
+        }
+    }
+
+    /// Where row `row` leads.
+    fn target(&self, row: usize) -> Option<QuickOpenTarget> {
+        let index = *self.ranked.get(row)?;
+        if self.heading_mode {
+            let heading = self.headings.get(index)?;
+            Some(QuickOpenTarget::Heading {
+                path: heading.path.clone(),
+                index: heading.index,
+                title: heading.title.clone(),
+            })
+        } else {
+            let entry = self.entries.get(index)?;
+            Some(QuickOpenTarget::File(entry.path.clone()))
+        }
+    }
+
+    /// Rank the rows for the query, and mark the letters of those shown.
+    fn rank(&mut self) {
+        let query = self.query.clone();
+        self.heading_mode = heading_query(&query).is_some();
+        if let Some(text) = heading_query(&query) {
+            self.ranked = quick_open_heading_rank(text, &self.headings);
+        } else {
+            self.ranked = quick_open_rank(&query, &self.entries);
+        }
+        let chars = quick_open_query_chars(heading_query(&query).unwrap_or(&query));
+        self.marks = (0..self.rows())
+            .map(|row| {
+                let index = self.ranked[row];
+                if chars.is_empty() {
+                    RowMarks::default()
+                } else if self.heading_mode {
+                    RowMarks {
+                        title: marked_ranges(&chars, &self.headings[index].title)
+                            .unwrap_or_default(),
+                        detail: Vec::new(),
+                    }
+                } else {
+                    self.entries[index].marks(&chars)
+                }
+            })
+            .collect();
+        self.ranked_query = Some(query);
+        self.selected = 0;
+    }
 }
 
 /// What the palette asks for, applied after it is drawn.
 enum QuickOpenAction {
     Close,
-    Open { path: PathBuf, new_tab: bool },
+    Open {
+        target: QuickOpenTarget,
+        new_tab: bool,
+    },
 }
 
 /// Action from file explorer interaction
@@ -3042,6 +3449,23 @@ impl Tab {
         }
     }
 
+    /// The outline heading a quick-open heading row names (devlog 166):
+    /// the one at `index` if it still has `title`, else the first with
+    /// `title`, since the file may have changed since its headings were
+    /// read.
+    fn outline_heading(&self, index: usize, title: &str) -> Option<usize> {
+        if self
+            .outline_headers
+            .get(index)
+            .is_some_and(|header| header.title == title)
+        {
+            return Some(index);
+        }
+        self.outline_headers
+            .iter()
+            .position(|header| header.title == title)
+    }
+
     fn navigate_to_path(&mut self, target_path: &Path) -> io::Result<bool> {
         let Ok(target_path) = target_path.canonicalize() else {
             return Ok(false);
@@ -3258,6 +3682,20 @@ fn apply_fragment_navigation(tab: &mut Tab, fragment: &str) -> bool {
         }
         FragmentTarget::Missing => false,
     }
+}
+
+/// After a quick-open heading row opened its file (devlog 166): jump to
+/// the heading if `tab` shows that file. Returns whether it jumped.
+fn jump_to_named_heading(tab: &mut Tab, path: &Path, index: usize, title: &str) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if tab.path != path {
+        return false;
+    }
+    let Some(index) = tab.outline_heading(index, title) else {
+        return false;
+    };
+    tab.jump_to_header(index);
+    true
 }
 
 /// Handle a renderer link hook without coupling path resolution to the UI.
@@ -7545,6 +7983,7 @@ impl MarkdownApp {
         self.quick_open.focus_requested = true;
         self.quick_open.entries_key = None;
         self.quick_open.ranked_query = None;
+        self.quick_open.openings += 1;
     }
 
     fn apply_quick_open(&mut self, action: QuickOpenAction) {
@@ -7553,12 +7992,98 @@ impl MarkdownApp {
             QuickOpenAction::Close => {}
             // As an Explorer click does: the current tab, or a new one with
             // Ctrl.
-            QuickOpenAction::Open { path, new_tab } => {
+            // The current document opens as no change.
+            QuickOpenAction::Open { target, new_tab } => {
+                let (path, heading) = match target {
+                    QuickOpenTarget::File(path) => (path, None),
+                    QuickOpenTarget::Heading { path, index, title } => (path, Some((index, title))),
+                };
                 if new_tab {
-                    self.open_in_new_tab(path);
+                    self.open_in_new_tab(path.clone());
                 } else {
                     self.navigate_active_tab_to(&path);
                 }
+                if let Some((index, title)) = heading {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        jump_to_named_heading(tab, &path, index, &title);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take a heading index the `heading-scan` thread finished, and start
+    /// one when the index is missing or was read for another folder, tree,
+    /// palette opening or current document (devlog 166). A file the last
+    /// index read unchanged keeps its headings without being read again.
+    fn refresh_heading_index(&mut self) {
+        let quick_open = &mut self.quick_open;
+        if let Some(pending) = &quick_open.pending_heading_scan {
+            let files = match pending.receiver.try_recv() {
+                Ok(files) => Some(files),
+                Err(TryRecvError::Empty) => None,
+                // The thread died: an empty index, so it is not restarted
+                // every frame.
+                Err(TryRecvError::Disconnected) => Some(HeadingFiles::new()),
+            };
+            if let Some(files) = files {
+                let key = pending.key.clone();
+                quick_open.pending_heading_scan = None;
+                quick_open.heading_index = Some(HeadingIndex { key, files });
+                quick_open.heading_index_version += 1;
+            }
+        }
+        if quick_open.pending_heading_scan.is_some() {
+            return;
+        }
+        let current = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| tab.has_file())
+            .map(|tab| tab.path.clone());
+        let key = HeadingScanKey {
+            root: self.file_explorer.root.clone(),
+            tree_version: self.file_explorer.tree_version,
+            opening: quick_open.openings,
+            current: current.clone(),
+        };
+        if quick_open.heading_index.as_ref().map(|index| &index.key) == Some(&key) {
+            return;
+        }
+        let mut paths = self.file_explorer.note_paths();
+        if let Some(current) = current {
+            if !paths.contains(&current) {
+                paths.push(current);
+            }
+        }
+        let previous = quick_open
+            .heading_index
+            .as_ref()
+            .map(|index| index.files.clone())
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("heading-scan".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let files = scan_headings(&paths, &previous);
+                log::info!(
+                    "Read the headings of {} files in {:.0?}",
+                    files.len(),
+                    started.elapsed()
+                );
+                let _ = tx.send(files);
+            });
+        match spawned {
+            Ok(_) => {
+                quick_open.pending_heading_scan = Some(PendingHeadingScan { key, receiver: rx });
+            }
+            Err(error) => {
+                log::error!("Unable to start the heading scan: {error}");
+                quick_open.heading_index = Some(HeadingIndex {
+                    key,
+                    files: HeadingFiles::new(),
+                });
             }
         }
     }
@@ -7583,11 +8108,29 @@ impl MarkdownApp {
             self.quick_open.entries_key = Some(key);
             self.quick_open.ranked_query = None;
         }
+        if heading_query(&self.quick_open.query).is_some() {
+            self.refresh_heading_index();
+            let version = self.quick_open.heading_index_version;
+            if self.quick_open.headings_key != Some(version) {
+                let current = self
+                    .tabs
+                    .get(self.active_tab)
+                    .filter(|tab| tab.has_file())
+                    .map(|tab| tab.path.clone());
+                self.quick_open.headings = self
+                    .quick_open
+                    .heading_index
+                    .as_ref()
+                    .map(|index| {
+                        quick_open_headings(root.as_deref(), current.as_deref(), &index.files)
+                    })
+                    .unwrap_or_default();
+                self.quick_open.headings_key = Some(version);
+                self.quick_open.ranked_query = None;
+            }
+        }
         if self.quick_open.ranked_query.as_deref() != Some(self.quick_open.query.as_str()) {
-            self.quick_open.ranked =
-                quick_open_rank(&self.quick_open.query, &self.quick_open.entries);
-            self.quick_open.ranked_query = Some(self.quick_open.query.clone());
-            self.quick_open.selected = 0;
+            self.quick_open.rank();
         }
     }
 
@@ -7614,6 +8157,11 @@ impl MarkdownApp {
         let width = (screen.width() * 0.6).clamp(320.0, 640.0);
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let walking = self.file_explorer.pending_note_walk.is_some();
+        let reading_headings =
+            self.quick_open.heading_mode && self.quick_open.pending_heading_scan.is_some();
+        if reading_headings {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let truncated = self
             .file_explorer
             .folder_notes()
@@ -7629,7 +8177,7 @@ impl MarkdownApp {
                     ui.set_width(width);
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_open.query)
-                            .hint_text("Go to a file by name")
+                            .hint_text("Go to a file by name, or # and a heading")
                             .desired_width(f32::INFINITY),
                     );
                     #[cfg(feature = "mcp")]
@@ -7645,9 +8193,15 @@ impl MarkdownApp {
                     }
                     ui.separator();
                     let quick_open = &mut self.quick_open;
-                    let rows = quick_open.ranked.len().min(QUICK_OPEN_ROWS);
+                    let rows = quick_open.rows();
                     if rows == 0 {
-                        let message = if walking {
+                        let message = if quick_open.heading_mode {
+                            if reading_headings || walking {
+                                "Reading headings…"
+                            } else {
+                                "No matching heading"
+                            }
+                        } else if walking {
                             "Searching the folder…"
                         } else if quick_open.entries.is_empty() {
                             "No Markdown files: open a folder to search it"
@@ -7671,30 +8225,51 @@ impl MarkdownApp {
                         .show(ui, |ui| {
                             let weak = ui.visuals().weak_text_color();
                             let strong = ui.visuals().strong_text_color();
+                            // The selected row's fill is the selection
+                            // colour, which a link-coloured mark would
+                            // vanish into: there the marks take the
+                            // selection's text colour, underlined.
+                            let mark = ui.visuals().hyperlink_color;
+                            let selected_mark = ui.visuals().selection.stroke.color;
                             for row in 0..rows {
-                                let entry = &quick_open.entries[quick_open.ranked[row]];
+                                let Some((title, detail)) = quick_open.row_text(row) else {
+                                    continue;
+                                };
+                                let selected = row == quick_open.selected;
+                                let mark = if selected { selected_mark } else { mark };
+                                let no_marks = RowMarks::default();
+                                let marks = quick_open.marks.get(row).unwrap_or(&no_marks);
                                 let mut job = egui::text::LayoutJob::default();
                                 let body = egui::TextStyle::Body.resolve(ui.style());
-                                job.append(
-                                    &entry.name,
+                                append_marked(
+                                    &mut job,
+                                    title,
                                     0.0,
+                                    &marks.title,
                                     egui::TextFormat::simple(body.clone(), strong),
+                                    mark,
                                 );
-                                if !entry.folder.is_empty() {
-                                    job.append(
-                                        &entry.folder,
+                                if !detail.is_empty() {
+                                    append_marked(
+                                        &mut job,
+                                        detail,
                                         12.0,
+                                        &marks.detail,
                                         egui::TextFormat::simple(body, weak),
+                                        mark,
                                     );
                                 }
-                                let selected = row == quick_open.selected;
                                 let response = ui.add(
                                     egui::Button::selectable(selected, job)
                                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                                 );
                                 #[cfg(feature = "mcp")]
                                 self.mcp_bridge.register_widget(
-                                    &format!("Quick Open: {}", entry.name),
+                                    &if quick_open.heading_mode {
+                                        format!("Quick Open Heading: {title}")
+                                    } else {
+                                        format!("Quick Open: {title}")
+                                    },
                                     "button",
                                     &response,
                                     selected.then_some("selected"),
@@ -7703,15 +8278,19 @@ impl MarkdownApp {
                                     response.scroll_to_me(None);
                                 }
                                 if response.clicked() {
-                                    action = Some(QuickOpenAction::Open {
-                                        path: entry.path.clone(),
-                                        new_tab: ctrl_held,
+                                    action = quick_open.target(row).map(|target| {
+                                        QuickOpenAction::Open {
+                                            target,
+                                            new_tab: ctrl_held,
+                                        }
                                     });
                                 }
                             }
                             quick_open.scroll_to_selected = false;
                         });
-                    if walking && rows > 0 {
+                    if reading_headings && rows > 0 {
+                        ui.weak("Reading headings…");
+                    } else if walking && rows > 0 {
                         ui.weak("Searching the folder…");
                     } else if truncated {
                         ui.weak("The folder is large: only part of it was searched");
@@ -8718,7 +9297,7 @@ impl eframe::App for MarkdownApp {
             self.quick_open.is_open = false;
         }
         if quick_open_move != 0 {
-            let rows = self.quick_open.ranked.len().min(QUICK_OPEN_ROWS);
+            let rows = self.quick_open.rows();
             if rows > 0 {
                 let selected = self.quick_open.selected as i32 + quick_open_move;
                 self.quick_open.selected = selected.clamp(0, rows as i32 - 1) as usize;
@@ -8726,14 +9305,8 @@ impl eframe::App for MarkdownApp {
             }
         }
         if let Some(new_tab) = quick_open_enter {
-            let chosen = self
-                .quick_open
-                .ranked
-                .get(self.quick_open.selected)
-                .and_then(|&index| self.quick_open.entries.get(index))
-                .map(|entry| entry.path.clone());
-            if let Some(path) = chosen {
-                self.apply_quick_open(QuickOpenAction::Open { path, new_tab });
+            if let Some(target) = self.quick_open.target(self.quick_open.selected) {
+                self.apply_quick_open(QuickOpenAction::Open { target, new_tab });
             }
         }
 
@@ -11843,6 +12416,324 @@ mod tests {
         let entries = quick_open_entries(None, &recent, &[]);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].folder, "/vault");
+    }
+
+    /// `fuzzy_score` as devlog 158 wrote it, before it kept positions.
+    /// How well `query` matches `text` as a subsequence (both lower-cased), or
+    /// `None` if it does not. Each matched character scores 1, more at the start
+    /// of `text` or after a separator, more again right after the previous
+    /// matched character; a gap between two matched characters costs its length,
+    /// at most 10. The best alignment counts, so "rd" in "red-dog" pairs the two
+    /// word starts rather than the first `d`.
+    fn reference_fuzzy_score(query: &[char], text: &[char]) -> Option<i32> {
+        const NONE: i32 = i32::MIN / 2;
+        const MAX_GAP: usize = 10;
+        let is_separator = |c: char| matches!(c, '/' | '\\' | '-' | '_' | ' ' | '.');
+        let bonus = |j: usize| -> i32 {
+            if j == 0 || is_separator(text[j - 1]) {
+                9
+            } else {
+                1
+            }
+        };
+        let first = *query.first()?;
+        // best[j]: the best score of the query so far with its last character at j.
+        let mut best: Vec<i32> = (0..text.len())
+            .map(|j| if text[j] == first { bonus(j) } else { NONE })
+            .collect();
+        for &wanted in &query[1..] {
+            let mut next = vec![NONE; text.len()];
+            // The best earlier score more than MAX_GAP characters back.
+            let mut far = NONE;
+            for j in 0..text.len() {
+                if j > MAX_GAP {
+                    far = far.max(best[j - MAX_GAP - 1]);
+                }
+                if text[j] != wanted {
+                    continue;
+                }
+                let mut score = if far > NONE {
+                    far - MAX_GAP as i32
+                } else {
+                    NONE
+                };
+                let near = j.saturating_sub(MAX_GAP);
+                for (k, &earlier) in best.iter().enumerate().take(j).skip(near) {
+                    if earlier > NONE {
+                        let step = if k + 1 == j { 5 } else { -((j - k - 1) as i32) };
+                        score = score.max(earlier + step);
+                    }
+                }
+                if score > NONE {
+                    next[j] = score + bonus(j);
+                }
+            }
+            best = next;
+        }
+        best.into_iter().filter(|&score| score > NONE).max()
+    }
+
+    /// The matcher that keeps positions scores as the one before it, and
+    /// its positions spell the query at that score.
+    #[test]
+    fn fuzzy_match_scores_as_before_and_its_positions_spell_the_query() {
+        let cases = [
+            ("install", "guides/install.md"),
+            ("install", "notes/installation-notes.md"),
+            ("install", "misc/insert-tall.md"),
+            ("rd", "a/red-dog.md"),
+            ("rd", "a/rate-design.md"),
+            ("doc", "a/xdoc.md"),
+            ("abc", "a/xaxbxc-abc.md"),
+            ("ar old", "archive/old.md"),
+            // Gaps past MAX_GAP, so a step comes through `far`.
+            ("az", "a-------------------------z"),
+            (
+                "abz",
+                "xab----------------------------z-------------------z",
+            ),
+            ("xyz", "guides/install.md"),
+        ];
+        for (query, text) in cases {
+            let query = quick_open_query_chars(query);
+            let text: Vec<char> = text.chars().collect();
+            let found = fuzzy_match(&query, &text);
+            assert_eq!(
+                found.as_ref().map(|m| m.0),
+                reference_fuzzy_score(&query, &text),
+                "{query:?} in {text:?}"
+            );
+            if let Some((_, positions)) = found {
+                assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+                let spelled: Vec<char> = positions.iter().map(|&p| text[p]).collect();
+                assert_eq!(spelled, query);
+            }
+        }
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        // The two word starts, not the first `d`.
+        assert_eq!(
+            fuzzy_match(&chars("rd"), &chars("red-dog")).unwrap().1,
+            [0, 4]
+        );
+        // The late run, not the scattered first letters.
+        assert_eq!(
+            fuzzy_match(&chars("abc"), &chars("xaxbxc-abc")).unwrap().1,
+            [7, 8, 9]
+        );
+        // Through `far`: the `z` 26 characters on.
+        assert_eq!(
+            fuzzy_match(&chars("az"), &chars("a-------------------------z"))
+                .unwrap()
+                .1,
+            [0, 26]
+        );
+    }
+
+    /// Marks are byte ranges of the shown text, also where lower-casing
+    /// changes the number of characters, and a path match marks the folder
+    /// and the name apart.
+    #[test]
+    fn quick_open_marks_the_matched_letters_of_the_name_or_the_path() {
+        let entries = quick_open_test_entries(&["guides/install.md", "İstanbul/Ünits.md"]);
+        let query = |q: &str| quick_open_query_chars(q);
+        // In the name.
+        let marks = entries[0].marks(&query("inst"));
+        assert_eq!(marks.title, [0..1, 1..2, 2..3, 3..4]);
+        assert!(marks.detail.is_empty());
+        // In the path: "g" in the folder, "md" in the name.
+        let marks = entries[0].marks(&query("gmd"));
+        assert_eq!(marks.detail.first(), Some(&(0..1)));
+        assert_eq!(marks.detail.len(), 1);
+        assert_eq!(marks.title, [8..9, 9..10]);
+        // "İ" lower-cases to two characters; its mark covers its two bytes.
+        let marks = entries[1].marks(&query("ist"));
+        assert_eq!(marks.detail, [0..2, 2..3, 3..4]);
+        assert_eq!(&entries[1].folder[0..2], "İ");
+        let marks = entries[1].marks(&query("ün"));
+        assert_eq!(marks.title, [0..2, 2..3]);
+        // Drawn as runs: each mark in the mark colour, the rest plain.
+        let mut job = egui::text::LayoutJob::default();
+        let plain = egui::TextFormat::simple(egui::FontId::default(), egui::Color32::WHITE);
+        append_marked(
+            &mut job,
+            "install.md",
+            0.0,
+            &[0..1, 1..2, 8..9],
+            plain,
+            egui::Color32::RED,
+        );
+        let runs: Vec<(&str, bool)> = job
+            .sections
+            .iter()
+            .map(|section| {
+                (
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0],
+                    section.format.color == egui::Color32::RED,
+                )
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            // `LayoutJob::append` joins two runs of one format.
+            [("in", true), ("stall.", false), ("m", true), ("d", false)]
+        );
+    }
+
+    #[test]
+    fn a_query_starting_with_a_hash_searches_headings() {
+        assert_eq!(heading_query("#install"), Some("install"));
+        assert_eq!(heading_query("  # get started"), Some(" get started"));
+        assert_eq!(heading_query("#"), Some(""));
+        assert_eq!(heading_query("notes#1"), None);
+        assert_eq!(heading_query("install"), None);
+    }
+
+    fn heading_scan_folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-166-{name}-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(root.join("guides")).unwrap();
+        root
+    }
+
+    /// The scan lists each file's headings as its outline does; a second
+    /// scan keeps a file it read unchanged and reads a rewritten one again.
+    #[test]
+    fn the_heading_scan_reads_only_files_that_changed() {
+        let root = heading_scan_folder("scan");
+        let a = root.join("a.md");
+        let b = root.join("guides/b.md");
+        fs::write(&a, "# Alpha\n\n## Usage\n\ntext\n\n## Usage\n").unwrap();
+        fs::write(&b, "# Beta\n\n### Install the tool\n").unwrap();
+        let paths = vec![a.clone(), b.clone(), root.join("missing.md")];
+        let first = scan_headings(&paths, &HeadingFiles::new());
+        assert_eq!(first.len(), 2);
+        let titles = |files: &HeadingFiles, path: &Path| -> Vec<(u8, String, usize)> {
+            files[path]
+                .headings
+                .iter()
+                .map(|h| (h.level, h.title.clone(), h.index))
+                .collect()
+        };
+        assert_eq!(
+            titles(&first, &a),
+            [
+                (1, "Alpha".to_owned(), 0),
+                (2, "Usage".to_owned(), 1),
+                (2, "Usage".to_owned(), 2)
+            ]
+        );
+        // Same order and indices as the tab's outline.
+        let tab = Tab::new(a.canonicalize().unwrap()).unwrap();
+        let outline: Vec<&str> = tab
+            .outline_headers
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect();
+        assert_eq!(outline, ["Alpha", "Usage", "Usage"]);
+
+        // Rewritten at another length, with the old modification time, as
+        // on a file system that keeps whole seconds: the length tells.
+        let modified = fs::metadata(&b).unwrap().modified().unwrap();
+        fs::write(&b, "# Beta\n\n## Configure it\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let second = scan_headings(&paths, &first);
+        assert!(Arc::ptr_eq(&first[&a], &second[&a]), "unchanged: kept");
+        assert!(
+            !Arc::ptr_eq(&first[&b], &second[&b]),
+            "rewritten: read again"
+        );
+        assert_eq!(titles(&second, &b)[1].1, "Configure it");
+    }
+
+    /// The current document's headings come first; ranking takes the
+    /// score, then the shorter title; two headings with one title keep
+    /// their own positions.
+    #[test]
+    fn quick_open_lists_and_ranks_headings() {
+        let root = PathBuf::from("/vault");
+        let file = |titles: &[&str]| {
+            Arc::new(IndexedFile {
+                modified: None,
+                len: 0,
+                headings: titles
+                    .iter()
+                    .enumerate()
+                    .map(|(index, title)| IndexedHeading {
+                        level: 2,
+                        title: (*title).to_owned(),
+                        index,
+                    })
+                    .collect(),
+            })
+        };
+        let mut files = HeadingFiles::new();
+        files.insert(root.join("a.md"), file(&["Usage", "Installation"]));
+        files.insert(root.join("guides/z.md"), file(&["Install", "Usage"]));
+        files.insert(root.join("empty.md"), file(&[]));
+        let current = root.join("guides/z.md");
+        let headings = quick_open_headings(Some(&root), Some(&current), &files);
+        let listed: Vec<(&str, usize, &str)> = headings
+            .iter()
+            .map(|h| (h.title.as_str(), h.index, &*h.detail))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Install", 0, "z.md \u{b7} guides"),
+                ("Usage", 1, "z.md \u{b7} guides"),
+                ("Usage", 0, "a.md"),
+                ("Installation", 1, "a.md"),
+            ]
+        );
+        let ranked = |query: &str| -> Vec<(&str, usize)> {
+            quick_open_heading_rank(query, &headings)
+                .into_iter()
+                .map(|i| (headings[i].title.as_str(), headings[i].index))
+                .collect()
+        };
+        assert_eq!(ranked("inst"), [("Install", 0), ("Installation", 1)]);
+        assert_eq!(ranked("usage"), [("Usage", 1), ("Usage", 0)]);
+        assert_eq!(ranked("").len(), 4);
+        assert!(ranked("zzz").is_empty());
+    }
+
+    /// Choosing a heading row opens its file and jumps to that heading, by
+    /// its position, or by its title when the file changed since the scan.
+    #[test]
+    fn a_heading_row_jumps_to_its_heading_in_the_file_it_opens() {
+        let root = heading_scan_folder("jump");
+        let a = root.join("a.md");
+        let b = root.join("b.md");
+        fs::write(&a, "# A\n\ntext\n").unwrap();
+        fs::write(
+            &b,
+            "# B\n\n## Usage\n\none\n\n## Usage\n\ntwo\n\n## Notes\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(a.canonicalize().unwrap()).unwrap();
+        // Another file than the tab shows: nothing.
+        assert!(!jump_to_named_heading(&mut tab, &b, 2, "Usage"));
+        assert!(tab.jumped_header.is_none());
+
+        assert!(tab.navigate_to_path(&b).unwrap());
+        // The second "Usage", by its position.
+        assert!(jump_to_named_heading(&mut tab, &b, 2, "Usage"));
+        assert_eq!(tab.jumped_header.as_ref().map(|j| j.index), Some(2));
+        assert!(tab.pending_header_jump.is_some() || tab.pending_scroll_offset.is_some());
+        // The position now holds another heading: found by its title.
+        assert!(jump_to_named_heading(&mut tab, &b, 1, "Notes"));
+        assert_eq!(tab.jumped_header.as_ref().map(|j| j.index), Some(3));
+        // A heading the file no longer has: no jump.
+        assert!(!jump_to_named_heading(&mut tab, &b, 1, "Gone"));
+        assert_eq!(tab.jumped_header.as_ref().map(|j| j.index), Some(3));
     }
 
     /// The palette lists the loaded tree's files at once, and every note
