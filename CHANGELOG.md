@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`<details>` blocks inside list items and quotes open and close too (#347).** A `<details>` block nested in a list item or a blockquote, as in an agent's step-by-step log with its output folded under a step, used to show its tags as text. It now shows the same summary row as a top-level block: a click opens or closes it, the find bar, outline headings and `#links` inside a closed one open it, and it stays as you left it across a reload. `<details>` in a table cell, a footnote or a definition still shows as HTML.
+
 ## [0.3.18] - 2026-11-30
 
 Body text keeps its normal width on systems whose font families hold condensed faces, such as Noto Sans on Fedora 45.

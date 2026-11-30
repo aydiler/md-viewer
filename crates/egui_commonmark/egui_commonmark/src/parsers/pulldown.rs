@@ -3812,6 +3812,29 @@ impl CommonMarkViewerInternal {
         let Some(mut quote) = self.open_quote.take() else {
             return;
         };
+        // A `<details>` unit in the quote (devlog 164): balanced, so the
+        // quote's depth stays, and never the quote's end.
+        if options.details
+            && matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+            )
+        {
+            let details = cache.details();
+            if let Some(unit) = details.unit(src_span.start).cloned() {
+                self.details_block(
+                    &mut quote.prepared.content_ui,
+                    events,
+                    &unit,
+                    &details,
+                    cache,
+                    options,
+                    max_width,
+                );
+                self.open_quote = Some(quote);
+                return;
+            }
+        }
         count_quote_event();
         // `blockquote()` collects up to the first `End(BlockQuote)`, a nested
         // quote's included, and so does this.
@@ -5944,17 +5967,12 @@ impl CommonMarkViewerInternal {
             self.line.should_not_start_newline_forced = false;
             if let Some(alert) = parse_alerts(&options.alerts, &mut collected_events) {
                 egui_commonmark_backend_extended::alert_ui(alert, ui, |ui| {
-                    for (event, src_span) in collected_events {
-                        self.event(ui, event, src_span, cache, options, max_width);
-                    }
+                    self.quote_events(ui, collected_events, cache, options, max_width, false);
                 })
             } else {
                 blockquote(ui, ui.visuals().weak_text_color(), |ui| {
                     self.text_style.quote = true;
-                    for (event, src_span) in collected_events {
-                        count_quote_event();
-                        self.event(ui, event, src_span, cache, options, max_width);
-                    }
+                    self.quote_events(ui, collected_events, cache, options, max_width, true);
                     self.text_style.quote = false;
                 });
             }
@@ -7598,6 +7616,12 @@ impl CommonMarkViewerInternal {
             let region = &details.regions[index];
             let open = self.details_open(ui, region);
             self.line.try_insert_start(ui);
+            // In a tight list item the block follows the item's text with no
+            // paragraph end between, on the same row (devlog 164): the
+            // summary starts the row below.
+            if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                newline(ui);
+            }
             self.details_summary_row(ui, cache, region, open, options);
             if open {
                 if let Some(raw) = &region.raw_body {
@@ -7647,7 +7671,73 @@ impl CommonMarkViewerInternal {
                 self.line.try_insert_end(ui);
             }
         }
-        self.details_unit_end = Some(consumed_end);
+        // A unit inside a list item or quote is part of the block run_events
+        // is laying out, which ends elsewhere (devlog 164).
+        if !self.list.is_inside_a_list() && !self.is_blockquote {
+            self.details_unit_end = Some(consumed_end);
+        }
+    }
+
+    /// The `<details>` unit an HTML block starting at `source_start` opens,
+    /// when it and, closed, its body and bare closer lie within the next
+    /// `remaining` events (devlog 164). A quote laid out whole collects its
+    /// events only up to the first `End(BlockQuote)`, a nested quote's
+    /// included, so a region around a nested quote may run past them: such
+    /// a block stays plain HTML.
+    fn details_unit_within(
+        cache: &CommonMarkCache,
+        source_start: usize,
+        remaining: usize,
+    ) -> Option<(
+        egui_commonmark_backend_extended::details::DetailsUnit,
+        std::sync::Arc<egui_commonmark_backend_extended::details::DetailsMap>,
+    )> {
+        let details = cache.details();
+        let unit = details.unit(source_start)?.clone();
+        let closed_body = unit.opens.map_or(0, |index| {
+            let region = &details.regions[index];
+            let closer = region
+                .closer
+                .and_then(|start| details.unit(start))
+                .filter(|closer| closer.is_bare_closer())
+                .map_or(0, |closer| closer.event_count);
+            region.body_events + closer
+        });
+        (unit.event_count - 1 + closed_body <= remaining).then_some((unit, details))
+    }
+
+    /// Lay out a quote's collected events, `<details>` units included.
+    #[allow(clippy::too_many_arguments)]
+    fn quote_events(
+        &mut self,
+        ui: &mut Ui,
+        collected: Vec<(pulldown_cmark::Event<'_>, Range<usize>)>,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        max_width: f32,
+        count: bool,
+    ) {
+        let total = collected.len();
+        let mut events = collected.into_iter().enumerate().peekable();
+        while let Some((index, (event, src_span))) = events.next() {
+            if options.details
+                && matches!(
+                    &event,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+                )
+            {
+                if let Some((unit, details)) =
+                    Self::details_unit_within(cache, src_span.start, total - index - 1)
+                {
+                    self.details_block(ui, &mut events, &unit, &details, cache, options, max_width);
+                    continue;
+                }
+            }
+            if count {
+                count_quote_event();
+            }
+            self.event(ui, event, src_span, cache, options, max_width);
+        }
     }
 
     /// The egui temp data id that holds a region's open state: under the

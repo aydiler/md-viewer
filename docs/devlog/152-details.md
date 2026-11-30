@@ -236,6 +236,6 @@ pub fn forget_layout(&mut self);
   points before it and resume from a frontier saved at each opener. Today a
   toggle deep in a multi-MB document lays everything above the view out in
   one frame, as an image load does.
-- `<details>` inside list items and quotes; inline `<details>`; the macro
-  path.
+- ~~`<details>` inside list items and quotes~~ (devlog 164); inline
+  `<details>`; the macro path.
 - Keep a reader's choices across restarts.
