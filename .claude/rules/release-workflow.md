@@ -113,6 +113,18 @@ Pushing the tag runs `.github/workflows/release.yml`, which publishes to
       -p egui_commonmark_extended --features "$RENDERER_FEATURES"   # 135, 1 ignored
   ```
 
+  And once more on the vendored epaint, as CI's last `renderer` step does
+  (devlog 173): the tests that need its bidi layout skip on crates.io epaint
+  and run only here. The patch rewrites the renderer's lockfile, so restore it
+  afterwards:
+
+  ```bash
+  MDV_BIDI_EPAINT=1 cargo test --manifest-path crates/egui_commonmark/Cargo.toml \
+      -p egui_commonmark_extended --features "$RENDERER_FEATURES" \
+      --config "patch.crates-io.epaint.path='$PWD/crates/epaint'"
+  git checkout crates/egui_commonmark/Cargo.lock
+  ```
+
   Compare test **inventories** rather than counts when checking that a branch
   lost nothing — `cargo test -- --list` piped through `comm`. The counts differ
   per configuration and per binary, so reading two totals invents regressions
