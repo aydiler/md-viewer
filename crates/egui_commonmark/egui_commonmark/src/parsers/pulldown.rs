@@ -553,6 +553,9 @@ fn block_is_rtl(
 #[derive(Default)]
 struct RtlBlock {
     texts: Vec<egui::RichText>,
+    /// The source bytes of each of `texts`, where known: the galley's rows
+    /// are mapped back to them (md-viewer devlog 172).
+    sources: Vec<Option<Range<usize>>>,
     /// Each link with the number of `texts` that precede it.
     links: Vec<(usize, crate::Link)>,
     /// A task item's checkbox state and the source span of its marker.
@@ -562,6 +565,46 @@ struct RtlBlock {
     /// The stripe egui_extras paints under a table cell's row, if any: a
     /// formula's patch repeats it over the page background (devlog 140).
     stripe: Option<egui::Color32>,
+}
+
+impl RtlBlock {
+    /// Add a piece of text from source bytes `source`, if known.
+    fn push_text(&mut self, text: egui::RichText, source: Option<Range<usize>>) {
+        self.sources.resize(self.texts.len(), None);
+        self.texts.push(text);
+        self.sources.push(source);
+    }
+}
+
+/// A piece of a right-to-left galley's text: its bytes in the galley and
+/// the source bytes they came from, if known (md-viewer devlog 172).
+type RtlPiece = (Range<usize>, Option<Range<usize>>);
+
+/// A drawn right-to-left galley, where it was placed and its text pieces.
+type RtlPlaced = (std::sync::Arc<egui::Galley>, egui::Rect, Vec<RtlPiece>);
+
+/// The source byte of byte `byte` of a right-to-left galley whose text
+/// pieces are `pieces`: exact inside a piece as long as its source, in
+/// proportion inside another, and the end of the last piece before it for
+/// a link's or formula's text, which has none (0 before any piece).
+fn rtl_source_of(pieces: &[RtlPiece], byte: usize) -> usize {
+    let Some((text, source)) = pieces
+        .iter()
+        .filter_map(|(text, source)| Some((text, source.as_ref()?)))
+        .take_while(|(text, _)| text.start <= byte)
+        .last()
+    else {
+        return 0;
+    };
+    if byte >= text.end {
+        return source.end;
+    }
+    let into = byte - text.start;
+    if text.len() == source.len() {
+        source.start + into
+    } else {
+        source.start + into * source.len() / text.len()
+    }
 }
 
 /// An inline formula inside a right-to-left block, with how many texts and
@@ -862,9 +905,10 @@ fn render_rtl_block(
     column_right: f32,
     max_width: f32,
     options: &CommonMarkOptions,
-) -> Option<(std::sync::Arc<egui::Galley>, egui::Rect)> {
+) -> Option<RtlPlaced> {
     let RtlBlock {
         texts,
+        sources,
         links,
         math,
         stripe,
@@ -977,7 +1021,9 @@ fn render_rtl_block(
     let mut links = links.into_iter().enumerate().peekable();
     let mut math = math_outside_links.into_iter().peekable();
     let text_count = texts.len();
+    let mut sources = sources.into_iter();
     let mut texts = texts.into_iter();
+    let mut pieces: Vec<RtlPiece> = Vec::with_capacity(text_count);
     for index in 0..=text_count {
         loop {
             let link_ready = links.peek().is_some_and(|(_, (at, _))| *at <= index);
@@ -1000,7 +1046,9 @@ fn render_rtl_block(
             }
         }
         if let Some(text) = texts.next() {
+            let from = job.text.len();
             append(&mut job, text);
+            pieces.push((from..job.text.len(), sources.next().flatten()));
         }
     }
     for (_, (_, link)) in links {
@@ -1035,7 +1083,7 @@ fn render_rtl_block(
         paint_rtl_math(ui, cache, options, &galley, galley_pos, slots, stripe);
     }
 
-    let placed = Some((galley.clone(), response.rect));
+    let placed = Some((galley.clone(), response.rect, pieces));
     if link_spans.is_empty() {
         return placed;
     }
@@ -1104,7 +1152,7 @@ fn render_rtl_item(
     column_right: f32,
     max_width: f32,
     options: &CommonMarkOptions,
-) -> Option<bool> {
+) -> (Option<bool>, Option<RtlPlaced>) {
     use egui_commonmark_backend_extended::elements::paint_rtl_list_marker;
     let mut block = block;
     let mut text_right = rtl_item_text_right(ui, options, column_right, depth);
@@ -1140,15 +1188,15 @@ fn render_rtl_item(
         }
         text_right = response.rect.left() - pad;
     }
-    let Some((galley, rect)) = render_rtl_block(ui, cache, block, text_right, max_width, options)
-    else {
-        return toggled;
+    let Some(placed) = render_rtl_block(ui, cache, block, text_right, max_width, options) else {
+        return (toggled, None);
     };
+    let (galley, rect) = (placed.0.clone(), placed.1);
     let (Some(row), Some(section)) = (galley.rows.first(), galley.job.sections.first()) else {
-        return toggled;
+        return (toggled, Some(placed));
     };
     let Some(glyph) = row.glyphs.first() else {
-        return toggled;
+        return (toggled, Some(placed));
     };
     let baseline_y = rect.top() + row.pos.y + glyph.pos.y;
     let format = section.format.clone();
@@ -1165,7 +1213,7 @@ fn render_rtl_item(
         .and_then(|row| row.glyphs.first())
         .map_or(0.0, |glyph| glyph.uv_rect.size.y);
     paint_rtl_list_marker(ui, slot_left, kind, baseline_y, x_height, font);
-    toggled
+    (toggled, Some(placed))
 }
 
 /// Whether `tag` opens inline content that can live inside an RTL galley, as
@@ -1551,8 +1599,28 @@ impl ParagraphRows {
     /// A character maps to its source byte exactly when the text is as long
     /// as its source, else in proportion.
     fn add_label(&mut self, galley_pos: Pos2, galley: &egui::Galley, source: &Range<usize>) {
+        let len = galley.text().len();
+        let exact = len == source.len();
+        self.add_rows(galley_pos.y, galley, |byte| {
+            if exact || len == 0 {
+                source.start + byte
+            } else {
+                source.start + byte * source.len() / len
+            }
+            .min(source.end)
+        });
+    }
+
+    /// Record the rows of `galley`, painted with its top at `galley_top`,
+    /// the byte each starts at in the galley's text mapped to the source by
+    /// `source_of`, which must not decrease.
+    fn add_rows(
+        &mut self,
+        galley_top: f32,
+        galley: &egui::Galley,
+        source_of: impl Fn(usize) -> usize,
+    ) {
         let text = galley.text();
-        let exact = text.len() == source.len();
         let mut chars = 0usize;
         let mut byte_of = text.char_indices().map(|(at, _)| at).chain([text.len()]);
         let mut seen = 0usize;
@@ -1566,14 +1634,9 @@ impl ParagraphRows {
                 }
                 seen += 1;
             }
-            let top = galley_pos.y + placed.rect().top();
-            let bottom = galley_pos.y + placed.rect().bottom();
-            let at = if exact || text.is_empty() {
-                source.start + byte
-            } else {
-                source.start + byte * source.len() / text.len()
-            }
-            .min(source.end);
+            let top = galley_top + placed.rect().top();
+            let bottom = galley_top + placed.rect().bottom();
+            let at = source_of(byte);
             let continues = self
                 .rows
                 .last()
@@ -6703,13 +6766,14 @@ impl CommonMarkViewerInternal {
                 if !is_inline_tag(&tag) {
                     self.finish_paragraph_rows(cache, Some(src_span.start));
                 }
-                let item = matches!(tag, pulldown_cmark::Tag::Item) && !self.next_item_rtl;
+                let item = matches!(tag, pulldown_cmark::Tag::Item);
                 let paragraph = matches!(tag, pulldown_cmark::Tag::Paragraph) || item;
                 self.start_tag(ui, tag, src_span.clone(), options);
-                // A left-to-right paragraph of prose, or a list item's lead
-                // text, records its wrapped rows once per layout (devlogs 167,
-                // 168), like a code block's lines.
-                if paragraph && !rtl && !self.is_table && self.rtl_paragraph.is_none() {
+                // A paragraph of prose, or a list item's lead text, records
+                // its wrapped rows once per layout (devlogs 167, 168), like a
+                // code block's lines; right to left from its galley (devlog
+                // 172), the lead paragraph of a right-to-left item too.
+                if paragraph && !self.is_table {
                     let recorded = self.source_id.is_some_and(|source_id| {
                         scroll_cache(cache, &source_id)
                             .block_rows
@@ -6815,14 +6879,14 @@ impl CommonMarkViewerInternal {
             }
             pulldown_cmark::Event::SoftBreak => {
                 if let Some(block) = self.rtl_paragraph.as_mut() {
-                    block.texts.push(egui::RichText::new(" "));
+                    block.push_text(egui::RichText::new(" "), None);
                 } else {
                     soft_break(ui);
                 }
             }
             pulldown_cmark::Event::HardBreak => {
                 if let Some(block) = self.rtl_paragraph.as_mut() {
-                    block.texts.push(egui::RichText::new("\n"));
+                    block.push_text(egui::RichText::new("\n"), None);
                 } else {
                     newline(ui)
                 }
@@ -6991,7 +7055,7 @@ impl CommonMarkViewerInternal {
             self.current_heading_rich_texts.push(rich_text);
         } else if let Some(block) = self.rtl_paragraph.as_mut() {
             // Drawn as one right-aligned galley at TagEnd::Paragraph.
-            block.texts.push(rich_text);
+            block.push_text(rich_text, source);
         } else if self.is_table {
             // A cell's row wraps like prose (`inline_text_valign`).
             let mut job = egui::text::LayoutJob::default();
@@ -7072,7 +7136,7 @@ impl CommonMarkViewerInternal {
         };
         let block = self.rtl_paragraph.take().unwrap_or_default();
         let span = block.task.as_ref().map(|(_, span)| span.clone());
-        let toggled = render_rtl_item(
+        let (toggled, placed) = render_rtl_item(
             ui,
             cache,
             block,
@@ -7082,6 +7146,7 @@ impl CommonMarkViewerInternal {
             max_width,
             options,
         );
+        self.add_rtl_rows(placed);
         if let (Some(checked), Some(span)) = (toggled, span) {
             self.checkbox_events
                 .push(CheckboxClickEvent { checked, span });
@@ -7445,7 +7510,8 @@ impl CommonMarkViewerInternal {
                     } else {
                         self.column_right
                     };
-                    render_rtl_block(ui, cache, block, right, max_width, options);
+                    let placed = render_rtl_block(ui, cache, block, right, max_width, options);
+                    self.add_rtl_rows(placed);
                 }
                 self.finish_paragraph_rows(cache, None);
                 self.line.try_insert_end(ui);
@@ -7461,9 +7527,8 @@ impl CommonMarkViewerInternal {
                     let block = RtlBlock {
                         texts: std::mem::take(&mut self.current_heading_rich_texts),
                         links: std::mem::take(&mut self.current_heading_links),
-                        task: None,
                         math: std::mem::take(&mut self.current_heading_math),
-                        stripe: None,
+                        ..RtlBlock::default()
                     };
                     render_rtl_block(ui, cache, block, self.column_right, max_width, options);
                 } else if !self.current_heading_rich_texts.is_empty()
@@ -7580,9 +7645,10 @@ impl CommonMarkViewerInternal {
                 }
             }
             pulldown_cmark::TagEnd::Item => {
-                // A tight item's lead text that ran to the item's end.
-                self.finish_paragraph_rows(cache, None);
+                // A tight item's lead text that ran to the item's end;
+                // right to left, its galley is drawn first (devlog 172).
                 self.finish_rtl_item(ui, cache, options, max_width);
+                self.finish_paragraph_rows(cache, None);
                 self.item_rtl.pop();
                 // The item is over without ever painting text — a code block,
                 // nested list or math block came first, say — so align its
@@ -7696,6 +7762,30 @@ impl CommonMarkViewerInternal {
     /// (devlogs 167, 168) when it has two or more: one row is a unit
     /// already. `end` is where the text ends when a block cuts it short
     /// (an item's nested list), else the paragraph's or item's own end.
+    /// Record the rows of a right-to-left paragraph's or item's galley, as
+    /// `emit_text` does a left-to-right label's (md-viewer devlog 172).
+    ///
+    /// Rows are found by counting each row's glyphs, one per character. With
+    /// stock epaint 0.37, which has no bidi layout, a right-to-left galley
+    /// has more glyphs than characters; its rows are then not recorded, and
+    /// the block stays one unit, as before.
+    fn add_rtl_rows(&mut self, placed: Option<RtlPlaced>) {
+        let (Some(rows), Some((galley, rect, pieces))) = (self.paragraph_rows.as_mut(), placed)
+        else {
+            return;
+        };
+        let glyphs: usize = galley
+            .rows
+            .iter()
+            .map(|row| row.char_count_including_newline().0)
+            .sum();
+        if glyphs != galley.text().chars().count() {
+            self.paragraph_rows = None;
+            return;
+        }
+        rows.add_rows(rect.top(), &galley, |byte| rtl_source_of(&pieces, byte));
+    }
+
     fn finish_paragraph_rows(&mut self, cache: &mut CommonMarkCache, end: Option<usize>) {
         let (Some(mut rows), Some(source_id)) = (self.paragraph_rows.take(), self.source_id) else {
             return;
