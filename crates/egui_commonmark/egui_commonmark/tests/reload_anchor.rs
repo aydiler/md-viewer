@@ -968,3 +968,171 @@ fn change_marks_put_a_bar_beside_changed_blocks_and_a_wedge_where_text_went() {
     let frame = render(&ctx, &mut cache, &md, ONE_SHOT);
     assert!(frame.filled.iter().all(|(_, rect)| rect.max.x > text_left));
 }
+
+// Devlog 165: tables and code blocks inside list items and quotes.
+
+/// A code block of `lines` lines inside a container, each of its lines
+/// written after `prefix`, with text before and after it there, and
+/// `lead` opening the container.
+fn nested_code_document(lead: &str, prefix: &str, lines: usize) -> String {
+    let mut md = String::from("Intro paragraph above the list.\n\n");
+    md.push_str(lead);
+    md.push_str(&format!("{prefix}```\n"));
+    for i in 0..lines {
+        md.push_str(&format!("{prefix}code line {i} = compute({i});\n"));
+    }
+    md.push_str(&format!("{prefix}```\n{}\n", prefix.trim_end()));
+    md.push_str(&format!("{prefix}Text after the code in the same block.\n"));
+    md.push_str("\nClosing paragraph.\n");
+    md
+}
+
+/// Where a code block sits, by its container: the lines that open it and
+/// the prefix of the code block's own lines.
+const NESTED_CODE: [(&str, &str, &str); 4] = [
+    ("a list item", "- Step one runs the build.\n\n", "  "),
+    (
+        "a nested item",
+        "- Outer step.\n  - Inner step runs the build.\n\n",
+        "    ",
+    ),
+    (
+        "a quote inside a list item",
+        "- Step one.\n\n  > The log says:\n  >\n",
+        "  > ",
+    ),
+    ("a top-level quote", "> The log says:\n>\n", "> "),
+];
+
+#[test]
+fn a_code_block_in_a_list_item_or_quote_keeps_the_line_being_read() {
+    for (place, lead, prefix) in NESTED_CODE {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let old = nested_code_document(lead, prefix, 200);
+        render(&ctx, &mut cache, &old, ONE_SHOT);
+
+        // The lines are units of their own, inside the block that holds
+        // them, and the units tile that block.
+        let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+        let line = |n: usize| {
+            units
+                .iter()
+                .position(|unit| {
+                    old[unit.source.clone()] == format!("code line {n} = compute({n});")
+                })
+                .unwrap_or_else(|| panic!("{place}: line {n} is no unit"))
+        };
+        let (l120, l121) = (line(120), line(121));
+        for pair in units.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top, "{place}: units tile");
+        }
+        assert!(
+            units
+                .iter()
+                .any(|unit| old[unit.source.clone()].contains("Text after the code")),
+            "{place}: the text after the code is a unit"
+        );
+        // So is the text before it, without the code.
+        let lead_words = lead.trim_end().rsplit(['-', '>']).next().unwrap().trim();
+        let lead_words = &lead_words[..lead_words.len().min(12)];
+        assert!(
+            units.iter().any(|unit| {
+                let text = &old[unit.source.clone()];
+                text.contains(lead_words) && !text.contains("code line")
+            }),
+            "{place}: the text before the code ({lead_words:?}) is no unit of its own"
+        );
+
+        let offset = units[l120].top + 3.0;
+        let before = settle_at(&ctx, &mut cache, &old, ONE_SHOT, offset);
+        let row = units[l121].top - units[l120].top;
+        let y_before = before.y_of("code line 0 ").expect("the code is painted") + 120.0 * row;
+        let unit = cache
+            .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(
+            old[unit.source.clone()].starts_with("code line 120 "),
+            "{place}: the unit at the top is {:?}",
+            &old[unit.source.clone()]
+        );
+
+        // 20 lines inserted above line 4.
+        let at = old.find("code line 4 ").unwrap() - prefix.len();
+        let insert: String = (0..20).map(|k| format!("{prefix}new line {k}\n")).collect();
+        let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+        let mut cache = CommonMarkCache::default();
+        let after = render(
+            &ctx,
+            &mut cache,
+            &new,
+            View {
+                version: 2,
+                anchor: Some(ScrollAnchor::Source {
+                    source: unit.source.start + insert.len(),
+                    delta: before.offset() - unit.top,
+                }),
+                ..ONE_SHOT
+            },
+        );
+        let y_after = after.y_of("code line 0 ").expect("the code is painted") + 140.0 * row;
+        assert!(
+            (y_after - y_before).abs() <= 1.0,
+            "{place}: line 120 at {y_after:.1}, was at {y_before:.1}"
+        );
+    }
+}
+
+#[test]
+fn a_table_in_a_list_item_keeps_the_row_being_read() {
+    let mut old = String::from("Intro paragraph above the list.\n\n- Step one measured:\n\n  | Name | Value |\n  |---|---|\n");
+    for i in 0..150 {
+        old.push_str(&format!("  | row {i} cell | value {i} |\n"));
+    }
+    old.push_str("\n  Text after the table in the item.\n- Step two.\n\nClosing paragraph.\n");
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    render(&ctx, &mut cache, &old, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let row69 = units
+        .iter()
+        .position(|unit| old[unit.source.clone()].starts_with("| row 69 cell"))
+        .expect("row 69 is a unit");
+    for pair in units.windows(2) {
+        assert_eq!(pair[0].bottom, pair[1].top, "units tile");
+    }
+
+    let before = settle_at(&ctx, &mut cache, &old, ONE_SHOT, units[row69].top + 3.0);
+    let y_before = before.y_of("row 69 cell").expect("row 69 is painted");
+    let unit = cache
+        .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(old[unit.source.clone()].starts_with("| row 69 cell"));
+
+    let at = old.find("  | row 4 cell").unwrap();
+    let insert: String = (0..20).map(|k| format!("  | new row {k} | added {k} |\n")).collect();
+    let new = format!("{}{insert}{}", &old[..at], &old[at..]);
+    let mut cache = CommonMarkCache::default();
+    let after = render(
+        &ctx,
+        &mut cache,
+        &new,
+        View {
+            version: 2,
+            anchor: Some(ScrollAnchor::Source {
+                source: unit.source.start + insert.len(),
+                delta: before.offset() - unit.top,
+            }),
+            ..ONE_SHOT
+        },
+    );
+    let y_after = after.y_of("row 69 cell").expect("row 69 is painted");
+    assert!(
+        (y_after - y_before).abs() <= 1.0,
+        "row 69 at {y_after:.1}, was at {y_before:.1}"
+    );
+}

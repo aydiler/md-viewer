@@ -103,6 +103,28 @@ pub struct BlockRows {
     pub sources: Vec<Range<usize>>,
     /// Content y of each row's top.
     pub tops: Vec<f32>,
+    /// Source end of the table or code block (md-viewer devlog 165): what
+    /// follows it in a list item or quote is a unit of its own.
+    pub end: usize,
+    /// Content y of the table's or code block's bottom.
+    pub bottom: f32,
+}
+
+/// How a measured block splits into anchor units around the tables and code
+/// blocks recorded in it (md-viewer devlog 165), in order.
+enum Segment<'a> {
+    /// Text before, between or after the records: one unit.
+    Text(MeasuredBlock),
+    /// A record's rows. The first starts at `first_top`, which takes in
+    /// the space before the record when that space holds no unit of its
+    /// own; the last ends at `bottom`.
+    Rows {
+        rows: &'a BlockRows,
+        first_top: f32,
+        bottom: f32,
+        top: f32,
+        limit: f32,
+    },
 }
 
 /// Where a scrollable viewer keeps the reader once its layout changed: after
@@ -268,14 +290,29 @@ impl ScrollableCache {
     /// first starts at the block's top and the last ends at its bottom.
     pub fn measured_unit_span(&self, source_offset: usize) -> Option<(f32, f32)> {
         let block = self.block_at(source_offset)?;
-        let Some(rows) = self.rows_of(&block) else {
-            return Some((block.top, block.bottom));
-        };
-        let row = rows
-            .sources
-            .partition_point(|source| source.start <= source_offset)
-            .saturating_sub(1);
-        Some(row_span(rows, &block, row))
+        // The last segment that starts at or before the offset; text before
+        // the first one belongs to the first.
+        let segments = self.segments(&block);
+        let index = segments
+            .iter()
+            .rposition(|segment| segment_start(segment) <= source_offset)
+            .unwrap_or(0);
+        Some(match &segments[index] {
+            Segment::Text(unit) => (unit.top, unit.bottom),
+            Segment::Rows {
+                rows,
+                first_top,
+                bottom,
+                top,
+                limit,
+            } => {
+                let row = rows
+                    .sources
+                    .partition_point(|source| source.start <= source_offset)
+                    .saturating_sub(1);
+                row_span(rows, row, *first_top, *bottom, *top, *limit)
+            }
+        })
     }
 
     /// The measured units that overlap content y `ys`, in document order: a
@@ -284,29 +321,99 @@ impl ScrollableCache {
     pub fn measured_units(&self, ys: Range<f32>) -> Vec<MeasuredBlock> {
         let mut units = Vec::new();
         for block in self.measured_blocks(ys.clone()) {
-            let Some(rows) = self.rows_of(&block) else {
-                units.push(block);
-                continue;
-            };
-            let first = rows
-                .tops
-                .partition_point(|top| *top <= ys.start)
-                .saturating_sub(1);
-            for row in first..rows.tops.len() {
-                let (top, bottom) = row_span(rows, &block, row);
-                if top >= ys.end {
-                    break;
-                }
-                if bottom > ys.start {
-                    units.push(MeasuredBlock {
-                        source: rows.sources[row].clone(),
-                        top,
+            for segment in self.segments(&block) {
+                match segment {
+                    Segment::Text(unit) => {
+                        if unit.top < ys.end && unit.bottom > ys.start {
+                            units.push(unit);
+                        }
+                    }
+                    Segment::Rows {
+                        rows,
+                        first_top,
                         bottom,
-                    });
+                        top,
+                        limit,
+                    } => {
+                        let first = rows
+                            .tops
+                            .partition_point(|top| *top <= ys.start)
+                            .saturating_sub(1);
+                        for row in first..rows.tops.len() {
+                            let (row_top, row_bottom) =
+                                row_span(rows, row, first_top, bottom, top, limit);
+                            if row_top >= ys.end {
+                                break;
+                            }
+                            if row_bottom > ys.start {
+                                units.push(MeasuredBlock {
+                                    source: rows.sources[row].clone(),
+                                    top: row_top,
+                                    bottom: row_bottom,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
         units
+    }
+
+    /// How `block` tiles into units around the tables and code blocks
+    /// recorded in it (md-viewer devlog 165). A block with none is one unit.
+    /// Text before, between or after records is a unit when it has source
+    /// bytes and height; otherwise its space goes to the next record's
+    /// first row, or after the last record to its last row, so a table or
+    /// code block that is a block of its own spans it from top to bottom.
+    fn segments(&self, block: &MeasuredBlock) -> Vec<Segment<'_>> {
+        let clamp = |y: f32| y.clamp(block.top, block.bottom);
+        let mut segments = Vec::new();
+        let (mut source, mut y) = (block.source.start, block.top);
+        let records = self
+            .block_rows
+            .range(block.source.start..block.source.end.max(block.source.start + 1))
+            .filter(|(_, rows)| !rows.tops.is_empty() && rows.tops.len() == rows.sources.len());
+        for (&key, rows) in records {
+            if key < source {
+                // Inside a record already taken: not a separate block.
+                continue;
+            }
+            let first = clamp(rows.tops[0]);
+            let first_top = if key > source && first - y > 0.5 {
+                segments.push(Segment::Text(MeasuredBlock {
+                    source: source..key,
+                    top: y,
+                    bottom: first,
+                }));
+                first
+            } else {
+                y
+            };
+            let bottom = clamp(rows.bottom).max(clamp(*rows.tops.last().expect("not empty")));
+            segments.push(Segment::Rows {
+                rows,
+                first_top,
+                bottom,
+                top: block.top,
+                limit: block.bottom,
+            });
+            source = rows.end.max(key);
+            y = bottom;
+        }
+        if segments.is_empty() {
+            return vec![Segment::Text(block.clone())];
+        }
+        if source < block.source.end && block.bottom - y > 0.5 {
+            segments.push(Segment::Text(MeasuredBlock {
+                source: source..block.source.end,
+                top: y,
+                bottom: block.bottom,
+            }));
+        } else if let Some(Segment::Rows { bottom, .. }) = segments.last_mut() {
+            *bottom = block.bottom;
+        }
+        segments
     }
 
     /// The measured block that holds `source_offset`: what
@@ -352,13 +459,6 @@ impl ScrollableCache {
         })
     }
 
-    /// The recorded rows of the table or code block that `block` is.
-    fn rows_of(&self, block: &MeasuredBlock) -> Option<&BlockRows> {
-        self.block_rows
-            .get(&block.source.start)
-            .filter(|rows| !rows.tops.is_empty() && rows.tops.len() == rows.sources.len())
-    }
-
     /// The measured blocks that overlap content y `ys`, in document order:
     /// none past the measured part, and none without a measured layout.
     pub fn measured_blocks(&self, ys: Range<f32>) -> Vec<MeasuredBlock> {
@@ -398,19 +498,35 @@ impl ScrollableCache {
     }
 }
 
-/// Content y of the top and bottom of row `row` of the table or code block `block`, as
-/// units that tile the block.
-fn row_span(rows: &BlockRows, block: &MeasuredBlock, row: usize) -> (f32, f32) {
-    let top = if row == 0 {
-        block.top
+/// Where a segment's source starts.
+fn segment_start(segment: &Segment<'_>) -> usize {
+    match segment {
+        Segment::Text(unit) => unit.source.start,
+        Segment::Rows { rows, .. } => rows.sources[0].start,
+    }
+}
+
+/// Content y of the top and bottom of row `row` of a record, as units that
+/// tile its segment: the first row from `first_top`, the last to `bottom`,
+/// every y within the block's `top..limit`.
+fn row_span(
+    rows: &BlockRows,
+    row: usize,
+    first_top: f32,
+    bottom: f32,
+    top: f32,
+    limit: f32,
+) -> (f32, f32) {
+    let row_top = if row == 0 {
+        first_top
     } else {
-        rows.tops[row].clamp(block.top, block.bottom)
+        rows.tops[row].clamp(top, limit)
     };
-    let bottom = rows
+    let row_bottom = rows
         .tops
         .get(row + 1)
-        .map_or(block.bottom, |next| next.clamp(block.top, block.bottom));
-    (top, bottom.max(top))
+        .map_or(bottom, |next| next.clamp(top, limit));
+    (row_top, row_bottom.max(row_top))
 }
 
 /// Layout geometry of the content column, captured at bootstrap.
