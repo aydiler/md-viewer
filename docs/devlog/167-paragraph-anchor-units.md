@@ -132,8 +132,9 @@ release.
 
 ## Future Improvements
 
-- Right-to-left paragraphs (one galley from `render_rtl_block`) and
-  headings record no rows. Tight list items do since devlog 168.
+- ~~Right-to-left paragraphs (one galley from `render_rtl_block`) record
+  no rows.~~ They do since devlog 172. Headings still record none; tight
+  list items do since devlog 168.
 - The words of the kept row slide as the paragraph rewraps; keeping the
   anchored byte's x would need its glyph position and a horizontal measure
   of "the same place".

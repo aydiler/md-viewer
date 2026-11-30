@@ -15059,6 +15059,115 @@ mod tests {
         keeps_the_row_in_a_long_paragraph("bullet", &old, at, &sentence.repeat(3));
     }
 
+    /// Hebrew words for a long right-to-left text: `מילה0000 אלפא בטא.`.
+    fn rtl_words(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("מילה{i:04} אלפא בטא."))
+            .collect()
+    }
+
+    #[test]
+    fn a_sentence_added_earlier_in_a_long_rtl_paragraph_keeps_the_line_being_read() {
+        // Right to left, a paragraph is one galley; its rows are mapped back
+        // to the source through the pieces of text it was built from (devlog
+        // 172).
+        let words = rtl_words(1500);
+        let sentence = "הסוכן הוסיף כאן משפט, ארוך מספיק כדי לגלוש את השורות שמתחתיו. ";
+        let one_line = words.join(" ");
+        for (name, old) in [
+            (
+                "rtl-one-line",
+                format!("Intro paragraph.\n\n{one_line}\n\nClosing paragraph.\n"),
+            ),
+            (
+                "rtl-quote",
+                format!("Intro paragraph.\n\n> {one_line}\n\nClosing paragraph.\n"),
+            ),
+            (
+                "rtl-after-item-lead",
+                format!("Intro paragraph.\n\n- Step one:\n\n  {one_line}\n\nClosing paragraph.\n"),
+            ),
+            (
+                "rtl-bullet",
+                format!("Intro paragraph.\n\n- צעד ראשון.\n- {one_line}\n- צעד אחרון.\n\nClosing paragraph.\n"),
+            ),
+        ] {
+            let at = old.find("מילה0010 ").unwrap();
+            keeps_the_row_in_a_long_paragraph(name, &old, at, &sentence.repeat(3));
+        }
+        // Wrapped in the source: the soft breaks are pieces with no source.
+        let wrapped: String = words
+            .chunks(4)
+            .map(|chunk| chunk.join(" ") + "\n")
+            .collect();
+        let old = format!("Intro paragraph.\n\n{wrapped}\nClosing paragraph.\n");
+        let at = old.find("מילה0012 ").unwrap();
+        keeps_the_row_in_a_long_paragraph(
+            "rtl-hard-wrapped",
+            &old,
+            at,
+            "שורה של מילים שנוספה,\nועוד אחת שהסוכן כתב.\n",
+        );
+        // Links between the words: their text has no source of its own.
+        let linked: Vec<String> = words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                if i % 7 == 3 {
+                    format!("[{word}](https://example.com/{i})")
+                } else {
+                    word.clone()
+                }
+            })
+            .collect();
+        let old = format!(
+            "Intro paragraph.\n\n{}\n\nClosing paragraph.\n",
+            linked.join(" ")
+        );
+        let at = old.find("מילה0010 ").unwrap();
+        keeps_the_row_in_a_long_paragraph("rtl-links", &old, at, &sentence.repeat(3));
+    }
+
+    #[test]
+    fn a_long_rtl_paragraph_is_measured_row_by_row() {
+        // Each row a unit, tiling the paragraph, starting at a word, the
+        // sources following one another (devlog 172).
+        let document = reload_test_folder("rtl-rows");
+        let words = rtl_words(300);
+        let old = format!(
+            "Intro paragraph.\n\n{}\n\nClosing paragraph.\n",
+            words.join(" ")
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let tab = tab_at(&ctx, &document, 0.0);
+        let start = old.find("מילה0000").unwrap();
+        let end = old.find("מילה0299 אלפא בטא.").unwrap() + "מילה0299 אלפא בטא.".len();
+        let units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
+        let rows: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.source.start >= start && unit.source.start < end)
+            .collect();
+        assert!(rows.len() > 10, "{} rows", rows.len());
+        assert_eq!(rows[0].source.start, start);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].source.end, pair[1].source.start, "sources follow");
+            assert_eq!(pair[0].bottom, pair[1].top, "rows tile");
+            assert!(pair[0].bottom - pair[0].top < 30.0, "one row each");
+        }
+        for row in &rows {
+            let text = &old[row.source.clone()];
+            assert!(
+                ["מילה", "אלפא", "בטא"]
+                    .iter()
+                    .any(|word| text.starts_with(word)),
+                "a row starts with {:?}",
+                text.chars().take(6).collect::<String>()
+            );
+        }
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
     #[test]
     fn the_next_change_is_after_the_unit_on_the_reading_line_and_wraps() {
         let targets = [10, 50, 90];

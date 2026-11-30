@@ -1432,3 +1432,36 @@ fn the_top_of_the_unit_holding_a_byte_is_its_row() {
     assert!(row.top > block_top + 100.0, "a row deep in its block");
     assert_eq!(cache.measured_unit_top("other", at), None);
 }
+
+/// The renderer's own tests run on stock epaint 0.37, which has no bidi
+/// layout: a right-to-left galley there has more glyphs than characters, so
+/// its rows cannot be found by counting glyphs. A long right-to-left
+/// paragraph then stays one unit, as before (md-viewer devlog 172). The app,
+/// built with the vendored epaint and its bidi layout, records the rows; its
+/// tests check them (`a_sentence_added_earlier_in_a_long_rtl_paragraph_...`).
+#[test]
+fn a_long_rtl_paragraph_without_bidi_layout_stays_one_unit() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let words: Vec<String> = (0..400).map(|i| format!("מילה{i:03} אלפא בטא.")).collect();
+    let md = format!(
+        "Intro paragraph.\n\n{}\n\nClosing paragraph.\n",
+        words.join(" ")
+    );
+    render(&ctx, &mut cache, &md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+    assert_eq!(units, blocks);
+}
+
+/// A short right-to-left paragraph records nothing: it is a unit already.
+#[test]
+fn a_one_row_rtl_paragraph_is_one_unit() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let md = "פסקה קצרה.\n\nעוד אחת קצרה.\n";
+    render(&ctx, &mut cache, md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+    assert_eq!(units, blocks);
+}
