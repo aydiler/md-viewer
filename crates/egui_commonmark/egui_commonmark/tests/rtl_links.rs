@@ -3,9 +3,11 @@
 //!
 //! The renderer draws such a paragraph as one galley and finds the clicked
 //! character with `Galley::cursor_from_pos`. That mapping is only right for
-//! right-to-left text with the bidi-aware epaint in `crates/epaint`, which is
-//! why this test lives in the root workspace (the renderer's own tests build
-//! against epaint from crates.io).
+//! right-to-left text with the bidi-aware epaint in `crates/epaint`, so these
+//! tests skip on crates.io epaint and run in the renderer's vendored-epaint
+//! CI step (`common::require_bidi`, md-viewer devlogs 173, 174).
+
+mod common;
 
 use egui::{vec2, CentralPanel, Context, Event, PointerButton, Pos2, RawInput, Rect, Shape};
 use egui_commonmark_extended::{CommonMarkCache, CommonMarkViewer};
@@ -91,12 +93,18 @@ fn click_glyph(chr: char) -> Option<bool> {
 
 #[test]
 fn clicking_a_link_inside_an_rtl_paragraph_follows_it() {
+    if !common::require_bidi(&Context::default()) {
+        return;
+    }
     // 'ק' occurs only in the link text.
     assert_eq!(click_glyph('ק'), Some(true));
 }
 
 #[test]
 fn clicking_plain_rtl_text_does_not_follow_the_link() {
+    if !common::require_bidi(&Context::default()) {
+        return;
+    }
     // 'ל' occurs only outside the link (in שלום and עולם).
     assert_eq!(click_glyph('ל'), Some(false));
 }
