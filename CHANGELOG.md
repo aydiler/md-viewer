@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Body text no longer comes out narrow when a font family holds condensed faces (#339).** Some distributions ship a font's Condensed faces under the same family name as its normal ones: Fedora 45 does with Noto Sans, the default body font there. md-viewer picked a face by weight alone, so it could load the condensed one for body text, while bold text kept its normal width and looked too wide beside it. It now prefers the normal-width face, for the default font, the presets and a family picked in View → Fonts.
+
 ## [0.3.17] - 2026-11-30
 
 A live reload keeps your place: when an agent rewrites the open document, the text you are reading stays where it is, down to the table row or code line, and the changed blocks are marked. Ctrl+P opens a file in the folder by name, and `<details>` blocks open and close as on GitHub. Tables further down fill the column, large tables of short values open faster, and words beside a tall inline image stay on one line.

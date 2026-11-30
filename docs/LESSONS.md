@@ -2181,3 +2181,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** one frame lays the document out several times (bootstrap or measuring chunks, the viewport slice, more measurement after it). A click lands in the slice; flipping the state there makes the later passes of the same frame measure the other state. Measuring passes are invisible but egui still hit-tests them.
 
 **Fix:** queue the change in the cache and apply it before anything reads the state in the next frame (`apply_details_changes` at the start of `show_scrollable`); passes only read (`get_temp(..).unwrap_or(default)`, never insert); `interact` only when `ui.is_visible()`; `request_repaint` on the click so the next frame comes.
+
+### A font family can hold several widths at one weight
+**Context:** Issue #339, devlog 163 — body text came out condensed on Fedora 45.
+
+**Root cause:** fontconfig groups faces by family name, and Fedora's Noto Sans (like Open Sans on Arch) lists Condensed, SemiCondensed and ExtraCondensed faces under the same name as the normal ones. Choosing a face by style and weight alone leaves them tied, and collection order picks one, which differs between distributions.
+
+**Fix:** rank faces by distance from normal width before weight (`face_order`). Reproduce on a system without such a Noto Sans by picking a family that has condensed faces under its own name (`fc-list : family width | grep -v width=100`) and checking the `Loaded system font` line at `RUST_LOG=md_viewer=info`.
