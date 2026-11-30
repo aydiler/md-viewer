@@ -83,10 +83,11 @@ pub struct ScrollableCache {
     /// pass that starts there rebuilds both list levels and reopens the outer
     /// item's flow. Reset wherever `split_points` are.
     pub nested_item_resumes: std::collections::BTreeMap<usize, NestedItemResume>,
-    /// Where the rows of each laid-out table and the lines of each code
-    /// block lie, keyed by the block's source start, so a scroll anchor
-    /// inside one keeps the row or line being read (md-viewer devlogs 157,
-    /// 162). Reset wherever `split_points` are.
+    /// Where the rows of each laid-out table, the lines of each code block
+    /// and the wrapped rows of each paragraph lie, keyed by the block's
+    /// source start, so a scroll anchor inside one keeps the row or line
+    /// being read (md-viewer devlogs 157, 162, 167). Reset wherever
+    /// `split_points` are.
     pub block_rows: std::collections::BTreeMap<usize, BlockRows>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
     /// devlog 157). Unlike the layout above it survives a content change:
@@ -94,19 +95,20 @@ pub struct ScrollableCache {
     pub anchor: Option<AnchorState>,
 }
 
-/// The rows of a table, or the lines of a code block, in a viewer's layout
-/// (md-viewer devlogs 157, 162).
+/// The rows of a table, the lines of a code block, or the wrapped rows of a
+/// paragraph, in a viewer's layout (md-viewer devlogs 157, 162, 167).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockRows {
     /// Source bytes of each row, on the row's own line: from a table row's
-    /// first cell to the end of its last cell's text, or a code line.
+    /// first cell to the end of its last cell's text, a code line, or a
+    /// paragraph's text from its row's first character to the next row's.
     pub sources: Vec<Range<usize>>,
     /// Content y of each row's top.
     pub tops: Vec<f32>,
-    /// Source end of the table or code block (md-viewer devlog 165): what
-    /// follows it in a list item or quote is a unit of its own.
+    /// Source end of the table, code block or paragraph (md-viewer devlog
+    /// 165): what follows it in a list item or quote is a unit of its own.
     pub end: usize,
-    /// Content y of the table's or code block's bottom.
+    /// Content y of the table's, code block's or paragraph's bottom.
     pub bottom: f32,
 }
 

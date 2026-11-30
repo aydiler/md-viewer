@@ -167,11 +167,12 @@ fn settle_at(
     frame
 }
 
-/// What the app records before a reload: the block at the top of the pane
-/// and how far its top lies above the pane's top.
+/// What the app records before a reload: the unit at the top of the pane
+/// (a paragraph's row, md-viewer devlog 167, else its block) and how far
+/// its top lies above the pane's top.
 fn top_block(cache: &CommonMarkCache, offset: f32) -> (std::ops::Range<usize>, f32) {
     let block = cache
-        .measured_blocks("doc", offset..offset + VIEW_HEIGHT)
+        .measured_units("doc", offset..offset + VIEW_HEIGHT)
         .into_iter()
         .next()
         .expect("a block on screen");
@@ -258,7 +259,13 @@ fn reader_in_the_middle(
 ) -> (Frame, String, usize, f32) {
     let frame = settle_at(ctx, cache, md, view, 1500.0);
     let (source, delta) = top_block(cache, frame.offset());
-    let label: String = md[source.clone()].chars().take(14).collect();
+    // The label is the block's text: a unit may be a row inside it.
+    let block = cache
+        .measured_blocks("doc", frame.offset()..frame.offset() + VIEW_HEIGHT)
+        .into_iter()
+        .find(|block| block.source.contains(&source.start))
+        .expect("the unit's block");
+    let label: String = md[block.source.clone()].chars().take(14).collect();
     assert!(frame.y_of(&label).is_some(), "{label:?} is painted");
     (frame, label, source.start, delta)
 }
@@ -1137,4 +1144,139 @@ fn a_table_in_a_list_item_keeps_the_row_being_read() {
         (y_after - y_before).abs() <= 1.0,
         "row 69 at {y_after:.1}, was at {y_before:.1}"
     );
+}
+
+/// A paragraph written as one long line, as agents write them, after
+/// `lead`, its own lines prefixed with `prefix`.
+fn long_paragraph_document(lead: &str, prefix: &str, words: usize) -> String {
+    let line: Vec<String> = (0..words).map(|i| format!("w{i:03} alpha beta.")).collect();
+    format!(
+        "Intro paragraph above.\n\n{lead}{prefix}{}\n\nClosing paragraph.\n",
+        line.join(" ")
+    )
+}
+
+/// Where a long paragraph sits: the lines that open its container and its
+/// own prefix.
+const PARAGRAPH_PLACES: [(&str, &str, &str); 3] = [
+    ("the top level", "", ""),
+    ("a list item", "- Step one:\n\n", "  "),
+    ("a quote", "> The agent wrote:\n>\n", "> "),
+];
+
+/// Each wrapped row of a long paragraph is a unit (md-viewer devlog 167):
+/// the rows tile the block, their sources follow one another, and a
+/// sentence added at the paragraph's start keeps the row being read.
+#[test]
+fn a_long_paragraph_keeps_the_row_being_read() {
+    for (place, lead, prefix) in PARAGRAPH_PLACES {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let old = long_paragraph_document(lead, prefix, 400);
+        render(&ctx, &mut cache, &old, ONE_SHOT);
+        let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+        for pair in units.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top, "{place}: units tile");
+        }
+        let start = old.find("w000").unwrap();
+        let end = old.find("w399 alpha beta.").unwrap() + "w399 alpha beta.".len();
+        let rows: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.source.start >= start && unit.source.start < end)
+            .collect();
+        assert!(rows.len() > 20, "{place}: {} rows", rows.len());
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[0].source.end, pair[1].source.start,
+                "{place}: sources follow"
+            );
+            assert!(pair[0].bottom - pair[0].top < 40.0, "{place}: one row each");
+        }
+        // Every row starts at a word, the first at the paragraph's.
+        assert_eq!(rows[0].source.start, start, "{place}");
+        for row in &rows {
+            assert!(
+                old[row.source.clone()].starts_with('w')
+                    || old[row.source.clone()].starts_with("alpha")
+                    || old[row.source.clone()].starts_with("beta"),
+                "{place}: a row starts with {:?}",
+                &old[row.source.start..row.source.start + 6]
+            );
+        }
+        // The last row runs to the paragraph's end, its line ending included.
+        let last = rows.last().unwrap().source.end;
+        assert!(
+            last >= end && old[end..last].trim().is_empty(),
+            "{place}: the last row ends at {last}, the text at {end}"
+        );
+
+        let reading = rows
+            .iter()
+            .find(|row| old[row.source.clone()].contains("w250 "))
+            .expect("a row with w250");
+        let before = settle_at(&ctx, &mut cache, &old, ONE_SHOT, reading.top + 3.0);
+        let unit = cache
+            .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(
+            unit.source.start >= start && unit.source.end <= end,
+            "{place}: the unit at the top is a row of the paragraph"
+        );
+        let screen_before = unit.top - before.offset();
+
+        // A sentence added at the paragraph's start rewraps every row.
+        // Some four rows of text: a sentence about one row long can fit in
+        // the slack of the rows it rewraps and move nothing.
+        let insert =
+            "The agent added this sentence at the start, long enough to move every row. ".repeat(4);
+        let insert = insert.as_str();
+        let new = format!("{}{insert}{}", &old[..start], &old[start..]);
+        let source = unit.source.start + insert.len();
+        let mut cache = CommonMarkCache::default();
+        let after = render(
+            &ctx,
+            &mut cache,
+            &new,
+            View {
+                version: 2,
+                anchor: Some(ScrollAnchor::Source {
+                    source,
+                    delta: before.offset() - unit.top,
+                }),
+                ..ONE_SHOT
+            },
+        );
+        let top = cache
+            .measured_units("doc", 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&source))
+            .expect("the row is measured")
+            .top;
+        let screen_after = top - after.offset();
+        assert!(
+            (screen_after - screen_before).abs() <= 1.0,
+            "{place}: the row at {screen_after:.1}, was at {screen_before:.1}"
+        );
+        assert!(
+            after.offset() > before.offset(),
+            "{place}: the view moved with the text: {:.1} -> {:.1}, row {:?} -> top {top:.1}",
+            before.offset(),
+            after.offset(),
+            unit
+        );
+    }
+}
+
+/// A paragraph on one row records nothing: it is a unit already.
+#[test]
+fn a_one_row_paragraph_is_one_unit() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let md = "Short paragraph.\n\nAnother short one.\n";
+    render(&ctx, &mut cache, md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+    assert_eq!(units, blocks);
 }
