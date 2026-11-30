@@ -1,7 +1,7 @@
 # Feature: `<details>` inside list items and blockquotes
 
 **Status:** ✅ Complete
-**Branch:** `feature/nested-details`
+**Branch:** `feature/nested-details` (PR #347)
 **Date:** 2026-11-30
 
 ## Summary
