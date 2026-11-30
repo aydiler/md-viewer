@@ -66,5 +66,8 @@ on crates.io epaint's behaviour without saying so.
 
 ## Future Improvements
 
-- `tests/rtl_links.rs` and `mixed_direction_line_is_in_visual_order` could
-  move into the renderer behind `require_bidi`.
+- ~~`tests/rtl_links.rs` could move into the renderer behind
+  `require_bidi`.~~ It did, with `tests/rtl_math.rs` (devlog 174).
+  `mixed_direction_line_is_in_visual_order`, named here too, was wrongly
+  counted: it tests the app's system fonts (`src/system_fonts.rs`) and
+  belongs in the app.
