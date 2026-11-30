@@ -75,5 +75,5 @@ fails.
 
 ## Future Improvements
 
-- Right-to-left items' lead text, drawn by `render_rtl_item`, records no
-  rows; nor do headings.
+- ~~Right-to-left items' lead text, drawn by `render_rtl_item`, records no
+  rows.~~ It does since devlog 172. Headings still record none.
