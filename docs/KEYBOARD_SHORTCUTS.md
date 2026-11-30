@@ -44,7 +44,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Click link | Navigate in current tab |
 | Ctrl+Click link | Open link in new tab |
 
-After a live reload, the count beside LIVE ("3 changes") goes to the next change on a click, and a dot marks the outline headings whose text changed.
+After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a change you went to is on screen) goes to the next change on a click, and a dot marks the outline headings whose text changed.
 
 ## Search
 

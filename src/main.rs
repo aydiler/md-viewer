@@ -1134,6 +1134,16 @@ fn search_target_inset(viewport_height: f32) -> f32 {
     }
 }
 
+/// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
+/// reader is on the second (devlog 171).
+fn change_count_label(count: usize, current: Option<usize>) -> String {
+    match current {
+        Some(index) => format!("{} of {count}", index + 1),
+        None if count == 1 => "1 change".to_owned(),
+        None => format!("{count} changes"),
+    }
+}
+
 /// Where a jump to the change `mark` lands (devlog 169): its first
 /// character that is not whitespace, since a code line's or a list item's
 /// unit starts at its text, not at the line's indentation. A removal (an
@@ -3569,17 +3579,8 @@ impl Tab {
         };
         // The last change jumped to, still on screen, counts as the current
         // one even where the view could not bring it to the reading line.
-        if let Some(cursor) = self.change_cursor {
-            let on_screen = self
-                .cache
-                .measured_unit_top(self.id, cursor)
-                .is_some_and(|top| {
-                    top >= self.scroll_offset - 0.5
-                        && top < self.scroll_offset + self.last_viewport_height
-                });
-            if on_screen {
-                current = current.start.min(cursor)..current.end.max(cursor + 1);
-            }
+        if let Some(cursor) = self.change_cursor_on_screen() {
+            current = current.start.min(cursor)..current.end.max(cursor + 1);
         }
         let Some(target) = next_change(&targets, current, forward) else {
             return false;
@@ -3589,6 +3590,30 @@ impl Tab {
         self.pending_header_jump = None;
         self.pending_search_jump = None;
         true
+    }
+
+    /// The last change jumped to, while its unit is on screen (devlog 169).
+    fn change_cursor_on_screen(&self) -> Option<usize> {
+        let cursor = self.change_cursor?;
+        self.cache
+            .measured_unit_top(self.id, cursor)
+            .is_some_and(|top| {
+                top >= self.scroll_offset - 0.5
+                    && top < self.scroll_offset + self.last_viewport_height
+            })
+            .then_some(cursor)
+    }
+
+    /// Which of the marked changes the reader is on, counted from 0: the one
+    /// last jumped to, while it is on screen (devlog 171).
+    fn current_change(&self) -> Option<usize> {
+        if self.is_editing {
+            return None;
+        }
+        let cursor = self.change_cursor_on_screen()?;
+        self.change_marks
+            .iter()
+            .position(|mark| change_target(&self.content, mark) == cursor)
     }
 
     /// After a preview pass, move a pending jump to a change on (devlog
@@ -10189,19 +10214,17 @@ impl eframe::App for MarkdownApp {
 
                     // How many places the last reload changed; a click goes
                     // to the next one (devlog 169).
-                    let changes = self
+                    let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
                         .filter(|tab| !tab.is_editing)
-                        .map_or(0, |tab| tab.change_marks.len());
+                        .map_or((0, None), |tab| {
+                            (tab.change_marks.len(), tab.current_change())
+                        });
                     if changes > 0 {
-                        let text = if changes == 1 {
-                            "1 change".to_owned()
-                        } else {
-                            format!("{changes} changes")
-                        };
+                        let text = change_count_label(changes, current);
                         let button = ui
-                            .add(egui::Button::new(egui::RichText::new(text).small()).small())
+                            .add(egui::Button::new(egui::RichText::new(&text).small()).small())
                             .on_hover_text(
                                 "Go to the next change (F7), the previous one with Shift+F7",
                             );
@@ -10210,7 +10233,7 @@ impl eframe::App for MarkdownApp {
                             "Changes: Next",
                             "button",
                             &button,
-                            Some(changes.to_string().as_str()),
+                            Some(text.as_str()),
                         );
                         if button.clicked() {
                             self.jump_to_change(true, ui.ctx());
@@ -15117,6 +15140,14 @@ mod tests {
     /// line, also one past the measured part, and Shift+F7 goes back
     /// (devlog 169).
     #[test]
+    fn the_change_count_reads_the_change_on_screen() {
+        assert_eq!(change_count_label(1, None), "1 change");
+        assert_eq!(change_count_label(3, None), "3 changes");
+        assert_eq!(change_count_label(3, Some(1)), "2 of 3");
+        assert_eq!(change_count_label(1, Some(0)), "1 of 1");
+    }
+
+    #[test]
     fn the_change_jump_walks_the_marked_changes() {
         let document = reload_test_folder("change-jump");
         let old = format!(
@@ -15159,6 +15190,7 @@ mod tests {
                 - tab.scroll_offset
         };
         let inset = search_target_inset(tab.last_viewport_height);
+        assert_eq!(tab.current_change(), None, "on no change yet");
 
         assert!(tab.jump_to_change(true));
         settle(&mut tab);
@@ -15166,6 +15198,7 @@ mod tests {
             (reading_line(&tab, first) - inset).abs() <= 1.0,
             "the first change"
         );
+        assert_eq!(tab.current_change(), Some(0));
         assert!(tab.jump_to_change(true));
         // The renderer measures toward it, as toward a heading or a match.
         let (_, measure_target) = tab.take_scroll_requests();
@@ -15175,12 +15208,21 @@ mod tests {
             (reading_line(&tab, second) - inset).abs() <= 1.0,
             "the second change"
         );
+        assert_eq!(tab.current_change(), Some(1));
         assert!(tab.jump_to_change(false));
         settle(&mut tab);
         assert!(
             (reading_line(&tab, first) - inset).abs() <= 1.0,
             "back to the first"
         );
+        assert_eq!(tab.current_change(), Some(0));
+
+        // Scrolled away from it: on no change any more.
+        tab.pending_scroll_offset = Some(0.0);
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert_eq!(tab.current_change(), None, "the change left the view");
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 

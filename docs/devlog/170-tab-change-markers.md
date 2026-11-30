@@ -55,4 +55,4 @@ not shown as a preview: no dot, as the count beside LIVE shows none.
 
 ## Future Improvements
 
-- The count could read "2 of 3" while the reader is on a change.
+- ~~The count could read "2 of 3" while the reader is on a change.~~ Done (devlog 171).
