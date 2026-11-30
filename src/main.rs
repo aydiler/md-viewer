@@ -13652,6 +13652,45 @@ mod tests {
     }
 
     #[test]
+    fn lines_added_inside_a_code_block_in_a_list_item_keep_the_line_being_read() {
+        // The same for a code block under a list step, as agents write them
+        // (devlog 165): the list item used to be one unit.
+        let document = reload_test_folder("nested-code-lines");
+        let lines: String = (0..200)
+            .map(|i| format!("  code line {i} = compute({i});\n"))
+            .collect();
+        let old = format!(
+            "Intro paragraph.\n\n- Step one runs the build:\n\n  ```\n{lines}  ```\n\n  After the code.\n- Step two.\n"
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1500.0);
+        let unit = tab
+            .cache
+            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .expect("a line at the top");
+        let line: String = tab.content[unit.source.clone()].chars().take(14).collect();
+        assert!(line.starts_with("code line "), "{line:?}");
+        let delta = unit_above_pane(&tab, &line);
+
+        let at = old.find("  code line 4 ").unwrap();
+        let insert: String = (0..20).map(|k| format!("  new line {k}\n")).collect();
+        fs::write(&document, format!("{}{insert}{}", &old[..at], &old[at..])).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (unit_above_pane(&tab, &line) - delta).abs() <= 1.0,
+            "{line:?} is {:.1} above the pane, was {delta:.1}",
+            unit_above_pane(&tab, &line)
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn a_rewritten_block_the_reader_is_inside_keeps_the_reader_there() {
         // A code block taller than the pane, with the reader deep inside it:
         // no unit on screen is unchanged once its first line changes. The

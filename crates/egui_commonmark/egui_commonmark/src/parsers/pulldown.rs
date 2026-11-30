@@ -1532,6 +1532,8 @@ fn one_line_cell(
 struct CodeLines {
     /// The block's source start, which keys its rows.
     start: usize,
+    /// The block's source end.
+    end: usize,
     /// Source bytes of each line, without its line ending.
     lines: Vec<Range<usize>>,
     /// The last line has no line ending yet: the next text continues it.
@@ -6289,6 +6291,9 @@ impl CommonMarkViewerInternal {
             table_scope_rect.max.y = table_scope_rect.min.y + reserved_height;
             // Whether egui_extras lays out the table's last row this pass.
             let last_row_laid_out = std::cell::Cell::new(false);
+            // The rows' record, inserted once the table's bottom is known.
+            let row_record: std::cell::RefCell<Option<(usize, BlockRows)>> =
+                std::cell::RefCell::new(None);
             // `scope_builder`, but with the cursor advanced by the table's own
             // height: see below.
             let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_scope_rect));
@@ -6376,7 +6381,7 @@ impl CommonMarkViewerInternal {
                                         // Where each row lies, for a scroll
                                         // anchor in the table (devlog 157):
                                         // once per layout, like split points.
-                                        if let Some(source_id) = self.source_id {
+                                        if self.source_id.is_some() {
                                             let body_ui = body.ui_mut();
                                             let tops = table_row_tops(
                                                 body_ui.available_rect_before_wrap().top(),
@@ -6385,10 +6390,9 @@ impl CommonMarkViewerInternal {
                                             );
                                             let (origin, slice_start) =
                                                 (self.render_origin_y, self.slice_start_y);
-                                            scroll_cache(cache, &source_id)
-                                                .block_rows
-                                                .entry(parsed.source_range.start)
-                                                .or_insert_with(|| BlockRows {
+                                            *row_record.borrow_mut() = Some((
+                                                parsed.source_range.start,
+                                                BlockRows {
                                                     sources: table_row_sources(&parsed),
                                                     tops: tops
                                                         .into_iter()
@@ -6396,7 +6400,10 @@ impl CommonMarkViewerInternal {
                                                             content_relative_y(top, origin, slice_start)
                                                         })
                                                         .collect(),
-                                                });
+                                                    end: parsed.source_range.end,
+                                                    bottom: 0.0,
+                                                },
+                                            ));
                                         }
                                         // A find-bar match in a row egui_extras
                                         // skips still needs a position: record
@@ -6527,6 +6534,19 @@ impl CommonMarkViewerInternal {
                 table_rect.max.y -= ui.spacing().item_spacing.y;
             }
             ui.advance_cursor_after_rect(table_rect);
+            if let (Some(source_id), Some((key, mut rows))) =
+                (self.source_id, row_record.into_inner())
+            {
+                rows.bottom = content_relative_y(
+                    table_rect.bottom(),
+                    self.render_origin_y,
+                    self.slice_start_y,
+                );
+                scroll_cache(cache, &source_id)
+                    .block_rows
+                    .entry(key)
+                    .or_insert(rows);
+            }
             if let Some(measured) = measurements {
                 ui.data_mut(|data| data.insert_temp(measurements_id, measured));
             }
@@ -6567,7 +6587,7 @@ impl CommonMarkViewerInternal {
                 }
                 self.next_item_rtl =
                     matches!(tag, pulldown_cmark::Tag::Item) && cache.is_rtl_block(src_span.start);
-                self.start_tag(ui, tag, src_span.start, options);
+                self.start_tag(ui, tag, src_span.clone(), options);
                 if rtl {
                     if is_heading {
                         self.current_heading_rtl = true;
@@ -7063,9 +7083,10 @@ impl CommonMarkViewerInternal {
         &mut self,
         ui: &mut Ui,
         tag: pulldown_cmark::Tag,
-        source_start: usize,
+        source: Range<usize>,
         options: &CommonMarkOptions,
     ) {
+        let source_start = source.start;
         // A footnote definition's later blocks are laid out on rows of their
         // own: its first paragraph sits on the number's row with the newline
         // rules off, and they stayed off for the whole definition, so every
@@ -7152,6 +7173,7 @@ impl CommonMarkViewerInternal {
                 }
                 self.code_lines = Some(CodeLines {
                     start: source_start,
+                    end: source.end,
                     lines: Vec::new(),
                     line_open: false,
                 });
@@ -7563,6 +7585,8 @@ impl CommonMarkViewerInternal {
                                 })
                                 .collect(),
                             sources: lines.lines,
+                            end: lines.end,
+                            bottom: content_relative_y(rect.bottom(), origin, slice_start),
                         });
                 }
             }
@@ -10817,7 +10841,7 @@ mod tests {
                         classes: Vec::new(),
                         attrs: Vec::new(),
                     },
-                    source_start,
+                    source_start..source_start + 16,
                     &options,
                 );
                 renderer.event(

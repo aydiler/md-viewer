@@ -2188,3 +2188,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** fontconfig groups faces by family name, and Fedora's Noto Sans (like Open Sans on Arch) lists Condensed, SemiCondensed and ExtraCondensed faces under the same name as the normal ones. Choosing a face by style and weight alone leaves them tied, and collection order picks one, which differs between distributions.
 
 **Fix:** rank faces by distance from normal width before weight (`face_order`). Reproduce on a system without such a Noto Sans by picking a family that has condensed faces under its own name (`fc-list : family width | grep -v width=100`) and checking the `Loaded system font` line at `RUST_LOG=md_viewer=info`.
+
+### A pixel comparison of zero needs text in its crop
+**Context:** Devlog 165 — an Xvfb scenario compared the document column before and after a reload.
+
+**Root cause:** the crop, sized for an earlier layout, lay inside a code block's background, left of nothing but fill. `main`, which moved the code by 20 lines, and the fix both scored 0 differing pixels.
+
+**Fix:** look at the cropped image once, or assert it holds text (enough non-background pixels), before reading a zero as "nothing moved".

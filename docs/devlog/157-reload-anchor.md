@@ -226,9 +226,9 @@ or end is still bounded by the 50 ms timeout.
   for the reader. The same diff maps the anchor, so it runs once.
 - **`ScrollableCache` is `#[non_exhaustive]`.** It is built with `Default`
   only, and new fields no longer break code outside the crate.
-- **Still one unit:** a long paragraph, and a table or code block inside a
-  list item or quote (a top-level code block's lines are units since devlog
-  162). Lines inserted inside one above the reader move what
+- **Still one unit:** a long paragraph (a code block's lines are units
+  since devlog 162, and a table or code block inside a list item or quote
+  is split since devlog 165). Lines inserted inside one above the reader move what
   they read, as the pixel offset did. The status says `Placed`: the view is
   at the anchor, which there is the block.
 
@@ -399,9 +399,9 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
 - Keep the math, diagram and image caches across a reload of the same file
   (with pruning by generation): the layout would not have to settle again
   after every reload, and formulas would not flicker.
-- Lines as units inside long code blocks and long paragraphs, and the rows
-  of a table inside a list item or quote: each is one unit, so text changed
-  inside it above the reader still moves what they read, as the pixel
-  offset alone did.
+- Lines as units inside long paragraphs: one unit, so text changed inside
+  it above the reader still moves what they read, as the pixel offset alone
+  did. (Code blocks: devlog 162; tables and code blocks inside list items and
+  quotes: devlog 165.)
 - Mark changed sections in the outline, and a key to jump to the next mark.
 - Tint the changed words inside a block, where blocks are large.
