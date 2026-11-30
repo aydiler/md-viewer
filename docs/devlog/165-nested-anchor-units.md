@@ -68,5 +68,6 @@ record that starts inside an item was never used.
 
 ## Future Improvements
 
-- Long paragraphs: their source lines are not display rows, so a unit per
-  wrapped row needs the galley's row breaks mapped to source bytes.
+- ~~Long paragraphs: their source lines are not display rows, so a unit per
+  wrapped row needs the galley's row breaks mapped to source bytes.~~ Done
+  in devlog 167.
