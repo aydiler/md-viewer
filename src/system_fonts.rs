@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use egui::{FontData, FontDefinitions, FontFamily};
 use egui_commonmark_extended::STRONG_FONT_FAMILY;
 use fontique::{
-    Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, GenericFamily, Script,
-    SourceCache, SourceKind,
+    Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily,
+    Script, SourceCache, SourceKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -378,9 +378,11 @@ fn select_from_families_where(
             })
             .collect();
         candidates.sort_by(|left, right| {
-            let left_distance = (left.weight().value() - weight.value()).abs();
-            let right_distance = (right.weight().value() - weight.value()).abs();
-            left_distance.total_cmp(&right_distance)
+            face_order(left.width(), left.weight(), weight).cmp(&face_order(
+                right.width(),
+                right.weight(),
+                weight,
+            ))
         });
 
         for font in candidates {
@@ -403,6 +405,19 @@ fn select_from_families_where(
         }
     }
     None
+}
+
+/// How well a face of a family fits a body font of `weight`: lower is better.
+/// Width comes first, as in CSS font matching: a family may hold Condensed
+/// faces at the same weight as its normal ones (Fedora's Noto Sans, Open
+/// Sans), and those tie on weight, so the first in collection order won and
+/// body text came out condensed (#339). Weight decides among faces of the
+/// same width.
+fn face_order(width: FontWidth, face_weight: FontWeight, weight: FontWeight) -> (u32, u32) {
+    let width_distance = (width.ratio() - FontWidth::NORMAL.ratio()).abs();
+    let weight_distance = (face_weight.value() - weight.value()).abs();
+    // Non-negative and finite, so their bits order as the numbers do.
+    (width_distance.to_bits(), weight_distance.to_bits())
 }
 
 fn fallback_family_ids(
@@ -1202,6 +1217,56 @@ fn pickable_family_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The face `select_from_families_where` tries first among `faces`
+    /// (width, weight), for a body font of `weight`.
+    fn first_face(faces: &[(FontWidth, f32)], weight: f32) -> (FontWidth, f32) {
+        let target = FontWeight::new(weight);
+        *faces
+            .iter()
+            .min_by_key(|(width, face_weight)| {
+                face_order(*width, FontWeight::new(*face_weight), target)
+            })
+            .unwrap()
+    }
+
+    /// #339: Fedora's Noto Sans family holds four widths at every weight,
+    /// Condensed first in collection order.
+    #[test]
+    fn a_family_with_condensed_faces_gives_the_normal_width_face() {
+        let noto = [
+            (FontWidth::CONDENSED, 400.0),
+            (FontWidth::EXTRA_CONDENSED, 400.0),
+            (FontWidth::NORMAL, 400.0),
+            (FontWidth::SEMI_CONDENSED, 400.0),
+            (FontWidth::CONDENSED, 700.0),
+            (FontWidth::NORMAL, 700.0),
+        ];
+        assert_eq!(first_face(&noto, 400.0), (FontWidth::NORMAL, 400.0));
+        assert_eq!(first_face(&noto, 700.0), (FontWidth::NORMAL, 700.0));
+    }
+
+    #[test]
+    fn width_comes_before_weight_and_weight_decides_within_a_width() {
+        // A normal-width face of another weight beats a condensed face of
+        // the exact weight, as in CSS font matching.
+        let faces = [(FontWidth::CONDENSED, 400.0), (FontWidth::NORMAL, 300.0)];
+        assert_eq!(first_face(&faces, 400.0), (FontWidth::NORMAL, 300.0));
+        // A family of condensed faces only still gives the closest weight,
+        // and the closest width among them.
+        let condensed = [
+            (FontWidth::EXTRA_CONDENSED, 400.0),
+            (FontWidth::CONDENSED, 700.0),
+            (FontWidth::CONDENSED, 400.0),
+        ];
+        assert_eq!(first_face(&condensed, 400.0), (FontWidth::CONDENSED, 400.0));
+        // Expanded faces are as far from normal as condensed ones.
+        let wide = [
+            (FontWidth::EXPANDED, 400.0),
+            (FontWidth::SEMI_CONDENSED, 400.0),
+        ];
+        assert_eq!(first_face(&wide, 400.0), (FontWidth::SEMI_CONDENSED, 400.0));
+    }
 
     /// Today's full set built the way `setup_fonts` built it before the
     /// Base/Full split (devlog 100): every helper with fallbacks and color
