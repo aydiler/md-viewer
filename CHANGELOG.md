@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Body text no longer comes out narrow when a font family holds condensed faces (#339).** Some distributions ship a font's Condensed faces under the same family name as its normal ones: Fedora 45 does with Noto Sans, the default body font there. md-viewer picked a face by weight alone, so it could load the condensed one for body text, while bold text kept its normal width and looked too wide beside it. It now prefers the normal-width face, for the default font, the presets and a family picked in View → Fonts.
+- **Body text no longer comes out narrow when a font family holds condensed faces (#339, #345).** Some distributions ship a font's Condensed faces under the same family name as its normal ones: Fedora 45 does with Noto Sans, the default body font there. md-viewer picked a face by weight alone, so it could load the condensed one for body text, while bold text kept its normal width and looked too wide beside it. It now prefers the normal-width face, for the default font, the presets and a family picked in View → Fonts.
 
 ## [0.3.17] - 2026-11-30
 

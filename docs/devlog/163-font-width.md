@@ -1,7 +1,7 @@
 # Fix: Body text no longer comes out in a condensed face
 
 **Status:** ✅ Complete
-**Branch:** `fix/font-width`
+**Branch:** `fix/font-width` (PR #345)
 **Date:** 2026-11-30
 
 ## Summary
