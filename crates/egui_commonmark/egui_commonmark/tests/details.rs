@@ -615,6 +615,22 @@ fn a_region_inside_a_list_item_or_quote_opens_and_closes() {
         let mut cache = CommonMarkCache::default();
         let closed = settle(&ctx, &mut cache, &md, VIEW);
         assert!(closed.has("Nested summary"), "{place}: no summary row");
+        // The summary starts its own row, under the container's lead text.
+        let lead = [
+            "First item",
+            "Inner item",
+            "Quote lead",
+            "نص عربي",
+            "Item lead",
+        ]
+        .iter()
+        .filter(|lead| md.contains(*lead))
+        .map(|lead| closed.find(lead).rect.bottom())
+        .fold(f32::MIN, f32::max);
+        assert!(
+            closed.find("Nested summary").rect.top() >= lead - 1.0,
+            "{place}: the summary shares a row with the text before it"
+        );
         assert!(
             !closed.has("Nested body"),
             "{place}: the closed body was painted"

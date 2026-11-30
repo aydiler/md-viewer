@@ -7616,6 +7616,12 @@ impl CommonMarkViewerInternal {
             let region = &details.regions[index];
             let open = self.details_open(ui, region);
             self.line.try_insert_start(ui);
+            // In a tight list item the block follows the item's text with no
+            // paragraph end between, on the same row (devlog 164): the
+            // summary starts the row below.
+            if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                newline(ui);
+            }
             self.details_summary_row(ui, cache, region, open, options);
             if open {
                 if let Some(raw) = &region.raw_body {
