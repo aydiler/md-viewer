@@ -1134,6 +1134,90 @@ fn search_target_inset(viewport_height: f32) -> f32 {
     }
 }
 
+/// Where a jump to the change `mark` lands (devlog 169): its first
+/// character that is not whitespace, since a code line's or a list item's
+/// unit starts at its text, not at the line's indentation. A removal (an
+/// empty mark) lands where the text went.
+fn change_target(content: &str, mark: &std::ops::Range<usize>) -> usize {
+    let start = mark.start.min(content.len());
+    let end = mark.end.clamp(start, content.len());
+    content
+        .get(start..end)
+        .and_then(|text| text.char_indices().find(|(_, c)| !c.is_whitespace()))
+        .map_or(start, |(at, _)| start + at)
+}
+
+/// The change to jump to from the unit on the reading line, whose source is
+/// `current` (devlog 169): forward, the first target at or after its end;
+/// backward, the last one before its start. Both wrap around, as the find
+/// bar does. `targets` are in document order.
+fn next_change(targets: &[usize], current: std::ops::Range<usize>, forward: bool) -> Option<usize> {
+    if forward {
+        targets
+            .iter()
+            .copied()
+            .find(|&target| target >= current.end)
+            .or_else(|| targets.first().copied())
+    } else {
+        targets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&target| target < current.start)
+            .or_else(|| targets.last().copied())
+    }
+}
+
+/// Which outline headings' own text a change touched (devlog 169): from a
+/// heading's line to the next heading's, of any level, so a change in a
+/// subsection marks the subsection and not its parent. A removal (an empty
+/// mark) counts in the text it lies in.
+fn changed_headers(headers: &[Header], marks: &[std::ops::Range<usize>], len: usize) -> Vec<bool> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            let start = header.section.start;
+            let end = headers
+                .get(index + 1)
+                .map_or(len, |next| next.section.start);
+            marks.iter().any(|mark| {
+                if mark.is_empty() {
+                    (start..end).contains(&mark.start)
+                } else {
+                    mark.start < end && mark.end > start
+                }
+            })
+        })
+        .collect()
+}
+
+/// What the post-render step does with a pending jump to a change.
+#[derive(Debug, PartialEq)]
+enum ChangeJumpStep {
+    /// The change's unit is measured: bring its top to the reading line.
+    Reveal(f32),
+    /// The measured part has not reached the change yet: keep measuring.
+    Wait,
+    /// Measured, with no position: leave the view where it is.
+    Stop,
+}
+
+/// Decide a pending jump to the change at `target` after a frame (devlog
+/// 169). `unit_top` is `CommonMarkCache::measured_unit_top` for it;
+/// `measured_source_end` is `None` once the whole document is measured.
+fn resolve_change_jump(
+    target: usize,
+    unit_top: Option<f32>,
+    measured_source_end: Option<usize>,
+) -> ChangeJumpStep {
+    match unit_top {
+        Some(top) => ChangeJumpStep::Reveal(top),
+        None if measured_source_end.is_some_and(|end| end <= target) => ChangeJumpStep::Wait,
+        None => ChangeJumpStep::Stop,
+    }
+}
+
 /// Represents a markdown header for the outline
 #[derive(Clone)]
 struct Header {
@@ -2813,6 +2897,16 @@ struct Tab {
     /// until the next change (devlog 157). Kept here because a reload
     /// replaces the cache that paints them.
     change_marks: Vec<std::ops::Range<usize>>,
+    /// For each outline heading, whether a change mark touches its own text
+    /// (devlog 169): the outline draws a dot beside it.
+    changed_headers: Vec<bool>,
+    /// A jump to a change (F7) whose unit may not be measured yet: its
+    /// source offset (devlog 169).
+    pending_change_jump: Option<usize>,
+    /// The change the last jump went to, while it may still be on screen: a
+    /// view clamped at the document's end cannot bring it to the reading
+    /// line, and the next jump must not pick it again.
+    change_cursor: Option<usize>,
     /// A preview pass ran since the last reload. Until then a reload adds its
     /// marks to the earlier ones, so changes made while the tab was not shown
     /// stay marked.
@@ -2933,6 +3027,9 @@ impl Tab {
             reload_anchor: None,
             last_body_line_height: 0.0,
             change_marks: Vec::new(),
+            changed_headers: Vec::new(),
+            pending_change_jump: None,
+            change_cursor: None,
             shown_since_reload: false,
             last_content_height: 0.0,
             last_viewport_height: 0.0,
@@ -2966,6 +3063,9 @@ impl Tab {
         }
         self.reload_anchor = None;
         self.change_marks.clear();
+        self.changed_headers.clear();
+        self.pending_change_jump = None;
+        self.change_cursor = None;
         self.cache.clear_change_marks();
         // Scroll mapping across the mode switch: capture the current ratio
         // and restore it in the other surface (ratio * that surface's
@@ -3052,6 +3152,14 @@ impl Tab {
         };
         self.change_marks = merge_marks(marks);
         self.cache.set_change_marks(self.change_marks.clone());
+        self.changed_headers = changed_headers(
+            &self.outline_headers,
+            &self.change_marks,
+            self.content.len(),
+        );
+        // The marks are new: a jump to one of the old ones is void.
+        self.pending_change_jump = None;
+        self.change_cursor = None;
         self.shown_since_reload = false;
         self.pending_header_jump = header_jump.and_then(|mapped| {
             self.outline_headers
@@ -3117,6 +3225,7 @@ impl Tab {
         let measure_target = [
             self.pending_header_jump.map(|jump| jump.source_start),
             self.pending_search_jump.map(|jump| jump.source_start),
+            self.pending_change_jump,
         ]
         .into_iter()
         .flatten()
@@ -3365,6 +3474,9 @@ impl Tab {
             self.pending_scroll_offset = None;
             self.reload_anchor = None;
             self.change_marks.clear();
+            self.changed_headers.clear();
+            self.pending_change_jump = None;
+            self.change_cursor = None;
             // Another document; a reload keeps its heading until measured.
             self.active_header = None;
         }
@@ -3424,6 +3536,82 @@ impl Tab {
 
     /// Replace this tab's document and record a browser-like history entry.
     /// Returns whether navigation happened; failures leave history untouched.
+    /// Jump to the next (or previous) change the last reload marked (devlog
+    /// 169), from the unit on the reading line. Returns whether there was
+    /// one to go to.
+    fn jump_to_change(&mut self, forward: bool) -> bool {
+        if self.is_editing || self.change_marks.is_empty() {
+            return false;
+        }
+        let targets: Vec<usize> = self
+            .change_marks
+            .iter()
+            .map(|mark| change_target(&self.content, mark))
+            .collect();
+        let mut current = if self.scroll_offset <= 0.5 {
+            // At the top every change is ahead, also one already on screen.
+            0..0
+        } else {
+            let line = self.scroll_offset + search_target_inset(self.last_viewport_height);
+            self.cache
+                .measured_units(self.id, line..line + 1.0)
+                .into_iter()
+                .next()
+                .map_or(0..0, |unit| unit.source)
+        };
+        // The last change jumped to, still on screen, counts as the current
+        // one even where the view could not bring it to the reading line.
+        if let Some(cursor) = self.change_cursor {
+            let on_screen = self
+                .cache
+                .measured_unit_top(self.id, cursor)
+                .is_some_and(|top| {
+                    top >= self.scroll_offset - 0.5
+                        && top < self.scroll_offset + self.last_viewport_height
+                });
+            if on_screen {
+                current = current.start.min(cursor)..current.end.max(cursor + 1);
+            }
+        }
+        let Some(target) = next_change(&targets, current, forward) else {
+            return false;
+        };
+        self.pending_change_jump = Some(target);
+        self.change_cursor = Some(target);
+        self.pending_header_jump = None;
+        self.pending_search_jump = None;
+        true
+    }
+
+    /// After a preview pass, move a pending jump to a change on (devlog
+    /// 169): its unit's top to the reading line once measured; until then
+    /// the renderer measures toward it (`take_scroll_requests`). Returns
+    /// whether another frame is needed.
+    fn settle_change_jump(&mut self) -> bool {
+        let Some(target) = self.pending_change_jump else {
+            return false;
+        };
+        match resolve_change_jump(
+            target,
+            self.cache.measured_unit_top(self.id, target),
+            self.cache.measured_source_end(self.id),
+        ) {
+            ChangeJumpStep::Reveal(top) => {
+                self.pending_change_jump = None;
+                let want = (top - search_target_inset(self.last_viewport_height)).max(0.0);
+                if (want - self.scroll_offset).abs() > 0.5 {
+                    self.pending_scroll_offset = Some(want);
+                }
+                true
+            }
+            ChangeJumpStep::Wait => true,
+            ChangeJumpStep::Stop => {
+                self.pending_change_jump = None;
+                false
+            }
+        }
+    }
+
     /// Jump to outline heading `idx`, as an outline click does, and pin it
     /// as the active heading.
     fn jump_to_header(&mut self, idx: usize) {
@@ -5629,6 +5817,15 @@ impl MarkdownApp {
         }
     }
 
+    /// Jump the active tab to its next (or previous) change (devlog 169).
+    fn jump_to_change(&mut self, forward: bool, ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.jump_to_change(forward) {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn navigate_active_history(&mut self, go_back: bool) {
         let result = self.tabs.get_mut(self.active_tab).map(|tab| {
             if go_back {
@@ -6621,6 +6818,22 @@ impl MarkdownApp {
                     .filter(|_| !tab.is_editing)
                     .and_then(|index| outline_row_of(&visible_indices, index));
                 let active_index = active_row.map(|row| visible_indices[row]);
+                // Headings whose text the last reload changed (devlog 169),
+                // by the row that shows them: a collapsed ancestor's when
+                // they are hidden.
+                let changed_rows: HashSet<usize> = tab
+                    .changed_headers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, changed)| **changed)
+                    .filter_map(|(index, _)| outline_row_of(&visible_indices, index))
+                    .map(|row| visible_indices[row])
+                    .collect();
+                let change_dot = if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(70, 160, 90)
+                } else {
+                    egui::Color32::from_rgb(60, 170, 90)
+                };
                 // Scroll to it only when it changes, not every frame. The
                 // offset goes in through the builder, which egui applies
                 // before laying out the rows: a `scroll_to_rect` issued while
@@ -6758,6 +6971,14 @@ impl MarkdownApp {
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 );
+                                let changed = changed_rows.contains(&idx);
+                                if changed {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, response.rect.height()),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dot.center(), 3.0, change_dot);
+                                }
 
                                 // Collect header for MCP
                                 #[cfg(feature = "mcp")]
@@ -6765,11 +6986,16 @@ impl MarkdownApp {
                                     format!("Header: {}", header.title),
                                     "header",
                                     response.rect,
-                                    Some(if active_index == Some(idx) {
-                                        format!("h{} active", header.level)
-                                    } else {
-                                        format!("h{}", header.level)
-                                    }),
+                                    Some(format!(
+                                        "h{}{}{}",
+                                        header.level,
+                                        if active_index == Some(idx) {
+                                            " active"
+                                        } else {
+                                            ""
+                                        },
+                                        if changed { " changed" } else { "" }
+                                    )),
                                 ));
 
                                 if !is_dragging && response.clicked() {
@@ -7283,6 +7509,12 @@ impl MarkdownApp {
                 // the view to its measured block so the viewport slice lays
                 // it out (devlog 130). The jump is consumed by its last
                 // scroll, so it never fights the wheel afterwards (#19).
+                // Pending jump to a change (F7, devlog 169).
+                if scroll_output.is_none() {
+                    tab.pending_change_jump = None;
+                } else if tab.settle_change_jump() {
+                    ui.ctx().request_repaint();
+                }
                 if let Some(jump) = tab.pending_search_jump {
                     match scroll_output.as_ref() {
                         // Edit mode renders no document; drop the jump.
@@ -9072,6 +9304,8 @@ impl eframe::App for MarkdownApp {
         // Handle keyboard shortcuts (suppressed when lightbox is open)
         let mut open_dialog = false;
         let mut toggle_watch = false;
+        // F7 / Shift+F7: the next or previous change (devlog 169).
+        let mut change_jump: Option<bool> = None;
         let mut toggle_dark = false;
         let mut toggle_outline = false;
         let mut toggle_explorer = false;
@@ -9244,6 +9478,9 @@ impl eframe::App for MarkdownApp {
                 if i.key_pressed(egui::Key::F5) {
                     toggle_watch = true;
                 }
+                if i.key_pressed(egui::Key::F7) && !i.modifiers.ctrl && !i.modifiers.alt {
+                    change_jump = Some(!i.modifiers.shift);
+                }
                 // Ctrl+F: Open find bar (or refocus if already open)
                 if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F) {
                     open_search = true;
@@ -9314,6 +9551,9 @@ impl eframe::App for MarkdownApp {
 
         if open_dialog || new_tab {
             self.open_file_dialog();
+        }
+        if let Some(forward) = change_jump {
+            self.jump_to_change(forward, ctx);
         }
         if toggle_watch {
             if self.watcher.is_some() {
@@ -9550,6 +9790,43 @@ impl eframe::App for MarkdownApp {
                         .clicked()
                     {
                         self.navigate_active_history(false);
+                        ui.close();
+                    }
+
+                    // The changes the last reload marked (devlog 169).
+                    ui.separator();
+                    let has_changes = self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|tab| !tab.change_marks.is_empty() && !tab.is_editing);
+                    let next = ui.add_enabled(
+                        has_changes,
+                        egui::Button::new("Next Change").shortcut_text("F7"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Next Change",
+                        "button",
+                        &next,
+                        None,
+                    );
+                    if next.clicked() {
+                        self.jump_to_change(true, ui.ctx());
+                        ui.close();
+                    }
+                    let previous = ui.add_enabled(
+                        has_changes,
+                        egui::Button::new("Previous Change").shortcut_text("Shift+F7"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Previous Change",
+                        "button",
+                        &previous,
+                        None,
+                    );
+                    if previous.clicked() {
+                        self.jump_to_change(false, ui.ctx());
                         ui.close();
                     }
                 });
@@ -9869,6 +10146,37 @@ impl eframe::App for MarkdownApp {
                             .small()
                             .color(ui.visuals().weak_text_color()),
                         );
+                        ui.separator();
+                    }
+
+                    // How many places the last reload changed; a click goes
+                    // to the next one (devlog 169).
+                    let changes = self
+                        .tabs
+                        .get(self.active_tab)
+                        .filter(|tab| !tab.is_editing)
+                        .map_or(0, |tab| tab.change_marks.len());
+                    if changes > 0 {
+                        let text = if changes == 1 {
+                            "1 change".to_owned()
+                        } else {
+                            format!("{changes} changes")
+                        };
+                        let button = ui
+                            .add(egui::Button::new(egui::RichText::new(text).small()).small())
+                            .on_hover_text(
+                                "Go to the next change (F7), the previous one with Shift+F7",
+                            );
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            "Changes: Next",
+                            "button",
+                            &button,
+                            Some(changes.to_string().as_str()),
+                        );
+                        if button.clicked() {
+                            self.jump_to_change(true, ui.ctx());
+                        }
                         ui.separator();
                     }
 
@@ -14688,6 +14996,154 @@ mod tests {
         let at = old.find("w0010 ").unwrap();
         let sentence = "The agent added a sentence here, long enough to wrap the rows below it. ";
         keeps_the_row_in_a_long_paragraph("bullet", &old, at, &sentence.repeat(3));
+    }
+
+    #[test]
+    fn the_next_change_is_after_the_unit_on_the_reading_line_and_wraps() {
+        let targets = [10, 50, 90];
+        // Forward: the first at or after the unit's end.
+        assert_eq!(next_change(&targets, 0..0, true), Some(10));
+        assert_eq!(next_change(&targets, 10..30, true), Some(50));
+        // A target inside the current unit is the current change.
+        assert_eq!(next_change(&targets, 45..60, true), Some(90));
+        // Past the last one: around to the first.
+        assert_eq!(next_change(&targets, 95..99, true), Some(10));
+        // Backward: the last before the unit's start, around to the last.
+        assert_eq!(next_change(&targets, 50..60, false), Some(10));
+        assert_eq!(next_change(&targets, 45..60, false), Some(10));
+        assert_eq!(next_change(&targets, 5..9, false), Some(90));
+        assert_eq!(next_change(&[], 0..0, true), None);
+    }
+
+    #[test]
+    fn a_change_lands_on_its_first_text() {
+        let text = "para\n\n    indented code\n- item\n";
+        let code = text.find("    indented").unwrap();
+        assert_eq!(
+            change_target(text, &(code..code + 18)),
+            text.find("indented").unwrap()
+        );
+        // A removal lands where the text went; a blank mark on its start.
+        assert_eq!(change_target(text, &(5..5)), 5);
+        assert_eq!(change_target(text, &(4..6)), 4);
+        // Out of range: clamped.
+        assert_eq!(change_target(text, &(500..600)), text.len());
+    }
+
+    #[test]
+    fn a_change_marks_the_heading_whose_own_text_it_touches() {
+        let text = "# Title\n\nintro\n\n## Part\n\npart text\n\n### Sub\n\nsub text\n\n## Next\n\nnext text\n";
+        let headers = parse_headers(text).outline_headers;
+        let titles: Vec<&str> = headers.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["Title", "Part", "Sub", "Next"]);
+        let at = |needle: &str| {
+            let start = text.find(needle).unwrap();
+            start..start + needle.len()
+        };
+        // In the subsection: the subsection, not its parent.
+        assert_eq!(
+            changed_headers(&headers, &[at("sub text")], text.len()),
+            [false, false, true, false]
+        );
+        // A removal counts where it lies; text before the first heading
+        // belongs to none.
+        let removed = text.find("next text").unwrap();
+        assert_eq!(
+            changed_headers(&headers, &[removed..removed], text.len()),
+            [false, false, false, true]
+        );
+        assert_eq!(
+            changed_headers(&headers, &[], text.len()),
+            [false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_change_jump_reveals_waits_or_stops() {
+        assert_eq!(
+            resolve_change_jump(100, Some(42.0), Some(50)),
+            ChangeJumpStep::Reveal(42.0)
+        );
+        assert_eq!(
+            resolve_change_jump(100, None, Some(80)),
+            ChangeJumpStep::Wait
+        );
+        assert_eq!(resolve_change_jump(100, None, None), ChangeJumpStep::Stop);
+        assert_eq!(
+            resolve_change_jump(100, None, Some(200)),
+            ChangeJumpStep::Stop
+        );
+    }
+
+    /// F7 walks the changes a reload marked: each lands on the reading
+    /// line, also one past the measured part, and Shift+F7 goes back
+    /// (devlog 169).
+    #[test]
+    fn the_change_jump_walks_the_marked_changes() {
+        let document = reload_test_folder("change-jump");
+        let old = format!(
+            "# Report\n\n{}## Later\n\n{}",
+            numbered_paragraphs("Paragraph", 40),
+            numbered_paragraphs("Later", 400)
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        let new = old
+            .replacen("Paragraph 25 has", "Paragraph 25 now has", 1)
+            .replacen("Later 390 has", "Later 390 now has", 1);
+        fs::write(&document, &new).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        preview_pass(&ctx, &mut tab, 400.0);
+        assert_eq!(tab.change_marks.len(), 2);
+        assert_eq!(tab.changed_headers, [true, true]);
+        let first = new.find("Paragraph 25 now").unwrap();
+        let second = new.find("Later 390 now").unwrap();
+        // The second change lies past what the first frames measured.
+        assert!(tab
+            .cache
+            .measured_source_end(tab.id)
+            .is_some_and(|end| end <= second));
+
+        let settle = |tab: &mut Tab| {
+            for _ in 0..200 {
+                preview_pass(&ctx, tab, 400.0);
+                if !tab.settle_change_jump() && tab.pending_scroll_offset.is_none() {
+                    break;
+                }
+            }
+            preview_pass(&ctx, tab, 400.0);
+        };
+        let reading_line = |tab: &Tab, source: usize| {
+            tab.cache
+                .measured_unit_top(tab.id, source)
+                .expect("measured")
+                - tab.scroll_offset
+        };
+        let inset = search_target_inset(tab.last_viewport_height);
+
+        assert!(tab.jump_to_change(true));
+        settle(&mut tab);
+        assert!(
+            (reading_line(&tab, first) - inset).abs() <= 1.0,
+            "the first change"
+        );
+        assert!(tab.jump_to_change(true));
+        // The renderer measures toward it, as toward a heading or a match.
+        let (_, measure_target) = tab.take_scroll_requests();
+        assert_eq!(measure_target, Some(second));
+        settle(&mut tab);
+        assert!(
+            (reading_line(&tab, second) - inset).abs() <= 1.0,
+            "the second change"
+        );
+        assert!(tab.jump_to_change(false));
+        settle(&mut tab);
+        assert!(
+            (reading_line(&tab, first) - inset).abs() <= 1.0,
+            "back to the first"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]
