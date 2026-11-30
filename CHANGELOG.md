@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **A dot marks the tabs a live reload changed while you were in another tab (#PR).** When an agent edits several open files, a tab that changed in the background looked like the others until you switched to it. Now it shows a green dot after its name until you look at it; the change bars and F7 then take you to what changed.
+- **A dot marks the tabs a live reload changed while you were in another tab (#355).** When an agent edits several open files, a tab that changed in the background looked like the others until you switched to it. Now it shows a green dot after its name until you look at it; the change bars and F7 then take you to what changed.
 - **F7 goes to the next change a live reload made, and the outline shows where they are (#354).** When an agent rewrites a long document, the changed blocks were marked only where you happened to look. Now F7 goes to the next change and Shift+F7 to the previous one (also in Navigate), each placed a third of the way down the window, also when the change lies further down than md-viewer has measured. A count beside LIVE ("3 changes") does the same on a click, and a dot in the outline marks every heading whose text changed, or its collapsed parent.
 - **A live reload keeps the line you are reading inside a long bullet point too (#353).** A list item without blank lines around it (most of an agent's plans and logs) was one piece for the reload, as a paragraph was before 0.3.20: text added early in a long bullet moved the line you were on. Each wrapped line of an item's text is now kept on its own, also when a nested list follows it.
 
