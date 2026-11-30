@@ -403,5 +403,5 @@ fn reload_tabs_showing(tabs, active_tab, search, path) -> Option<String>;
   rows, and a line diff that keeps what a replaced line starts and ends
   with). (Code blocks: devlog 162; tables and code blocks inside list items
   and quotes: devlog 165.)
-- Mark changed sections in the outline, and a key to jump to the next mark.
+- ~~Mark changed sections in the outline, and a key to jump to the next mark.~~ Done in devlog 169 (F7 / Shift+F7, a count beside LIVE, dots in the outline).
 - Tint the changed words inside a block, where blocks are large.
