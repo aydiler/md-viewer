@@ -86,6 +86,15 @@
   </provides>
 
   <releases>
+    <release version="0.3.20" date="2026-11-30">
+      <description>
+        <p>Quick open finds headings, and a live reload keeps your line inside long paragraphs.</p>
+        <ul>
+          <li>Ctrl+P marks the letters that matched, and # followed by a few letters goes to a heading in any file of the open folder</li>
+          <li>A live reload keeps the line you are reading inside a long paragraph, also one written as a single line</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.19" date="2026-11-30">
       <description>
         <p>Better reading of nested agent output.</p>

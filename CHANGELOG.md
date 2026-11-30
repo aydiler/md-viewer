@@ -4,6 +4,10 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-11-30
+
+Ctrl+P goes to headings across the open folder and marks the letters that matched, and a live reload keeps the line you are reading inside a long paragraph.
+
 ### Added
 - **A live reload keeps the line you are reading inside a long paragraph (#351).** A paragraph was one piece for the reload: when an agent added or rewrote a sentence in it above where you read, the text you were on moved down, by as much as was added. Each wrapped line of a paragraph is now kept on its own, also for a paragraph written as one long line, as agents write them: the text before and after the edit counts as unchanged. Words can still slide along the line as the paragraph rewraps, but the line stays where it was.
 - **Ctrl+P goes to headings too, and marks the letters that matched (#350).** Type `#` and a few letters of a heading to list the matching headings of every file in the open folder, the current document's first; Enter opens the file at that heading, Ctrl+Enter in a new tab. The letters that matched are now marked in each row, in the file name, its folder or the heading, so it shows why a row is there. The headings are read in the background when you first type `#`, and again only for files that changed since.
