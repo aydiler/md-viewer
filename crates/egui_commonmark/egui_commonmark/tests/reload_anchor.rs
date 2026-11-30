@@ -1412,3 +1412,23 @@ fn a_list_of_short_items_keeps_its_units() {
     let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
     assert_eq!(units, blocks);
 }
+
+/// `measured_unit_top` answers the top of the unit holding a byte: a
+/// paragraph's row, not its block (md-viewer devlog 169).
+#[test]
+fn the_top_of_the_unit_holding_a_byte_is_its_row() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let md = long_paragraph_document("", "", 400);
+    render(&ctx, &mut cache, &md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let row = units
+        .iter()
+        .find(|unit| md[unit.source.clone()].contains("w200 "))
+        .expect("a row with w200");
+    let at = md.find("w200 ").unwrap();
+    assert_eq!(cache.measured_unit_top("doc", at), Some(row.top));
+    let block_top = cache.measured_block_top("doc", at).unwrap();
+    assert!(row.top > block_top + 100.0, "a row deep in its block");
+    assert_eq!(cache.measured_unit_top("other", at), None);
+}

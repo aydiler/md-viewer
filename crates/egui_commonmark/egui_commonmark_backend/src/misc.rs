@@ -3726,6 +3726,20 @@ impl CommonMarkCache {
         sc.measured_block_span(source_offset).map(|(top, _)| top)
     }
 
+    /// Like [`measured_block_top`](Self::measured_block_top), but the top of
+    /// the measured unit holding `source_offset`: a table's row, a code
+    /// block's line or a paragraph's or list item's wrapped row where the
+    /// layout recorded them, else the block (md-viewer devlog 169, for a
+    /// jump to a change). `None` past the measured part.
+    pub fn measured_unit_top(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        source_offset: usize,
+    ) -> Option<f32> {
+        let sc = self.scroll.get(&egui::Id::unique(source_id))?;
+        sc.measured_unit_span(source_offset).map(|(top, _)| top)
+    }
+
     /// How far a scrollable viewer got with the scroll anchor passed with
     /// `CommonMarkViewer::scroll_anchor`, or `None` when it has none.
     /// Whether a scrollable viewer's scroll anchor has a move for its next
