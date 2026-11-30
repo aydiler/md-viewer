@@ -2997,6 +2997,14 @@ impl Tab {
         !self.is_stdin() && self.path.exists()
     }
 
+    /// Whether a reload changed the document since the tab was last shown:
+    /// the tab bar marks it (devlog 170). Only the active tab gets preview
+    /// passes, so a tab reloaded in the background keeps the mark until the
+    /// reader switches to it.
+    fn has_unseen_changes(&self) -> bool {
+        !self.change_marks.is_empty() && !self.shown_since_reload && !self.is_editing
+    }
+
     fn with_content(path: PathBuf, content: String) -> Self {
         let (parsed, local_links, details_hidden) = parse_document(&content, &path);
         let content_lines = content.lines().count();
@@ -6468,11 +6476,17 @@ impl MarkdownApp {
         let mut close_others: Option<usize> = None;
 
         // Collect tab info first to avoid borrow issues
-        let tab_info: Vec<(String, bool)> = self
+        let tab_info: Vec<(String, bool, bool)> = self
             .tabs
             .iter()
             .enumerate()
-            .map(|(idx, tab)| (tab.title(), idx == self.active_tab))
+            .map(|(idx, tab)| {
+                (
+                    tab.title(),
+                    idx == self.active_tab,
+                    tab.has_unseen_changes(),
+                )
+            })
             .collect();
 
         let tab_count = tab_info.len();
@@ -6488,7 +6502,7 @@ impl MarkdownApp {
                 .max_width(ui.available_width() - 30.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (idx, (title, is_active)) in tab_info.iter().enumerate() {
+                        for (idx, (title, is_active, changed)) in tab_info.iter().enumerate() {
                             let is_hovered = hovered_tab == Some(idx);
 
                             // Tab frame
@@ -6497,7 +6511,23 @@ impl MarkdownApp {
                                 let text = egui::RichText::new(title);
                                 let text = if *is_active { text.strong() } else { text };
 
-                                let response = ui.selectable_label(*is_active, text);
+                                let mut response = ui.selectable_label(*is_active, text);
+
+                                // A reload changed it while another tab was
+                                // shown (devlog 170).
+                                if *changed {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(6.0, response.rect.height()),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        3.0,
+                                        change_dot_color(ui.visuals()),
+                                    );
+                                    response =
+                                        response.on_hover_text("Changed since you last looked");
+                                }
 
                                 // Collect tab widget data for MCP
                                 #[cfg(feature = "mcp")]
@@ -6507,6 +6537,8 @@ impl MarkdownApp {
                                     response.rect,
                                     Some(if *is_active {
                                         "active".to_string()
+                                    } else if *changed {
+                                        "changed".to_string()
                                     } else {
                                         "".to_string()
                                     }),
@@ -6829,11 +6861,7 @@ impl MarkdownApp {
                     .filter_map(|(index, _)| outline_row_of(&visible_indices, index))
                     .map(|row| visible_indices[row])
                     .collect();
-                let change_dot = if ui.visuals().dark_mode {
-                    egui::Color32::from_rgb(70, 160, 90)
-                } else {
-                    egui::Color32::from_rgb(60, 170, 90)
-                };
+                let change_dot = change_dot_color(ui.visuals());
                 // Scroll to it only when it changes, not every frame. The
                 // offset goes in through the builder, which egui applies
                 // before laying out the rows: a `scroll_to_rect` issued while
@@ -9036,6 +9064,16 @@ const SELFTEST_EXIT_FRAME: usize = 140;
 /// tab's matches follow the text and keep the active one, without the jump
 /// `maybe_rebuild_search` makes for a new query (devlog 157). Another tab on
 /// the same file is not the find bar's.
+/// The green of the dots that mark changed outline headings and tabs, the
+/// change bar's (devlogs 169, 170).
+fn change_dot_color(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        egui::Color32::from_rgb(70, 160, 90)
+    } else {
+        egui::Color32::from_rgb(60, 170, 90)
+    }
+}
+
 fn reload_tabs_showing(
     tabs: &mut [Tab],
     active_tab: usize,
@@ -15304,6 +15342,42 @@ mod tests {
         // Edit mode, and another document, clear them.
         tab.set_edit_mode(true);
         assert!(tab.change_marks.is_empty() && tab.cache.change_marks().is_empty());
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_background_reload_marks_the_tab_until_it_is_shown() {
+        let document = reload_test_folder("tab-mark");
+        let old = numbered_paragraphs("Paragraph", 10);
+        fs::write(&document, &old).unwrap();
+        // Opened in the background (session restore, Ctrl+Click), never shown.
+        let unshown = Tab::new(document.clone()).unwrap();
+        assert!(!unshown.has_unseen_changes(), "a tab no reload changed");
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        assert!(!tab.has_unseen_changes());
+
+        // The same bytes again: nothing changed.
+        assert!(tab.reload().unwrap().is_none());
+        assert!(!tab.has_unseen_changes());
+
+        // Changed while another tab was shown: marked until it is shown.
+        fs::write(
+            &document,
+            old.replacen("Paragraph 3 has", "Paragraph 3 now has", 1),
+        )
+        .unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert!(tab.has_unseen_changes());
+        preview_pass(&ctx, &mut tab, 400.0);
+        assert!(!tab.has_unseen_changes(), "shown: the mark goes");
+        assert!(!tab.change_marks.is_empty(), "the change bars stay");
+
+        // In Edit mode the reloaded text is not shown as a preview.
+        tab.set_edit_mode(true);
+        fs::write(&document, &old).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        assert!(!tab.has_unseen_changes());
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
