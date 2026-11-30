@@ -97,5 +97,5 @@ dots through `outline_row_of`.
 
 ## Future Improvements
 
-- The count could read "2 of 3" while the reader is on a change.
+- ~~The count could read "2 of 3" while the reader is on a change.~~ Done (devlog 171).
 - ~~Changes in a tab not shown keep their marks; a tab could show its count.~~ The tab shows a dot (devlog 170).
