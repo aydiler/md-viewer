@@ -58,3 +58,49 @@ pub fn store_offset(ctx: &Context, id: Id, state: State, offset: Vec2) {
     );
     patched.store(ctx, id);
 }
+
+/// Whether this build's epaint lays out right-to-left text with one glyph per
+/// character, as the vendored epaint with its bidi layout does (md-viewer
+/// devlog 173). crates.io epaint 0.37 has no bidi layout and gives about two.
+pub fn bidi_layout(ctx: &Context) -> bool {
+    let text = "שלום, עולם!";
+    let mut glyphs = 0;
+    let _ = ctx.run_frame(RawInput::default(), |ctx| {
+        let job = egui::text::LayoutJob::single_section(text.to_owned(), Default::default());
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        glyphs = galley.rows.iter().map(|row| row.glyphs.len()).sum();
+    });
+    glyphs == text.chars().count()
+}
+
+/// The environment variable the vendored-epaint test run sets: a test that
+/// needs the bidi layout must then run, never skip.
+pub const BIDI_EPAINT_VAR: &str = "MDV_BIDI_EPAINT";
+
+/// For a test that needs the vendored epaint's bidi layout: whether to run
+/// it. Without the layout it is skipped, unless `MDV_BIDI_EPAINT=1` says the
+/// layout should be there, which fails the test instead (a broken patch must
+/// not pass by skipping). The renderer's CI job runs the tests once more on
+/// the vendored epaint with that set.
+pub fn require_bidi(ctx: &Context) -> bool {
+    let wanted = std::env::var(BIDI_EPAINT_VAR).is_ok_and(|value| value == "1");
+    let present = bidi_layout(ctx);
+    assert!(
+        present || !wanted,
+        "{BIDI_EPAINT_VAR}=1, but epaint has no bidi layout: is the patch applied?"
+    );
+    if !present {
+        eprintln!("skipped: needs the vendored epaint ({BIDI_EPAINT_VAR}=1 with the epaint patch)");
+    }
+    present
+}
+
+/// For a test of how the renderer copes with crates.io epaint: whether this
+/// build has it (no bidi layout). Skipped on the vendored epaint.
+pub fn stock_epaint(ctx: &Context) -> bool {
+    let stock = !bidi_layout(ctx);
+    if !stock {
+        eprintln!("skipped: checks crates.io epaint, which has no bidi layout");
+    }
+    stock
+}

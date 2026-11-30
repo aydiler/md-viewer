@@ -1433,20 +1433,150 @@ fn the_top_of_the_unit_holding_a_byte_is_its_row() {
     assert_eq!(cache.measured_unit_top("other", at), None);
 }
 
-/// The renderer's own tests run on stock epaint 0.37, which has no bidi
-/// layout: a right-to-left galley there has more glyphs than characters, so
-/// its rows cannot be found by counting glyphs. A long right-to-left
-/// paragraph then stays one unit, as before (md-viewer devlog 172). The app,
-/// built with the vendored epaint and its bidi layout, records the rows; its
-/// tests check them (`a_sentence_added_earlier_in_a_long_rtl_paragraph_...`).
+/// Hebrew words for a long right-to-left paragraph: `מילה000 אלפא בטא.`.
+fn rtl_words(count: usize) -> String {
+    let words: Vec<String> = (0..count)
+        .map(|i| format!("מילה{i:03} אלפא בטא."))
+        .collect();
+    words.join(" ")
+}
+
+/// The rows of a long right-to-left text, from `מילה000` to `מילה399`, are
+/// units that tile and follow one another, each starting at a word; a
+/// sentence added before the text keeps the row being read where it was
+/// (md-viewer devlog 172).
+fn rtl_text_keeps_the_row_being_read(ctx: &Context, place: &str, old: &str) {
+    let mut cache = CommonMarkCache::default();
+    render(ctx, &mut cache, old, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    for pair in units.windows(2) {
+        assert_eq!(pair[0].bottom, pair[1].top, "{place}: units tile");
+    }
+    let start = old.find("מילה000").unwrap();
+    let end = old.find("מילה399 אלפא בטא.").unwrap() + "מילה399 אלפא בטא.".len();
+    let rows: Vec<_> = units
+        .iter()
+        .filter(|unit| unit.source.start >= start && unit.source.start < end)
+        .collect();
+    assert!(rows.len() > 20, "{place}: {} rows", rows.len());
+    for pair in rows.windows(2) {
+        assert_eq!(
+            pair[0].source.end, pair[1].source.start,
+            "{place}: sources follow"
+        );
+        assert!(pair[0].bottom - pair[0].top < 40.0, "{place}: one row each");
+    }
+    assert_eq!(rows[0].source.start, start, "{place}");
+    for row in &rows {
+        let text = &old[row.source.clone()];
+        assert!(
+            ["מילה", "אלפא", "בטא"]
+                .iter()
+                .any(|word| text.starts_with(word)),
+            "{place}: a row starts with {:?}",
+            text.chars().take(6).collect::<String>()
+        );
+    }
+
+    let reading = rows
+        .iter()
+        .find(|row| old[row.source.clone()].contains("מילה250 "))
+        .expect("a row with word 250");
+    let before = settle_at(ctx, &mut cache, old, ONE_SHOT, reading.top + 3.0);
+    let unit = cache
+        .measured_units("doc", before.offset()..before.offset() + VIEW_HEIGHT)
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(
+        unit.source.start >= start && unit.source.end <= end,
+        "{place}: the unit at the top is a row of the text"
+    );
+    let screen_before = unit.top - before.offset();
+
+    let insert = "הסוכן הוסיף את המשפט הזה בהתחלה, ארוך מספיק כדי להזיז כל שורה. ".repeat(4);
+    let new = format!("{}{insert}{}", &old[..start], &old[start..]);
+    let source = unit.source.start + insert.len();
+    let mut cache = CommonMarkCache::default();
+    let after = render(
+        ctx,
+        &mut cache,
+        &new,
+        View {
+            version: 2,
+            anchor: Some(ScrollAnchor::Source {
+                source,
+                delta: before.offset() - unit.top,
+            }),
+            ..ONE_SHOT
+        },
+    );
+    let top = cache
+        .measured_units("doc", 0.0..f32::INFINITY)
+        .into_iter()
+        .find(|unit| unit.source.contains(&source))
+        .expect("the row is measured")
+        .top;
+    let screen_after = top - after.offset();
+    assert!(
+        (screen_after - screen_before).abs() <= 1.0,
+        "{place}: the row at {screen_after:.1}, was at {screen_before:.1}"
+    );
+    assert!(
+        after.offset() > before.offset(),
+        "{place}: the view moved with the text"
+    );
+}
+
+/// A long right-to-left paragraph records its rows as a left-to-right one
+/// does (md-viewer devlog 172), at the top level, after a left-to-right
+/// item's lead and in a quote. Needs the vendored epaint (devlog 173).
+#[test]
+fn a_long_rtl_paragraph_keeps_the_row_being_read() {
+    let ctx = Context::default();
+    if !common::require_bidi(&ctx) {
+        return;
+    }
+    for (place, lead, prefix) in PARAGRAPH_PLACES {
+        let old = format!(
+            "Intro paragraph above.\n\n{lead}{prefix}{}\n\nClosing paragraph.\n",
+            rtl_words(400)
+        );
+        rtl_text_keeps_the_row_being_read(&ctx, place, &old);
+    }
+}
+
+/// A long right-to-left bullet's text records its rows (md-viewer devlog
+/// 172), as a left-to-right one's do (devlog 168). Needs the vendored epaint.
+#[test]
+fn a_long_rtl_list_item_keeps_the_row_being_read() {
+    let ctx = Context::default();
+    if !common::require_bidi(&ctx) {
+        return;
+    }
+    for (place, before, after) in ITEM_PLACES {
+        let old = format!(
+            "Intro paragraph above.\n\n{before}{}{after}\nClosing paragraph.\n",
+            rtl_words(400)
+        );
+        rtl_text_keeps_the_row_being_read(&ctx, place, &old);
+    }
+}
+
+/// On crates.io epaint, which has no bidi layout, a right-to-left galley has
+/// more glyphs than characters, so its rows cannot be found by counting
+/// glyphs: a long right-to-left paragraph stays one unit, as before
+/// (md-viewer devlog 172). Skipped on the vendored epaint.
 #[test]
 fn a_long_rtl_paragraph_without_bidi_layout_stays_one_unit() {
     let ctx = Context::default();
+    if !common::stock_epaint(&ctx) {
+        return;
+    }
     let mut cache = CommonMarkCache::default();
-    let words: Vec<String> = (0..400).map(|i| format!("מילה{i:03} אלפא בטא.")).collect();
     let md = format!(
         "Intro paragraph.\n\n{}\n\nClosing paragraph.\n",
-        words.join(" ")
+        rtl_words(400)
     );
     render(&ctx, &mut cache, &md, ONE_SHOT);
     let units = cache.measured_units("doc", 0.0..f32::INFINITY);
