@@ -14677,6 +14677,20 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_added_earlier_in_a_long_bullet_keeps_the_line_being_read() {
+        // A tight list item has no paragraph: its lead text records its own
+        // rows (devlog 168).
+        let words: Vec<String> = (0..1500).map(|i| format!("w{i:04} alpha beta.")).collect();
+        let old = format!(
+            "Intro paragraph.\n\n- Short first step.\n- {}\n- Last step.\n\nClosing paragraph.\n",
+            words.join(" ")
+        );
+        let at = old.find("w0010 ").unwrap();
+        let sentence = "The agent added a sentence here, long enough to wrap the rows below it. ";
+        keeps_the_row_in_a_long_paragraph("bullet", &old, at, &sentence.repeat(3));
+    }
+
+    #[test]
     fn a_rewritten_block_the_reader_is_inside_keeps_the_reader_there() {
         // A code block taller than the pane, with the reader deep inside it:
         // no unit on screen is unchanged once its first line changes. The

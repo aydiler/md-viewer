@@ -1528,14 +1528,15 @@ fn one_line_cell(
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
 
-/// A paragraph's wrapped rows as its labels are laid out (md-viewer devlog
-/// 167): the screen top of each row and the source byte of its first
-/// character, so a scroll anchor in a long paragraph keeps the row being
-/// read.
+/// A paragraph's, or a list item's lead text's, wrapped rows as its labels
+/// are laid out (md-viewer devlogs 167, 168): the screen top of each row
+/// and the source byte of its first character, so a scroll anchor in a long
+/// paragraph or bullet keeps the row being read.
 struct ParagraphRows {
-    /// The paragraph's source start, which keys its rows.
+    /// The paragraph's or item's source start, which keys its rows.
     start: usize,
-    /// The paragraph's source end.
+    /// The paragraph's or item's source end; a nested block cuts an item's
+    /// lead text short (`finish_paragraph_rows`).
     end: usize,
     /// Each row's screen top and the source byte it starts at.
     rows: Vec<(f32, usize)>,
@@ -6696,11 +6697,18 @@ impl CommonMarkViewerInternal {
                 }
                 self.next_item_rtl =
                     matches!(tag, pulldown_cmark::Tag::Item) && cache.is_rtl_block(src_span.start);
-                let paragraph = matches!(tag, pulldown_cmark::Tag::Paragraph);
+                // A block ends the text whose rows are being recorded: an
+                // item's lead text stops at its first nested block (devlog
+                // 168). A paragraph holds no block, so it is never cut.
+                if !is_inline_tag(&tag) {
+                    self.finish_paragraph_rows(cache, Some(src_span.start));
+                }
+                let item = matches!(tag, pulldown_cmark::Tag::Item) && !self.next_item_rtl;
+                let paragraph = matches!(tag, pulldown_cmark::Tag::Paragraph) || item;
                 self.start_tag(ui, tag, src_span.clone(), options);
-                // A left-to-right paragraph of prose records its wrapped rows
-                // once per layout (devlog 167), like a code block's lines.
-                self.paragraph_rows = None;
+                // A left-to-right paragraph of prose, or a list item's lead
+                // text, records its wrapped rows once per layout (devlogs 167,
+                // 168), like a code block's lines.
                 if paragraph && !rtl && !self.is_table && self.rtl_paragraph.is_none() {
                     let recorded = self.source_id.is_some_and(|source_id| {
                         scroll_cache(cache, &source_id)
@@ -7439,7 +7447,7 @@ impl CommonMarkViewerInternal {
                     };
                     render_rtl_block(ui, cache, block, right, max_width, options);
                 }
-                self.finish_paragraph_rows(cache);
+                self.finish_paragraph_rows(cache, None);
                 self.line.try_insert_end(ui);
                 // Add extra paragraph spacing if configured
                 paragraph_end_spacing(ui, &options.typography);
@@ -7572,6 +7580,8 @@ impl CommonMarkViewerInternal {
                 }
             }
             pulldown_cmark::TagEnd::Item => {
+                // A tight item's lead text that ran to the item's end.
+                self.finish_paragraph_rows(cache, None);
                 self.finish_rtl_item(ui, cache, options, max_width);
                 self.item_rtl.pop();
                 // The item is over without ever painting text — a code block,
@@ -7682,12 +7692,18 @@ impl CommonMarkViewerInternal {
         }
     }
 
-    /// Store the closing paragraph's wrapped rows (devlog 167) when it has
-    /// two or more: a one-row paragraph is a unit already.
-    fn finish_paragraph_rows(&mut self, cache: &mut CommonMarkCache) {
-        let (Some(rows), Some(source_id)) = (self.paragraph_rows.take(), self.source_id) else {
+    /// Store the closing paragraph's or item lead text's wrapped rows
+    /// (devlogs 167, 168) when it has two or more: one row is a unit
+    /// already. `end` is where the text ends when a block cuts it short
+    /// (an item's nested list), else the paragraph's or item's own end.
+    fn finish_paragraph_rows(&mut self, cache: &mut CommonMarkCache, end: Option<usize>) {
+        let (Some(mut rows), Some(source_id)) = (self.paragraph_rows.take(), self.source_id) else {
             return;
         };
+        if let Some(end) = end {
+            rows.end = rows.end.min(end);
+            rows.rows.retain(|&(_, at)| at < end);
+        }
         if rows.rows.len() < 2 {
             return;
         }

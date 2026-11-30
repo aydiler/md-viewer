@@ -1280,3 +1280,135 @@ fn a_one_row_paragraph_is_one_unit() {
     let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
     assert_eq!(units, blocks);
 }
+
+/// Where a long bullet sits in a tight list (md-viewer devlog 168): the
+/// list's text before and after the long item's words.
+const ITEM_PLACES: [(&str, &str, &str); 3] = [
+    ("a top-level item", "- ", "\n- Short item.\n"),
+    (
+        "a nested item",
+        "- Outer item.\n  - ",
+        "\n  - Short nested item.\n- Next item.\n",
+    ),
+    (
+        "an item with a nested list after its text",
+        "- ",
+        "\n  - nested a\n  - nested b\n- Next item.\n",
+    ),
+];
+
+/// Each wrapped row of a long tight list item's text is a unit, as a long
+/// paragraph's are (md-viewer devlog 168), and the item's nested list is a
+/// unit apart from them.
+#[test]
+fn a_long_list_item_keeps_the_row_being_read() {
+    for (place, before, after) in ITEM_PLACES {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let words: Vec<String> = (0..400).map(|i| format!("w{i:03} alpha beta.")).collect();
+        let old = format!(
+            "Intro paragraph above.\n\n{before}{}{after}\nClosing paragraph.\n",
+            words.join(" ")
+        );
+        render(&ctx, &mut cache, &old, ONE_SHOT);
+        let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+        for pair in units.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top, "{place}: units tile");
+        }
+        let start = old.find("w000").unwrap();
+        let end = old.find("w399 alpha beta.").unwrap() + "w399 alpha beta.".len();
+        let rows: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.source.start >= start && unit.source.start < end)
+            .collect();
+        assert!(rows.len() > 20, "{place}: {} rows", rows.len());
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[0].source.end, pair[1].source.start,
+                "{place}: sources follow"
+            );
+            assert!(pair[0].bottom - pair[0].top < 40.0, "{place}: one row each");
+        }
+        let last = rows.last().unwrap().source.end;
+        assert!(
+            last >= end && old[end..last].trim().is_empty(),
+            "{place}: the last row ends at {last}, the text at {end}"
+        );
+        if after.contains("nested a") {
+            // Its one-row items record nothing: the list after the lead
+            // text is one unit, apart from the lead's rows.
+            assert!(
+                units.iter().any(|unit| {
+                    let text = &old[unit.source.clone()];
+                    text.contains("nested a") && !text.contains("w399")
+                }),
+                "{place}: the nested list is a unit apart from the lead's rows"
+            );
+        }
+
+        let reading = rows
+            .iter()
+            .find(|row| old[row.source.clone()].contains("w250 "))
+            .expect("a row with w250");
+        let before_frame = settle_at(&ctx, &mut cache, &old, ONE_SHOT, reading.top + 3.0);
+        let unit = cache
+            .measured_units(
+                "doc",
+                before_frame.offset()..before_frame.offset() + VIEW_HEIGHT,
+            )
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(
+            unit.source.start >= start && unit.source.end <= end + 1,
+            "{place}: the unit at the top is a row of the item"
+        );
+        let screen_before = unit.top - before_frame.offset();
+        let insert =
+            "The agent added this sentence at the start, long enough to move every row. ".repeat(4);
+        let new = format!("{}{insert}{}", &old[..start], &old[start..]);
+        let source = unit.source.start + insert.len();
+        let mut cache = CommonMarkCache::default();
+        let after_frame = render(
+            &ctx,
+            &mut cache,
+            &new,
+            View {
+                version: 2,
+                anchor: Some(ScrollAnchor::Source {
+                    source,
+                    delta: before_frame.offset() - unit.top,
+                }),
+                ..ONE_SHOT
+            },
+        );
+        let top = cache
+            .measured_units("doc", 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&source))
+            .expect("the row is measured")
+            .top;
+        let screen_after = top - after_frame.offset();
+        assert!(
+            (screen_after - screen_before).abs() <= 1.0,
+            "{place}: the row at {screen_after:.1}, was at {screen_before:.1}"
+        );
+        assert!(
+            after_frame.offset() > before_frame.offset(),
+            "{place}: the view moved with the text"
+        );
+    }
+}
+
+/// A tight list of one-row items records nothing: each item is a unit
+/// already.
+#[test]
+fn a_list_of_short_items_keeps_its_units() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let md = "- One.\n- Two.\n  - Nested.\n- Three.\n";
+    render(&ctx, &mut cache, md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
+    assert_eq!(units, blocks);
+}
