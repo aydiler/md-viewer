@@ -105,6 +105,17 @@ pub use egui_commonmark_backend_extended::pulldown::{
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::warm_math_fonts;
+/// What the app's HTML export needs to draw code, diagrams and formulas as
+/// the viewer does.
+pub mod export {
+    pub use egui_commonmark_backend_extended::misc::is_remote_image_uri;
+    #[cfg(feature = "math")]
+    pub use egui_commonmark_backend_extended::misc::math_svg;
+    #[cfg(feature = "mermaid")]
+    pub use egui_commonmark_backend_extended::misc::mermaid_svg;
+    #[cfg(feature = "better_syntax_highlighting")]
+    pub use egui_commonmark_backend_extended::misc::{highlight_code_html, highlight_css};
+}
 pub use egui_commonmark_backend_extended::RenderHtmlFn;
 pub use egui_commonmark_backend_extended::RenderMathFn;
 #[cfg(feature = "math")]
