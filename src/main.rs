@@ -5237,6 +5237,64 @@ struct LightboxState {
     /// Tracks scroll offset for zoom-to-cursor (we maintain our own copy because
     /// egui's ScrollArea may clamp the old offset when content size changes mid-zoom)
     scroll_offset: egui::Vec2,
+    /// The document's images, when it has more than one and an image (not a
+    /// diagram) was opened: ← / → step through them (devlog 176).
+    gallery: Option<egui_commonmark_extended::ImageGallery>,
+    /// The gallery image stepped to while its texture is still loading; the
+    /// one shown stays until it is ready.
+    pending_step: Option<usize>,
+    /// The gallery image shown could not be loaded: its file name.
+    load_failed: Option<String>,
+}
+
+impl LightboxState {
+    fn new(texture: LightboxTexture, base_size: egui::Vec2, open_id: u64) -> Self {
+        Self {
+            texture,
+            base_size,
+            zoom: 1.0,
+            open_id,
+            scroll_offset: egui::Vec2::ZERO,
+            gallery: None,
+            pending_step: None,
+            load_failed: None,
+        }
+    }
+
+    /// Step to the next (or previous) image of the gallery, wrapping around.
+    fn step(&mut self, forward: bool) {
+        let Some(gallery) = &self.gallery else {
+            return;
+        };
+        let from = self.pending_step.unwrap_or(gallery.index);
+        self.pending_step = Some(step_index(gallery.uris.len(), from, forward));
+    }
+
+    /// "3 / 8": the position of the image shown, or stepped to.
+    fn counter_label(&self) -> Option<String> {
+        let gallery = self.gallery.as_ref()?;
+        let index = self.pending_step.unwrap_or(gallery.index);
+        Some(format!("{} / {}", index + 1, gallery.uris.len()))
+    }
+}
+
+/// The image after (or before) `index` among `len`, wrapping around.
+fn step_index(len: usize, index: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (index + 1) % len
+    } else {
+        (index + len - 1) % len
+    }
+}
+
+/// The last path segment of an image URI, for the "could not load" notice.
+fn image_uri_name(uri: &str) -> &str {
+    uri.rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(uri)
 }
 
 /// Check if a path is on a GVFS FUSE mount (e.g., SFTP via Thunar/Nautilus).
@@ -8918,6 +8976,49 @@ impl MarkdownApp {
         let screen_rect = self.document_rect;
         let mut should_close = false;
 
+        // ← / →: the previous or next image of the document (devlog 176).
+        if lightbox.gallery.is_some() {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    lightbox.step(false);
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    lightbox.step(true);
+                }
+            });
+        }
+        // Swap in the image stepped to once its texture is loaded.
+        if let (Some(target), Some(gallery)) = (lightbox.pending_step, &mut lightbox.gallery) {
+            let uri = &gallery.uris[target];
+            match ctx.try_load_texture(
+                uri,
+                egui::TextureOptions::default(),
+                egui::load::SizeHint::default(),
+            ) {
+                Ok(egui::load::TexturePoll::Ready { texture }) => {
+                    gallery.index = target;
+                    lightbox.texture = LightboxTexture::Loaded(texture.id);
+                    lightbox.base_size = texture.size;
+                    lightbox.zoom = 1.0;
+                    lightbox.scroll_offset = egui::Vec2::ZERO;
+                    lightbox.pending_step = None;
+                    lightbox.load_failed = None;
+                    self.lightbox_open_count += 1;
+                    lightbox.open_id = self.lightbox_open_count;
+                }
+                Ok(egui::load::TexturePoll::Pending { .. }) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
+                Err(_) => {
+                    gallery.index = target;
+                    lightbox.load_failed = Some(image_uri_name(uri).to_owned());
+                    lightbox.pending_step = None;
+                    self.lightbox_open_count += 1;
+                    lightbox.open_id = self.lightbox_open_count;
+                }
+            }
+        }
+
         // 1. Semi-transparent backdrop (visual only, drawn below Tooltip layers)
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -9057,7 +9158,7 @@ impl MarkdownApp {
                     // Draw image centered within the content rect
                     let image_rect =
                         egui::Rect::from_center_size(content_rect.center(), display_size);
-                    if ui.is_rect_visible(image_rect) {
+                    if lightbox.load_failed.is_none() && ui.is_rect_visible(image_rect) {
                         let mut mesh = egui::Mesh::with_texture(tex_id);
                         mesh.add_rect_with_uv(image_rect, tex_uv, egui::Color32::WHITE);
                         ui.painter().add(egui::Shape::mesh(mesh));
@@ -9107,7 +9208,81 @@ impl MarkdownApp {
                 }
             });
 
-        // 6. Zoom indicator (bottom-center) when zoom ≠ 100%
+        // 6. Previous / next buttons at the side edges, the position at the
+        //    top, and a notice for an image that did not load.
+        if lightbox.gallery.is_some() {
+            for (forward, glyph, x) in [
+                (false, "\u{2039}", screen_rect.left() + 8.0),
+                (true, "\u{203A}", screen_rect.right() - 40.0),
+            ] {
+                egui::Area::new(egui::Id::unique("lightbox_step").with((oid, forward)))
+                    .order(egui::Order::Tooltip)
+                    .movable(false)
+                    .fixed_pos(egui::pos2(x, screen_rect.center().y - 24.0))
+                    .show(ctx, |ui| {
+                        let btn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(glyph)
+                                        .size(40.0)
+                                        .color(egui::Color32::from_gray(200)),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(if forward {
+                                "Next image (→)"
+                            } else {
+                                "Previous image (←)"
+                            });
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            if forward {
+                                "Lightbox: Next"
+                            } else {
+                                "Lightbox: Previous"
+                            },
+                            "button",
+                            &btn,
+                            None,
+                        );
+                        if btn.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if btn.clicked() {
+                            lightbox.step(forward);
+                        }
+                    });
+            }
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("lightbox_counter").with(oid),
+            ));
+            if let Some(label) = lightbox.counter_label() {
+                let label = if lightbox.pending_step.is_some() {
+                    format!("{label}  …")
+                } else {
+                    label
+                };
+                painter.text(
+                    egui::pos2(screen_rect.center().x, screen_rect.top() + 20.0),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(16.0),
+                    egui::Color32::from_gray(180),
+                );
+            }
+            if let Some(name) = &lightbox.load_failed {
+                painter.text(
+                    screen_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("Could not load {name}"),
+                    egui::FontId::proportional(18.0),
+                    egui::Color32::from_gray(200),
+                );
+            }
+        }
+
+        // 7. Zoom indicator (bottom-center) when zoom ≠ 100%
         let zoom_pct = (lightbox.zoom * 100.0).round() as i32;
         if zoom_pct != 100 {
             ctx.layer_painter(egui::LayerId::new(
@@ -9123,7 +9298,7 @@ impl MarkdownApp {
             );
         }
 
-        // 7. Escape to close
+        // 8. Escape to close
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
                 should_close = true;
@@ -10535,23 +10710,22 @@ impl eframe::App for MarkdownApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if let Some((texture, base_size)) = tab.cache.take_clicked_mermaid() {
                 self.lightbox_open_count += 1;
-                self.lightbox = Some(LightboxState {
-                    texture: LightboxTexture::Owned(texture),
+                self.lightbox = Some(LightboxState::new(
+                    LightboxTexture::Owned(texture),
                     base_size,
-                    zoom: 1.0,
-                    open_id: self.lightbox_open_count,
-                    scroll_offset: egui::Vec2::ZERO,
-                });
+                    self.lightbox_open_count,
+                ));
             }
+            let gallery = tab.cache.take_clicked_image_gallery();
             if let Some((tex_id, base_size)) = tab.cache.take_clicked_image() {
                 self.lightbox_open_count += 1;
-                self.lightbox = Some(LightboxState {
-                    texture: LightboxTexture::Loaded(tex_id),
+                let mut lightbox = LightboxState::new(
+                    LightboxTexture::Loaded(tex_id),
                     base_size,
-                    zoom: 1.0,
-                    open_id: self.lightbox_open_count,
-                    scroll_offset: egui::Vec2::ZERO,
-                });
+                    self.lightbox_open_count,
+                );
+                lightbox.gallery = gallery.filter(|gallery| gallery.uris.len() > 1);
+                self.lightbox = Some(lightbox);
             }
         }
 
@@ -15421,6 +15595,45 @@ mod tests {
                 index
             );
         }
+    }
+
+    /// ← / → step through the document's images, wrapping at both ends, and
+    /// a step taken while the last one still loads goes on from it (devlog
+    /// 176).
+    #[test]
+    fn the_image_viewer_steps_through_the_documents_images() {
+        assert_eq!(step_index(3, 0, true), 1);
+        assert_eq!(step_index(3, 2, true), 0, "wraps forward");
+        assert_eq!(step_index(3, 0, false), 2, "wraps backward");
+        assert_eq!(step_index(1, 0, true), 0);
+        assert_eq!(step_index(0, 0, false), 0);
+
+        let mut lightbox = LightboxState::new(
+            LightboxTexture::Loaded(egui::TextureId::default()),
+            egui::vec2(10.0, 10.0),
+            1,
+        );
+        lightbox.step(true);
+        assert_eq!(lightbox.pending_step, None, "no gallery, no step");
+        assert_eq!(lightbox.counter_label(), None);
+
+        lightbox.gallery = Some(egui_commonmark_extended::ImageGallery {
+            uris: ["a", "b", "c", "d"].map(str::to_owned).to_vec(),
+            index: 1,
+        });
+        assert_eq!(lightbox.counter_label().as_deref(), Some("2 / 4"));
+        lightbox.step(true);
+        lightbox.step(true);
+        assert_eq!(lightbox.pending_step, Some(3), "from the image stepped to");
+        assert_eq!(lightbox.counter_label().as_deref(), Some("4 / 4"));
+        lightbox.step(true);
+        assert_eq!(lightbox.pending_step, Some(0));
+        lightbox.step(false);
+        lightbox.step(false);
+        assert_eq!(lightbox.counter_label().as_deref(), Some("3 / 4"));
+
+        assert_eq!(image_uri_name("file:///docs/img/cat.png"), "cat.png");
+        assert_eq!(image_uri_name("file:///docs/img/"), "img");
     }
 
     #[test]

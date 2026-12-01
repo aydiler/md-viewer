@@ -981,6 +981,52 @@ fn clicking_an_rtl_inline_image_opens_it() {
     );
 }
 
+/// A click on an image records the document's images around it, in source
+/// order and each once, so the image viewer can step through them (md-viewer
+/// devlog 176); the right-to-left path records them as `Image::end` does.
+#[test]
+fn clicking_an_image_records_the_documents_images() {
+    let doc = format!(
+        "![p](test://p.png)\n\n{ENGLISH}\n\nשלום ![x](test://a.png) עולם\n\n\
+         ![q](test://q.png) ![again](test://a.png)\n"
+    );
+    let (ctx, mut cache) = image_context();
+    let mut images = Vec::new();
+    for _ in 0..3 {
+        images = image_frame(&ctx, &mut cache, &doc, input()).1;
+    }
+    assert_eq!(images.len(), 4, "painted {images:?}");
+    for (target, expected) in [(images[1], 1), (images[0], 0)] {
+        let at = target.center();
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![event(true)],
+            vec![event(false)],
+        ] {
+            let raw = RawInput { events, ..input() };
+            image_frame(&ctx, &mut cache, &doc, raw);
+        }
+        assert!(
+            cache.take_clicked_image().is_some(),
+            "the click did not open the image"
+        );
+        let gallery = cache.take_clicked_image_gallery().expect("a gallery");
+        assert_eq!(
+            gallery.uris,
+            ["test://p.png", "test://a.png", "test://q.png"],
+            "the document's images, each once"
+        );
+        assert_eq!(gallery.index, expected);
+        assert!(cache.take_clicked_image_gallery().is_none(), "taken once");
+    }
+}
+
 /// An image in a right-to-left list item sits inside the item's text, which
 /// ends left of the marker on the right.
 #[test]
