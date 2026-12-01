@@ -2,9 +2,14 @@
 //! paragraph's galley, in right-to-left order, on the same baseline as in a
 //! left-to-right paragraph.
 //!
-//! Lives in the root workspace because only the vendored epaint lays
-//! right-to-left text out in visual order. The formula is rendered for real, so
-//! the test drives frames until its image appears.
+//! Only the vendored epaint (`crates/epaint`) lays right-to-left text out in
+//! visual order, so these tests skip on crates.io epaint and run in the
+//! renderer's vendored-epaint CI step (`common::require_bidi`, md-viewer
+//! devlogs 173, 174). The formula is rendered for real, so the test drives
+//! frames until its image appears.
+#![cfg(feature = "math")]
+
+mod common;
 
 use egui::{vec2, CentralPanel, Context, Pos2, RawInput, Rect, Shape};
 use egui_commonmark_extended::{CommonMarkCache, CommonMarkViewer};
@@ -107,6 +112,9 @@ fn galley_with<'a>(f: &'a Frame, marker: &str) -> &'a (Pos2, Arc<egui::Galley>) 
 
 #[test]
 fn rtl_formula_sits_between_its_words_on_the_ltr_baseline() {
+    if !common::require_bidi(&Context::default()) {
+        return;
+    }
     let doc = "abcd $x^2$ efgh\n\nשלום $x^2$ עולם\n";
     let f = rendered(doc, 2);
     let mut images = f.images.clone();
@@ -163,6 +171,9 @@ fn rtl_formula_sits_between_its_words_on_the_ltr_baseline() {
 
 #[test]
 fn rtl_formula_in_a_wrapped_paragraph_overlaps_no_text() {
+    if !common::require_bidi(&Context::default()) {
+        return;
+    }
     let words = "מילה ".repeat(40);
     let doc = format!("{words}$\\sum_{{i=1}}^{{n}} x_i$ {words}\n");
     let f = rendered(&doc, 1);
