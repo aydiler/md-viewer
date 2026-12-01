@@ -10,7 +10,7 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
-    blockquote, blockquote_frame, footnote, footnote_start, heading_end_spacing,
+    blockquote, blockquote_frame, footnote_number, footnote_reference, heading_end_spacing,
     heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule, soft_break,
     ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
 };
@@ -332,6 +332,9 @@ fn render_frontmatter_table(ui: &mut Ui, raw: &str, options: &CommonMarkOptions,
 /// Inline code at most this many characters long is one label
 /// (`inline_code_wrap_segments`).
 const INLINE_CODE_SEGMENT_CHARS: usize = 56;
+
+/// The widest a footnote reference's hover preview gets, in points.
+const FOOTNOTE_PREVIEW_WIDTH: f32 = 360.0;
 
 fn inline_code_wrap_segments(text: &str) -> Vec<String> {
     const MAX_SEGMENT_CHARS: usize = INLINE_CODE_SEGMENT_CHARS;
@@ -3705,6 +3708,10 @@ pub struct CommonMarkViewerInternal {
     /// Inside a footnote definition, which turns the newline rules off for
     /// its body: no split point there (devlog 138).
     in_footnote: bool,
+    /// Set by `process_event` before a footnote definition starts when the
+    /// definition has a reference: `Some(false)`, and `Some(true)` once its
+    /// number is clicked (devlog 177).
+    footnote_back: Option<bool>,
     /// The footnote definition's first paragraph has ended. The definition
     /// turns the newline rules off so that paragraph sits on the number's
     /// row; its later blocks get them back (devlog 138).
@@ -3809,6 +3816,7 @@ impl CommonMarkViewerInternal {
             is_table: false,
             is_blockquote: false,
             in_footnote: false,
+            footnote_back: None,
             footnote_lead_done: false,
             open_quote: None,
             open_item: None,
@@ -4455,6 +4463,9 @@ impl CommonMarkViewerInternal {
         cache.set_details(egui_commonmark_backend_extended::details::details_map(
             &owned_events,
             text,
+        ));
+        cache.set_footnotes(egui_commonmark_backend_extended::misc::footnote_index(
+            &owned_events,
         ));
         let events = std::sync::Arc::new(owned_events);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
@@ -6769,7 +6780,21 @@ impl CommonMarkViewerInternal {
                 }
                 let item = matches!(tag, pulldown_cmark::Tag::Item);
                 let paragraph = matches!(tag, pulldown_cmark::Tag::Paragraph) || item;
+                // A definition's number leads back to a reference (devlog
+                // 177); `start_tag` draws it without the cache at hand.
+                let back_label = match &tag {
+                    pulldown_cmark::Tag::FootnoteDefinition(label)
+                        if cache.footnotes().references.contains_key(label.as_ref()) =>
+                    {
+                        Some(label.to_string())
+                    }
+                    _ => None,
+                };
+                self.footnote_back = back_label.as_ref().map(|_| false);
                 self.start_tag(ui, tag, src_span.clone(), options);
+                if let (Some(label), Some(true)) = (back_label, self.footnote_back.take()) {
+                    cache.follow_footnote_back(&label);
+                }
                 // A paragraph of prose, or a list item's lead text, records
                 // its wrapped rows once per layout (devlogs 167, 168), like a
                 // code block's lines; right to left from its galley (devlog
@@ -6876,7 +6901,20 @@ impl CommonMarkViewerInternal {
                 self.html_block.push_str(&text);
             }
             pulldown_cmark::Event::FootnoteReference(footnote) => {
-                footnote_start(ui, &footnote);
+                // A reference leads to its definition and shows its text on
+                // hover (devlog 177).
+                let footnotes = cache.footnotes();
+                let definition = footnotes.definitions.get(footnote.as_ref());
+                let response = footnote_reference(ui, &footnote, definition.is_some());
+                if let Some(definition) = definition {
+                    let response = response.on_hover_ui(|ui| {
+                        ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
+                        ui.label(&definition.preview);
+                    });
+                    if response.clicked() {
+                        cache.follow_footnote_reference(&footnote, src_span.start);
+                    }
+                }
             }
             pulldown_cmark::Event::SoftBreak => {
                 if let Some(block) = self.rtl_paragraph.as_mut() {
@@ -7426,7 +7464,10 @@ impl CommonMarkViewerInternal {
 
                 self.line.should_start_newline = false;
                 self.line.should_end_newline = false;
-                footnote(ui, &note);
+                let linked = self.footnote_back.is_some();
+                if footnote_number(ui, &note, linked).clicked() && linked {
+                    self.footnote_back = Some(true);
+                }
             }
             pulldown_cmark::Tag::Table(_) => {
                 self.is_table = true;

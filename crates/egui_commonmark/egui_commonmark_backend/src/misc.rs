@@ -373,6 +373,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_footnote_index_keeps_definitions_and_references() {
+        let doc = "One[^a] two[^b] three[^a].\n\n[^a]: First *note* with `code`.\n\n    \
+                   Its second paragraph.\n\n[^b]: - an item\n    - another\n\n[^a]: Dup.\n";
+        let events: Vec<_> =
+            pulldown_cmark::Parser::new_ext(doc, pulldown_cmark::Options::ENABLE_FOOTNOTES)
+                .into_offset_iter()
+                .collect();
+        let index = footnote_index(&events);
+        let a = &index.definitions["a"];
+        assert_eq!(a.start, doc.find("[^a]:").unwrap(), "the first definition");
+        assert_eq!(a.preview, "First note with code. Its second paragraph.");
+        assert_eq!(index.definitions["b"].preview, "an item another");
+        let refs: Vec<usize> = doc
+            .match_indices("[^a]")
+            .map(|(at, _)| at)
+            .take(2)
+            .collect();
+        assert_eq!(index.references["a"], refs);
+        assert_eq!(index.references["b"], [doc.find("[^b]").unwrap()]);
+    }
+
+    #[test]
+    fn a_footnote_preview_is_cut_at_the_cap() {
+        let long = "word ".repeat(200);
+        let preview = footnote_preview(&long);
+        assert_eq!(preview.chars().count(), FOOTNOTE_PREVIEW_CHARS);
+        assert!(preview.ends_with("word…"), "{preview}");
+        assert_eq!(footnote_preview("  short \n text "), "short text");
+    }
+
+    #[test]
     fn a_gallery_lists_the_documents_images_around_the_clicked_one() {
         let options_loading = |load_remote_images| CommonMarkOptions {
             default_implicit_uri_scheme: "file:///docs/".to_owned(),
@@ -1483,6 +1514,98 @@ pub fn image_gallery<'a>(
     }
     let index = uris.iter().position(|uri| uri == clicked)?;
     Some(ImageGallery { uris, index })
+}
+
+/// The longest preview a footnote reference shows on hover, in characters.
+pub const FOOTNOTE_PREVIEW_CHARS: usize = 300;
+
+/// A footnote definition of the cached document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FootnoteDefinition {
+    /// Source start of the definition (`[^label]: …`).
+    pub start: usize,
+    /// Its text without markup, blocks joined by a space, at most
+    /// [`FOOTNOTE_PREVIEW_CHARS`] characters (then cut with "…").
+    pub preview: String,
+}
+
+/// The footnotes of a document: each label's definition and the source
+/// starts of its references, in order (devlog 177).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FootnoteIndex {
+    pub definitions: HashMap<String, FootnoteDefinition>,
+    pub references: HashMap<String, Vec<usize>>,
+}
+
+/// Collect the footnotes of `events`: the first definition of each label
+/// and every reference.
+pub fn footnote_index<'e>(
+    events: impl IntoIterator<Item = &'e (pulldown_cmark::Event<'e>, std::ops::Range<usize>)>,
+) -> FootnoteIndex {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut index = FootnoteIndex::default();
+    // The definition being read: its label, start and text so far.
+    let mut open: Option<(String, usize, String)> = None;
+    for (event, range) in events {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                open = Some((label.to_string(), range.start, String::new()));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some((label, start, text)) = open.take() {
+                    index
+                        .definitions
+                        .entry(label)
+                        .or_insert_with(|| FootnoteDefinition {
+                            start,
+                            preview: footnote_preview(&text),
+                        });
+                }
+            }
+            Event::FootnoteReference(label) => {
+                index
+                    .references
+                    .entry(label.to_string())
+                    .or_default()
+                    .push(range.start);
+            }
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => {
+                if let Some((_, _, preview)) = open.as_mut() {
+                    // Stop collecting well past the cap: a long definition
+                    // costs nothing more.
+                    if preview.len() < FOOTNOTE_PREVIEW_CHARS * 4 {
+                        preview.push_str(text);
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak | Event::End(_) => {
+                if let Some((_, _, preview)) = open.as_mut() {
+                    if !preview.is_empty() && !preview.ends_with(' ') {
+                        preview.push(' ');
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    index
+}
+
+/// `text` with runs of whitespace as one space, trimmed, cut to
+/// [`FOOTNOTE_PREVIEW_CHARS`] characters.
+fn footnote_preview(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let joined = words.join(" ");
+    if joined.chars().count() <= FOOTNOTE_PREVIEW_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(FOOTNOTE_PREVIEW_CHARS).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
 }
 
 pub struct Image {
@@ -3521,6 +3644,15 @@ pub struct CommonMarkCache {
     /// The `<details>` regions of the cached events (devlog 152). Set
     /// together with `cached_events`.
     details: std::sync::Arc<crate::details::DetailsMap>,
+    /// The footnotes of the cached events (devlog 177). Set together with
+    /// `cached_events`.
+    footnotes: std::sync::Arc<FootnoteIndex>,
+    /// The reference last used to reach each footnote's definition, by
+    /// label, so the definition's number leads back to it.
+    footnote_refs_used: HashMap<String, usize>,
+    /// Set when a footnote reference or a definition's number is clicked:
+    /// the source byte to bring into view. Taken by the caller.
+    footnote_jump: Option<usize>,
     /// Summary clicks of this frame, applied when the next frame starts so
     /// every pass of a frame sees one open or closed state: the egui temp
     /// data id that holds a region's state, and its new state.
@@ -3703,6 +3835,9 @@ impl Default for CommonMarkCache {
             rtl_block_starts: Default::default(),
             alert_quote_starts: Default::default(),
             details: Default::default(),
+            footnotes: Default::default(),
+            footnote_refs_used: HashMap::new(),
+            footnote_jump: None,
             details_toggles: Vec::new(),
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
@@ -4312,6 +4447,49 @@ impl CommonMarkCache {
 
     pub fn set_details(&mut self, details: crate::details::DetailsMap) {
         self.details = std::sync::Arc::new(details);
+    }
+
+    /// Record the footnotes of the cached events (devlog 177). Forgets
+    /// which reference led to each definition.
+    pub fn set_footnotes(&mut self, footnotes: FootnoteIndex) {
+        self.footnotes = std::sync::Arc::new(footnotes);
+        self.footnote_refs_used.clear();
+    }
+
+    /// The footnotes of the cached events.
+    pub fn footnotes(&self) -> std::sync::Arc<FootnoteIndex> {
+        std::sync::Arc::clone(&self.footnotes)
+    }
+
+    /// A click on the footnote reference at `reference` (a source start)
+    /// for `label`: jump to its definition, and remember the reference
+    /// for the way back. Nothing for a label with no definition.
+    pub fn follow_footnote_reference(&mut self, label: &str, reference: usize) {
+        let Some(definition) = self.footnotes.definitions.get(label) else {
+            return;
+        };
+        self.footnote_jump = Some(definition.start);
+        self.footnote_refs_used.insert(label.to_owned(), reference);
+    }
+
+    /// A click on the number of the definition of `label`: jump back to
+    /// the reference last followed to it, else its first reference.
+    pub fn follow_footnote_back(&mut self, label: &str) {
+        let used = self.footnote_refs_used.get(label).copied();
+        let first = self
+            .footnotes
+            .references
+            .get(label)
+            .and_then(|refs| refs.first().copied());
+        if let Some(target) = used.or(first) {
+            self.footnote_jump = Some(target);
+        }
+    }
+
+    /// The source byte a footnote click asked to bring into view. Returns
+    /// `Some` once per click.
+    pub fn take_footnote_jump(&mut self) -> Option<usize> {
+        self.footnote_jump.take()
     }
 
     /// The `<details>` regions of the cached events (devlog 152).

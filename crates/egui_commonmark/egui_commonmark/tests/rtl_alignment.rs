@@ -1256,3 +1256,64 @@ fn rtl_inline_image_inside_a_link_is_laid_out_in_the_paragraph() {
         }
     }
 }
+
+/// Press and release the primary button at `at`, a frame each.
+fn click_at(ctx: &Context, cache: &mut CommonMarkCache, doc: &str, at: Pos2) {
+    let event = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    for events in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![event(true)],
+        vec![event(false)],
+    ] {
+        let raw = RawInput { events, ..input() };
+        image_frame(ctx, cache, doc, raw);
+    }
+}
+
+/// A footnote reference leads to its definition, and the definition's
+/// number back to the reference that was followed (devlog 177).
+#[test]
+fn footnote_references_and_numbers_jump_both_ways() {
+    // pulldown-cmark leaves `[^nope]`, with no definition, as text.
+    let doc = "First fnq[^fnq] here.\n\nAgain fnq[^fnq] there, and a lost one[^nope].\n\n\
+               [^fnq]: The note text.\n";
+    let definition = doc.find("[^fnq]:").unwrap();
+    let first = doc.find("[^fnq]").unwrap();
+    let second = doc[first + 1..].find("[^fnq]").unwrap() + first + 1;
+    let (ctx, mut cache) = image_context();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts = image_frame(&ctx, &mut cache, doc, input()).0;
+    }
+    let references: Vec<Rect> = texts
+        .iter()
+        .filter(|(t, _)| t == "fnq")
+        .map(|(_, r)| *r)
+        .collect();
+    assert_eq!(references.len(), 2, "painted {texts:?}");
+    let number = texts
+        .iter()
+        .find(|(t, _)| t == "fnq.")
+        .expect("the definition's number")
+        .1;
+
+    // A text's rect starts at its row's left edge here: click its end.
+    let end = |r: Rect| Pos2::new(r.right() - 3.0, r.center().y);
+
+    // Back with no reference followed yet: the first one.
+    click_at(&ctx, &mut cache, doc, end(number));
+    assert_eq!(cache.take_footnote_jump(), Some(first));
+
+    // The second reference leads to the definition ...
+    click_at(&ctx, &mut cache, doc, end(references[1]));
+    assert_eq!(cache.take_footnote_jump(), Some(definition));
+    assert_eq!(cache.take_footnote_jump(), None, "taken once");
+    // ... and its number back to that reference.
+    click_at(&ctx, &mut cache, doc, end(number));
+    assert_eq!(cache.take_footnote_jump(), Some(second));
+}
