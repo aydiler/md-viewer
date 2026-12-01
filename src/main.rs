@@ -1133,6 +1133,53 @@ fn search_target_inset(viewport_height: f32) -> f32 {
     }
 }
 
+/// The tab bar's labels for tabs titled `tabs[i].0` showing file
+/// `tabs[i].1` (`None` for standard input): the title, and for titles
+/// several tabs share, the end of the folder path that tells their files
+/// apart, `README.md — api` beside `README.md — web` (devlog 175). Two tabs
+/// on one file keep the bare title.
+fn tab_labels(tabs: &[(String, Option<&Path>)]) -> Vec<String> {
+    let folders = |path: Option<&Path>| -> Vec<String> {
+        path.and_then(Path::parent)
+            .map(|parent| {
+                parent
+                    .components()
+                    .rev()
+                    .filter_map(|part| match part {
+                        std::path::Component::Normal(name) => {
+                            Some(name.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    tabs.iter()
+        .map(|(title, path)| {
+            let mine = folders(*path);
+            let others: Vec<Vec<String>> = tabs
+                .iter()
+                .filter(|(other, other_path)| other == title && other_path != path)
+                .map(|(_, other_path)| folders(*other_path))
+                .collect();
+            if others.is_empty() || mine.is_empty() {
+                return title.clone();
+            }
+            // The fewest trailing folders no other tab of this title shares.
+            let depth = (1..=mine.len())
+                .find(|&depth| {
+                    others
+                        .iter()
+                        .all(|other| other.get(..depth) != mine.get(..depth))
+                })
+                .unwrap_or(mine.len());
+            let suffix: Vec<&str> = mine[..depth].iter().rev().map(String::as_str).collect();
+            format!("{title} — {}", suffix.join("/"))
+        })
+        .collect()
+}
+
 /// The index of the character that holds byte `byte` of `text`, as egui's
 /// text cursors count (devlog 175). A byte inside a character counts as
 /// that character; one past the end, as the end.
@@ -6589,6 +6636,19 @@ impl MarkdownApp {
                 )
             })
             .collect();
+        // Two tabs with one file name tell their folder (devlog 175).
+        let labels = tab_labels(
+            &self
+                .tabs
+                .iter()
+                .map(|tab| (tab.title(), (!tab.is_stdin()).then_some(tab.path.as_path())))
+                .collect::<Vec<_>>(),
+        );
+        let paths: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.path.display().to_string())
+            .collect();
 
         let tab_count = tab_info.len();
         let hovered_tab = self.hovered_tab;
@@ -6609,10 +6669,13 @@ impl MarkdownApp {
                             // Tab frame
                             let tab_response = ui.horizontal(|ui| {
                                 // Tab button
-                                let text = egui::RichText::new(title);
+                                let text = egui::RichText::new(&labels[idx]);
                                 let text = if *is_active { text.strong() } else { text };
 
                                 let mut response = ui.selectable_label(*is_active, text);
+                                if labels[idx] != *title {
+                                    response = response.on_hover_text(&paths[idx]);
+                                }
 
                                 // A reload changed it while another tab was
                                 // shown (devlog 170).
@@ -15358,6 +15421,36 @@ mod tests {
                 index
             );
         }
+    }
+
+    #[test]
+    fn same_named_tabs_show_their_folder() {
+        let tab = |title: &str, path: &'static str| (title.to_owned(), Some(Path::new(path)));
+        assert_eq!(
+            tab_labels(&[
+                tab("README.md", "/p/api/README.md"),
+                tab("README.md", "/p/web/README.md"),
+                tab("notes.md", "/p/notes.md"),
+            ]),
+            ["README.md — api", "README.md — web", "notes.md"]
+        );
+        // The parents share a name: one more folder tells them apart.
+        assert_eq!(
+            tab_labels(&[
+                tab("PLAN.md", "/x/a/PLAN.md"),
+                tab("PLAN.md", "/y/a/PLAN.md"),
+            ]),
+            ["PLAN.md — x/a", "PLAN.md — y/a"]
+        );
+        // One file in two tabs, and standard input, keep their titles.
+        assert_eq!(
+            tab_labels(&[
+                tab("README.md", "/p/README.md"),
+                tab("README.md", "/p/README.md"),
+                ("stdin".to_owned(), None),
+            ]),
+            ["README.md", "README.md", "stdin"]
+        );
     }
 
     #[test]
