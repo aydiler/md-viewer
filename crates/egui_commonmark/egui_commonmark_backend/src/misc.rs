@@ -372,6 +372,60 @@ impl Style {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_gallery_lists_the_documents_images_around_the_clicked_one() {
+        let options_loading = |load_remote_images| CommonMarkOptions {
+            default_implicit_uri_scheme: "file:///docs/".to_owned(),
+            load_remote_images,
+            ..CommonMarkOptions::default()
+        };
+        let options = options_loading(false);
+        let destinations = [
+            "a.png",
+            "/abs/b.png",
+            "https://example.org/c.png",
+            "a.png",
+            "data:image/png;base64,AAAA",
+        ];
+        let gallery = image_gallery(destinations.into_iter(), "file:///abs/b.png", &options)
+            .expect("the clicked image is in the gallery");
+        assert_eq!(
+            gallery.uris,
+            [
+                "file:///docs/a.png",
+                "file:///abs/b.png",
+                "data:image/png;base64,AAAA"
+            ],
+            "resolved as Image::new does, each once, remote images left out"
+        );
+        assert_eq!(gallery.index, 1);
+        for (destination, uri) in destinations
+            .iter()
+            .zip(["file:///docs/a.png", "file:///abs/b.png"])
+        {
+            assert_eq!(Image::new(destination, &options).uri, uri);
+        }
+
+        let remote = options_loading(true);
+        let gallery = image_gallery(
+            destinations.into_iter(),
+            "https://example.org/c.png",
+            &remote,
+        )
+        .unwrap();
+        assert_eq!(gallery.uris.len(), 4);
+        assert_eq!(gallery.index, 2, "remote images count once they load");
+
+        assert_eq!(
+            image_gallery(
+                destinations.into_iter(),
+                "file:///docs/missing.png",
+                &options
+            ),
+            None
+        );
+    }
+
     fn first_text_format(ui: &Ui, rich_text: RichText) -> egui::TextFormat {
         // Convert RichText into the same LayoutJob format path widgets use so
         // tests can inspect formatting decisions without depending on pixels.
@@ -1386,6 +1440,51 @@ fn blocked_image_label(alt_text: &[RichText], uri: &str) -> String {
         .to_owned()
 }
 
+/// The URI an image destination is loaded from: as written when it has a
+/// scheme (or explicit schemes are on), `file://` before an absolute path,
+/// else the configured base before a relative one.
+pub fn resolve_image_uri(destination: &str, options: &CommonMarkOptions) -> String {
+    let has_scheme = destination.contains("://") || destination.starts_with("data:");
+    if options.use_explicit_uri_scheme || has_scheme {
+        destination.to_string()
+    } else if destination.starts_with('/') {
+        format!("file://{destination}")
+    } else {
+        format!("{}{destination}", options.default_implicit_uri_scheme)
+    }
+}
+
+/// The images of a document an image viewer can step through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageGallery {
+    /// Resolved URIs, each once, in source order.
+    pub uris: Vec<String>,
+    /// The clicked image's position in `uris`.
+    pub index: usize,
+}
+
+/// The gallery of `destinations` (as written in the document) around the
+/// image loaded from `clicked`; see `CommonMarkCache::record_image_gallery`.
+pub fn image_gallery<'a>(
+    destinations: impl Iterator<Item = &'a str>,
+    clicked: &str,
+    options: &CommonMarkOptions,
+) -> Option<ImageGallery> {
+    let mut uris: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for destination in destinations {
+        let uri = resolve_image_uri(destination, options);
+        if !options.load_remote_images && is_remote_image_uri(&uri) {
+            continue;
+        }
+        if seen.insert(uri.clone()) {
+            uris.push(uri);
+        }
+    }
+    let index = uris.iter().position(|uri| uri == clicked)?;
+    Some(ImageGallery { uris, index })
+}
+
 pub struct Image {
     pub uri: String,
     pub alt_text: Vec<RichText>,
@@ -1394,19 +1493,8 @@ pub struct Image {
 impl Image {
     // FIXME: string conversion
     pub fn new(uri: &str, options: &CommonMarkOptions) -> Self {
-        let has_scheme = uri.contains("://") || uri.starts_with("data:");
-        let uri = if options.use_explicit_uri_scheme || has_scheme {
-            uri.to_string()
-        } else if uri.starts_with('/') {
-            // Absolute path — use file:// directly
-            format!("file://{uri}")
-        } else {
-            // Relative path — prepend configured base URI
-            format!("{}{uri}", options.default_implicit_uri_scheme)
-        };
-
         Self {
-            uri,
+            uri: resolve_image_uri(uri, options),
             alt_text: Vec::new(),
         }
     }
@@ -1450,6 +1538,7 @@ impl Image {
             );
             if let Ok(egui::load::TexturePoll::Ready { texture }) = load {
                 cache.clicked_image = Some((texture.id, texture.size));
+                cache.record_image_gallery(&self.uri, options);
             }
         }
 
@@ -3496,6 +3585,10 @@ pub struct CommonMarkCache {
     /// Texture lifetime is owned by egui's loader, so we only carry the id.
     clicked_image: Option<(egui::TextureId, egui::Vec2)>,
 
+    /// The document's images, in order, and which of them was clicked: set
+    /// with `clicked_image`, so the image viewer can step through them.
+    clicked_image_gallery: Option<ImageGallery>,
+
     /// Last allocated size per ordinary image URI. Loader completion can
     /// replace a placeholder with a differently sized image.
     image_sizes: HashMap<String, egui::Vec2>,
@@ -3543,6 +3636,7 @@ impl std::fmt::Debug for CommonMarkCache {
         #[cfg(feature = "mermaid")]
         s.field("clicked_mermaid", &self.clicked_mermaid.is_some());
         s.field("clicked_image", &self.clicked_image.is_some());
+        s.field("clicked_image_gallery", &self.clicked_image_gallery);
         #[cfg(feature = "math")]
         s.field("math_states_count", &self.math_states.len());
         s.finish()
@@ -3591,6 +3685,7 @@ impl Default for CommonMarkCache {
             #[cfg(feature = "mermaid")]
             clicked_mermaid: None,
             clicked_image: None,
+            clicked_image_gallery: None,
             image_sizes: HashMap::new(),
             blocked_remote_images: HashSet::new(),
             remote_images_requested: false,
@@ -3674,6 +3769,34 @@ impl CommonMarkCache {
 
     pub fn take_clicked_image(&mut self) -> Option<(egui::TextureId, egui::Vec2)> {
         self.clicked_image.take()
+    }
+
+    /// Record the images of the cached document around the clicked one
+    /// (`uri`, resolved): every image destination of the cached event
+    /// stream, resolved as `Image::new` does, each once, in source order,
+    /// without remote ones the options do not load. Nothing when the
+    /// clicked image is not among them.
+    #[doc(hidden)]
+    pub fn record_image_gallery(&mut self, uri: &str, options: &CommonMarkOptions) {
+        self.clicked_image_gallery = self.cached_events.as_ref().and_then(|(_, events)| {
+            image_gallery(
+                events.iter().filter_map(|(event, _)| match event {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
+                        dest_url, ..
+                    }) => Some(dest_url.as_ref()),
+                    _ => None,
+                }),
+                uri,
+                options,
+            )
+        });
+    }
+
+    /// The gallery recorded with the last image click (see
+    /// [`take_clicked_image`](Self::take_clicked_image)). Returns `Some`
+    /// once per click.
+    pub fn take_clicked_image_gallery(&mut self) -> Option<ImageGallery> {
+        self.clicked_image_gallery.take()
     }
 
     /// Clear the cache for all scrollable elements

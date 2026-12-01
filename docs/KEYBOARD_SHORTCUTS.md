@@ -46,6 +46,18 @@ With nothing typed, the palette lists recent files (the one before the current d
 
 After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a change you went to is on screen) goes to the next change on a click, and a dot marks the outline headings whose text changed.
 
+## Image View
+
+Click an image to open it enlarged.
+
+| Shortcut | Action |
+|----------|--------|
+| ← / → | Previous / next image of the document (wraps around) |
+| Scroll / Ctrl++ / Ctrl+- | Zoom |
+| Ctrl+0 or double-click | Reset zoom |
+| Drag | Pan a zoomed image |
+| Esc or click outside | Close |
+
 ## Search
 
 | Shortcut | Action |

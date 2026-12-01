@@ -877,6 +877,7 @@ fn paint_rtl_image(
             egui::load::SizeHint::default(),
         ) {
             cache.set_clicked_image(texture.id, texture.size);
+            cache.record_image_gallery(&source.uri, options);
         }
     }
     if !source.alt_text.is_empty() && options.show_alt_text_on_hover {
