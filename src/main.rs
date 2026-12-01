@@ -78,6 +78,10 @@ enum KeyboardScrollAction {
     LineDown,
     PageUp,
     PageDown,
+    /// Home: the top of the document.
+    Top,
+    /// End: the bottom of the document, as far as it is measured.
+    Bottom,
 }
 
 // Compute the next clamped document scroll offset without touching egui state.
@@ -93,10 +97,34 @@ fn keyboard_scroll_target(
         KeyboardScrollAction::LineDown => KEYBOARD_LINE_SCROLL_STEP,
         KeyboardScrollAction::PageUp => -page_step,
         KeyboardScrollAction::PageDown => page_step,
+        KeyboardScrollAction::Top => f32::NEG_INFINITY,
+        KeyboardScrollAction::Bottom => f32::INFINITY,
     };
     let max_scroll = (content_height - viewport_height).max(0.0);
 
     (current_offset + delta).clamp(0.0, max_scroll)
+}
+
+/// The outline heading Ctrl+↓ (`forward`) or Ctrl+↑ goes to (devlog 178),
+/// among `len` headings, from the `active` one. Forward: the next heading,
+/// or the first while the reader is above every heading. Backward: the
+/// active heading itself while the reader is inside its section
+/// (`at_active` false), else the one before it. `None` at either end: the
+/// keys do not wrap.
+fn adjacent_heading(
+    active: Option<usize>,
+    at_active: bool,
+    len: usize,
+    forward: bool,
+) -> Option<usize> {
+    let target = match (active, forward) {
+        (None, true) => 0,
+        (None, false) => return None,
+        (Some(index), true) => index + 1,
+        (Some(index), false) if !at_active => index,
+        (Some(index), false) => index.checked_sub(1)?,
+    };
+    (target < len).then_some(target)
 }
 
 fn content_default_width(full_width_content: bool) -> Option<usize> {
@@ -3845,6 +3873,35 @@ impl Tab {
         }
     }
 
+    /// Ctrl+↓ / Ctrl+↑ (devlog 178): jump to the next or previous outline
+    /// heading from the active one, as an outline click does. Returns
+    /// whether it jumped.
+    fn jump_to_adjacent_header(&mut self, forward: bool) -> bool {
+        if self.is_editing {
+            return false;
+        }
+        let active = self
+            .active_header
+            .filter(|&index| index < self.outline_headers.len());
+        // At the active heading: just jumped to it, or scrolled to where a
+        // jump to it lands. Then ↑ goes on to the one before it.
+        let at_active = active.is_some_and(|index| {
+            self.jumped_header.is_some_and(|jump| jump.index == index)
+                || self
+                    .cache
+                    .get_header_position(&header_position_key(
+                        self.outline_headers[index].source_start,
+                    ))
+                    .is_some_and(|y| ((y - 50.0).max(0.0) - self.scroll_offset).abs() <= 1.0)
+        });
+        let Some(target) = adjacent_heading(active, at_active, self.outline_headers.len(), forward)
+        else {
+            return false;
+        };
+        self.jump_to_header(target);
+        true
+    }
+
     /// The outline heading a quick-open heading row names (devlog 166):
     /// the one at `index` if it still has `title`, else the first with
     /// `title`, since the file may have changed since its headings were
@@ -6085,6 +6142,14 @@ impl MarkdownApp {
     fn jump_to_change(&mut self, forward: bool, ctx: &egui::Context) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if tab.jump_to_change(forward) {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn jump_to_adjacent_header(&mut self, forward: bool, ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.jump_to_adjacent_header(forward) {
                 ctx.request_repaint();
             }
         }
@@ -9765,6 +9830,10 @@ impl eframe::App for MarkdownApp {
         let mut prev_match = false;
         let mut close_search_kb = false;
         let mut keyboard_scroll_action: Option<KeyboardScrollAction> = None;
+        let mut heading_jump: Option<bool> = None;
+        // A focused text field (the find bar, the editor) keeps Space,
+        // Home, End and Ctrl+↑/↓ for itself (devlog 178).
+        let typing = ctx.text_edit_focused();
         let mut save_request = false;
         let mut open_quick_open = false;
         let mut quick_open_move: i32 = 0;
@@ -9965,6 +10034,57 @@ impl eframe::App for MarkdownApp {
                         keyboard_scroll_action = Some(KeyboardScrollAction::PageDown);
                     }
                 }
+                // Space, Home, End and Ctrl+↓ / Ctrl+↑ (devlog 178) go by the
+                // modifiers of the key event itself: a chord pressed and
+                // released within one frame leaves `i.modifiers` without
+                // them by the frame's end.
+                if !typing {
+                    for event in &i.events {
+                        let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        else {
+                            continue;
+                        };
+                        let ctrl = modifiers.ctrl || modifiers.command;
+                        let plain = !ctrl && !modifiers.alt;
+                        match key {
+                            egui::Key::Space if plain => {
+                                keyboard_scroll_action = Some(if modifiers.shift {
+                                    KeyboardScrollAction::PageUp
+                                } else {
+                                    KeyboardScrollAction::PageDown
+                                });
+                            }
+                            egui::Key::Home if plain && !modifiers.shift => {
+                                keyboard_scroll_action = Some(KeyboardScrollAction::Top);
+                            }
+                            egui::Key::End if plain && !modifiers.shift => {
+                                keyboard_scroll_action = Some(KeyboardScrollAction::Bottom);
+                            }
+                            egui::Key::ArrowDown | egui::Key::ArrowUp
+                                if ctrl && !modifiers.shift && !modifiers.alt =>
+                            {
+                                heading_jump = Some(*key == egui::Key::ArrowDown);
+                                // Not also a line step, which the frame's
+                                // modifiers alone would make of it.
+                                if matches!(
+                                    keyboard_scroll_action,
+                                    Some(
+                                        KeyboardScrollAction::LineUp
+                                            | KeyboardScrollAction::LineDown
+                                    )
+                                ) {
+                                    keyboard_scroll_action = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             });
         } // end lightbox guard
 
@@ -10080,14 +10200,30 @@ impl eframe::App for MarkdownApp {
         }
         if let Some(action) = keyboard_scroll_action {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                let target = keyboard_scroll_target(
-                    tab.scroll_offset,
-                    tab.last_viewport_height,
-                    tab.last_content_height,
-                    action,
-                );
-                tab.pending_scroll_offset = Some(target);
+                if matches!(action, KeyboardScrollAction::Bottom) && !tab.is_editing {
+                    // End: the document's end at the bottom of the pane, as
+                    // a reload at the end keeps it (devlog 178). An offset
+                    // would come from `last_content_height`, which is an
+                    // estimate until the document is measured; one past
+                    // the real end can leave the view at the top.
+                    tab.pending_scroll_offset = None;
+                    tab.pending_header_jump = None;
+                    tab.pending_change_jump = None;
+                    tab.reload_anchor = Some(ReloadAnchor::end());
+                    ctx.request_repaint();
+                } else {
+                    let target = keyboard_scroll_target(
+                        tab.scroll_offset,
+                        tab.last_viewport_height,
+                        tab.last_content_height,
+                        action,
+                    );
+                    tab.pending_scroll_offset = Some(target);
+                }
             }
+        }
+        if let Some(forward) = heading_jump {
+            self.jump_to_adjacent_header(forward, ctx);
         }
 
         // Handle drag and drop
@@ -10266,6 +10402,43 @@ impl eframe::App for MarkdownApp {
                     );
                     if previous.clicked() {
                         self.jump_to_change(false, ui.ctx());
+                        ui.close();
+                    }
+
+                    // The outline's headings, one at a time (devlog 178).
+                    ui.separator();
+                    let has_headings = self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|tab| !tab.outline_headers.is_empty() && !tab.is_editing);
+                    let next_heading = ui.add_enabled(
+                        has_headings,
+                        egui::Button::new("Next Heading").shortcut_text("Ctrl+↓"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Next Heading",
+                        "button",
+                        &next_heading,
+                        None,
+                    );
+                    if next_heading.clicked() {
+                        self.jump_to_adjacent_header(true, ui.ctx());
+                        ui.close();
+                    }
+                    let previous_heading = ui.add_enabled(
+                        has_headings,
+                        egui::Button::new("Previous Heading").shortcut_text("Ctrl+↑"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Previous Heading",
+                        "button",
+                        &previous_heading,
+                        None,
+                    );
+                    if previous_heading.clicked() {
+                        self.jump_to_adjacent_header(false, ui.ctx());
                         ui.close();
                     }
                 });
@@ -14182,6 +14355,41 @@ mod tests {
             keyboard_scroll_target(25.0, 500.0, 300.0, KeyboardScrollAction::LineDown),
             0.0
         );
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_top_and_the_bottom() {
+        let top = KeyboardScrollAction::Top;
+        let bottom = KeyboardScrollAction::Bottom;
+        assert_eq!(keyboard_scroll_target(1_234.0, 500.0, 2_000.0, top), 0.0);
+        assert_eq!(keyboard_scroll_target(0.0, 500.0, 2_000.0, bottom), 1_500.0);
+        assert_eq!(
+            keyboard_scroll_target(1_500.0, 500.0, 2_000.0, bottom),
+            1_500.0
+        );
+        // A document shorter than the pane does not scroll.
+        assert_eq!(keyboard_scroll_target(0.0, 500.0, 300.0, bottom), 0.0);
+        assert_eq!(keyboard_scroll_target(0.0, 500.0, 300.0, top), 0.0);
+    }
+
+    #[test]
+    fn heading_keys_go_to_the_next_and_previous_heading() {
+        // Forward: the next one, the first from above every heading, none
+        // past the last.
+        assert_eq!(adjacent_heading(None, false, 4, true), Some(0));
+        assert_eq!(adjacent_heading(Some(0), true, 4, true), Some(1));
+        assert_eq!(adjacent_heading(Some(1), false, 4, true), Some(2));
+        assert_eq!(adjacent_heading(Some(3), true, 4, true), None);
+        // Backward inside a section: its own heading first.
+        assert_eq!(adjacent_heading(Some(2), false, 4, false), Some(2));
+        assert_eq!(adjacent_heading(Some(0), false, 4, false), Some(0));
+        // Backward at a heading: the one before, none before the first.
+        assert_eq!(adjacent_heading(Some(2), true, 4, false), Some(1));
+        assert_eq!(adjacent_heading(Some(0), true, 4, false), None);
+        assert_eq!(adjacent_heading(None, false, 4, false), None);
+        // No headings, or an index past them (the outline shrank).
+        assert_eq!(adjacent_heading(None, false, 0, true), None);
+        assert_eq!(adjacent_heading(Some(5), false, 4, false), None);
     }
 
     #[test]
