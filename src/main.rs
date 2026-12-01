@@ -1293,6 +1293,30 @@ fn resolve_change_jump(
     }
 }
 
+/// How many times a change or footnote jump asks for its offset again
+/// while the view is clamped short of it.
+const CHANGE_JUMP_REVEALS: u8 = 4;
+
+/// Whether a jump that wants offset `want` has landed at `offset`: there,
+/// or clamped where the last request left it too (the end of the document),
+/// or out of requests. Else the reveal state to keep for the next request:
+/// the offset now and the requests so far.
+fn change_jump_landing(
+    want: f32,
+    offset: f32,
+    last: Option<(f32, u8)>,
+) -> (bool, Option<(f32, u8)>) {
+    if (want - offset).abs() <= 0.5 {
+        return (true, None);
+    }
+    match last {
+        Some((before, _)) if (offset - before).abs() <= 0.5 => (true, None),
+        Some((_, tries)) if tries >= CHANGE_JUMP_REVEALS => (true, None),
+        Some((_, tries)) => (false, Some((offset, tries + 1))),
+        None => (false, Some((offset, 1))),
+    }
+}
+
 /// Represents a markdown header for the outline
 #[derive(Clone)]
 struct Header {
@@ -2975,9 +2999,14 @@ struct Tab {
     /// For each outline heading, whether a change mark touches its own text
     /// (devlog 169): the outline draws a dot beside it.
     changed_headers: Vec<bool>,
-    /// A jump to a change (F7) whose unit may not be measured yet: its
-    /// source offset (devlog 169).
+    /// A jump to a change (F7, devlog 169) or to a footnote or its
+    /// reference (`jump_to_source`, devlog 177) whose unit may not be
+    /// measured yet: its source offset.
     pending_change_jump: Option<usize>,
+    /// The scroll offset when `settle_change_jump` last asked for one, and
+    /// how many times it has: a jump near the end is clamped against an
+    /// extent that may still grow, so it asks again until the offset holds.
+    change_jump_reveal: Option<(f32, u8)>,
     /// The change the last jump went to, while it may still be on screen: a
     /// view clamped at the document's end cannot bring it to the reading
     /// line, and the next jump must not pick it again.
@@ -3121,6 +3150,7 @@ impl Tab {
             change_marks: Vec::new(),
             changed_headers: Vec::new(),
             pending_change_jump: None,
+            change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
             last_content_height: 0.0,
@@ -3709,10 +3739,24 @@ impl Tab {
             return false;
         };
         self.pending_change_jump = Some(target);
+        self.change_jump_reveal = None;
         self.change_cursor = Some(target);
         self.pending_header_jump = None;
         self.pending_search_jump = None;
         true
+    }
+
+    /// Bring the unit holding source byte `target` to the reading line, as a
+    /// change jump does (a footnote click, devlog 177). Unlike F7 it leaves
+    /// the change cursor alone.
+    fn jump_to_source(&mut self, target: usize) {
+        if self.is_editing {
+            return;
+        }
+        self.pending_change_jump = Some(target);
+        self.change_jump_reveal = None;
+        self.pending_header_jump = None;
+        self.pending_search_jump = None;
     }
 
     /// The last change jumped to, while its unit is on screen (devlog 169).
@@ -3753,12 +3797,18 @@ impl Tab {
             self.cache.measured_source_end(self.id),
         ) {
             ChangeJumpStep::Reveal(top) => {
-                self.pending_change_jump = None;
                 let want = (top - search_target_inset(self.last_viewport_height)).max(0.0);
-                if (want - self.scroll_offset).abs() > 0.5 {
+                let (done, reveal) =
+                    change_jump_landing(want, self.scroll_offset, self.change_jump_reveal);
+                self.change_jump_reveal = reveal;
+                if done {
+                    self.pending_change_jump = None;
+                    self.change_jump_reveal = None;
+                    false
+                } else {
                     self.pending_scroll_offset = Some(want);
+                    true
                 }
-                true
             }
             ChangeJumpStep::Wait => true,
             ChangeJumpStep::Stop => {
@@ -10716,6 +10766,11 @@ impl eframe::App for MarkdownApp {
                     self.lightbox_open_count,
                 ));
             }
+            // A footnote reference or a definition's number was clicked.
+            if let Some(target) = tab.cache.take_footnote_jump() {
+                tab.jump_to_source(target);
+                ctx.request_repaint();
+            }
             let gallery = tab.cache.take_clicked_image_gallery();
             if let Some((tex_id, base_size)) = tab.cache.take_clicked_image() {
                 self.lightbox_open_count += 1;
@@ -15762,6 +15817,101 @@ mod tests {
         assert_eq!(change_count_label(3, None), "3 changes");
         assert_eq!(change_count_label(3, Some(1)), "2 of 3");
         assert_eq!(change_count_label(1, Some(0)), "1 of 1");
+    }
+
+    #[test]
+    fn a_clamped_jump_asks_again_until_the_offset_holds() {
+        // Landed.
+        assert_eq!(change_jump_landing(100.0, 100.3, None), (true, None));
+        // Not yet: ask, and remember where the view was.
+        assert_eq!(
+            change_jump_landing(500.0, 0.0, None),
+            (false, Some((0.0, 1)))
+        );
+        // The view moved but stopped short: ask again.
+        assert_eq!(
+            change_jump_landing(500.0, 300.0, Some((0.0, 1))),
+            (false, Some((300.0, 2)))
+        );
+        // It held where the last request left it: the end of the document.
+        assert_eq!(
+            change_jump_landing(500.0, 300.0, Some((300.0, 2))),
+            (true, None)
+        );
+        // Out of requests.
+        assert_eq!(
+            change_jump_landing(500.0, 320.0, Some((300.0, CHANGE_JUMP_REVEALS))),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn a_footnote_click_jumps_to_its_note_and_back() {
+        let document = reload_test_folder("footnote-jump");
+        let text = format!(
+            "# Notes\n\n{}Here is the claim.[^src] And more.\n\n{}[^src]: The source, at last.\n",
+            numbered_paragraphs("Paragraph", 30),
+            numbered_paragraphs("Later", 300)
+        );
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        preview_pass(&ctx, &mut tab, 400.0);
+        let reference = text.find("[^src]").unwrap();
+        let definition = text.find("[^src]:").unwrap();
+        assert!(tab
+            .cache
+            .measured_source_end(tab.id)
+            .is_some_and(|end| end <= definition));
+
+        let settle = |tab: &mut Tab| {
+            for _ in 0..200 {
+                preview_pass(&ctx, tab, 400.0);
+                if !tab.settle_change_jump() && tab.pending_scroll_offset.is_none() {
+                    break;
+                }
+            }
+            preview_pass(&ctx, tab, 400.0);
+        };
+        let reading_line = |tab: &Tab, source: usize| {
+            tab.cache
+                .measured_unit_top(tab.id, source)
+                .expect("measured")
+                - tab.scroll_offset
+        };
+        let inset = search_target_inset(tab.last_viewport_height);
+
+        // What a click on the reference asks for.
+        tab.cache.follow_footnote_reference("src", reference);
+        let target = tab.cache.take_footnote_jump().expect("a jump");
+        assert_eq!(target, definition);
+        tab.jump_to_source(target);
+        let (_, measure_target) = tab.take_scroll_requests();
+        assert_eq!(measure_target, Some(definition), "measured toward");
+        tab.jump_to_source(target);
+        settle(&mut tab);
+        // The notes end the document: the view stops at its end, with the
+        // note in view.
+        let note = reading_line(&tab, definition);
+        assert!(
+            note >= 0.0 && note + 18.0 <= tab.last_viewport_height,
+            "the note in view: {note}"
+        );
+        assert!(
+            (tab.scroll_offset - (tab.last_content_height - tab.last_viewport_height)).abs() <= 0.5,
+            "at the very end, not where the first clamp left it"
+        );
+        assert_eq!(tab.change_cursor, None, "no change jump");
+
+        // And the definition's number back.
+        tab.cache.follow_footnote_back("src");
+        let back = tab.cache.take_footnote_jump().expect("back");
+        tab.jump_to_source(back);
+        settle(&mut tab);
+        assert!(
+            (reading_line(&tab, reference) - inset).abs() <= 1.0,
+            "the reference on the reading line"
+        );
     }
 
     #[test]

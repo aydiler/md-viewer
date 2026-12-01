@@ -294,21 +294,64 @@ pub fn number_point(ui: &mut Ui, number: &str, row_height: f32) {
 
 #[inline]
 pub fn footnote_start(ui: &mut Ui, note: &str) {
-    ui.label(RichText::new(note).raised().strong().small());
+    footnote_reference(ui, note, false);
+}
+
+/// A footnote reference. With `linked` (its definition exists) it is
+/// clickable and drawn in the link colour (devlog 177).
+pub fn footnote_reference(ui: &mut Ui, note: &str, linked: bool) -> egui::Response {
+    let mut text = RichText::new(note).raised().strong().small();
+    if linked {
+        text = text.color(ui.visuals().hyperlink_color);
+    }
+    let response = ui.add(egui::Label::new(text).sense(if linked {
+        Sense::click()
+    } else {
+        Sense::hover()
+    }));
+    if linked {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub fn footnote(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height_body(ui)),
-        Sense::hover(),
+    footnote_number(ui, text, false);
+}
+
+/// A footnote definition's number. With `linked` (it has a reference) it
+/// is clickable, leading back to the reference (devlog 177).
+pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response {
+    let font = TextStyle::Small.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(format!("{text}."), font, egui::Color32::PLACEHOLDER);
+    // Four spaces, or wider for a long label, which would otherwise be
+    // drawn left of the column.
+    let width = (width_body_space(ui) * 4.0).max(galley.size().x);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, height_body(ui)),
+        if linked {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    ui.painter().text(
-        rect.right_top(),
-        egui::Align2::RIGHT_TOP,
-        format!("{text}."),
-        TextStyle::Small.resolve(ui.style()),
-        ui.visuals().strong_text_color(),
-    );
+    let color = if linked && response.hovered() {
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().strong_text_color()
+    };
+    let at = rect.right_top() - egui::vec2(galley.size().x, 0.0);
+    ui.painter().galley(at, galley, color);
+    if linked {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Back to reference")
+    } else {
+        response
+    }
 }
 
 fn height_body(ui: &Ui) -> f32 {
