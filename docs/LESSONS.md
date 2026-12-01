@@ -662,7 +662,7 @@ ctx.request_repaint_after(Duration::from_millis(50)); // NOT request_repaint()
 ### An Xvfb test instance opens its file dialog on the real desktop
 **Context:** Devlog 148, toggling the outline on Xvfb with `xdotool keydown ctrl keydown shift key o …` under a load average of 23.
 **Problem:** one chord arrived as Ctrl+O (the modifier race above). md-viewer's file picker goes through the XDG desktop portal on the session bus, and the test instance had the desktop's `DBUS_SESSION_BUS_ADDRESS`, so the portal showed the dialog on the real desktop. The instance blocked in `pick_file` and stopped repainting, which looked like a hang. `busctl --user tree org.freedesktop.portal.Desktop` listed the open `rfd_…` request; `Request.Close` from another client is refused, and stopping the instance closed it.
-**Fix:** start test instances without the session bus, e.g. `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. The portal probe then fails and the picker falls back to Tk on the virtual display. Prefer menu clicks to modifier chords where either works.
+**Fix:** start test instances without the session bus, e.g. `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. The portal probe then fails and the picker falls back to Tk on the virtual display. Set it to a bus that does not exist; do not unset it: without the variable, zbus (the probe) connects to `$XDG_RUNTIME_DIR/bus`, the real bus, and the dialog goes to the real desktop again (devlog 181). In `env`, the `-u` options come before the assignment. Prefer menu clicks to modifier chords where either works.
 **Files:** N/A (test harness), `docs/devlog/141-sidebar-space.md`
 
 ---
