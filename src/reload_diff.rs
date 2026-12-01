@@ -537,13 +537,19 @@ mod tests {
         let appended = format!("{old}appended\n");
         let change = TextChange::new(&old, &appended);
         assert_eq!(change.ops.len(), 2);
-        assert_eq!(change.marks(), [old.len()..appended.len()]);
+        assert_eq!(
+            change.marks(),
+            std::slice::from_ref(&(old.len()..appended.len()))
+        );
         // Edited in the middle: equal start and end around the edit only.
         let edited = old.replace("line 1000\n", "line one thousand\n");
         let change = TextChange::new(&old, &edited);
         assert_eq!(change.ops.len(), 3);
         let at = edited.find("line one thousand").unwrap();
-        assert_eq!(change.marks(), [at..at + "line one thousand\n".len()]);
+        assert_eq!(
+            change.marks(),
+            std::slice::from_ref(&(at..at + "line one thousand\n".len()))
+        );
         let (map, there) = mapped(&old, &edited, "line 1500");
         assert!(map.unchanged);
         assert_eq!(there, "line 1500");
@@ -551,7 +557,10 @@ mod tests {
         let doubled = old.replace("line 5\n", "line 5\nline 5\n");
         let change = TextChange::new(&old, &doubled);
         let at = doubled.find("line 5\nline 5\n").unwrap() + "line 5\n".len();
-        assert_eq!(change.marks(), [at..at + "line 5\n".len()]);
+        assert_eq!(
+            change.marks(),
+            std::slice::from_ref(&(at..at + "line 5\n".len()))
+        );
     }
 
     /// The costs the review measured (devlog 157), on a 1.9 MB document of

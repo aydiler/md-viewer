@@ -15371,11 +15371,10 @@ mod tests {
             let ctx = egui::Context::default();
             let mut tab = tab_at(&ctx, &document, 1200.0);
             let (text, delta) = top_of_pane(&tab);
-            let partial = if part == 0 {
-                String::new()
-            } else {
-                full[..full.len() / part].to_owned()
-            };
+            let partial = full
+                .len()
+                .checked_div(part)
+                .map_or_else(String::new, |end| full[..end].to_owned());
             assert!(
                 !partial.contains(&text),
                 "{name}: the reader's text is gone"
@@ -15812,7 +15811,11 @@ mod tests {
         // belongs to none.
         let removed = text.find("next text").unwrap();
         assert_eq!(
-            changed_headers(&headers, &[removed..removed], text.len()),
+            changed_headers(
+                &headers,
+                std::slice::from_ref(&(removed..removed)),
+                text.len()
+            ),
             [false, false, false, true]
         );
         assert_eq!(
