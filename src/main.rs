@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui;
-use egui::Widget;
 use egui_commonmark_extended::{
     header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
     ScrollAnchor, ScrollAnchorStatus,
@@ -1132,6 +1131,25 @@ fn search_target_inset(viewport_height: f32) -> f32 {
     } else {
         100.0
     }
+}
+
+/// The index of the character that holds byte `byte` of `text`, as egui's
+/// text cursors count (devlog 175). A byte inside a character counts as
+/// that character; one past the end, as the end.
+fn byte_to_char_index(text: &str, byte: usize) -> usize {
+    let mut end = byte.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].chars().count()
+}
+
+/// The byte where character `index` of `text` starts; the text's length for
+/// an index at or past its end.
+fn char_index_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
@@ -2966,6 +2984,15 @@ struct Tab {
     /// View-mode content height captured when entering edit mode; converts
     /// the edit scroll ratio back to an absolute offset when leaving edit.
     pre_edit_view_content_height: f32,
+    /// Where the editor opens (devlog 175): the source byte of the unit at
+    /// the top of the preview and how far the pane top was below that unit's
+    /// top. Placed on the editor's first frame; the ratio in
+    /// `pending_edit_scroll` is only the fallback when nothing was measured.
+    pending_edit_target: Option<(usize, f32)>,
+    /// The editor's text at the top of its pane, from its last frame: the
+    /// source byte that opens the top row and how far the pane top is below
+    /// that row. Leaving Edit mode anchors the preview there.
+    edit_top: Option<(usize, f32)>,
     /// The Markdown of a tab opened from standard input (`md-viewer -`),
     /// kept so Back can return to it after a link was followed: it exists
     /// nowhere else. `None` for tabs opened from a file.
@@ -3068,6 +3095,8 @@ impl Tab {
             pending_edit_offset: None,
             edit_focus: EditorFocus::default(),
             pre_edit_view_content_height: 0.0,
+            pending_edit_target: None,
+            edit_top: None,
             stdin_markdown: None,
         }
     }
@@ -3085,13 +3114,28 @@ impl Tab {
         self.pending_change_jump = None;
         self.change_cursor = None;
         self.cache.clear_change_marks();
-        // Scroll mapping across the mode switch: capture the current ratio
-        // and restore it in the other surface (ratio * that surface's
-        // content height).
+        // Across the mode switch the text at the top of the pane stays there
+        // (devlog 175): the preview's top unit opens the editor, the editor's
+        // top row anchors the preview. A ratio of the scroll range is only the
+        // fallback: images, diagrams and formulas are one source line tall
+        // and many rows on screen, so a ratio lands far from the text.
         let ratio = self.scroll_offset / self.last_content_height.max(1.0);
         if to_edit {
-            self.pending_edit_scroll = Some(ratio);
+            self.pending_edit_target = self
+                .cache
+                .measured_units(self.id, self.scroll_offset..self.scroll_offset + 1.0)
+                .into_iter()
+                .next()
+                .map(|unit| (unit.source.start, self.scroll_offset - unit.top));
+            self.pending_edit_scroll = self.pending_edit_target.is_none().then_some(ratio);
             self.pre_edit_view_content_height = self.last_content_height;
+            self.edit_top = None;
+        } else if let Some((source, delta)) = self.edit_top.take() {
+            self.pending_scroll_offset = None;
+            self.reload_anchor = Some(ReloadAnchor {
+                anchor: ScrollAnchor::Source { source, delta },
+                base: None,
+            });
         } else {
             // Leaving edit: first-frame estimate for the view; the
             // renderer's own correctives refine it after.
@@ -3100,6 +3144,38 @@ impl Tab {
         self.is_editing = to_edit;
         self.cache.clear_scrollable();
         self.content_version = self.content_version.wrapping_add(1);
+    }
+
+    /// After an editor frame whose text laid out as `galley`, its top
+    /// `galley_top` into the scrolled content, scrolled to `offset`
+    /// (devlog 175): place a pending target, the text the preview showed, at
+    /// the top of the pane, and record the text at the top for leaving Edit
+    /// mode. Returns whether a placement waits for the next frame.
+    fn editor_frame(&mut self, galley: &egui::Galley, galley_top: f32, offset: f32) -> bool {
+        let placed = self.pending_edit_target.take().map(|(source, delta)| {
+            let index = byte_to_char_index(&self.content, source);
+            let row_top = galley
+                .pos_from_cursor(egui::text::CCursor::new(index))
+                .top();
+            self.pending_edit_offset = Some((galley_top + row_top + delta).max(0.0));
+        });
+        let pane_top = offset - galley_top;
+        let top = galley.cursor_from_pos(egui::vec2(0.0, pane_top));
+        let byte = char_index_to_byte(&self.content, top.index.0);
+        // A blank line at the top belongs to the block above it in the
+        // preview: anchor the text after it, starting below the pane top.
+        let text = self.content[byte..]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(byte, |skip| byte + skip);
+        let row_top = galley
+            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
+                &self.content,
+                text,
+            )))
+            .top();
+        let delta = pane_top - row_top;
+        self.edit_top = Some((text, if text == byte { delta.max(0.0) } else { delta }));
+        placed.is_some()
     }
 
     fn title(&self) -> String {
@@ -7448,20 +7524,32 @@ impl MarkdownApp {
                                             .desired_width(content_rect.width() - 8.0)
                                             .desired_rows(24)
                                             .frame(egui::Frame::NONE)
-                                            .ui(ui)
+                                            .show(ui)
                                     })
                                     .inner
                             })
                             .inner
                         });
-                    if edit_out.inner.changed() {
+                    let editor = &edit_out.inner;
+                    // Where the galley's top sits in the scrolled content.
+                    let galley_top = editor.galley_pos.y - edit_out.inner_rect.top()
+                        + edit_out.state.unclamped_offset().y;
+                    if tab.editor_frame(
+                        &editor.galley,
+                        galley_top,
+                        edit_out.state.unclamped_offset().y,
+                    ) {
+                        ui.ctx().request_repaint();
+                    }
+                    let edit_response = &editor.response.response;
+                    if edit_response.changed() {
                         tab.outline_stale = true;
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
                     // text (#258). egui's TextEdit only scrolls to its cursor
                     // when the selection changes, and a pointer held still
                     // below the area changes nothing, so the view never moved.
-                    if edit_out.inner.dragged() {
+                    if edit_response.dragged() {
                         if let Some(pointer) = ui.ctx().pointer_latest_pos() {
                             let area = edit_out.inner_rect;
                             let speed = edge_autoscroll_speed(pointer.y, area.top(), area.bottom());
@@ -7477,7 +7565,7 @@ impl MarkdownApp {
                     }
                     tab.edit_focus.keep_through_scrollbar_press(
                         ui,
-                        edit_out.inner.id,
+                        edit_response.id,
                         edit_out.inner_rect,
                     );
                     tab.scroll_offset = edit_out.state.unclamped_offset().y;
@@ -15248,6 +15336,120 @@ mod tests {
     /// F7 walks the changes a reload marked: each lands on the reading
     /// line, also one past the measured part, and Shift+F7 goes back
     /// (devlog 169).
+    #[test]
+    fn bytes_and_characters_map_both_ways() {
+        let text = "ab שלום c";
+        // 'ש' starts at byte 3 and is two bytes long.
+        assert_eq!(byte_to_char_index(text, 0), 0);
+        assert_eq!(byte_to_char_index(text, 3), 3);
+        assert_eq!(byte_to_char_index(text, 4), 3, "inside a character");
+        assert_eq!(byte_to_char_index(text, 5), 4);
+        assert_eq!(byte_to_char_index(text, 999), text.chars().count());
+        assert_eq!(char_index_to_byte(text, 3), 3);
+        assert_eq!(char_index_to_byte(text, 4), 5);
+        assert_eq!(char_index_to_byte(text, 999), text.len());
+        for (index, (byte, _)) in text.char_indices().enumerate() {
+            assert_eq!(
+                char_index_to_byte(text, byte_to_char_index(text, byte)),
+                byte
+            );
+            assert_eq!(
+                byte_to_char_index(text, char_index_to_byte(text, index)),
+                index
+            );
+        }
+    }
+
+    #[test]
+    fn edit_mode_opens_at_the_text_being_read_and_returns_to_it() {
+        let document = reload_test_folder("edit-position");
+        let old = format!(
+            "# Report\n\n{}## Later\n\n{}",
+            numbered_paragraphs("Paragraph", 20),
+            numbered_paragraphs("Later", 40)
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        let reading = old.find("Paragraph 11 has").unwrap();
+        let unit = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&reading))
+            .expect("Paragraph 11 is measured");
+        tab.pending_scroll_offset = Some(unit.top + 3.0);
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let into = tab.scroll_offset - unit.top;
+        assert!((into - 3.0).abs() <= 0.5, "the pane top 3 pt into the row");
+
+        // Preview -> Edit: the editor opens at the unit the pane showed.
+        tab.set_edit_mode(true);
+        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
+        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
+        let job = egui::text::LayoutJob::simple(
+            tab.content.clone(),
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            500.0,
+        );
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
+        let offset = tab.pending_edit_offset.take().expect("an offset");
+        assert!(!tab.editor_frame(&galley, 2.0, offset));
+        let (top, delta) = tab.edit_top.expect("the editor's top");
+        assert!(
+            tab.content[top..].starts_with("Paragraph 11 has"),
+            "the editor's top row opens Paragraph 11: {:?}",
+            &tab.content[top..top + 16]
+        );
+        assert!(
+            (delta - into).abs() <= 0.5,
+            "{delta:.1} into the row, was {into:.1}"
+        );
+
+        // A blank line at the editor's top: the text after it is anchored,
+        // starting below the pane top, not the paragraph before it.
+        let blank = reading - 1;
+        assert_eq!(&tab.content[blank - 1..=blank], "\n\n");
+        let blank_top = galley
+            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
+                &tab.content,
+                blank,
+            )))
+            .top();
+        tab.editor_frame(&galley, 2.0, 2.0 + blank_top + 1.0);
+        let (after_blank, below) = tab.edit_top.expect("the editor's top");
+        assert_eq!(after_blank, reading, "the paragraph after the blank line");
+        assert!(below < 0.0, "it starts below the pane top: {below:.1}");
+        tab.editor_frame(&galley, 2.0, offset);
+
+        // Edit -> Preview: the preview is anchored at that text again.
+        tab.set_edit_mode(false);
+        assert!(matches!(
+            tab.reload_anchor.as_ref().map(|held| held.anchor),
+            Some(ScrollAnchor::Source { source, .. }) if source == top
+        ));
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let unit = tab
+            .cache
+            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .expect("a unit at the top");
+        assert!(unit.source.contains(&reading), "back at Paragraph 11");
+        assert!(
+            (tab.scroll_offset - unit.top - into).abs() <= 1.0,
+            "{:.1} into the row, was {into:.1}",
+            tab.scroll_offset - unit.top
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
     #[test]
     fn the_change_count_reads_the_change_on_screen() {
         assert_eq!(change_count_label(1, None), "1 change");
