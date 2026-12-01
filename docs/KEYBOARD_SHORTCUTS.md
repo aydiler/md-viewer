@@ -43,6 +43,8 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Shift+F7 | Go to the previous change |
 | Click link | Navigate in current tab |
 | Ctrl+Click link | Open link in new tab |
+| Click a footnote reference | Go to the note (point at it to read it in place) |
+| Click a note's number | Back to the reference |
 
 After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a change you went to is on screen) goes to the next change on a click, and a dot marks the outline headings whose text changed.
 
