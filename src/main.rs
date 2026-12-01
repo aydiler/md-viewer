@@ -832,6 +832,9 @@ enum HeaderJumpStep {
     Estimate,
 }
 
+/// How far below the pane's top a heading jump leaves the heading.
+const HEADER_JUMP_INSET: f32 = 50.0;
+
 /// Decide a pending heading jump after a frame. `measured_source_end` is
 /// `None` once the whole document is measured.
 fn resolve_header_jump(
@@ -840,7 +843,7 @@ fn resolve_header_jump(
     source_start: usize,
 ) -> HeaderJumpStep {
     match position {
-        Some(y) => HeaderJumpStep::ScrollTo((y - 50.0).max(0.0)),
+        Some(y) => HeaderJumpStep::ScrollTo((y - HEADER_JUMP_INSET).max(0.0)),
         None if measured_source_end.is_some_and(|end| end <= source_start) => HeaderJumpStep::Wait,
         None => HeaderJumpStep::Estimate,
     }
@@ -3892,7 +3895,9 @@ impl Tab {
                     .get_header_position(&header_position_key(
                         self.outline_headers[index].source_start,
                     ))
-                    .is_some_and(|y| ((y - 50.0).max(0.0) - self.scroll_offset).abs() <= 1.0)
+                    .is_some_and(|y| {
+                        ((y - HEADER_JUMP_INSET).max(0.0) - self.scroll_offset).abs() <= 1.0
+                    })
         });
         let Some(target) = adjacent_heading(active, at_active, self.outline_headers.len(), forward)
         else {
