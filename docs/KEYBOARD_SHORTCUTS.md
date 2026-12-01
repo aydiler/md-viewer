@@ -41,6 +41,8 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Alt+Right | Navigate forward in history |
 | F7 | Go to the next change the last live reload marked |
 | Shift+F7 | Go to the previous change |
+| Ctrl+↓ | Go to the next heading |
+| Ctrl+↑ | Go to the previous heading (inside a section: its own heading first) |
 | Click link | Navigate in current tab |
 | Ctrl+Click link | Open link in new tab |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
@@ -84,5 +86,7 @@ The find bar also has on-screen `↑` and `↓` buttons next to the match count 
 | Ctrl+0 | Reset zoom to 100% |
 | ↑ / ↓ (when find bar is closed) | Scroll document up/down by line |
 | Page Up / Page Down | Scroll document up/down by page |
+| Space / Shift+Space | Scroll document down/up by page |
+| Home / End | Go to the top / bottom of the document |
 | Ctrl+Scroll | Zoom in/out with mouse wheel |
 | Shift+Scroll over a wide table | Scroll the table horizontally |
