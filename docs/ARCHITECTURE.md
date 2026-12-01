@@ -38,6 +38,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `wikilink_paths: HashMap<String, PathBuf>` - the file each wikilink resolved to, kept by `resolve_wikilinks` (devlog 149)
   - `history_back`, `history_forward: Vec<PathBuf>` - per-tab navigation history
   - `stdin_markdown: Option<String>` - the text of a tab opened from standard input (`md-viewer -`), kept so Back can return to it; see "Command line"
+  - `pending_edit_target`, `edit_top: Option<(usize, f32)>` - Preview↔Edit keeps the text at the top of the pane (devlog 175): entering Edit takes the source byte of the preview's top unit (`measured_units`) and how far the pane top is below it, and `Tab::editor_frame` scrolls the editor's galley (`TextEdit::show`, `pos_from_cursor`) there; each editor frame records the byte at its top (`cursor_from_pos`, skipping a blank line to the text after it, which then starts below the pane top), and leaving Edit anchors the preview there with a `ReloadAnchor` (`ScrollAnchor::Source`), the path a live reload takes. A scroll ratio (`pending_edit_scroll`) is only the fallback when nothing is measured
 
 - **PersistedState**: Serializable struct for session persistence:
   - `dark_mode: Option<bool>`
@@ -171,6 +172,7 @@ Uses `show_viewport` for optimized rendering - egui clips content outside the vi
 The tab system uses a simple `Vec<Tab>` with an `active_tab` index:
 - Tab bar rendered using `ui.selectable_label()` in a horizontal scroll area
 - Close button (×) shown on hover or for active tab
+- Tabs whose files share a name show the end of their folder path (`tab_labels`: `README.md — api`, `README.md — web`, more folders when the parents' names match too), with the full path on hover (devlog 175)
 - A dot after the name, in the change bar's green, marks a tab a live reload changed since it was last shown (`Tab::has_unseen_changes`: change marks, no preview pass since the reload, not in Edit mode; devlog 170)
 - Context menu with "Close" and "Close Others" options
 - Middle-click to close tabs

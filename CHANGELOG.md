@@ -4,7 +4,11 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Ctrl+E opens the editor at the text you were reading, and back (#361).** Switching between Preview and Edit kept the same fraction of the document, so with images, diagrams or formulas above (one line in the source, tall on screen) the editor opened far from where you were: reading paragraph 11 below eight screenshots, it showed paragraph 32. Now the text at the top of the window stays there both ways.
+
 ### Added
+- **Tabs of files with the same name show their folder (#361).** Two `README.md` tabs from different folders read `README.md — api` and `README.md — web`, with the full path on hover.
 - **A live reload keeps the line you are reading in right-to-left text too (#357).** Hebrew, Arabic and other right-to-left paragraphs and bullet points were one piece for the reload: when an agent added a sentence early in a long one, the line you were on moved. Each wrapped line is now kept on its own, as for left-to-right text since 0.3.20.
 - **The change count says which change you are on (#356).** After F7 the count beside LIVE read "3 changes" whichever change you were on. It now reads "2 of 3" while that change is on screen, and "3 changes" again once you scroll away.
 - **A dot marks the tabs a live reload changed while you were in another tab (#355).** When an agent edits several open files, a tab that changed in the background looked like the others until you switched to it. Now it shows a green dot after its name until you look at it; the change bars and F7 then take you to what changed.
