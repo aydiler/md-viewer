@@ -1796,6 +1796,74 @@ static MERMAID_FONTDB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::
     Arc::new(db)
 });
 
+/// The class prefix of highlighted code in the HTML export.
+#[cfg(feature = "better_syntax_highlighting")]
+const EXPORT_CLASS_STYLE: syntect::html::ClassStyle =
+    syntect::html::ClassStyle::SpacedPrefixed { prefix: "hl-" };
+
+/// A fenced code block as classed HTML spans for the HTML export, highlighted
+/// with the syntaxes the viewer uses. `None` for a language syntect does not
+/// know, or when highlighting fails.
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn highlight_code_html(code: &str, lang: &str) -> Option<String> {
+    let syntax = GLOBAL_SYNTAX_SET.find_syntax_by_token(lang)?;
+    let mut html = syntect::html::ClassedHTMLGenerator::new_with_class_style(
+        syntax,
+        &GLOBAL_SYNTAX_SET,
+        EXPORT_CLASS_STYLE,
+    );
+    for line in syntect::util::LinesWithEndings::from(code) {
+        html.parse_html_for_line_which_includes_newline(line).ok()?;
+    }
+    Some(html.finalize())
+}
+
+/// The stylesheet for [`highlight_code_html`]'s classes: the viewer's light
+/// theme, and its dark theme under `prefers-color-scheme: dark`.
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn highlight_css() -> String {
+    let themes = ThemeSet::load_defaults();
+    let css = |name: &str| {
+        themes
+            .themes
+            .get(name)
+            .and_then(|theme| {
+                syntect::html::css_for_theme_with_class_style(theme, EXPORT_CLASS_STYLE).ok()
+            })
+            .unwrap_or_default()
+    };
+    format!(
+        "{}\n@media (prefers-color-scheme: dark) {{\n{}\n}}\n",
+        css(DEFAULT_THEME_LIGHT),
+        css(DEFAULT_THEME_DARK)
+    )
+}
+
+/// The mermaid renderer every diagram uses, in the viewer and the HTML export.
+#[cfg(feature = "mermaid")]
+fn mermaid_renderer() -> merman::render::HeadlessRenderer {
+    merman::render::HeadlessRenderer::new().with_text_measurer(Arc::new(
+        merman::render::DeterministicTextMeasurer {
+            // Wider than default (0.55) to accommodate Noto Sans/DejaVu Sans
+            // which are wider than the vendored Trebuchet MS metrics.
+            // 0.65 prevents text overlap in complex flowcharts with long labels.
+            char_width_factor: 0.65,
+            line_height_factor: 0.0, // use internal default
+        },
+    ))
+}
+
+/// A mermaid diagram as SVG text for the HTML export. A browser draws the
+/// labels' HTML (`<foreignObject>`) itself, so this is merman's plain output,
+/// not the readable one the viewer rasterizes: that one overlays a `<text>`
+/// copy of every label, which a browser would draw on top of the HTML.
+/// `None` when merman cannot render it.
+#[cfg(feature = "mermaid")]
+pub fn mermaid_svg(source: &str) -> Option<String> {
+    let svg = mermaid_renderer().render_svg_sync(source).ok()??;
+    Some(fix_double_escaped_xml_entities(&svg))
+}
+
 #[cfg(feature = "mermaid")]
 fn fix_double_escaped_xml_entities(svg: &str) -> String {
     // merman's escape_xml_text double-escapes text that mermaid has already
@@ -2867,15 +2935,11 @@ fn math_baseline_ratio(page: &typst::layout::Page) -> f32 {
     (base.iter().sum::<f64>() / base.len() as f64 / h).clamp(0.0, 1.0) as f32
 }
 
-/// Render a LaTeX math formula: convert via mitex, compile via typst, rasterize directly.
+/// Compile a LaTeX formula to a typst page: MiTeX converts it, typst lays it
+/// out with the embedded fonts, and the page is padded so ink outside the
+/// layout bounds (accents, limits, descenders) is kept.
 #[cfg(feature = "math")]
-fn render_math_formula(
-    latex: &str,
-    is_inline: bool,
-    fg: egui::Color32,
-    bg: egui::Color32,
-    size_pt: f32,
-) -> Result<MathRendered, String> {
+fn math_page(latex: &str, is_inline: bool, size_pt: f32) -> Result<typst::layout::Page, String> {
     // 0. Decode common HTML entities that OCR/conversion tools may leave in math
     let latex = latex
         .replace("&#124;", "|")
@@ -2957,6 +3021,34 @@ fn render_math_formula(
         original_size.x + pad_left + pad_right,
         original_size.y + pad_top + pad_bottom,
     ));
+    Ok(page)
+}
+
+/// A formula as SVG for the HTML export: black ink becomes `currentColor`, so
+/// it takes the page's text colour. Also returns the SVG's height and its
+/// baseline as a fraction of that height from the top, for aligning an inline
+/// formula with the text around it.
+#[cfg(feature = "math")]
+pub fn math_svg(latex: &str, is_inline: bool, size_pt: f32) -> Result<(String, f32, f32), String> {
+    let page = math_page(latex, is_inline, size_pt)?;
+    let height = page.frame.height().to_pt() as f32;
+    let baseline = math_baseline_ratio(&page);
+    let svg = typst_svg::svg(&page)
+        .replace("fill=\"#000000\"", "fill=\"currentColor\"")
+        .replace("stroke=\"#000000\"", "stroke=\"currentColor\"");
+    Ok((svg, height, baseline))
+}
+
+/// Render a LaTeX math formula: convert via mitex, compile via typst, rasterize directly.
+#[cfg(feature = "math")]
+fn render_math_formula(
+    latex: &str,
+    is_inline: bool,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    size_pt: f32,
+) -> Result<MathRendered, String> {
+    let page = math_page(latex, is_inline, size_pt)?;
 
     let baseline_ratio = math_baseline_ratio(&page);
 
@@ -3805,15 +3897,7 @@ impl Default for CommonMarkCache {
             #[cfg(feature = "mermaid")]
             mermaid_rx,
             #[cfg(feature = "mermaid")]
-            mermaid_renderer: merman::render::HeadlessRenderer::new().with_text_measurer(Arc::new(
-                merman::render::DeterministicTextMeasurer {
-                    // Wider than default (0.55) to accommodate Noto Sans/DejaVu Sans
-                    // which are wider than the vendored Trebuchet MS metrics.
-                    // 0.65 prevents text overlap in complex flowcharts with long labels.
-                    char_width_factor: 0.65,
-                    line_height_factor: 0.0, // use internal default
-                },
-            )),
+            mermaid_renderer: mermaid_renderer(),
             #[cfg(feature = "mermaid")]
             clicked_mermaid: None,
             clicked_image: None,

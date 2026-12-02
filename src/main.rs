@@ -27,6 +27,7 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod desktop_launch;
+mod export_html;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -529,6 +530,89 @@ fn pick_folder(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     #[cfg(not(target_os = "linux"))]
     {
         Ok(dialog.pick_folder())
+    }
+}
+
+/// Use Python's Tk binding as a fallback save dialog on Linux desktops where
+/// xdg-desktop-portal is not available (devlog 181).
+#[cfg(target_os = "linux")]
+fn save_file_with_tkinter(
+    initial_dir: Option<&Path>,
+    file_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    const SCRIPT: &str = r#"
+import os
+import sys
+import tkinter as tk
+from tkinter import filedialog
+
+root = tk.Tk()
+root.withdraw()
+try:
+    options = {
+        "title": "Export as HTML",
+        "parent": root,
+        "initialfile": sys.argv[1],
+        "defaultextension": ".html",
+        "filetypes": [("HTML", ("*.html", "*.htm")), ("All Files", "*")],
+    }
+    if len(sys.argv) > 2 and os.path.isdir(sys.argv[2]):
+        options["initialdir"] = sys.argv[2]
+    selected = filedialog.asksaveasfilename(**options)
+    if selected:
+        sys.stdout.buffer.write(os.fsencode(selected))
+finally:
+    root.destroy()
+"#;
+
+    let mut command = Command::new("python3");
+    command
+        .arg("-c")
+        .arg(SCRIPT)
+        .arg(file_name)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped());
+    if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
+        command.arg(directory);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("Tkinter save dialog could not start: {error}"))?;
+    if !output.status.success() {
+        let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if details.is_empty() {
+            "Tkinter save dialog exited with an error".to_string()
+        } else {
+            format!("Tkinter save dialog failed: {details}")
+        });
+    }
+    Ok(path_from_picker_output(output.stdout))
+}
+
+/// Ask where to save a file, starting in `initial_dir` with `file_name`.
+fn pick_save_file(initial_dir: Option<&Path>, file_name: &str) -> Result<Option<PathBuf>, String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Export as HTML")
+        .set_file_name(file_name)
+        .add_filter("HTML", &["html", "htm"]);
+    if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
+        dialog = dialog.set_directory(directory);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if portal_file_chooser_available() {
+            return Ok(dialog.save_file());
+        }
+
+        log::info!("XDG Desktop Portal FileChooser is unavailable; using the Tkinter save dialog");
+        save_file_with_tkinter(initial_dir, file_name)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(dialog.save_file())
     }
 }
 
@@ -1257,6 +1341,9 @@ enum TabPathAction {
     OpenInEditor,
     RevealInFolder,
 }
+
+/// How long the top bar says where an HTML export went.
+const EXPORT_NOTICE: Duration = Duration::from_secs(8);
 
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
 /// reader is on the second (devlog 171).
@@ -5786,6 +5873,10 @@ struct MarkdownApp {
     /// Why an Open in Editor or Reveal in Folder failed, sent by its
     /// `desktop-launch` thread and shown in the error bar (devlog 180).
     launch_errors: (mpsc::Sender<String>, Receiver<String>),
+    /// An HTML export in flight: the `export-html` thread's answer (devlog 181).
+    export_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// The last export that finished, shown in the top bar for a while.
+    export_done: Option<(PathBuf, Instant)>,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
     /// lightbox backdrop and the drop overlay cover exactly this area; egui
@@ -6103,6 +6194,8 @@ impl MarkdownApp {
             watch_enabled: watch,
             error_message: startup_error,
             launch_errors: mpsc::channel(),
+            export_rx: None,
+            export_done: None,
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
             watcher: None,
@@ -6284,6 +6377,79 @@ impl MarkdownApp {
             Err(error) => {
                 log::error!("Unable to open folder picker: {error}");
                 self.error_message = Some(format!("Unable to open folder picker: {error}"));
+            }
+        }
+    }
+
+    /// Whether File → Export as HTML… has a document to export: a tab with
+    /// text that is not being exported already.
+    fn can_export_html(&self) -> bool {
+        self.export_rx.is_none()
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| !tab.content.is_empty())
+    }
+
+    /// File → Export as HTML… (devlog 181): ask where to save the active
+    /// tab's text (next to its file, named after it) and write the page on an
+    /// `export-html` thread, since formulas and diagrams take a while.
+    fn export_active_tab_html(&mut self) {
+        if !self.can_export_html() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let initial_dir = tab.path.parent().map(Path::to_path_buf);
+        let file_name = if tab.is_stdin() {
+            "stdin.html".to_owned()
+        } else {
+            export_html::default_export_name(&tab.path)
+        };
+        let out = match pick_save_file(initial_dir.as_deref(), &file_name) {
+            Ok(Some(out)) => out,
+            Ok(None) => return,
+            Err(error) => {
+                log::error!("Unable to open save dialog: {error}");
+                self.error_message = Some(format!("Unable to open save dialog: {error}"));
+                return;
+            }
+        };
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let title = if tab.is_stdin() {
+            tab.document_title
+                .clone()
+                .unwrap_or_else(|| "stdin".to_owned())
+        } else {
+            export_html::page_title(tab.document_title.as_deref(), &tab.path)
+        };
+        let input = export_html::ExportInput {
+            markdown: tab.content.clone(),
+            document_path: tab.path.clone(),
+            title,
+            wikilinks: tab.wikilink_paths.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("export-html".to_owned())
+            .spawn(move || {
+                let out_dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+                let html = export_html::export_html(&input, &out_dir);
+                let result = fs::write(&out, html)
+                    .map(|()| out.clone())
+                    .map_err(|error| format!("Could not write {}: {error}", out.display()));
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.export_done = None;
+                self.export_rx = Some(rx);
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Could not start the HTML export: {error}"));
             }
         }
     }
@@ -10016,6 +10182,35 @@ impl eframe::App for MarkdownApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        // Poll for an HTML export (devlog 181).
+        if let Some(rx) = &self.export_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.export_rx = None;
+                    self.export_done = Some((path, Instant::now()));
+                }
+                Ok(Err(error)) => {
+                    self.export_rx = None;
+                    self.error_message = Some(error);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.export_rx = None;
+                    self.error_message = Some("The HTML export stopped unexpectedly".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
+        if let Some((_, at)) = self.export_done {
+            let left = EXPORT_NOTICE.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.export_done = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+
         // Poll for the walk of the Explorer's folder for wikilink notes.
         if self.file_explorer.pending_note_walk.is_some() {
             self.file_explorer.poll_note_walk();
@@ -10650,6 +10845,17 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
+                    if ui
+                        .add_enabled(
+                            self.can_export_html(),
+                            egui::Button::new("Export as HTML..."),
+                        )
+                        .clicked()
+                    {
+                        self.export_active_tab_html();
+                        ui.close();
+                    }
+
                     ui.separator();
 
                     if ui
@@ -11114,6 +11320,28 @@ impl eframe::App for MarkdownApp {
                             .small()
                             .color(ui.visuals().weak_text_color()),
                         );
+                        ui.separator();
+                    }
+
+                    // An HTML export in flight, or the one just finished.
+                    if self.export_rx.is_some() {
+                        ui.label(
+                            egui::RichText::new("Exporting…")
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.separator();
+                    } else if let Some((path, _)) = &self.export_done {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!("Exported to {name}"))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .on_hover_text(path.display().to_string());
                         ui.separator();
                     }
 

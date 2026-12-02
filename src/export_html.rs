@@ -1,0 +1,668 @@
+//! File → Export as HTML (devlog 181): one self-contained page for a
+//! document, drawn as the viewer draws it where the viewer's renderer can
+//! provide it. Code blocks are highlighted with the viewer's syntaxes and
+//! themes, mermaid diagrams and formulas become SVG, and local images are
+//! embedded as `data:` URIs, so the page needs no other file. It holds no
+//! script of its own.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine as _;
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+
+/// The size formulas are set at, in points: the body text's 16 px.
+const MATH_SIZE_PT: f32 = 12.0;
+/// The space `math_page` leaves below an inline formula's layout box, in
+/// points (6 pt above it); the stylesheet's `.math-inline svg` margins take
+/// both back.
+const INLINE_MATH_PAD_BOTTOM: f32 = 9.0;
+
+/// What an export needs to know about the document besides its text.
+pub struct ExportInput {
+    /// The Markdown text.
+    pub markdown: String,
+    /// The file the text came from (for a stdin tab its pseudo path); local
+    /// images and relative links resolve against its folder.
+    pub document_path: PathBuf,
+    /// The page's `<title>`.
+    pub title: String,
+    /// The file each `[[wikilink]]` resolved to, keyed by its destination
+    /// (`Tab::wikilink_paths`).
+    pub wikilinks: HashMap<String, PathBuf>,
+}
+
+/// The page for `input`, to be written into `out_dir`: links to other files
+/// are made relative to it.
+pub fn export_html(input: &ExportInput, out_dir: &Path) -> String {
+    let document_dir = input
+        .document_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let events: Vec<Event> = Parser::new_ext(&input.markdown, Options::all()).collect();
+    let ids = heading_ids(&events);
+    let events = rewrite_events(events, &ids, &document_dir, out_dir, &input.wikilinks);
+
+    let mut body = String::with_capacity(input.markdown.len() * 2);
+    pulldown_cmark::html::push_html(&mut body, events.into_iter());
+
+    let mut page = String::with_capacity(body.len() + 8192);
+    page.push_str("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
+    page.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    page.push_str("<meta name=\"generator\" content=\"md-viewer\">\n<title>");
+    page.push_str(&escape_text(&input.title));
+    page.push_str("</title>\n<style>\n");
+    page.push_str(PAGE_CSS);
+    page.push_str(&highlight_css());
+    page.push_str("</style>\n</head>\n<body>\n<main>\n");
+    page.push_str(&body);
+    page.push_str("</main>\n</body>\n</html>\n");
+    page
+}
+
+/// Each heading's `id`, as GitHub makes them: the heading's text in lower
+/// case, letters, digits, `-` and `_` kept, spaces turned into `-`, and
+/// `-1`, `-2` … after a repeat. A heading with an `{#id}` keeps it.
+fn heading_ids(events: &[Event]) -> Vec<Option<String>> {
+    let mut ids = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut text: Option<String> = None;
+    for event in events {
+        match event {
+            Event::Start(Tag::Heading { id, .. }) => {
+                if let Some(id) = id {
+                    ids.push(Some(id.to_string()));
+                    seen.entry(id.to_string()).or_insert(0);
+                    text = None;
+                } else {
+                    ids.push(None);
+                    text = Some(String::new());
+                }
+            }
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => {
+                if let Some(text) = text.as_mut() {
+                    text.push_str(t);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(text) = text.take() {
+                    let base = slug(&text);
+                    let count = seen.entry(base.clone()).or_insert(0);
+                    let id = if *count == 0 {
+                        base.clone()
+                    } else {
+                        format!("{base}-{count}")
+                    };
+                    *count += 1;
+                    if let Some(last) = ids.last_mut() {
+                        *last = Some(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn slug(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter_map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                Some(c.to_lowercase().next().unwrap_or(c))
+            } else if c.is_whitespace() {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The viewer's drawing of the parts `push_html` would leave plain.
+fn rewrite_events<'a>(
+    events: Vec<Event<'a>>,
+    ids: &[Option<String>],
+    document_dir: &Path,
+    out_dir: &Path,
+    wikilinks: &HashMap<String, PathBuf>,
+) -> Vec<Event<'a>> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut headings = ids.iter();
+    let mut code: Option<(String, String)> = None;
+    for event in events {
+        if let Some((_, text)) = code.as_mut() {
+            match event {
+                Event::Text(t) => text.push_str(&t),
+                Event::End(TagEnd::CodeBlock) => {
+                    let (lang, text) = code.take().unwrap_or_default();
+                    out.push(Event::Html(code_block_html(&lang, &text).into()));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Start(Tag::Heading {
+                level,
+                id: _,
+                classes,
+                attrs,
+            }) => {
+                let id = headings.next().cloned().flatten().map(CowStr::from);
+                out.push(Event::Start(Tag::Heading {
+                    level,
+                    id,
+                    classes,
+                    attrs,
+                }));
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let lang = info.split_whitespace().next().unwrap_or("").to_owned();
+                code = Some((lang, String::new()));
+            }
+            Event::Start(Tag::BlockQuote(Some(kind))) => {
+                let (class, title) = alert_class_and_title(kind);
+                out.push(Event::Html(
+                    format!(
+                        "<blockquote class=\"markdown-alert markdown-alert-{class}\">\n<p class=\"markdown-alert-title\">{title}</p>\n"
+                    )
+                    .into(),
+                ));
+            }
+            Event::End(TagEnd::BlockQuote(Some(_))) => {
+                out.push(Event::Html("</blockquote>\n".into()));
+            }
+            Event::InlineMath(latex) => out.push(Event::InlineHtml(math_html(&latex, true).into())),
+            Event::DisplayMath(latex) => out.push(Event::Html(math_html(&latex, false).into())),
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let dest_url = embedded_image(&dest_url, document_dir)
+                    .map(CowStr::from)
+                    .unwrap_or(dest_url);
+                out.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                }));
+            }
+            Event::Start(Tag::Link {
+                link_type: LinkType::WikiLink { has_pothole },
+                dest_url,
+                title,
+                id,
+            }) => {
+                let key = egui_commonmark_extended::wikilink_destination(&dest_url);
+                let (note, heading) = dest_url.split_once('#').unwrap_or((&dest_url, ""));
+                let mut href = match wikilinks.get(&key) {
+                    Some(path) => relative_url(out_dir, path),
+                    None if note.is_empty() => String::new(),
+                    None => format!("{}.md", percent_encode_path(note)),
+                };
+                if !heading.is_empty() {
+                    href.push('#');
+                    href.push_str(&slug(heading));
+                }
+                out.push(Event::Start(Tag::Link {
+                    link_type: LinkType::WikiLink { has_pothole },
+                    dest_url: href.into(),
+                    title,
+                    id,
+                }));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The class suffix and title of a GitHub alert (`> [!NOTE]`), as GitHub
+/// writes them.
+fn alert_class_and_title(kind: pulldown_cmark::BlockQuoteKind) -> (&'static str, &'static str) {
+    use pulldown_cmark::BlockQuoteKind;
+    match kind {
+        BlockQuoteKind::Note => ("note", "Note"),
+        BlockQuoteKind::Tip => ("tip", "Tip"),
+        BlockQuoteKind::Important => ("important", "Important"),
+        BlockQuoteKind::Warning => ("warning", "Warning"),
+        BlockQuoteKind::Caution => ("caution", "Caution"),
+    }
+}
+
+/// A fenced code block: a mermaid diagram as an image of its SVG (an `<img>`
+/// keeps each diagram's ids and styles to itself), other code highlighted.
+fn code_block_html(lang: &str, text: &str) -> String {
+    if lang.eq_ignore_ascii_case("mermaid") {
+        if let Some(svg) = mermaid_svg(text) {
+            let data = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+            return format!(
+                "<figure class=\"mermaid\"><img alt=\"diagram\" src=\"data:image/svg+xml;base64,{data}\"></figure>\n"
+            );
+        }
+    }
+    let class = if lang.is_empty() {
+        String::new()
+    } else {
+        format!(" class=\"language-{}\"", escape_attr(lang))
+    };
+    let inner = (!lang.is_empty())
+        .then(|| highlight_code_html(text, lang))
+        .flatten()
+        .unwrap_or_else(|| escape_text(text));
+    format!("<pre class=\"code\"><code{class}>{inner}</code></pre>\n")
+}
+
+/// A formula as inline SVG in the text's colour, an inline one lowered so its
+/// baseline sits on the text's. One that does not render keeps its source.
+fn math_html(latex: &str, inline: bool) -> String {
+    match math_svg(latex, inline) {
+        Some((svg, height, baseline)) if inline => {
+            // The formula's page has `INLINE_MATH_PAD_BOTTOM` below its ink
+            // and 6 pt above it (`math_page`); the stylesheet
+            // takes both back with negative margins, so a formula does not
+            // make its line taller than its ink does. A replaced element sits
+            // on its bottom margin edge, the padding's top: the baseline is
+            // `below` minus the padding under that edge.
+            let below = height * (1.0 - baseline) - INLINE_MATH_PAD_BOTTOM;
+            format!("<span class=\"math math-inline\" style=\"vertical-align: -{below:.2}pt\">{svg}</span>")
+        }
+        Some((svg, _, _)) => format!("<div class=\"math math-display\">{svg}</div>\n"),
+        None if inline => format!(
+            "<code class=\"math-source\">${}$</code>",
+            escape_text(latex)
+        ),
+        None => format!(
+            "<pre class=\"math-source\"><code>$$\n{}\n$$</code></pre>\n",
+            escape_text(latex)
+        ),
+    }
+}
+
+fn mermaid_svg(source: &str) -> Option<String> {
+    egui_commonmark_extended::export::mermaid_svg(source)
+}
+
+fn math_svg(latex: &str, inline: bool) -> Option<(String, f32, f32)> {
+    egui_commonmark_extended::export::math_svg(latex, inline, MATH_SIZE_PT).ok()
+}
+
+fn highlight_code_html(text: &str, lang: &str) -> Option<String> {
+    egui_commonmark_extended::export::highlight_code_html(text, lang)
+}
+
+fn highlight_css() -> String {
+    egui_commonmark_extended::export::highlight_css()
+}
+
+/// A local image as a `data:` URI, or `None` to keep the destination (a
+/// remote image, a data URI already, or a file that cannot be read).
+fn embedded_image(dest: &str, document_dir: &Path) -> Option<String> {
+    if dest.starts_with("data:") || egui_commonmark_extended::export::is_remote_image_uri(dest) {
+        return None;
+    }
+    let raw = dest.strip_prefix("file://").unwrap_or(dest);
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+    let decoded = percent_decode(raw);
+    let path = Path::new(&decoded);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        document_dir.join(path)
+    };
+    let mime = image_mime(&path)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{data}"))
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+/// `%XX` sequences decoded; anything that does not decode stays as written.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if bytes[i] == b'%' {
+            if let Some(byte) = hex {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `to` as a URL relative to the folder `from`, or a `file://` URL when they
+/// share no root (another drive).
+fn relative_url(from: &Path, to: &Path) -> String {
+    let from: Vec<Component> = from.components().collect();
+    let to_parts: Vec<Component> = to.components().collect();
+    let common = from
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return format!("file://{}", percent_encode_path(&to.to_string_lossy()));
+    }
+    let mut parts: Vec<String> = vec!["..".to_owned(); from.len() - common];
+    parts.extend(
+        to_parts[common..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    percent_encode_path(&parts.join("/"))
+}
+
+fn escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_attr(text: &str) -> String {
+    escape_text(text)
+}
+
+/// The document's title for the page: its first `#` heading, else the file's
+/// name without its extension.
+pub fn page_title(document_title: Option<&str>, path: &Path) -> String {
+    document_title
+        .map(str::to_owned)
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "Document".to_owned())
+}
+
+/// `notes.md` → `notes.html`.
+pub fn default_export_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_owned());
+    format!("{stem}.html")
+}
+
+const PAGE_CSS: &str = r#":root {
+  color-scheme: light dark;
+  --text: #1f2328; --muted: #59636e; --bg: #ffffff; --code-bg: #f6f8fa;
+  --border: #d1d9e0; --link: #0969da; --quote: #d1d9e0;
+  --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #d1242f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --code-bg: #151b23;
+    --border: #3d444d; --link: #4493f8; --quote: #3d444d;
+    --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
+  }
+}
+html { background: var(--bg); color: var(--text); }
+body { margin: 0; font: 16px/1.6 system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+main { max-width: 46em; margin: 0 auto; padding: 2em 16px 4em; overflow-wrap: break-word; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.5em 0 0.5em; }
+h1 { font-size: 2em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+h2 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+h3 { font-size: 1.25em; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { max-width: 100%; }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+code { font-family: ui-monospace, "SFMono-Regular", "DejaVu Sans Mono", Menlo, Consolas, monospace; font-size: 0.9em;
+  background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 4px; }
+pre { background: var(--code-bg); padding: 0.9em 1em; border-radius: 6px; overflow-x: auto; line-height: 1.45; }
+pre code { background: none; padding: 0; font-size: 0.875em; }
+blockquote { margin: 1em 0; padding: 0 1em; color: var(--muted); border-left: 0.25em solid var(--quote); }
+.markdown-alert { color: var(--text); padding: 0.5em 1em; }
+.markdown-alert > :last-child { margin-bottom: 0; }
+.markdown-alert-title { font-weight: 600; margin: 0 0 0.5em; }
+.markdown-alert-note .markdown-alert-title { color: var(--note); }
+.markdown-alert-tip .markdown-alert-title { color: var(--tip); }
+.markdown-alert-important .markdown-alert-title { color: var(--important); }
+.markdown-alert-warning .markdown-alert-title { color: var(--warning); }
+.markdown-alert-caution .markdown-alert-title { color: var(--caution); }
+.markdown-alert-note { border-left-color: var(--note); }
+.markdown-alert-tip { border-left-color: var(--tip); }
+.markdown-alert-important { border-left-color: var(--important); }
+.markdown-alert-warning { border-left-color: var(--warning); }
+.markdown-alert-caution { border-left-color: var(--caution); }
+table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; margin: 1em 0; }
+th, td { border: 1px solid var(--border); padding: 0.4em 0.8em; }
+th { font-weight: 600; }
+tr:nth-child(2n) td { background: var(--code-bg); }
+li > p { margin: 0.25em 0; }
+input[type="checkbox"] { margin-right: 0.4em; }
+.math-inline svg { display: inline; margin: -6pt 0 -9pt; }
+.math-display { text-align: center; overflow-x: auto; margin: 1em 0; }
+.math svg { overflow: visible; }
+figure.mermaid { margin: 1em 0; text-align: center; }
+figure.mermaid img { background: #ffffff; border-radius: 6px; padding: 0.5em; }
+.footnote-definition { font-size: 0.9em; margin-top: 0.5em; }
+.footnote-definition p { display: inline; }
+.footnote-definition-label { margin-right: 0.4em; }
+details { margin: 1em 0; }
+summary { cursor: pointer; }
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder for one test.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("md-viewer-export-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn input(markdown: &str, dir: &Path) -> ExportInput {
+        ExportInput {
+            markdown: markdown.to_owned(),
+            document_path: dir.join("doc.md"),
+            title: "Doc".to_owned(),
+            wikilinks: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn headings_get_github_ids_and_repeats_are_numbered() {
+        let dir = std::env::temp_dir();
+        let html = export_html(
+            &input("# Hello World\n\n## Hello World\n\n## A `b` c!\n", &dir),
+            &dir,
+        );
+        assert!(html.contains("<h1 id=\"hello-world\">"), "{html}");
+        assert!(html.contains("<h2 id=\"hello-world-1\">"), "{html}");
+        assert!(html.contains("<h2 id=\"a-b-c\">"), "{html}");
+    }
+
+    #[test]
+    fn the_page_has_no_script_and_a_title() {
+        let dir = std::env::temp_dir();
+        let html = export_html(&input("# T\n\ntext <b>bold</b>\n", &dir), &dir);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("<title>Doc</title>"));
+        assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn code_is_highlighted_and_unknown_languages_are_escaped() {
+        let dir = std::env::temp_dir();
+        let html = export_html(
+            &input("```rust\nfn main() {}\n```\n\n```nolang\n<a>\n```\n", &dir),
+            &dir,
+        );
+        assert!(html.contains("<span class=\"hl-"), "{html}");
+        assert!(html.contains("&lt;a&gt;"), "{html}");
+        assert!(html.contains(".hl-"), "the stylesheet styles the classes");
+    }
+
+    #[test]
+    fn formulas_become_svg_and_a_broken_one_keeps_its_source() {
+        let dir = std::env::temp_dir();
+        let html = export_html(
+            &input("Inline $x^2$ here.\n\n$$\\frac{a}{b}$$\n", &dir),
+            &dir,
+        );
+        assert!(html.contains("<span class=\"math math-inline\""), "{html}");
+        assert!(
+            html.contains("<div class=\"math math-display\"><svg"),
+            "{html}"
+        );
+        assert!(html.contains("currentColor"), "ink follows the text colour");
+        let broken = math_html("\\frac{", true);
+        assert!(broken.contains("math-source"), "{broken}");
+    }
+
+    #[test]
+    fn a_mermaid_block_becomes_an_svg_image() {
+        let dir = std::env::temp_dir();
+        let html = export_html(&input("```mermaid\ngraph TD\n  A --> B\n```\n", &dir), &dir);
+        assert!(
+            html.contains(
+                "<figure class=\"mermaid\"><img alt=\"diagram\" src=\"data:image/svg+xml;base64,"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_local_image_is_embedded_and_a_remote_one_kept() {
+        let dir = test_dir("image");
+        std::fs::write(dir.join("a b.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let html = export_html(
+            &input(
+                "![one](a%20b.png) ![two](https://example.com/x.png) ![three](missing.png)",
+                &dir,
+            ),
+            &dir,
+        );
+        assert!(
+            html.contains("src=\"data:image/png;base64,iVBORw==\""),
+            "{html}"
+        );
+        assert!(html.contains("src=\"https://example.com/x.png\""), "{html}");
+        assert!(html.contains("src=\"missing.png\""), "{html}");
+    }
+
+    #[test]
+    fn wikilinks_point_at_the_resolved_note_relative_to_the_output() {
+        let root = test_dir("wikilink");
+        let note = root.join("notes").join("Alpha.md");
+        let mut doc = input("See [[Alpha#Some Part]] and [[Missing]].", &root);
+        doc.wikilinks.insert("[[Alpha#Some Part]]".to_owned(), note);
+        let html = export_html(&doc, &root.join("out"));
+        assert!(
+            html.contains("href=\"../notes/Alpha.md#some-part\""),
+            "{html}"
+        );
+        assert!(html.contains("href=\"Missing.md\""), "{html}");
+    }
+
+    #[test]
+    fn alerts_keep_their_title() {
+        let dir = std::env::temp_dir();
+        let html = export_html(&input("> [!WARNING]\n> Careful.\n", &dir), &dir);
+        assert!(
+            html.contains("<blockquote class=\"markdown-alert markdown-alert-warning\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<p class=\"markdown-alert-title\">Warning</p>"),
+            "{html}"
+        );
+        assert!(html.contains("Careful."), "{html}");
+    }
+
+    #[test]
+    fn the_stylesheet_takes_back_the_inline_formula_padding() {
+        assert!(PAGE_CSS.contains(&format!(
+            ".math-inline svg {{ display: inline; margin: -6pt 0 -{INLINE_MATH_PAD_BOTTOM}pt; }}"
+        )));
+    }
+
+    #[test]
+    fn a_mermaid_label_is_drawn_once() {
+        let svg = mermaid_svg("graph LR\n  A[Start] --> B[Done]\n").unwrap();
+        assert_eq!(svg.matches(">Start<").count(), 1, "{svg}");
+        assert!(!svg.contains("data-merman-foreignobject=\"fallback\""));
+    }
+
+    #[test]
+    fn percent_decoding_leaves_broken_escapes_alone() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn every_doc_exports_without_panicking() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let out = std::env::temp_dir();
+        for entry in std::fs::read_dir(&docs).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "md") {
+                let markdown = std::fs::read_to_string(&path).unwrap();
+                let html = export_html(
+                    &ExportInput {
+                        markdown,
+                        document_path: path.clone(),
+                        title: "x".to_owned(),
+                        wikilinks: HashMap::new(),
+                    },
+                    &out,
+                );
+                assert!(html.ends_with("</html>\n"), "{}", path.display());
+            }
+        }
+    }
+}

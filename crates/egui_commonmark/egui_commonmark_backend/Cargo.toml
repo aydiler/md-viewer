@@ -42,4 +42,4 @@ mitex-spec-gen = "0.2.4"
 better_syntax_highlighting = ["dep:syntect"]
 embedded_image = ["dep:data-url"]
 mermaid = ["dep:merman", "dep:resvg"]
-math = ["dep:mitex", "dep:typst-as-lib", "dep:typst-render", "dep:typst", "dep:typst-kit"]
+math = ["dep:mitex", "dep:typst-as-lib", "dep:typst-render", "dep:typst-svg", "dep:typst", "dep:typst-kit"]
