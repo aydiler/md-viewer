@@ -3069,6 +3069,14 @@ struct Tab {
     last_content_height: f32,
     last_viewport_height: f32,
     content_lines: usize,
+    /// Words in `content`, shown in the top bar with a reading time
+    /// (devlog 179): counted by the load's parse, and again in Edit mode
+    /// at most every `WORD_RECOUNT_INTERVAL` while the text changes.
+    word_count: usize,
+    /// The editor changed `content` since `word_count` was counted.
+    words_dirty: bool,
+    /// When Edit mode last counted the words (egui's `input.time`).
+    words_counted_at: f64,
     local_links: Vec<String>,
     /// The file each `[[wikilink]]` hook in `local_links` resolved to; a
     /// wikilink that names no file found is missing (devlog 149).
@@ -3169,8 +3177,27 @@ impl Tab {
         !self.change_marks.is_empty() && !self.shown_since_reload && !self.is_editing
     }
 
+    /// Count the words again after an edit, at most every
+    /// `WORD_RECOUNT_INTERVAL` seconds (`now` is egui's `input.time`).
+    /// Returns how long to wait before an edit that is still uncounted can
+    /// be counted, so the caller can ask for a repaint then.
+    fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
+        if !self.words_dirty {
+            return None;
+        }
+        let since = now - self.words_counted_at;
+        if since < WORD_RECOUNT_INTERVAL {
+            return Some(WORD_RECOUNT_INTERVAL - since);
+        }
+        self.word_count = count_words(&self.content);
+        self.words_dirty = false;
+        self.words_counted_at = now;
+        None
+    }
+
     fn with_content(path: PathBuf, content: String) -> Self {
-        let (parsed, local_links, details_hidden) = parse_document(&content, &path);
+        let (parsed, local_links, details_hidden, stats) =
+            parse_document_with_stats(&content, &path);
         let content_lines = content.lines().count();
         let base_uri = Self::compute_base_uri(&path);
 
@@ -3207,6 +3234,9 @@ impl Tab {
             last_content_height: 0.0,
             last_viewport_height: 0.0,
             content_lines,
+            word_count: stats.words,
+            words_dirty: false,
+            words_counted_at: f64::NEG_INFINITY,
             local_links,
             wikilink_paths: HashMap::new(),
             wikilinks_resolved_for: None,
@@ -3704,8 +3734,11 @@ impl Tab {
         }
         self.base_uri = Self::compute_base_uri(&self.path);
 
-        let (parsed, local_links, details_hidden) = parse_document(&self.content, &self.path);
+        let (parsed, local_links, details_hidden, stats) =
+            parse_document_with_stats(&self.content, &self.path);
         self.details_hidden = details_hidden;
+        self.word_count = stats.words;
+        self.words_dirty = false;
         self.document_title = parsed.document_title;
         self.outline_headers = parsed.outline_headers;
         self.collapsed_headers.clear();
@@ -4381,22 +4414,189 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
 /// The outline and the link hooks of a document from one parse. Loading a
 /// document used to parse it once for each (devlog 110). The `[[…]]` hooks
 /// come from the renderer's parse instead, only when the text holds `[[`.
+#[cfg(test)]
 fn parse_document(
     content: &str,
     document_path: &Path,
 ) -> (ParsedHeaders, Vec<String>, Vec<std::ops::Range<usize>>) {
+    let (headers, links, hidden, _) = parse_document_with_stats(content, document_path);
+    (headers, links, hidden)
+}
+
+/// One `pulldown_cmark` pass for the outline, the link hooks, the hidden
+/// `<details>` spans and the word count (devlog 179).
+fn parse_document_with_stats(
+    content: &str,
+    document_path: &Path,
+) -> (
+    ParsedHeaders,
+    Vec<String>,
+    Vec<std::ops::Range<usize>>,
+    DocumentStats,
+) {
     let mut headers = HeaderCollector::new(content);
     let mut links = LinkCollector::new(document_path);
     let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
+    let mut words = WordCounter::default();
     for (event, range) in
         pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
     {
         headers.event(&event, &range);
         links.event(&event);
         details.event(&event, &range);
+        words.event(&event);
     }
     links.add_wikilinks(content);
-    (headers.finish(), links.finish(), details.finish().hidden)
+    (
+        headers.finish(),
+        links.finish(),
+        details.finish().hidden,
+        DocumentStats {
+            words: words.finish(),
+        },
+    )
+}
+
+/// What the top bar says about a document's length (devlog 179).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DocumentStats {
+    words: usize,
+}
+
+/// Words a minute the reading time assumes.
+const READING_WORDS_PER_MINUTE: usize = 230;
+
+/// How often Edit mode counts the words again while the text changes.
+const WORD_RECOUNT_INTERVAL: f64 = 0.3;
+
+/// Counts the words a reader reads: the text of prose, headings, lists,
+/// tables and inline code. Code blocks, HTML, front matter, math and image
+/// descriptions are not read as prose and are skipped. A word is a run of
+/// characters between whitespace that holds a letter or digit, so
+/// `**bold**er` is one word and a lone dash none; each Han, Hiragana or
+/// Katakana character is a word of its own, since those scripts put no
+/// spaces between words.
+#[derive(Default)]
+struct WordCounter {
+    words: usize,
+    /// Code blocks, metadata blocks and images entered and not yet left.
+    skip_depth: usize,
+    /// The current run of non-space characters has been counted.
+    counted_run: bool,
+}
+
+impl WordCounter {
+    fn event(&mut self, event: &pulldown_cmark::Event<'_>) {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::Image { .. }) => {
+                self.skip_depth += 1;
+                self.counted_run = false;
+            }
+            Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_) | TagEnd::Image) => {
+                self.skip_depth = self.skip_depth.saturating_sub(1);
+                self.counted_run = false;
+            }
+            // Inline tags do not end a word: `**bold**er` is one.
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. },
+            )
+            | Event::End(
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Superscript
+                | TagEnd::Subscript
+                | TagEnd::Link,
+            ) => {}
+            Event::Text(text) | Event::Code(text) if self.skip_depth == 0 => self.text(text),
+            // Block boundaries, breaks, HTML, math, rules and markers.
+            _ => self.counted_run = false,
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        for c in text.chars() {
+            if is_ideographic_word(c) {
+                self.words += 1;
+                self.counted_run = false;
+            } else if c.is_whitespace() {
+                self.counted_run = false;
+            } else if c.is_alphanumeric() && !self.counted_run {
+                self.words += 1;
+                self.counted_run = true;
+            }
+        }
+    }
+
+    fn finish(self) -> usize {
+        self.words
+    }
+}
+
+/// A character of a script written without spaces between words, counted
+/// as a word of its own: Han, Hiragana and Katakana. Hangul is spaced like
+/// Latin text and counts by runs.
+fn is_ideographic_word(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF       // Hiragana, Katakana
+        | 0x31F0..=0x31FF     // Katakana phonetic extensions
+        | 0x3400..=0x4DBF     // CJK extension A
+        | 0x4E00..=0x9FFF     // CJK unified ideographs
+        | 0xF900..=0xFAFF     // CJK compatibility ideographs
+        | 0xFF66..=0xFF9F     // half-width Katakana
+        | 0x20000..=0x2FA1F   // CJK extensions B.. and compatibility supplement
+    )
+}
+
+/// The words of `content` alone, for Edit mode, where nothing else needs a
+/// parse.
+fn count_words(content: &str) -> usize {
+    let mut words = WordCounter::default();
+    for event in pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()) {
+        words.event(&event);
+    }
+    words.finish()
+}
+
+/// Whole minutes to read `words`, rounded up.
+fn reading_minutes(words: usize) -> usize {
+    words.div_ceil(READING_WORDS_PER_MINUTE)
+}
+
+/// `1234567` as `1,234,567`.
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The top bar's label and its hover text, or `None` for no words.
+fn word_count_label(words: usize) -> Option<(String, String)> {
+    if words == 0 {
+        return None;
+    }
+    let count = group_thousands(words);
+    let noun = if words == 1 { "word" } else { "words" };
+    let minutes = reading_minutes(words);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    Some((
+        format!("{count} {noun} · {minutes} min"),
+        format!(
+            "{count} {noun}, about {minutes} {unit} to read at {READING_WORDS_PER_MINUTE} words a minute"
+        ),
+    ))
 }
 
 /// The per-event half of [`parse_local_links`].
@@ -7805,6 +8005,7 @@ impl MarkdownApp {
                     let edit_response = &editor.response.response;
                     if edit_response.changed() {
                         tab.outline_stale = true;
+                        tab.words_dirty = true;
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
                     // text (#258). egui's TextEdit only scrolls to its cursor
@@ -10806,6 +11007,37 @@ impl eframe::App for MarkdownApp {
                                 .color(egui::Color32::from_rgb(100, 200, 100)),
                         );
                         ui.separator();
+                    }
+
+                    // How long the document is (devlog 179).
+                    let now = ui.input(|i| i.time);
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        if let Some(wait) = tab.refresh_word_count(now) {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                        }
+                        if let Some((text, hover)) = word_count_label(tab.word_count) {
+                            let label = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&text)
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_text(hover);
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Word Count",
+                                "label",
+                                &label,
+                                Some(text.as_str()),
+                            );
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = label;
+                            ui.separator();
+                        }
                     }
 
                     // Show current file path from active tab
@@ -16030,6 +16262,92 @@ mod tests {
             tab.scroll_offset - unit.top
         );
         fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn words_are_counted_in_prose_not_in_code_blocks() {
+        assert_eq!(count_words("Two words."), 2);
+        assert_eq!(count_words("# A heading\n\nAnd a paragraph."), 5);
+        let doc = "Before the code.\n\n```rust\nfn main() { let x = 1; }\n```\n\n    indented code here\n\nAfter it.";
+        assert_eq!(count_words(doc), 5);
+        // Inline code is read as part of the sentence.
+        assert_eq!(count_words("Run `cargo build` now."), 4);
+    }
+
+    #[test]
+    fn inline_markup_does_not_split_or_join_words() {
+        assert_eq!(count_words("**bold**er and *it*alic"), 3);
+        assert_eq!(
+            count_words("A [link text](https://example.com/long/path) here."),
+            4
+        );
+        assert_eq!(count_words("one\ntwo"), 2);
+        assert_eq!(count_words("- one\n- two\n- three"), 3);
+        assert_eq!(count_words("| a | b |\n|---|---|\n| c | d |"), 4);
+        // Punctuation alone is no word; a contraction is one.
+        assert_eq!(count_words("Wait — don't go."), 3);
+    }
+
+    #[test]
+    fn html_math_front_matter_and_image_text_are_not_read() {
+        assert_eq!(
+            count_words("---\ntitle: A long title\ntags: [a, b]\n---\n\nBody text."),
+            2
+        );
+        assert_eq!(count_words("<div class=\"note\">\n\nInside.\n\n</div>"), 1);
+        assert_eq!(count_words("Area $\\pi r^2$ grows."), 2);
+        assert_eq!(count_words("See ![a cat on a mat](cat.png) here."), 2);
+    }
+
+    #[test]
+    fn each_ideograph_is_a_word() {
+        assert_eq!(count_words("日本語の文章"), 6);
+        assert_eq!(count_words("中文 and English"), 4);
+        // Hangul is written with spaces between words.
+        assert_eq!(count_words("한국어 문장입니다"), 2);
+    }
+
+    #[test]
+    fn the_load_counts_the_words_with_the_outline() {
+        let (_, _, _, stats) = parse_document_with_stats(
+            "# Title\n\nSome text.\n\n```\nnot this\n```",
+            Path::new("/docs/doc.md"),
+        );
+        assert_eq!(stats.words, 3);
+    }
+
+    #[test]
+    fn the_word_count_label_gives_minutes_rounded_up() {
+        assert_eq!(word_count_label(0), None);
+        assert_eq!(word_count_label(1).unwrap().0, "1 word · 1 min");
+        assert_eq!(word_count_label(230).unwrap().0, "230 words · 1 min");
+        assert_eq!(word_count_label(231).unwrap().0, "231 words · 2 min");
+        assert_eq!(word_count_label(1234).unwrap().0, "1,234 words · 6 min");
+        assert_eq!(
+            word_count_label(1234).unwrap().1,
+            "1,234 words, about 6 minutes to read at 230 words a minute"
+        );
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1_000_000), "1,000,000");
+    }
+
+    #[test]
+    fn edit_mode_counts_again_at_most_every_interval() {
+        let mut tab = Tab::with_content(PathBuf::from("/tmp/doc.md"), "one two".to_owned());
+        assert_eq!(tab.word_count, 2);
+        assert_eq!(tab.refresh_word_count(10.0), None);
+        tab.content.push_str(" three");
+        tab.words_dirty = true;
+        assert_eq!(tab.refresh_word_count(10.0), None);
+        assert_eq!(tab.word_count, 3);
+        tab.content.push_str(" four");
+        tab.words_dirty = true;
+        let wait = tab.refresh_word_count(10.1).expect("too soon to count");
+        assert!((wait - 0.2).abs() < 1e-9);
+        assert_eq!(tab.word_count, 3);
+        assert_eq!(tab.refresh_word_count(10.3), None);
+        assert_eq!(tab.word_count, 4);
+        assert!(!tab.words_dirty);
     }
 
     #[test]
