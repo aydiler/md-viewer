@@ -16824,7 +16824,12 @@ mod tests {
             "Makefile",
             "shot.png",
             "docs/",
-            "file:///etc/hosts",
+            // A file URL names a local path only in the platform's own form.
+            if cfg!(windows) {
+                "file:///C:/Windows/win.ini"
+            } else {
+                "file:///etc/hosts"
+            },
         ] {
             assert!(is_local_source_link(link), "{link}");
         }
