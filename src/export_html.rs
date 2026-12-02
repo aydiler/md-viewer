@@ -5,7 +5,7 @@
 //! embedded as `data:` URIs, so the page needs no other file. It holds no
 //! script of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
@@ -129,6 +129,19 @@ fn rewrite_events<'a>(
     out_dir: &Path,
     wikilinks: &HashMap<String, PathBuf>,
 ) -> Vec<Event<'a>> {
+    // Footnotes are written here, not by `push_html`, to give each reference
+    // an id and each note a ↩ back to its first reference. Numbers follow
+    // `push_html`'s rule: in order of first sight, reference or note.
+    let referenced: HashSet<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::FootnoteReference(label) => Some(label.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut footnote_numbers: HashMap<String, usize> = HashMap::new();
+    let mut references_seen: HashMap<String, usize> = HashMap::new();
+    let mut open_notes: Vec<String> = Vec::new();
     let mut out = Vec::with_capacity(events.len());
     let mut headings = ids.iter();
     let mut code: Option<(String, String)> = None;
@@ -174,6 +187,42 @@ fn rewrite_events<'a>(
             }
             Event::End(TagEnd::BlockQuote(Some(_))) => {
                 out.push(Event::Html("</blockquote>\n".into()));
+            }
+            Event::FootnoteReference(label) => {
+                let number = footnote_number(&mut footnote_numbers, &label);
+                let seen = references_seen.entry(label.to_string()).or_insert(0);
+                *seen += 1;
+                let id = escape_attr(&label);
+                out.push(Event::InlineHtml(
+                    format!(
+                        "<sup class=\"footnote-reference\" id=\"fnref-{id}-{seen}\"><a href=\"#{id}\">{number}</a></sup>"
+                    )
+                    .into(),
+                ));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let number = footnote_number(&mut footnote_numbers, &label);
+                let id = escape_attr(&label);
+                out.push(Event::Html(
+                    format!(
+                        "<div class=\"footnote-definition\" id=\"{id}\"><sup class=\"footnote-definition-label\">{number}</sup>"
+                    )
+                    .into(),
+                ));
+                open_notes.push(label.to_string());
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                let mut html = String::new();
+                if let Some(label) = open_notes.pop() {
+                    if referenced.contains(&label) {
+                        let id = escape_attr(&label);
+                        html.push_str(&format!(
+                            " <a href=\"#fnref-{id}-1\" class=\"footnote-backref\" title=\"Back to the reference\">↩</a>"
+                        ));
+                    }
+                }
+                html.push_str("</div>\n");
+                out.push(Event::Html(html.into()));
             }
             Event::InlineMath(latex) => out.push(Event::InlineHtml(math_html(&latex, true).into())),
             Event::DisplayMath(latex) => out.push(Event::Html(math_html(&latex, false).into())),
@@ -221,6 +270,12 @@ fn rewrite_events<'a>(
         }
     }
     out
+}
+
+/// A footnote's number: the one it was given, or the next.
+fn footnote_number(numbers: &mut HashMap<String, usize>, label: &str) -> usize {
+    let next = numbers.len() + 1;
+    *numbers.entry(label.to_owned()).or_insert(next)
 }
 
 /// The class suffix and title of a GitHub alert (`> [!NOTE]`), as GitHub
@@ -487,6 +542,7 @@ figure.mermaid img { background: #ffffff; border-radius: 6px; padding: 0.5em; }
 .footnote-definition { font-size: 0.9em; margin-top: 0.5em; }
 .footnote-definition p { display: inline; }
 .footnote-definition-label { margin-right: 0.4em; }
+.footnote-backref { margin-left: 0.3em; }
 details { margin: 1em 0; }
 summary { cursor: pointer; }
 "#;
@@ -635,6 +691,49 @@ mod tests {
         let svg = mermaid_svg("graph LR\n  A[Start] --> B[Done]\n").unwrap();
         assert_eq!(svg.matches(">Start<").count(), 1, "{svg}");
         assert!(!svg.contains("data-merman-foreignobject=\"fallback\""));
+    }
+
+    #[test]
+    fn footnotes_link_both_ways() {
+        let dir = std::env::temp_dir();
+        let md = "One[^b] two[^a] three[^b].\n\n[^a]: Note A.\n[^b]: Note B.\n[^c]: Never cited.\n";
+        let html = export_html(&input(md, &dir), &dir);
+        // Numbered in order of first sight, as push_html does: b is 1, a is 2.
+        assert!(
+            html.contains(
+                "<sup class=\"footnote-reference\" id=\"fnref-b-1\"><a href=\"#b\">1</a></sup>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<sup class=\"footnote-reference\" id=\"fnref-a-1\"><a href=\"#a\">2</a></sup>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<sup class=\"footnote-reference\" id=\"fnref-b-2\"><a href=\"#b\">1</a></sup>"
+            ),
+            "{html}"
+        );
+        // Each cited note goes back to its first reference.
+        assert!(html.contains("<div class=\"footnote-definition\" id=\"a\"><sup class=\"footnote-definition-label\">2</sup>"), "{html}");
+        assert!(
+            html.contains("href=\"#fnref-b-1\" class=\"footnote-backref\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("href=\"#fnref-a-1\" class=\"footnote-backref\""),
+            "{html}"
+        );
+        // A note nobody cites has no way back.
+        assert!(!html.contains("#fnref-c-"), "{html}");
+        assert_eq!(
+            html.matches("<div class=\"footnote-definition\"").count(),
+            3,
+            "{html}"
+        );
     }
 
     #[test]
