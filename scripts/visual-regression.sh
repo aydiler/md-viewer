@@ -150,7 +150,14 @@ if [ "$STALE" -ne 0 ]; then
 fi
 
 echo "== launching $BIN =="
-setsid "$BIN" --foreground "$DOC" </dev/null >"/tmp/mdv-$TAG.log" 2>&1 &
+# A bus that does not exist, not an unset variable: without
+# DBUS_SESSION_BUS_ADDRESS, zbus (the file picker's portal probe) connects to
+# $XDG_RUNTIME_DIR/bus, the real desktop's bus, and a file dialog the run opens
+# appears on the real desktop (docs/LESSONS.md, devlog 183). env's -u options
+# come before the assignment.
+setsid env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus \
+    "$BIN" --foreground "$DOC" </dev/null >"/tmp/mdv-$TAG.log" 2>&1 &
 APP_PID=$!
 sleep 5
 
