@@ -26,6 +26,7 @@ use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
+mod desktop_launch;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -1248,6 +1249,13 @@ fn key_presses(events: &[egui::Event]) -> Vec<(egui::Key, egui::Modifiers)> {
             _ => None,
         })
         .collect()
+}
+
+/// What a tab's context menu asks for its file (devlog 180).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabPathAction {
+    OpenInEditor,
+    RevealInFolder,
 }
 
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
@@ -5775,6 +5783,9 @@ struct MarkdownApp {
     text_size_class: TextSizeClass,
     watch_enabled: bool,
     error_message: Option<String>,
+    /// Why an Open in Editor or Reveal in Folder failed, sent by its
+    /// `desktop-launch` thread and shown in the error bar (devlog 180).
+    launch_errors: (mpsc::Sender<String>, Receiver<String>),
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
     /// lightbox backdrop and the drop overlay cover exactly this area; egui
@@ -6091,6 +6102,7 @@ impl MarkdownApp {
             text_size_class,
             watch_enabled: watch,
             error_message: startup_error,
+            launch_errors: mpsc::channel(),
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
             watcher: None,
@@ -7015,11 +7027,71 @@ impl MarkdownApp {
         }
     }
 
+    /// Open `path` in a text editor (devlog 180): on a thread, since finding
+    /// the system's editor starts `xdg-mime` and a launcher is waited for.
+    fn open_in_editor(&self, path: PathBuf, ctx: &egui::Context) {
+        self.launch_in_background(path, ctx, "in an editor", |path| {
+            let platform = desktop_launch::DesktopPlatform::current();
+            let env = desktop_launch::EditorEnv::from_system(platform);
+            desktop_launch::editor_launches(path, &env, platform)
+        });
+    }
+
+    /// Show `path` in the file manager (devlog 180).
+    fn reveal_in_folder(&self, path: PathBuf, ctx: &egui::Context) {
+        self.launch_in_background(path, ctx, "in the file manager", |path| {
+            vec![desktop_launch::reveal_launch(
+                path,
+                desktop_launch::DesktopPlatform::current(),
+            )]
+        });
+    }
+
+    fn launch_in_background(
+        &self,
+        path: PathBuf,
+        ctx: &egui::Context,
+        what: &'static str,
+        launches: impl FnOnce(&Path) -> Vec<desktop_launch::Launch> + Send + 'static,
+    ) {
+        let errors = self.launch_errors.0.clone();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("desktop-launch".into())
+            .spawn(move || {
+                if let Err(error) = desktop_launch::launch(launches(&path)) {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    let _ = errors.send(format!("Unable to open {name} {what}: {error}"));
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(error) = spawned {
+            let _ = self
+                .launch_errors
+                .0
+                .send(format!("Unable to open a program: {error}"));
+        }
+    }
+
+    /// The active tab's file, for File → Open in Editor: none for standard
+    /// input or a file that is gone.
+    fn active_file(&self) -> Option<PathBuf> {
+        self.tabs
+            .get(self.active_tab)
+            .filter(|tab| tab.has_file())
+            .map(|tab| tab.path.clone())
+    }
+
     /// Render the custom tab bar
     fn render_tab_bar(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let mut tab_to_close: Option<usize> = None;
         let mut new_active: Option<usize> = None;
         let mut close_others: Option<usize> = None;
+        // Open in Editor or Reveal in Folder from a tab's menu (devlog 180).
+        let mut path_action: Option<(TabPathAction, PathBuf)> = None;
 
         // Collect tab info first to avoid borrow issues
         let tab_info: Vec<(String, bool, bool)> = self
@@ -7046,6 +7118,12 @@ impl MarkdownApp {
             .tabs
             .iter()
             .map(|tab| tab.path.display().to_string())
+            .collect();
+        // The file behind each tab; standard input has none.
+        let files: Vec<Option<PathBuf>> = self
+            .tabs
+            .iter()
+            .map(|tab| (!tab.is_stdin()).then(|| tab.path.clone()))
             .collect();
 
         let tab_count = tab_info.len();
@@ -7142,6 +7220,32 @@ impl MarkdownApp {
                                     if tab_count > 1 && ui.button("Close Others").clicked() {
                                         close_others = Some(idx);
                                         ui.close();
+                                    }
+                                    // Only while the menu is open, so the
+                                    // file is looked up then, not each frame.
+                                    if let Some(path) =
+                                        files[idx].as_ref().filter(|path| path.exists())
+                                    {
+                                        ui.separator();
+                                        if ui.button("Copy Path").clicked() {
+                                            ui.ctx().copy_text(path.display().to_string());
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy File URI").clicked() {
+                                            ui.ctx().copy_text(desktop_launch::file_uri(path));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Open in Editor").clicked() {
+                                            path_action =
+                                                Some((TabPathAction::OpenInEditor, path.clone()));
+                                            ui.close();
+                                        }
+                                        if ui.button("Reveal in Folder").clicked() {
+                                            path_action =
+                                                Some((TabPathAction::RevealInFolder, path.clone()));
+                                            ui.close();
+                                        }
                                     }
                                 });
 
@@ -7267,6 +7371,12 @@ impl MarkdownApp {
         if let Some(idx) = new_active {
             self.active_tab = idx;
             self.title_dirty = true;
+        }
+
+        match path_action {
+            Some((TabPathAction::OpenInEditor, path)) => self.open_in_editor(path, ui.ctx()),
+            Some((TabPathAction::RevealInFolder, path)) => self.reveal_in_folder(path, ui.ctx()),
+            None => {}
         }
 
         // Handle close others
@@ -8623,7 +8733,7 @@ impl MarkdownApp {
                             ui.close();
                         }
                         if ui.button("Copy File URI").clicked() {
-                            ui.ctx().copy_text(format!("file://{}", path.display()));
+                            ui.ctx().copy_text(desktop_launch::file_uri(path));
                             ui.close();
                         }
                     });
@@ -9880,6 +9990,10 @@ impl eframe::App for MarkdownApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
+        while let Ok(error) = self.launch_errors.1.try_recv() {
+            self.error_message = Some(error);
+        }
+
         // Check for file changes and reload affected tabs
         let changed_paths = self.check_file_changes();
         if !changed_paths.is_empty() {
@@ -10099,6 +10213,23 @@ impl eframe::App for MarkdownApp {
         }
         if zoom_reset && self.lightbox.is_none() {
             self.zoom_level = 1.0;
+        }
+
+        // Ctrl+Shift+Enter: open the active file in a text editor (devlog
+        // 180). Consumed before the find bar, the editor and Quick Open's
+        // Enter see it, and matched on the key event's own modifiers.
+        if self.lightbox.is_none()
+            && !self.quick_open.is_open
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Enter,
+                )
+            })
+        {
+            if let Some(path) = self.active_file() {
+                self.open_in_editor(path, ctx);
+            }
         }
 
         if self.lightbox.is_none() {
@@ -10486,6 +10617,20 @@ impl eframe::App for MarkdownApp {
                         .clicked()
                     {
                         self.close_active_tab();
+                        ui.close();
+                    }
+
+                    let active_file = self.active_file();
+                    if ui
+                        .add_enabled(
+                            active_file.is_some(),
+                            egui::Button::new("Open in Editor").shortcut_text("Ctrl+Shift+Enter"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = active_file {
+                            self.open_in_editor(path, ctx);
+                        }
                         ui.close();
                     }
 

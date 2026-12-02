@@ -18,6 +18,7 @@
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
 | Ctrl+S | Save the active tab (Edit mode) |
+| Ctrl+Shift+Enter | Open the active file in a text editor (`$VISUAL`, else the system's) |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
 

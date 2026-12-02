@@ -180,7 +180,7 @@ The tab system uses a simple `Vec<Tab>` with an `active_tab` index:
 - Close button (×) shown on hover or for active tab
 - Tabs whose files share a name show the end of their folder path (`tab_labels`: `README.md — api`, `README.md — web`, more folders when the parents' names match too), with the full path on hover (devlog 175)
 - A dot after the name, in the change bar's green, marks a tab a live reload changed since it was last shown (`Tab::has_unseen_changes`: change marks, no preview pass since the reload, not in Edit mode; devlog 170)
-- Context menu with "Close" and "Close Others" options
+- Context menu with "Close" and "Close Others" options, and for a tab showing a file Copy Path, Copy File URI, Open in Editor and Reveal in Folder (devlog 180). `src/desktop_launch.rs` builds the commands as pure functions (`editor_launches`: `$VISUAL` unless a terminal editor, then `open -t`, Notepad, or the `text/plain` handler through `gtk-launch` unless it is md-viewer's own entry, then `xdg-open`; `reveal_launch`) and `launch` tries them in order on a `desktop-launch` thread, detached; a failure reaches the error bar through `MarkdownApp::launch_errors`. File → Open in Editor (Ctrl+Shift+Enter, taken with `consume_key` before the find bar and the editor see it) opens the active tab's file (`active_file`)
 - Middle-click to close tabs
 - Ctrl+Click on links opens in a new tab
 - Regular click navigates within the current tab
