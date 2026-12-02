@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Text after a line break inside a paragraph no longer drops below the line (#PR, fixes #369).** In a paragraph written with line breaks, as agents and many editors wrap them, the words after each break sat about half a line lower than the words before them, with some system fonts and the Default font preset. They now share the line.
 - **Quick keyboard shortcuts no longer get lost (#368).** A shortcut pressed and released very fast, as automation tools and remote desktops send them and quick typists sometimes do, reached md-viewer as the bare key, so Ctrl+E, for example, did nothing instead of opening the editor. Every shortcut now checks the keys held when its own key went down.
 - **Ctrl+E opens the editor at the text you were reading, and back (#361).** Switching between Preview and Edit kept the same fraction of the document, so with images, diagrams or formulas above (one line in the source, tall on screen) the editor opened far from where you were: reading paragraph 11 below eight screenshots, it showed paragraph 32. Now the text at the top of the window stays there both ways.
 

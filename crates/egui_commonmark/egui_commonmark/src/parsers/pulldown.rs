@@ -11,7 +11,7 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
     blockquote, blockquote_frame, footnote_number, footnote_reference, heading_end_spacing,
-    heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule, soft_break,
+    heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule,
     ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
 };
 use egui_commonmark_backend_extended::misc::*;
@@ -4431,6 +4431,24 @@ fn registered_exact_auto_link(
     .then(|| text.to_owned())
 }
 
+/// The height a row of the reading column starts at: the body font's own
+/// height, but never more than the body line height the text is laid out
+/// with (issue #369). egui's `Label` gives a label's first row at least the
+/// current row's height (`first_row_min_height`), while its wrapped rows take
+/// the line height. With a font taller than its line height (a system
+/// sans-serif whose ascent and descent come to more than 1.5 em), every label
+/// that starts partway along a row got a first row taller than the row it
+/// joins, and its text, centred in it, sat lower than the words before it:
+/// the text after each line break of a hard-wrapped paragraph dropped.
+fn body_row_height(ui: &Ui, options: &CommonMarkOptions) -> f32 {
+    let natural = ui.text_style_height(&TextStyle::Body);
+    let body_size = TextStyle::Body.resolve(ui.style()).size;
+    options
+        .typography
+        .resolve_line_height(body_size)
+        .map_or(natural, |line| natural.min(line))
+}
+
 impl CommonMarkViewerInternal {
     /// Compute a hash of the text content for event cache lookup.
     /// The parsed event stream for `text`: the cached one when the text is
@@ -4868,8 +4886,7 @@ impl CommonMarkViewerInternal {
             egui::UiBuilder::new().max_rect(column_rect).layout(layout),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let height = ui.text_style_height(&TextStyle::Body);
-                ui.set_row_height(height);
+                ui.set_row_height(body_row_height(ui, options));
                 let content_origin_y = ui.next_widget_position().y;
                 let content_origin_x = ui.max_rect().left();
                 self.render_origin_y = content_origin_y;
@@ -5652,7 +5669,7 @@ impl CommonMarkViewerInternal {
                     ui.set_row_height(if starts_with_heading {
                         0.0
                     } else {
-                        ui.text_style_height(&TextStyle::Body)
+                        body_row_height(ui, options)
                     });
                     // After the spacing: the quote's frame takes its style.
                     if resumes_quote {
@@ -6920,7 +6937,14 @@ impl CommonMarkViewerInternal {
                 if let Some(block) = self.rtl_paragraph.as_mut() {
                     block.push_text(egui::RichText::new(" "), None);
                 } else {
-                    soft_break(ui);
+                    // A space in the text's own style (issue #369). A bare
+                    // `ui.label(" ")` had egui's style, without the body line
+                    // height: with a font taller than that line height it
+                    // stretched the row, and the next label, which starts its
+                    // first row at the row's height, sat lower. Its source is
+                    // the break's one byte, so rows and highlights map as
+                    // for any text.
+                    self.event_text_with_highlights(" ".into(), &src_span, cache, ui, options);
                 }
             }
             pulldown_cmark::Event::HardBreak => {
