@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Quick keyboard shortcuts no longer get lost (#368).** A shortcut pressed and released very fast, as automation tools and remote desktops send them and quick typists sometimes do, reached md-viewer as the bare key, so Ctrl+E, for example, did nothing instead of opening the editor. Every shortcut now checks the keys held when its own key went down.
 - **Ctrl+E opens the editor at the text you were reading, and back (#361).** Switching between Preview and Edit kept the same fraction of the document, so with images, diagrams or formulas above (one line in the source, tall on screen) the editor opened far from where you were: reading paragraph 11 below eight screenshots, it showed paragraph 32. Now the text at the top of the window stays there both ways.
 
 ### Added

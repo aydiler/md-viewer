@@ -1230,6 +1230,26 @@ fn char_index_to_byte(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+/// Each key pressed in a frame (repeats included, like `key_pressed`) with
+/// the modifiers held when it went down. A shortcut must read these, not the
+/// frame's `InputState::modifiers`: a chord pressed and released within one
+/// frame (fast typing, or a tool such as xdotool) ends the frame with no
+/// modifier held, and Ctrl+E would read as a bare E.
+fn key_presses(events: &[egui::Event]) -> Vec<(egui::Key, egui::Modifiers)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some((*key, *modifiers)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
 /// reader is on the second (devlog 171).
 fn change_count_label(count: usize, current: Option<usize>) -> String {
@@ -9848,15 +9868,17 @@ impl eframe::App for MarkdownApp {
         // Ctrl+/- zoom: applies to lightbox when open, document otherwise.
         // Steps are multiplicative (×1.25) like browsers and the lightbox.
         ctx.input(|i| {
-            if i.modifiers.ctrl
-                && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
-            {
+            let presses = key_presses(&i.events);
+            let chord = |key: egui::Key, want: fn(egui::Modifiers) -> bool| {
+                presses.iter().any(|&(k, m)| k == key && want(m))
+            };
+            if chord(egui::Key::Plus, |m| m.ctrl) || chord(egui::Key::Equals, |m| m.ctrl) {
                 zoom_factor_request = Some(ZOOM_STEP);
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Minus) {
+            if chord(egui::Key::Minus, |m| m.ctrl) {
                 zoom_factor_request = Some(1.0 / ZOOM_STEP);
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Num0) {
+            if chord(egui::Key::Num0, |m| m.ctrl) {
                 if let Some(lightbox) = &mut self.lightbox {
                     // Reset lightbox zoom only; the document has its own reset.
                     lightbox.zoom = 1.0;
@@ -9880,13 +9902,19 @@ impl eframe::App for MarkdownApp {
 
         if self.lightbox.is_none() {
             ctx.input(|i| {
+                // Every shortcut goes by the modifiers of its own key event: a
+                // chord pressed and released within one frame (fast typing,
+                // xdotool) leaves `i.modifiers` without them by the frame's
+                // end, and would be read as the bare key.
+                let presses = key_presses(&i.events);
+                let chord = |key: egui::Key, want: fn(egui::Modifiers) -> bool| {
+                    presses.iter().any(|&(k, m)| k == key && want(m))
+                };
                 // The quick-open palette takes the keyboard while it is open:
                 // its keys only, no document shortcuts or scrolling (devlog
                 // 158).
                 if self.quick_open.is_open {
-                    if i.key_pressed(egui::Key::Escape)
-                        || (i.modifiers.ctrl && i.key_pressed(egui::Key::P))
-                    {
+                    if i.key_pressed(egui::Key::Escape) || chord(egui::Key::P, |m| m.ctrl) {
                         close_quick_open = true;
                     }
                     if i.key_pressed(egui::Key::ArrowDown) {
@@ -9895,50 +9923,50 @@ impl eframe::App for MarkdownApp {
                     if i.key_pressed(egui::Key::ArrowUp) {
                         quick_open_move -= 1;
                     }
-                    if i.key_pressed(egui::Key::Enter) {
-                        quick_open_enter = Some(i.modifiers.ctrl || i.modifiers.command);
+                    if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
+                        quick_open_enter = Some(m.ctrl || m.command);
                     }
                     return;
                 }
                 // Ctrl+P: quick open
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P) {
+                if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
                 }
                 // Ctrl+O: Open file
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::O) {
+                if chord(egui::Key::O, |m| m.ctrl && !m.shift) {
                     open_dialog = true;
                 }
                 // Ctrl+Shift+O: Toggle outline
-                if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::O) {
+                if chord(egui::Key::O, |m| m.ctrl && m.shift) {
                     toggle_outline = true;
                 }
                 // Ctrl+Shift+E: Toggle file explorer
-                if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::E) {
+                if chord(egui::Key::E, |m| m.ctrl && m.shift) {
                     toggle_explorer = true;
                 }
                 // Ctrl+E: Toggle Preview/Edit for the active tab. Reachable
                 // with the tab bar hidden, where the segmented toggle lives.
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::E) {
+                if chord(egui::Key::E, |m| m.ctrl && !m.shift) {
                     toggle_edit_mode = true;
                 }
                 // Ctrl+Shift+W: Toggle full width
-                if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::W) {
+                if chord(egui::Key::W, |m| m.ctrl && m.shift) {
                     toggle_full_width = true;
                 }
                 // Ctrl+W: Close current tab (not Ctrl+Shift+W, which toggles full width)
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W) {
+                if chord(egui::Key::W, |m| m.ctrl && !m.shift) {
                     close_tab = true;
                 }
                 // Ctrl+T: Open a file in a new tab
-                if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
+                if chord(egui::Key::T, |m| m.ctrl) {
                     new_tab = true;
                 }
                 // Ctrl+Tab: Next tab
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab) {
+                if chord(egui::Key::Tab, |m| m.ctrl && !m.shift) {
                     next_tab = true;
                 }
                 // Ctrl+Shift+Tab: Previous tab
-                if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab) {
+                if chord(egui::Key::Tab, |m| m.ctrl && m.shift) {
                     prev_tab = true;
                 }
                 // Ctrl+1-9: Focus tab by index
@@ -9956,28 +9984,28 @@ impl eframe::App for MarkdownApp {
                 .iter()
                 .enumerate()
                 {
-                    if i.modifiers.ctrl && i.key_pressed(*key) {
+                    if chord(*key, |m| m.ctrl) {
                         focus_tab = Some(idx);
                     }
                 }
                 // Alt+Left: Go back in history
-                if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                if chord(egui::Key::ArrowLeft, |m| m.alt) {
                     go_back = true;
                 }
                 // Alt+Right: Go forward in history
-                if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                if chord(egui::Key::ArrowRight, |m| m.alt) {
                     go_forward = true;
                 }
                 // Ctrl+D: Toggle dark mode
-                if i.modifiers.ctrl && i.key_pressed(egui::Key::D) {
+                if chord(egui::Key::D, |m| m.ctrl) {
                     toggle_dark = true;
                 }
                 // Ctrl+Q: Quit
-                if i.modifiers.ctrl && i.key_pressed(egui::Key::Q) {
+                if chord(egui::Key::Q, |m| m.ctrl) {
                     quit_app = true;
                 }
                 // Ctrl+S: save the active tab's edit buffer to disk
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::S) {
+                if chord(egui::Key::S, |m| m.ctrl && !m.shift) {
                     save_request = true;
                 }
                 // Ctrl + scroll wheel / pinch to zoom (multiplicative, like
@@ -9991,19 +10019,22 @@ impl eframe::App for MarkdownApp {
                 if i.key_pressed(egui::Key::F5) {
                     toggle_watch = true;
                 }
-                if i.key_pressed(egui::Key::F7) && !i.modifiers.ctrl && !i.modifiers.alt {
-                    change_jump = Some(!i.modifiers.shift);
+                if let Some(&(_, m)) = presses
+                    .iter()
+                    .find(|(k, m)| *k == egui::Key::F7 && !m.ctrl && !m.alt)
+                {
+                    change_jump = Some(!m.shift);
                 }
                 // Ctrl+F: Open find bar (or refocus if already open)
-                if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F) {
+                if chord(egui::Key::F, |m| m.ctrl && !m.shift) {
                     open_search = true;
                 }
                 // While the find bar is open, intercept Enter / Shift+Enter / ↑↓ / Esc.
                 // Up/Down are safe to bind even when the singleline TextEdit has focus
                 // because it doesn't use vertical arrows for cursor movement.
                 if self.search.is_open {
-                    if i.key_pressed(egui::Key::Enter) {
-                        if i.modifiers.shift {
+                    if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
+                        if m.shift {
                             prev_match = true;
                         } else {
                             next_match = true;
@@ -10021,39 +10052,24 @@ impl eframe::App for MarkdownApp {
                 }
                 // Plain document scroll keys reuse the existing pending-scroll pipeline.
                 // Arrow keys stay available for search navigation while the find bar is open.
-                let no_scroll_modifier =
-                    !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
-                if no_scroll_modifier {
-                    if !self.search.is_open {
-                        if i.key_pressed(egui::Key::ArrowUp) {
-                            keyboard_scroll_action = Some(KeyboardScrollAction::LineUp);
-                        }
-                        if i.key_pressed(egui::Key::ArrowDown) {
-                            keyboard_scroll_action = Some(KeyboardScrollAction::LineDown);
-                        }
+                let plain = |m: egui::Modifiers| !m.ctrl && !m.alt && !m.command;
+                if !self.search.is_open {
+                    if chord(egui::Key::ArrowUp, plain) {
+                        keyboard_scroll_action = Some(KeyboardScrollAction::LineUp);
                     }
-                    if i.key_pressed(egui::Key::PageUp) {
-                        keyboard_scroll_action = Some(KeyboardScrollAction::PageUp);
-                    }
-                    if i.key_pressed(egui::Key::PageDown) {
-                        keyboard_scroll_action = Some(KeyboardScrollAction::PageDown);
+                    if chord(egui::Key::ArrowDown, plain) {
+                        keyboard_scroll_action = Some(KeyboardScrollAction::LineDown);
                     }
                 }
-                // Space, Home, End and Ctrl+↓ / Ctrl+↑ (devlog 178) go by the
-                // modifiers of the key event itself: a chord pressed and
-                // released within one frame leaves `i.modifiers` without
-                // them by the frame's end.
+                if chord(egui::Key::PageUp, plain) {
+                    keyboard_scroll_action = Some(KeyboardScrollAction::PageUp);
+                }
+                if chord(egui::Key::PageDown, plain) {
+                    keyboard_scroll_action = Some(KeyboardScrollAction::PageDown);
+                }
+                // Space, Home, End and Ctrl+↓ / Ctrl+↑ (devlog 178).
                 if !typing {
-                    for event in &i.events {
-                        let egui::Event::Key {
-                            key,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } = event
-                        else {
-                            continue;
-                        };
+                    for (key, modifiers) in &presses {
                         let ctrl = modifiers.ctrl || modifiers.command;
                         let plain = !ctrl && !modifiers.alt;
                         match key {
@@ -10074,17 +10090,6 @@ impl eframe::App for MarkdownApp {
                                 if ctrl && !modifiers.shift && !modifiers.alt =>
                             {
                                 heading_jump = Some(*key == egui::Key::ArrowDown);
-                                // Not also a line step, which the frame's
-                                // modifiers alone would make of it.
-                                if matches!(
-                                    keyboard_scroll_action,
-                                    Some(
-                                        KeyboardScrollAction::LineUp
-                                            | KeyboardScrollAction::LineDown
-                                    )
-                                ) {
-                                    keyboard_scroll_action = None;
-                                }
                             }
                             _ => {}
                         }
@@ -15371,11 +15376,10 @@ mod tests {
             let ctx = egui::Context::default();
             let mut tab = tab_at(&ctx, &document, 1200.0);
             let (text, delta) = top_of_pane(&tab);
-            let partial = if part == 0 {
-                String::new()
-            } else {
-                full[..full.len() / part].to_owned()
-            };
+            let partial = full
+                .len()
+                .checked_div(part)
+                .map_or_else(String::new, |end| full[..end].to_owned());
             assert!(
                 !partial.contains(&text),
                 "{name}: the reader's text is gone"
@@ -15812,7 +15816,11 @@ mod tests {
         // belongs to none.
         let removed = text.find("next text").unwrap();
         assert_eq!(
-            changed_headers(&headers, &[removed..removed], text.len()),
+            changed_headers(
+                &headers,
+                std::slice::from_ref(&(removed..removed)),
+                text.len()
+            ),
             [false, false, false, true]
         );
         assert_eq!(
@@ -16030,6 +16038,33 @@ mod tests {
         assert_eq!(change_count_label(3, None), "3 changes");
         assert_eq!(change_count_label(3, Some(1)), "2 of 3");
         assert_eq!(change_count_label(1, Some(0)), "1 of 1");
+    }
+
+    #[test]
+    fn a_key_press_keeps_the_modifiers_it_went_down_with() {
+        // Ctrl+E pressed and released within one frame: the frame ends with
+        // no modifier held, the key event still carries Ctrl.
+        let ctrl = egui::Modifiers::CTRL;
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let events = vec![
+            key(egui::Key::E, true, ctrl),
+            key(egui::Key::E, false, ctrl),
+            egui::Event::Text("x".to_owned()),
+            key(egui::Key::F7, true, egui::Modifiers::SHIFT),
+        ];
+        assert_eq!(
+            key_presses(&events),
+            vec![
+                (egui::Key::E, ctrl),
+                (egui::Key::F7, egui::Modifiers::SHIFT)
+            ]
+        );
     }
 
     #[test]
