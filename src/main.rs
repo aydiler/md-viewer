@@ -785,6 +785,8 @@ struct PersistedState {
     outline_width: Option<f32>,
     recent_files: Option<Vec<RecentEntry>>,
     recent_folders: Option<Vec<PathBuf>>,
+    /// The find bar's options (devlog 187); `None` in older state.
+    search_options: Option<SearchOptions>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -1516,6 +1518,48 @@ struct SearchState {
     focus_requested: bool,
     /// Index into the active tab's `search_matches`
     active_match_index: usize,
+    /// Match letters as typed, not folded (devlog 187). Alt+C or "Aa".
+    case_sensitive: bool,
+    /// Only matches with no letter, digit or `_` either side. Alt+W or "ab".
+    whole_word: bool,
+    /// The query is a regular expression (the `regex` crate). Alt+R or ".*".
+    regex: bool,
+    /// The options the cached matches were built with.
+    last_options: SearchOptions,
+    /// Why the query is no regular expression, with the regex option on;
+    /// set with the matches. The field shows red and nothing is found.
+    pattern_error: Option<String>,
+}
+
+impl SearchState {
+    /// The find bar's options as one value.
+    fn options(&self) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+            regex: self.regex,
+        }
+    }
+
+    /// Flip the option `key` names (C, W or R), as Alt+key does.
+    fn toggle_option(&mut self, key: egui::Key) -> bool {
+        let flag = match key {
+            egui::Key::C => &mut self.case_sensitive,
+            egui::Key::W => &mut self.whole_word,
+            egui::Key::R => &mut self.regex,
+            _ => return false,
+        };
+        *flag = !*flag;
+        true
+    }
+}
+
+/// How the find bar matches its query (devlog 187); kept across runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SearchOptions {
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
 }
 
 /// How many matching files the quick-open palette lists (devlog 158).
@@ -3551,10 +3595,11 @@ impl Tab {
     fn rebuild_search_after_reload(
         &mut self,
         query: &str,
+        options: SearchOptions,
         active_start: Option<usize>,
         change: &TextChange,
     ) -> usize {
-        self.rebuild_search(query);
+        self.rebuild_search(query, options);
         let Some(start) = active_start else {
             return 0;
         };
@@ -3695,8 +3740,9 @@ impl Tab {
     }
 
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
-    fn rebuild_search(&mut self, query: &str) {
-        self.search_matches = find_matches(&self.content, query, &self.details_hidden);
+    fn rebuild_search(&mut self, query: &str, options: SearchOptions) {
+        self.search_matches =
+            find_matches_with(&self.content, query, options, &self.details_hidden);
     }
 
     /// The Markdown source of outline row `index`'s section, read from
@@ -5175,16 +5221,68 @@ impl HeaderCollector {
 /// Without this, cycling lands on invisible matches: the user sees no visible
 /// highlight change and the scroll target points to a paragraph where the rendered
 /// text doesn't contain the searched bytes.
-/// Matches of `query` in `content`, except where the text is never shown:
-/// link URLs, image alt text, and the `hidden` spans (`<details>` tags).
+/// [`find_matches_with`] with the default options: case folded, anywhere,
+/// literal.
+#[cfg(test)]
 fn find_matches(content: &str, query: &str, hidden: &[std::ops::Range<usize>]) -> Vec<SearchMatch> {
+    find_matches_with(content, query, SearchOptions::default(), hidden)
+}
+
+/// The find bar's regular expression for `query`, or why it is not one
+/// (devlog 187). `None` when the regex option is off.
+fn search_regex(query: &str, options: SearchOptions) -> Option<Result<Regex, String>> {
+    options.regex.then(|| {
+        regex::RegexBuilder::new(query)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Whether `content[start..end]` stands as a word: no letter, digit or `_`
+/// right before or right after it (checked on characters, so `é` is a
+/// letter).
+fn is_whole_word(content: &str, start: usize, end: usize) -> bool {
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    !content[..start].chars().next_back().is_some_and(word_char)
+        && !content[end..].chars().next().is_some_and(word_char)
+}
+
+/// Matches of `query` in `content` with the find bar's `options`, except
+/// where the text is never shown: link URLs, image alt text, and the `hidden`
+/// spans (`<details>` tags). Without the case option, letters are folded as
+/// before: ASCII only for a literal query, Unicode for a regex. An invalid
+/// regex finds nothing ([`search_regex`] says why).
+fn find_matches_with(
+    content: &str,
+    query: &str,
+    options: SearchOptions,
+    hidden: &[std::ops::Range<usize>],
+) -> Vec<SearchMatch> {
     if query.is_empty() || content.is_empty() {
         return Vec::new();
     }
-
-    let content_lc = content.to_ascii_lowercase();
-    let query_lc = query.to_ascii_lowercase();
-    let query_len = query_lc.len();
+    let candidates: Vec<(usize, usize)> = match search_regex(query, options) {
+        Some(Ok(re)) => re
+            .find_iter(content)
+            .filter(|found| !found.is_empty())
+            .map(|found| (found.start(), found.end()))
+            .collect(),
+        Some(Err(_)) => return Vec::new(),
+        None if options.case_sensitive => content
+            .match_indices(query)
+            .map(|(start, found)| (start, start + found.len()))
+            .collect(),
+        None => {
+            // `to_ascii_lowercase` keeps byte lengths, so offsets carry over.
+            let content_lc = content.to_ascii_lowercase();
+            let query_lc = query.to_ascii_lowercase();
+            content_lc
+                .match_indices(&query_lc)
+                .map(|(start, found)| (start, start + found.len()))
+                .collect()
+        }
+    };
 
     // Identify byte ranges of non-renderable markdown parts so we can skip matches
     // inside them. Pattern: `(!?)[alt-or-text](url)`.
@@ -5221,7 +5319,7 @@ fn find_matches(content: &str, query: &str, hidden: &[std::ops::Range<usize>]) -
     let mut line_number = 1usize;
     let mut cursor = 0usize;
 
-    for (byte_start, _) in content_lc.match_indices(&query_lc) {
+    for (byte_start, byte_end) in candidates {
         // Count newlines between cursor and this match's start
         line_number += content[cursor..byte_start]
             .bytes()
@@ -5229,7 +5327,9 @@ fn find_matches(content: &str, query: &str, hidden: &[std::ops::Range<usize>]) -
             .count();
         cursor = byte_start;
 
-        let byte_end = byte_start + query_len;
+        if options.whole_word && !is_whole_word(content, byte_start, byte_end) {
+            continue;
+        }
         if content[byte_start..byte_end].contains('\n') {
             continue; // Skip matches that cross line boundaries
         }
@@ -6272,7 +6372,15 @@ impl MarkdownApp {
             lightbox: None,
             lightbox_scroll: 0.0,
             lightbox_open_count: 0,
-            search: SearchState::default(),
+            search: {
+                let options = persisted.search_options.unwrap_or_default();
+                SearchState {
+                    case_sensitive: options.case_sensitive,
+                    whole_word: options.whole_word,
+                    regex: options.regex,
+                    ..SearchState::default()
+                }
+            },
             quick_open: QuickOpenState::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
@@ -7085,10 +7193,13 @@ impl MarkdownApp {
 
         egui::Panel::top("search_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let text_edit = egui::TextEdit::singleline(&mut self.search.query)
+                let mut text_edit = egui::TextEdit::singleline(&mut self.search.query)
                     .id(input_id)
                     .hint_text("Find in document")
                     .desired_width(280.0);
+                if self.search.pattern_error.is_some() {
+                    text_edit = text_edit.text_color(ui.visuals().error_fg_color);
+                }
                 let response = ui.add(text_edit);
 
                 #[cfg(feature = "mcp")]
@@ -7102,18 +7213,65 @@ impl MarkdownApp {
 
                 ui.add_space(8.0);
 
+                // Match case, whole word, regex (devlog 187).
+                for (on, label, hover, name) in [
+                    (
+                        &mut self.search.case_sensitive,
+                        "Aa",
+                        "Match case (Alt+C)",
+                        "Search: Match Case",
+                    ),
+                    (
+                        &mut self.search.whole_word,
+                        "ab",
+                        "Whole word (Alt+W)",
+                        "Search: Whole Word",
+                    ),
+                    (
+                        &mut self.search.regex,
+                        ".*",
+                        "Regular expression (Alt+R)",
+                        "Search: Regex",
+                    ),
+                ] {
+                    let toggle = ui
+                        .selectable_label(*on, egui::RichText::new(label).monospace())
+                        .on_hover_text(hover);
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        name,
+                        "checkbox",
+                        &toggle,
+                        Some(if *on { "checked" } else { "unchecked" }),
+                    );
+                    #[cfg(not(feature = "mcp"))]
+                    let _ = name;
+                    if toggle.clicked() {
+                        *on = !*on;
+                    }
+                }
+
+                ui.add_space(8.0);
+
                 let label_text = if self.search.query.is_empty() {
                     String::new()
+                } else if self.search.pattern_error.is_some() {
+                    "Invalid pattern".to_string()
                 } else if total_matches == 0 {
                     "0 matches".to_string()
                 } else {
                     format!("{} / {}", active_idx + 1, total_matches)
                 };
-                let label_response = ui.label(
-                    egui::RichText::new(&label_text)
-                        .color(ui.style().visuals.weak_text_color())
-                        .small(),
-                );
+                let label_color = if self.search.pattern_error.is_some() {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.style().visuals.weak_text_color()
+                };
+                let mut label_response =
+                    ui.label(egui::RichText::new(&label_text).color(label_color).small());
+                if let Some(error) = &self.search.pattern_error {
+                    label_response = label_response.on_hover_text(error);
+                }
 
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge.register_widget(
@@ -7203,16 +7361,20 @@ impl MarkdownApp {
             return;
         }
         let tab_idx = self.active_tab;
-        let needs_rebuild =
-            self.search.query != self.search.last_query || self.search.last_tab != Some(tab_idx);
+        let options = self.search.options();
+        let needs_rebuild = self.search.query != self.search.last_query
+            || self.search.last_tab != Some(tab_idx)
+            || self.search.last_options != options;
         if !needs_rebuild {
             return;
         }
         let q = self.search.query.clone();
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            tab.rebuild_search(&q);
+            tab.rebuild_search(&q, options);
         }
+        self.search.pattern_error = search_regex(&q, options).and_then(Result::err);
         self.search.last_query = q;
+        self.search.last_options = options;
         self.search.last_tab = Some(tab_idx);
         // Always start at the first match after any rebuild — query change, tab
         // change, or watcher reload. Match indices are not semantically comparable
@@ -10151,8 +10313,12 @@ fn reload_tabs_showing(
             Ok(Some(change)) => {
                 log::info!("Reloaded tab: {:?}", path);
                 if searched {
-                    search.active_match_index =
-                        tab.rebuild_search_after_reload(&search.query, active_start, &change);
+                    search.active_match_index = tab.rebuild_search_after_reload(
+                        &search.query,
+                        search.options(),
+                        active_start,
+                        &change,
+                    );
                 }
             }
         }
@@ -10166,6 +10332,33 @@ impl eframe::App for MarkdownApp {
         {
             self.mcp_bridge.process_commands();
             self.mcp_bridge.inject_raw_input(raw_input);
+        }
+
+        // Alt+C / Alt+W / Alt+R toggle the find bar's options (devlog 187),
+        // by each key event's own modifiers (devlog 182). The key and the
+        // letter X11 sends with it are taken out here, before the find field,
+        // which has the focus, could type the letter.
+        if self.search.is_open && self.lightbox.is_none() && !self.quick_open.is_open {
+            let toggled: Vec<egui::Key> = key_presses(&raw_input.events)
+                .into_iter()
+                .filter(|(_, m)| m.alt && !m.ctrl && !m.command)
+                .map(|(key, _)| key)
+                .filter(|key| matches!(key, egui::Key::C | egui::Key::W | egui::Key::R))
+                .collect();
+            for &key in &toggled {
+                self.search.toggle_option(key);
+            }
+            if !toggled.is_empty() {
+                raw_input.events.retain(|event| match event {
+                    egui::Event::Key { key, modifiers, .. } => {
+                        !(modifiers.alt && toggled.contains(key))
+                    }
+                    egui::Event::Text(text) => !toggled
+                        .iter()
+                        .any(|key| text.eq_ignore_ascii_case(key.name())),
+                    _ => true,
+                });
+            }
         }
 
         // When lightbox is open, intercept scroll events before they reach InputState.
@@ -10220,6 +10413,7 @@ impl eframe::App for MarkdownApp {
             outline_width: Some(self.outline_width),
             recent_files: Some(self.recent_files.clone()),
             recent_folders: Some(self.recent_folders.clone()),
+            search_options: Some(self.search.options()),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -12536,7 +12730,7 @@ mod tests {
         // has no recorded position yet.
         tab.last_content_height = 50_000.0;
         tab.last_viewport_height = 800.0;
-        tab.rebuild_search("needle");
+        tab.rebuild_search("needle", SearchOptions::default());
         let needle = tab.content.find("needle").unwrap();
 
         tab.start_search_jump(0);
@@ -12587,6 +12781,139 @@ mod tests {
         assert_eq!(found.len(), 4);
         assert!(find_matches(content, "summary", &hidden).is_empty());
         assert_eq!(find_matches(content, "details", &[]).len(), 8);
+    }
+
+    /// The matched texts of `query` in `content` with `options`.
+    fn found_texts<'a>(content: &'a str, query: &str, options: SearchOptions) -> Vec<&'a str> {
+        find_matches_with(content, query, options, &[])
+            .iter()
+            .map(|m| &content[m.byte_start..m.byte_end])
+            .collect()
+    }
+
+    #[test]
+    fn match_case_keeps_letters_as_typed() {
+        let content = "Rust rust RUST";
+        let case = SearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            found_texts(content, "rust", SearchOptions::default()).len(),
+            3
+        );
+        assert_eq!(found_texts(content, "rust", case), ["rust"]);
+        assert_eq!(found_texts(content, "RUST", case), ["RUST"]);
+    }
+
+    #[test]
+    fn whole_word_needs_no_word_character_either_side() {
+        let content = "cat catalog bobcat cat_x (cat) café-cat écat";
+        let word = SearchOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        let found = find_matches_with(content, "cat", word, &[]);
+        let starts: Vec<usize> = found.iter().map(|m| m.byte_start).collect();
+        // "cat", "(cat)", "café-cat": a hyphen ends a word; `é` before "cat"
+        // is a letter, and `_` joins.
+        let expected: Vec<usize> = vec![
+            0,
+            content.find("(cat)").unwrap() + 1,
+            content.find("-cat").unwrap() + 1,
+        ];
+        assert_eq!(starts, expected);
+    }
+
+    #[test]
+    fn a_regex_matches_and_folds_case_unless_asked() {
+        let content = "error: E42\nError: e7\nwarning: W1";
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(found_texts(content, r"e\d+", regex), ["E42", "e7"]);
+        let both = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(found_texts(content, r"e\d+", both), ["e7"]);
+        // Unicode folding in a regex: É finds é.
+        assert_eq!(found_texts("café CAFÉ", "café", regex), ["café", "CAFÉ"]);
+    }
+
+    #[test]
+    fn regex_and_whole_word_combine() {
+        let all = SearchOptions {
+            regex: true,
+            whole_word: true,
+            case_sensitive: false,
+        };
+        assert_eq!(found_texts("v1 v22 xv3 v4x", r"v\d+", all), ["v1", "v22"]);
+    }
+
+    #[test]
+    fn an_invalid_regex_finds_nothing_and_says_why() {
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(find_matches_with("a (b", "(b", regex, &[]).is_empty());
+        assert!(matches!(search_regex("(b", regex), Some(Err(_))));
+        assert!(matches!(search_regex("b", regex), Some(Ok(_))));
+        // A literal query is no pattern: no error, and "(b" is found.
+        assert!(search_regex("(b", SearchOptions::default()).is_none());
+        assert_eq!(found_texts("a (b", "(b", SearchOptions::default()), ["(b"]);
+    }
+
+    #[test]
+    fn a_regex_never_reports_an_empty_match_or_one_across_a_line() {
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(find_matches_with("abc", "x*", regex, &[]).is_empty());
+        // A paragraph wrapped in the source: "two\nwords" is shown on one
+        // line but lies across a source line break, which is never a match.
+        let content = "Some two\nwords here.";
+        assert!(found_texts(content, r"two\swords", regex).is_empty());
+        assert_eq!(found_texts(content, "two", regex), ["two"]);
+        assert_eq!(found_texts(content, "words", regex), ["words"]);
+    }
+
+    #[test]
+    fn options_still_skip_link_urls_and_hidden_spans() {
+        let content = "[cat](cat.md) cat";
+        let all = SearchOptions {
+            regex: true,
+            whole_word: true,
+            case_sensitive: true,
+        };
+        let found = find_matches_with(content, "cat", all, &[]);
+        let starts: Vec<usize> = found.iter().map(|m| m.byte_start).collect();
+        assert_eq!(starts, vec![1, 14], "the URL's `cat` is skipped");
+        let hidden = [14..17];
+        assert_eq!(find_matches_with(content, "cat", all, &hidden).len(), 1);
+    }
+
+    #[test]
+    fn alt_letters_toggle_the_find_options() {
+        let mut search = SearchState::default();
+        assert!(search.toggle_option(egui::Key::C));
+        assert!(search.toggle_option(egui::Key::W));
+        assert!(search.toggle_option(egui::Key::R));
+        assert_eq!(
+            search.options(),
+            SearchOptions {
+                case_sensitive: true,
+                whole_word: true,
+                regex: true
+            }
+        );
+        assert!(!search.toggle_option(egui::Key::X));
+        assert!(search.toggle_option(egui::Key::R));
+        assert!(!search.options().regex);
     }
 
     #[test]
@@ -15975,7 +16302,7 @@ mod tests {
         // The watcher reports the path the tab watches: canonical, which on
         // Windows is not the path the test wrote to.
         let path = tabs[0].path.clone();
-        tabs[0].rebuild_search("needle");
+        tabs[0].rebuild_search("needle", SearchOptions::default());
         assert_eq!(tabs[0].search_matches.len(), 3);
         let mut search = SearchState {
             is_open: true,
@@ -16026,7 +16353,7 @@ mod tests {
                 Tab::new(document.clone()).unwrap(),
             ];
             let path = tabs[0].path.clone();
-            tabs[active_tab].rebuild_search("needle");
+            tabs[active_tab].rebuild_search("needle", SearchOptions::default());
             let mut search = SearchState {
                 is_open: true,
                 query: "needle".into(),
