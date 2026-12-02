@@ -5,6 +5,7 @@
 //! [`DesktopPlatform`], so tests check them without starting anything;
 //! [`launch`] runs them in order until one starts.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,15 +128,43 @@ fn is_own_desktop_entry(entry: &str) -> bool {
 /// (`open -t` on macOS, Notepad on Windows, the `text/plain` handler through
 /// `gtk-launch` on Linux unless that is md-viewer, then `xdg-open`).
 pub fn editor_launches(path: &Path, env: &EditorEnv, platform: DesktopPlatform) -> Vec<Launch> {
+    editor_launches_at(path, None, env, platform)
+}
+
+/// [`editor_launches`] at a line (devlog 186): `$VISUAL`, and on Linux the
+/// `text/plain` handler started as its own program, are given the line in
+/// their editor's syntax ([`line_arguments`]) when they are an editor this
+/// knows; any other way opens the file without one.
+pub fn editor_launches_at(
+    path: &Path,
+    line: Option<u32>,
+    env: &EditorEnv,
+    platform: DesktopPlatform,
+) -> Vec<Launch> {
     let mut launches = Vec::new();
     if let Some(words) = env.visual.as_deref().and_then(split_command_words) {
-        let program = Path::new(&words[0])
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        let program = program_stem(&words[0]);
         if !TERMINAL_EDITORS.contains(&program.as_str()) {
             let mut command = Command::new(&words[0]);
-            command.args(&words[1..]).arg(path);
+            command.args(&words[1..]);
+            match line.and_then(|line| line_arguments(&program, path, line)) {
+                Some(arguments) => command.args(arguments),
+                None => command.arg(path),
+            };
+            launches.push(Launch::editor(command));
+        }
+    }
+    if let (DesktopPlatform::Linux, Some(line)) = (platform, line) {
+        // A desktop entry takes no line, so the handler's own program is
+        // tried first; a missing program falls through to `gtk-launch`.
+        if let Some((program, arguments)) = env
+            .text_handler
+            .as_deref()
+            .and_then(desktop_entry_program)
+            .and_then(|program| Some((program, line_arguments(program, path, line)?)))
+        {
+            let mut command = Command::new(program);
+            command.args(arguments);
             launches.push(Launch::editor(command));
         }
     }
@@ -166,6 +195,110 @@ pub fn editor_launches(path: &Path, env: &EditorEnv, platform: DesktopPlatform) 
         }
     }
     launches
+}
+
+/// The lower-case file stem of a program path: `/usr/bin/code` → `code`.
+fn program_stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// The arguments that open `path` at `line` in the editor `program` (a file
+/// stem), or `None` for an editor whose syntax this does not know.
+pub fn line_arguments(program: &str, path: &Path, line: u32) -> Option<Vec<OsString>> {
+    let at = |path: &Path| {
+        let mut text = path.as_os_str().to_owned();
+        text.push(format!(":{line}"));
+        text
+    };
+    let plus = format!("+{line}");
+    Some(match program {
+        "code" | "code-insiders" | "codium" | "vscodium" | "code-oss" | "cursor" | "windsurf" => {
+            vec!["-g".into(), at(path)]
+        }
+        "zed" | "zeditor" | "zedit" | "subl" | "sublime_text" => vec![at(path)],
+        "kate" | "kwrite" => vec!["-l".into(), line.to_string().into(), path.into()],
+        "gedit" | "gvim" | "emacs" | "emacsclient" => vec![plus.into(), path.into()],
+        "idea" | "pycharm" | "clion" | "goland" | "webstorm" | "rustrover" | "phpstorm" => {
+            vec!["--line".into(), line.to_string().into(), path.into()]
+        }
+        _ => return None,
+    })
+}
+
+/// The program behind a known editor's desktop entry
+/// (`org.kde.kate.desktop` → `kate`), for starting it at a line.
+fn desktop_entry_program(entry: &str) -> Option<&'static str> {
+    let entry = entry.to_ascii_lowercase();
+    let name = entry.strip_suffix(".desktop").unwrap_or(&entry);
+    let last = name.rsplit('.').next().unwrap_or(name);
+    Some(match last {
+        "kate" => "kate",
+        "kwrite" => "kwrite",
+        "gedit" => "gedit",
+        "code" | "code-url-handler" => "code",
+        "codium" | "vscodium" => "codium",
+        "sublime_text" | "sublime-text" => "subl",
+        "zed" => "zed",
+        _ => return None,
+    })
+}
+
+/// How to open `path` with the system's default program for it: an image,
+/// a PDF, a folder (devlog 186).
+pub fn default_app_launch(path: &Path, platform: DesktopPlatform) -> Launch {
+    match platform {
+        DesktopPlatform::MacOs => {
+            let mut command = Command::new("open");
+            command.arg(path);
+            Launch::launcher(command)
+        }
+        // Explorer's exit status does not say whether it opened the file.
+        DesktopPlatform::Windows => {
+            let mut command = Command::new("explorer");
+            command.arg(path);
+            Launch::editor(command)
+        }
+        DesktopPlatform::Linux => {
+            let mut command = Command::new("xdg-open");
+            command.arg(path);
+            Launch::launcher(command)
+        }
+    }
+}
+
+/// Extensions of files a text editor is the wrong program for.
+const BINARY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "svg", "pdf",
+    "zip", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "tar", "jar", "exe", "dll", "so", "dylib",
+    "bin", "o", "a", "class", "wasm", "mp3", "mp4", "m4a", "wav", "ogg", "flac", "mkv", "mov",
+    "avi", "webm", "ttf", "otf", "woff", "woff2", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "odt", "ods", "odp", "sqlite", "db",
+];
+
+/// Whether a file of this name opens with its default program, not an
+/// editor: a folder's name is judged by the caller.
+pub fn has_binary_extension(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// Whether the start of a file reads as text: no NUL byte in its first
+/// 8 KiB. A file that cannot be read counts as text, so the editor reports
+/// the error.
+pub fn looks_like_text(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut head = Vec::with_capacity(8192);
+    if file.take(8192).read_to_end(&mut head).is_err() {
+        return true;
+    }
+    !head.contains(&0)
 }
 
 /// How to show `path` in the file manager: Finder selects it on macOS;
@@ -436,6 +569,112 @@ mod tests {
             argv(&reveal_launch(Path::new("plan.md"), DesktopPlatform::Linux)),
             ["xdg-open", "."]
         );
+    }
+
+    #[test]
+    fn a_line_goes_to_editors_that_take_one() {
+        let file = Path::new("/src/main.rs");
+        let cases: &[(&str, &[&str])] = &[
+            ("code", &["code", "-g", "/src/main.rs:42"]),
+            (
+                "/opt/cursor/cursor --reuse-window",
+                &[
+                    "/opt/cursor/cursor",
+                    "--reuse-window",
+                    "-g",
+                    "/src/main.rs:42",
+                ],
+            ),
+            ("zed", &["zed", "/src/main.rs:42"]),
+            ("subl -w", &["subl", "-w", "/src/main.rs:42"]),
+            ("kate", &["kate", "-l", "42", "/src/main.rs"]),
+            ("gedit", &["gedit", "+42", "/src/main.rs"]),
+            ("idea", &["idea", "--line", "42", "/src/main.rs"]),
+            // An editor whose syntax is not known opens the file, no line.
+            ("mousepad", &["mousepad", "/src/main.rs"]),
+        ];
+        for (visual, want) in cases {
+            let env = EditorEnv {
+                visual: Some((*visual).into()),
+                text_handler: None,
+            };
+            let launches = editor_launches_at(file, Some(42), &env, DesktopPlatform::Linux);
+            assert_eq!(argv(&launches[0]), *want, "{visual}");
+        }
+        // No line: the plain launches, as Open in Editor makes them.
+        let env = EditorEnv {
+            visual: Some("code".into()),
+            text_handler: None,
+        };
+        let launches = editor_launches_at(file, None, &env, DesktopPlatform::Linux);
+        assert_eq!(argv(&launches[0]), ["code", "/src/main.rs"]);
+    }
+
+    #[test]
+    fn a_known_text_handler_is_started_at_the_line_before_gtk_launch() {
+        let file = Path::new("/src/main.rs");
+        let env = EditorEnv {
+            visual: None,
+            text_handler: Some("org.kde.kate.desktop".into()),
+        };
+        assert_eq!(
+            all(&editor_launches_at(
+                file,
+                Some(7),
+                &env,
+                DesktopPlatform::Linux
+            )),
+            [
+                vec!["kate", "-l", "7", "/src/main.rs"],
+                vec!["gtk-launch", "org.kde.kate.desktop", "/src/main.rs"],
+                vec!["xdg-open", "/src/main.rs"],
+            ]
+        );
+        // Without a line, or with a handler it does not know, gtk-launch first.
+        assert_eq!(
+            argv(&editor_launches_at(file, None, &env, DesktopPlatform::Linux)[0]),
+            ["gtk-launch", "org.kde.kate.desktop", "/src/main.rs"]
+        );
+        let unknown = EditorEnv {
+            visual: None,
+            text_handler: Some("org.example.Pad.desktop".into()),
+        };
+        assert_eq!(
+            argv(&editor_launches_at(file, Some(7), &unknown, DesktopPlatform::Linux)[0]),
+            ["gtk-launch", "org.example.Pad.desktop", "/src/main.rs"]
+        );
+    }
+
+    #[test]
+    fn a_binary_file_opens_with_its_default_program() {
+        assert!(has_binary_extension(Path::new("shot.PNG")));
+        assert!(has_binary_extension(Path::new("a/report.pdf")));
+        assert!(!has_binary_extension(Path::new("src/main.rs")));
+        assert!(!has_binary_extension(Path::new("Makefile")));
+        assert_eq!(
+            argv(&default_app_launch(
+                Path::new("/a/b.png"),
+                DesktopPlatform::Linux
+            )),
+            ["xdg-open", "/a/b.png"]
+        );
+        assert_eq!(
+            argv(&default_app_launch(
+                Path::new("/a/b.png"),
+                DesktopPlatform::MacOs
+            )),
+            ["open", "/a/b.png"]
+        );
+        let dir = std::env::temp_dir().join(format!("md-viewer-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("notes");
+        let blob = dir.join("blob");
+        std::fs::write(&text, "fn main() {}\n").unwrap();
+        std::fs::write(&blob, [0x7f, b'E', b'L', b'F', 0, 0, 1]).unwrap();
+        assert!(looks_like_text(&text));
+        assert!(!looks_like_text(&blob));
+        assert!(looks_like_text(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

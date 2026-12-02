@@ -4731,7 +4731,10 @@ impl<'p> LinkCollector<'p> {
             }) => {}
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
                 let destination = dest_url.as_ref();
-                if is_local_markdown_link(destination) || destination.starts_with('#') {
+                if is_local_markdown_link(destination)
+                    || destination.starts_with('#')
+                    || is_local_source_link(destination)
+                {
                     self.links.insert(destination.to_owned());
                 }
             }
@@ -4899,6 +4902,51 @@ fn classify_destination(destination: &str) -> DestinationShape<'_> {
         raw,
         decoded: percent_encoding::percent_decode_str(raw).decode_utf8().ok(),
     }
+}
+
+/// A link to a local file this viewer does not show itself: source code, a
+/// config file, an image, a folder (devlog 186). A click opens it in a text
+/// editor or its default program; without a hook the renderer handed the
+/// raw relative destination to `open_url`, which resolved it against nothing.
+fn is_local_source_link(destination: &str) -> bool {
+    match classify_destination(destination) {
+        DestinationShape::Local { raw, .. } => {
+            !raw.is_empty() && !has_markdown_extension(Path::new(raw))
+        }
+        DestinationShape::Fragment | DestinationShape::External => false,
+    }
+}
+
+/// The line a source link's fragment names, as GitHub writes them: `L42`,
+/// `L42-L50` or `L42C5` (the first line of a range). `None` for any other
+/// fragment, and for line 0.
+fn source_line_fragment(fragment: &str) -> Option<u32> {
+    let rest = fragment.strip_prefix(['L', 'l'])?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (digits, after) = rest.split_at(end);
+    let tail_ok = after.is_empty() || after.starts_with('-') || after.starts_with(['C', 'c']);
+    if !tail_ok {
+        return None;
+    }
+    digits.parse().ok().filter(|&line| line > 0)
+}
+
+/// Where a clicked source link points (devlog 186): the file, resolved
+/// against the document's folder, and the line its `#L42` fragment names.
+fn source_link_target(link: &str, document_dir: &Path) -> Result<(PathBuf, Option<u32>), String> {
+    let (destination, fragment) = split_link_fragment(link);
+    let path = resolve_local_link_path(destination, document_dir)
+        .map_err(|error| format!("Unable to open {link}: {error}"))?
+        .ok_or_else(|| format!("Unable to open {link}"))?;
+    if !path.exists() {
+        return Err(format!(
+            "Unable to open {link}: {} does not exist",
+            path.display()
+        ));
+    }
+    Ok((path, fragment.and_then(source_line_fragment)))
 }
 
 fn has_markdown_extension(path: &Path) -> bool {
@@ -7213,6 +7261,27 @@ impl MarkdownApp {
         });
     }
 
+    /// Open the file a source link points at (devlog 186): a folder, an
+    /// image or another binary with its default program, anything else in a
+    /// text editor at `line` when the editor takes one. Whether the file
+    /// reads as text is checked on the launch thread.
+    fn open_source_file(&self, path: PathBuf, line: Option<u32>, ctx: &egui::Context) {
+        let binary = path.is_dir() || desktop_launch::has_binary_extension(&path);
+        let what = if binary {
+            "with its default program"
+        } else {
+            "in an editor"
+        };
+        self.launch_in_background(path, ctx, what, move |path| {
+            let platform = desktop_launch::DesktopPlatform::current();
+            if binary || !desktop_launch::looks_like_text(path) {
+                return vec![desktop_launch::default_app_launch(path, platform)];
+            }
+            let env = desktop_launch::EditorEnv::from_system(platform);
+            desktop_launch::editor_launches_at(path, line, &env, platform)
+        });
+    }
+
     fn launch_in_background(
         &self,
         path: PathBuf,
@@ -8512,12 +8581,26 @@ impl MarkdownApp {
         if tab.resolve_wikilinks(&self.file_explorer) && self.file_explorer.request_folder_notes() {
             ui.ctx().request_repaint();
         }
+        let mut source_file = None;
         if let Some(clicked_link) = tab.check_link_hooks() {
-            (open_in_new_tab, navigation_error) = if wikilink_target(&clicked_link).is_some() {
-                handle_wikilink_click(tab, &clicked_link, ctrl_held)
+            if wikilink_target(&clicked_link).is_some() {
+                (open_in_new_tab, navigation_error) =
+                    handle_wikilink_click(tab, &clicked_link, ctrl_held);
+            } else if is_local_source_link(&clicked_link) {
+                // A file the viewer does not show opens in another program
+                // (devlog 186), with or without Ctrl.
+                let document_dir = tab.path.parent().unwrap_or_else(|| Path::new("."));
+                match source_link_target(&clicked_link, document_dir) {
+                    Ok(target) => source_file = Some(target),
+                    Err(error) => navigation_error = Some(error),
+                }
             } else {
-                handle_local_link_click(tab, &clicked_link, ctrl_held)
-            };
+                (open_in_new_tab, navigation_error) =
+                    handle_local_link_click(tab, &clicked_link, ctrl_held);
+            }
+        }
+        if let Some((path, line)) = source_file {
+            self.open_source_file(path, line, ui.ctx());
         }
 
         if let Some(error) = navigation_error {
@@ -16729,6 +16812,88 @@ mod tests {
         assert_eq!(change_count_label(3, None), "3 changes");
         assert_eq!(change_count_label(3, Some(1)), "2 of 3");
         assert_eq!(change_count_label(1, Some(0)), "1 of 1");
+    }
+
+    #[test]
+    fn links_to_files_the_viewer_does_not_show_are_source_links() {
+        for link in [
+            "src/main.rs",
+            "src/main.rs#L42",
+            "./Cargo.toml",
+            "../scripts/check.sh?x=1",
+            "Makefile",
+            "shot.png",
+            "docs/",
+            // A file URL names a local path only in the platform's own form.
+            if cfg!(windows) {
+                "file:///C:/Windows/win.ini"
+            } else {
+                "file:///etc/hosts"
+            },
+        ] {
+            assert!(is_local_source_link(link), "{link}");
+        }
+        for link in [
+            "notes.md",
+            "notes.md#intro",
+            "readme.txt",
+            "#heading",
+            "https://example.com/a.rs",
+            "mailto:a@b.c",
+            "//host/a.rs",
+            "?only=query",
+        ] {
+            assert!(!is_local_source_link(link), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_line_fragment_names_its_first_line() {
+        assert_eq!(source_line_fragment("L42"), Some(42));
+        assert_eq!(source_line_fragment("L42-L50"), Some(42));
+        assert_eq!(source_line_fragment("L42-50"), Some(42));
+        assert_eq!(source_line_fragment("L7C3"), Some(7));
+        assert_eq!(source_line_fragment("l9"), Some(9));
+        assert_eq!(source_line_fragment("L0"), None);
+        assert_eq!(source_line_fragment("L"), None);
+        assert_eq!(source_line_fragment("L4x"), None);
+        assert_eq!(source_line_fragment("intro"), None);
+        assert_eq!(source_line_fragment("Lines"), None);
+    }
+
+    #[test]
+    fn a_source_link_resolves_against_the_document_folder() {
+        let root = std::env::temp_dir().join(format!("md-viewer-186-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("my main.rs"), "fn main() {}\n").unwrap();
+        let docs = root.join("docs");
+        assert_eq!(
+            source_link_target("../src/my%20main.rs#L42-L50", &docs),
+            Ok((docs.join("../src/my main.rs"), Some(42)))
+        );
+        assert_eq!(
+            source_link_target("../src/my%20main.rs#intro", &docs),
+            Ok((docs.join("../src/my main.rs"), None))
+        );
+        let missing = source_link_target("../src/gone.rs", &docs).unwrap_err();
+        assert!(missing.contains("does not exist"), "{missing}");
+        // The document's links hook them, as they hook Markdown links.
+        let links = parse_local_links(
+            "[main](../src/my%20main.rs#L42) [notes](notes.md) [web](https://x.y/a.rs)",
+            &docs.join("plan.md"),
+        );
+        assert!(
+            links.contains(&"../src/my%20main.rs#L42".to_owned()),
+            "{links:?}"
+        );
+        assert!(links.contains(&"notes.md".to_owned()), "{links:?}");
+        assert!(
+            !links.iter().any(|link| link.starts_with("https")),
+            "{links:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
