@@ -71,6 +71,9 @@ Click an image to open it enlarged.
 | Enter or ↓ | Jump to the next match in the current document |
 | Shift+Enter or ↑ | Jump to the previous match in the current document |
 | Esc | Close the find bar and clear highlights |
+| Alt+C | Match case (the bar's **Aa** toggle) |
+| Alt+W | Whole word (**ab**) |
+| Alt+R | Regular expression (**.\***); an invalid pattern turns the field red |
 
 The find bar also has on-screen `↑` and `↓` buttons next to the match count for mouse navigation.
 
