@@ -360,6 +360,14 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Number the lines of code blocks in a gutter on their left. Off by
+    /// default. The numbers are painted, not text, so selecting the code or
+    /// its copy button never includes them.
+    pub fn code_line_numbers(mut self, enabled: bool) -> Self {
+        self.options.code_line_numbers = enabled;
+        self
+    }
+
     /// Parse a leading `---` block as YAML frontmatter and render it as a
     /// key/value table instead of as document content.
     ///

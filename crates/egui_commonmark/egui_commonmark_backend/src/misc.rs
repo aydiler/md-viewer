@@ -104,6 +104,10 @@ pub struct CommonMarkOptions<'f> {
     /// requested, so opening a document does not tell an image host who read
     /// it or when (#289). Local and `data:` images are unaffected.
     pub load_remote_images: bool,
+    /// Number the lines of code blocks in a gutter on their left (devlog
+    /// 189). Off by default. The numbers are painted, not text: selecting the
+    /// code or its copy button never includes them.
+    pub code_line_numbers: bool,
 }
 
 impl std::fmt::Debug for CommonMarkOptions<'_> {
@@ -139,6 +143,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("details", &self.details)
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
+            .field("code_line_numbers", &self.code_line_numbers)
             .finish()
     }
 }
@@ -170,6 +175,7 @@ impl Default for CommonMarkOptions<'_> {
             details: false,
             math_scale: 1.0,
             load_remote_images: true,
+            code_line_numbers: false,
         }
     }
 }
@@ -1757,7 +1763,14 @@ impl CodeBlock {
             // Don't wrap code block text - use horizontal scroll instead
             job.wrap.max_width = f32::INFINITY;
 
-            crate::elements::code_block(ui, &self.content, job, max_width, id)
+            crate::elements::code_block_with_line_numbers(
+                ui,
+                &self.content,
+                job,
+                max_width,
+                id,
+                options.code_line_numbers,
+            )
         })
         .inner
         .into()
