@@ -77,6 +77,17 @@ Click an image to open it enlarged.
 
 The find bar also has on-screen `↑` and `↓` buttons next to the match count for mouse navigation.
 
+## Search in Folder
+
+| Shortcut | Action |
+|----------|--------|
+| Ctrl+Shift+F | Search every note of the open folder (again: close) |
+| ↑ / ↓ | Move the selection |
+| Enter | Open the selected match in the current tab, with the find bar on it |
+| Ctrl+Enter | Open it in a new tab |
+| Alt+C / Alt+W / Alt+R | Match case / whole word / regular expression, shared with the find bar |
+| Esc | Close |
+
 ## View
 
 | Shortcut | Action |

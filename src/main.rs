@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 mod desktop_launch;
 mod export_html;
+mod folder_search;
 mod heading_slug;
 mod reload_diff;
 mod system_fonts;
@@ -6137,6 +6138,8 @@ struct MarkdownApp {
     // Find-bar state (current-document search)
     search: SearchState,
     quick_open: QuickOpenState,
+    /// Search in Folder (Ctrl+Shift+F, devlog 190).
+    folder_search: folder_search::FolderSearchState,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -6435,6 +6438,7 @@ impl MarkdownApp {
                 }
             },
             quick_open: QuickOpenState::default(),
+            folder_search: folder_search::FolderSearchState::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -9424,6 +9428,7 @@ impl MarkdownApp {
     /// are walked in the background if they are not listed yet, and the
     /// palette's list fills in when the walk lands (devlog 158).
     fn open_quick_open(&mut self) {
+        self.folder_search.is_open = false;
         self.file_explorer.request_folder_notes();
         self.quick_open.is_open = true;
         self.quick_open.query.clear();
@@ -9432,6 +9437,294 @@ impl MarkdownApp {
         self.quick_open.entries_key = None;
         self.quick_open.ranked_query = None;
         self.quick_open.openings += 1;
+    }
+
+    /// Open Search in Folder (devlog 190), keeping the last query and its
+    /// results. The folder's notes are walked in the background if they are
+    /// not listed yet, as for Quick Open.
+    fn open_folder_search(&mut self) {
+        self.quick_open.is_open = false;
+        self.file_explorer.request_folder_notes();
+        self.folder_search.is_open = true;
+        self.folder_search.focus_requested = true;
+    }
+
+    /// Take a finished folder search and start the next one when the query,
+    /// the options or the folder's notes changed.
+    fn refresh_folder_search(&mut self, ctx: &egui::Context) {
+        let key = folder_search::FolderSearchKey {
+            query: self.folder_search.query.clone(),
+            options: self.search.options(),
+            root: self.file_explorer.root.clone(),
+            tree_version: self.file_explorer.tree_version,
+        };
+        let explorer = &self.file_explorer;
+        if let Some(wait) = self
+            .folder_search
+            .update(key, || explorer.note_paths(), Instant::now())
+        {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Open a folder search hit: its file in the current tab (a new one with
+    /// Ctrl), then the find bar with the same query, on that occurrence.
+    fn open_folder_search_hit(&mut self, path: PathBuf, occurrence: usize, new_tab: bool) {
+        self.folder_search.is_open = false;
+        if new_tab {
+            self.open_in_new_tab(path.clone());
+        } else {
+            self.navigate_active_tab_to(&path);
+        }
+        self.search.query = self.folder_search.query.clone();
+        self.search.is_open = true;
+        // Rebuild now, on the text just loaded, and land on the hit's
+        // occurrence instead of the first match.
+        self.search.last_tab = None;
+        self.maybe_rebuild_search();
+        let matches = self
+            .tabs
+            .get(self.active_tab)
+            .map_or(0, |tab| tab.search_matches.len());
+        if matches > 0 {
+            self.search.active_match_index = occurrence.min(matches - 1);
+            self.scroll_to_active_match();
+        }
+    }
+
+    /// The Search in Folder panel (devlog 190): a query field with the find
+    /// bar's options, and the hits grouped by file. Returns what the user
+    /// asked for.
+    fn render_folder_search(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<folder_search::FolderSearchAction> {
+        use folder_search::FolderSearchAction;
+        if !self.folder_search.is_open {
+            return None;
+        }
+        self.refresh_folder_search(ctx);
+        let screen = ctx.content_rect();
+        let mut action = None;
+        egui::Area::new(egui::Id::unique("folder_search_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let response = ui.allocate_response(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(96));
+                if response.clicked() {
+                    action = Some(FolderSearchAction::Close);
+                }
+            });
+        let width = (screen.width() * 0.7).clamp(360.0, 760.0);
+        let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let walking = self.file_explorer.pending_note_walk.is_some();
+        let no_folder = self.file_explorer.root.is_none();
+        egui::Area::new(egui::Id::unique("folder_search"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(
+                screen.center().x - width / 2.0,
+                screen.top() + 60.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    let pattern_error = self.folder_search.results.pattern_error.clone();
+                    ui.horizontal(|ui| {
+                        let mut field = egui::TextEdit::singleline(&mut self.folder_search.query)
+                            .hint_text("Search the folder's notes")
+                            .desired_width(ui.available_width() - 110.0);
+                        if pattern_error.is_some() {
+                            field = field.text_color(ui.visuals().error_fg_color);
+                        }
+                        let input = ui.add(field);
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            "Folder Search: Input",
+                            "textbox",
+                            &input,
+                            None,
+                        );
+                        if input.changed() {
+                            self.folder_search.edited_at = Some(Instant::now());
+                        }
+                        if self.folder_search.focus_requested {
+                            input.request_focus();
+                            self.folder_search.focus_requested = false;
+                        } else if !input.has_focus() && action.is_none() {
+                            input.request_focus();
+                        }
+                        // The find bar's options (devlog 187), shared with it.
+                        for (on, label, hover, name) in [
+                            (
+                                &mut self.search.case_sensitive,
+                                "Aa",
+                                "Match case (Alt+C)",
+                                "Folder Search: Match Case",
+                            ),
+                            (
+                                &mut self.search.whole_word,
+                                "ab",
+                                "Whole word (Alt+W)",
+                                "Folder Search: Whole Word",
+                            ),
+                            (
+                                &mut self.search.regex,
+                                ".*",
+                                "Regular expression (Alt+R)",
+                                "Folder Search: Regex",
+                            ),
+                        ] {
+                            let toggle = ui
+                                .selectable_label(*on, egui::RichText::new(label).monospace())
+                                .on_hover_text(hover);
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                name,
+                                "checkbox",
+                                &toggle,
+                                Some(if *on { "checked" } else { "unchecked" }),
+                            );
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = name;
+                            if toggle.clicked() {
+                                *on = !*on;
+                            }
+                        }
+                    });
+                    let state = &mut self.folder_search;
+                    let results = &state.results;
+                    let status = if no_folder {
+                        "Open a folder to search it".to_owned()
+                    } else if pattern_error.is_some() {
+                        "Invalid pattern".to_owned()
+                    } else if state.query.is_empty() {
+                        "Type to search every note of the folder".to_owned()
+                    } else if state.searching() || walking {
+                        "Searching…".to_owned()
+                    } else if results.total == 0 {
+                        "No match".to_owned()
+                    } else {
+                        let files = results.files.len();
+                        let mut text = format!(
+                            "{} {} in {} {}",
+                            results.total,
+                            if results.total == 1 {
+                                "match"
+                            } else {
+                                "matches"
+                            },
+                            files,
+                            if files == 1 { "file" } else { "files" }
+                        );
+                        if results.truncated {
+                            text.push_str(" (first ones shown)");
+                        }
+                        text
+                    };
+                    let status = ui.weak(status);
+                    if let Some(error) = &pattern_error {
+                        status.on_hover_text(error);
+                    }
+                    ui.separator();
+                    let mark = ui.visuals().hyperlink_color;
+                    let selected_mark = ui.visuals().selection.stroke.color;
+                    let weak = ui.visuals().weak_text_color();
+                    let strong = ui.visuals().strong_text_color();
+                    let body = egui::TextStyle::Body.resolve(ui.style());
+                    let mut clicked = None;
+                    // Sized for the rows up front, as Quick Open's list: a
+                    // scroll area otherwise takes its height from the last
+                    // frame's content, and an idle window draws no frame
+                    // after the results land.
+                    let row_height = (ui.text_style_height(&egui::TextStyle::Body)
+                        + 2.0 * ui.spacing().button_padding.y)
+                        .max(ui.spacing().interact_size.y)
+                        + ui.spacing().item_spacing.y;
+                    let lines = results.files.len() + results.row_count();
+                    let list_height = (lines as f32 * row_height).min(420.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .min_scrolled_height(list_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let mut row = 0usize;
+                            for file in &results.files {
+                                let more = file.total.saturating_sub(file.hits.len());
+                                let mut header = format!("{}  ({})", file.shown, file.total);
+                                if more > 0 {
+                                    header = format!(
+                                        "{}  ({}, {} not listed)",
+                                        file.shown, file.total, more
+                                    );
+                                }
+                                ui.label(egui::RichText::new(header).color(strong).strong());
+                                for hit in &file.hits {
+                                    let selected = row == state.selected;
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        &format!("{:>5}  ", hit.line_number),
+                                        0.0,
+                                        egui::TextFormat::simple(body.clone(), weak),
+                                    );
+                                    append_marked(
+                                        &mut job,
+                                        &hit.excerpt,
+                                        0.0,
+                                        std::slice::from_ref(&hit.mark),
+                                        egui::TextFormat::simple(
+                                            body.clone(),
+                                            ui.visuals().text_color(),
+                                        ),
+                                        if selected { selected_mark } else { mark },
+                                    );
+                                    let response = ui.add(
+                                        egui::Button::selectable(selected, job)
+                                            .min_size(egui::vec2(ui.available_width(), 0.0)),
+                                    );
+                                    #[cfg(feature = "mcp")]
+                                    self.mcp_bridge.register_widget(
+                                        &format!(
+                                            "Folder Search: {}:{}",
+                                            file.shown, hit.line_number
+                                        ),
+                                        "button",
+                                        &response,
+                                        selected.then_some("selected"),
+                                    );
+                                    if selected && state.scroll_to_selected {
+                                        response.scroll_to_me(None);
+                                    }
+                                    if response.clicked() {
+                                        clicked = Some((file.path.clone(), hit.occurrence));
+                                    }
+                                    row += 1;
+                                }
+                            }
+                        });
+                    state.scroll_to_selected = false;
+                    if let Some((path, occurrence)) = clicked {
+                        action = Some(FolderSearchAction::Open {
+                            path,
+                            occurrence,
+                            new_tab: ctrl_held,
+                        });
+                    }
+                });
+            });
+        action
+    }
+
+    fn apply_folder_search(&mut self, action: folder_search::FolderSearchAction) {
+        match action {
+            folder_search::FolderSearchAction::Close => self.folder_search.is_open = false,
+            folder_search::FolderSearchAction::Open {
+                path,
+                occurrence,
+                new_tab,
+            } => self.open_folder_search_hit(path, occurrence, new_tab),
+        }
     }
 
     fn apply_quick_open(&mut self, action: QuickOpenAction) {
@@ -10428,7 +10721,10 @@ impl eframe::App for MarkdownApp {
         // by each key event's own modifiers (devlog 182). The key and the
         // letter X11 sends with it are taken out here, before the find field,
         // which has the focus, could type the letter.
-        if self.search.is_open && self.lightbox.is_none() && !self.quick_open.is_open {
+        if (self.search.is_open || self.folder_search.is_open)
+            && self.lightbox.is_none()
+            && !self.quick_open.is_open
+        {
             let toggled: Vec<egui::Key> = key_presses(&raw_input.events)
                 .into_iter()
                 .filter(|(_, m)| m.alt && !m.ctrl && !m.command)
@@ -10742,6 +11038,10 @@ impl eframe::App for MarkdownApp {
         let mut quick_open_move: i32 = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
+        let mut open_folder_search = false;
+        let mut close_folder_search = false;
+        let mut folder_search_move: i32 = 0;
+        let mut folder_search_enter: Option<bool> = None;
 
         // Ctrl+/- zoom: applies to lightbox when open, document otherwise.
         // Steps are multiplicative (×1.25) like browsers and the lightbox.
@@ -10783,6 +11083,7 @@ impl eframe::App for MarkdownApp {
         // Enter see it, and matched on the key event's own modifiers.
         if self.lightbox.is_none()
             && !self.quick_open.is_open
+            && !self.folder_search.is_open
             && ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -10808,6 +11109,24 @@ impl eframe::App for MarkdownApp {
                 // The quick-open palette takes the keyboard while it is open:
                 // its keys only, no document shortcuts or scrolling (devlog
                 // 158).
+                // Search in Folder takes the keyboard the same way (devlog 190).
+                if self.folder_search.is_open {
+                    if i.key_pressed(egui::Key::Escape)
+                        || chord(egui::Key::F, |m| m.ctrl && m.shift)
+                    {
+                        close_folder_search = true;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        folder_search_move += 1;
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        folder_search_move -= 1;
+                    }
+                    if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
+                        folder_search_enter = Some(m.ctrl || m.command);
+                    }
+                    return;
+                }
                 if self.quick_open.is_open {
                     if i.key_pressed(egui::Key::Escape) || chord(egui::Key::P, |m| m.ctrl) {
                         close_quick_open = true;
@@ -10826,6 +11145,10 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
+                }
+                // Ctrl+Shift+F: search in folder
+                if chord(egui::Key::F, |m| m.ctrl && m.shift) {
+                    open_folder_search = true;
                 }
                 // Ctrl+O: Open file
                 if chord(egui::Key::O, |m| m.ctrl && !m.shift) {
@@ -11010,6 +11333,20 @@ impl eframe::App for MarkdownApp {
         if let Some(new_tab) = quick_open_enter {
             if let Some(target) = self.quick_open.target(self.quick_open.selected) {
                 self.apply_quick_open(QuickOpenAction::Open { target, new_tab });
+            }
+        }
+        if open_folder_search {
+            self.open_folder_search();
+        }
+        if close_folder_search {
+            self.folder_search.is_open = false;
+        }
+        if folder_search_move != 0 {
+            self.folder_search.move_selection(folder_search_move);
+        }
+        if let Some(new_tab) = folder_search_enter {
+            if let Some((path, occurrence)) = self.folder_search.selected_hit() {
+                self.open_folder_search_hit(path, occurrence, new_tab);
             }
         }
 
@@ -11232,6 +11569,14 @@ impl eframe::App for MarkdownApp {
                     {
                         self.search.is_open = true;
                         self.search.focus_requested = true;
+                        ui.close();
+                    }
+
+                    if ui
+                        .add(egui::Button::new("Search in Folder...").shortcut_text("Ctrl+Shift+F"))
+                        .clicked()
+                    {
+                        self.open_folder_search();
                         ui.close();
                     }
 
@@ -11968,6 +12313,10 @@ impl eframe::App for MarkdownApp {
         // Quick-open palette (Ctrl+P)
         if let Some(action) = self.render_quick_open(ctx) {
             self.apply_quick_open(action);
+        }
+        // Search in Folder (Ctrl+Shift+F)
+        if let Some(action) = self.render_folder_search(ctx) {
+            self.apply_folder_search(action);
         }
 
         // Drag and drop overlay

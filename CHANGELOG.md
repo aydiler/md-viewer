@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Search every note of the open folder (#379).** Ctrl+F searched one document and Ctrl+P only file names and headings: to find where a word is used across an agent's notes you opened them one by one. Search in Folder (Ctrl+Shift+F, or File → Search in Folder…) lists every match in the folder, grouped by file with its line, and opens the one you pick with the find bar on it. Match case, whole word and regular expressions work as in the find bar.
 - **Line numbers beside code blocks (#378).** When an agent's report pointed at "line 40" of a snippet, the only way to find it was to count. View → Code Line Numbers numbers the lines of every code block in a gutter on its left; selecting or copying the code leaves the numbers out. Off by default, and remembered.
 - **Copy a link to a heading (#377).** Right-click a heading in the outline for Copy Link to Heading (`#setup-1`) or Copy Link with File (the document's path and the heading). The link is the one GitHub and md-viewer's HTML export give the heading, so it works there too; a link to the second of two headings with the same name (`#setup-1`) now reaches it in md-viewer as well.
 
