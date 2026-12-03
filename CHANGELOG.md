@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Line numbers beside code blocks (#PR).** When an agent's report pointed at "line 40" of a snippet, the only way to find it was to count. View → Code Line Numbers numbers the lines of every code block in a gutter on its left; selecting or copying the code leaves the numbers out. Off by default, and remembered.
+- **Line numbers beside code blocks (#378).** When an agent's report pointed at "line 40" of a snippet, the only way to find it was to count. View → Code Line Numbers numbers the lines of every code block in a gutter on its left; selecting or copying the code leaves the numbers out. Off by default, and remembered.
 - **Copy a link to a heading (#377).** Right-click a heading in the outline for Copy Link to Heading (`#setup-1`) or Copy Link with File (the document's path and the heading). The link is the one GitHub and md-viewer's HTML export give the heading, so it works there too; a link to the second of two headings with the same name (`#setup-1`) now reaches it in md-viewer as well.
 
 ## [0.3.21] - 2026-12-03
