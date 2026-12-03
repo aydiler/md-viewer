@@ -26,6 +26,7 @@ use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
+mod backlinks;
 mod desktop_launch;
 mod export_html;
 mod folder_search;
@@ -2443,7 +2444,18 @@ impl FolderNotes {
                 }
             }
         }
+        Self {
+            entries_read,
+            truncated,
+            ..Self::from_paths(root, notes)
+        }
+    }
+
+    /// The notes `notes` under `root`, as a walk that found them would list
+    /// them: what the backlinks scan (devlog 193) resolves wikilinks against.
+    fn from_paths(root: &Path, mut notes: Vec<PathBuf>) -> Self {
         notes.sort_unstable();
+        notes.dedup();
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, path) in notes.iter().enumerate() {
             let name = path.file_name().unwrap_or_default();
@@ -2456,8 +2468,8 @@ impl FolderNotes {
             root: root.to_path_buf(),
             notes,
             by_name,
-            entries_read,
-            truncated,
+            entries_read: 0,
+            truncated: false,
             stale: false,
         }
     }
@@ -6368,6 +6380,8 @@ struct MarkdownApp {
     quick_open: QuickOpenState,
     /// Search in Folder (Ctrl+Shift+F, devlog 190).
     folder_search: folder_search::FolderSearchState,
+    /// The outline's "Linked from" section (devlog 193).
+    backlinks: backlinks::BacklinksState,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -6678,6 +6692,7 @@ impl MarkdownApp {
             },
             quick_open: QuickOpenState::default(),
             folder_search: folder_search::FolderSearchState::default(),
+            backlinks: backlinks::BacklinksState::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -8169,6 +8184,8 @@ impl MarkdownApp {
         if !self.outline_shown() {
             return;
         }
+        self.refresh_backlinks(ctx);
+        let mut backlink_open = None;
         // Panel::id in egui 0.37: parent scope id combined with the salt.
         let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("outline"));
         let sizing = SidebarSizing::begin(
@@ -8207,6 +8224,15 @@ impl MarkdownApp {
                 }),
             )
             .show(ui, |ui| {
+                // "Linked from" (devlog 193): shown first, so it takes the
+                // panel's bottom before the headings' list fills the rest.
+                if self.backlinks.visible() {
+                    egui::Panel::bottom("backlinks")
+                        .resizable(false)
+                        .exact_size(self.backlinks.panel_height() + 8.0)
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+                        .show(ui, |ui| backlink_open = self.backlinks.show(ui));
+                }
                 // Expand/Collapse All buttons (only if there are nested headers)
                 let has_nested = any_header_has_children(&tab.outline_headers);
                 if has_nested {
@@ -8559,6 +8585,56 @@ impl MarkdownApp {
                         "Unable to copy section \"{title}\": the edited text no longer has this heading"
                     ));
                 }
+            }
+        }
+        if let Some(open) = backlink_open {
+            self.open_backlink(open);
+        }
+    }
+
+    /// Take a finished backlinks scan and start the next one when the
+    /// folder, its notes or the document changed (devlog 193). The folder's
+    /// notes are walked first, as for Quick Open.
+    fn refresh_backlinks(&mut self, ctx: &egui::Context) {
+        let document = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| !tab.is_stdin())
+            .map(|tab| tab.path.clone());
+        let key = self
+            .file_explorer
+            .root
+            .clone()
+            .zip(document)
+            .map(|(root, document)| backlinks::BacklinksKey {
+                root,
+                tree_version: self.file_explorer.tree_version,
+                document,
+            });
+        if key.as_ref().is_some_and(|key| !self.backlinks.has(key)) {
+            self.file_explorer.request_folder_notes();
+        }
+        let walking = self.file_explorer.pending_note_walk.is_some();
+        let explorer = &self.file_explorer;
+        if let Some(wait) = self
+            .backlinks
+            .update(key, walking, || explorer.note_paths())
+        {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Open a backlink's note as an Explorer click does (a new tab with
+    /// Ctrl) and bring the link to the reading line.
+    fn open_backlink(&mut self, open: backlinks::BacklinkOpen) {
+        if open.new_tab {
+            self.open_in_new_tab(open.path.clone());
+        } else {
+            self.navigate_active_tab_to(&open.path);
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.path == open.path {
+                tab.jump_to_source(open.offset);
             }
         }
     }

@@ -1,0 +1,659 @@
+//! "Linked from" (devlog 193): the notes of the open folder that link to the
+//! current document, listed at the bottom of the outline sidebar.
+//!
+//! A `backlinks` thread reads every note of the folder
+//! (`FileExplorer::note_paths`) and resolves its links the way a click
+//! would: a Markdown link as `Tab::resolve_link` does
+//! (`resolve_local_link_path`, then canonical), a `[[wikilink]]` as
+//! `Tab::resolve_wikilinks` does (`resolve_wikilink` over a `NoteIndex` of
+//! the same notes). A link whose file is the document is a backlink; a
+//! note's links to itself are not.
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pulldown_cmark::{Event, LinkType, Tag};
+
+use crate::folder_search::{excerpt_with, shown_path};
+use crate::{
+    resolve_local_link_path, resolve_wikilink, split_wikilink, FolderNotes, NoteIndex,
+    HEADING_SCAN_MAX_BYTES,
+};
+
+/// At most this many backlinks are listed.
+pub(crate) const BACKLINKS_MAX: usize = 500;
+/// Characters of context kept on each side of a link in its excerpt.
+const BACKLINK_EXCERPT_CONTEXT: usize = 30;
+
+/// One link to the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Backlink {
+    /// The linking note, canonical.
+    pub(crate) path: PathBuf,
+    /// Its path relative to the folder's root, shown on hover.
+    pub(crate) shown: String,
+    /// Its file name.
+    pub(crate) name: String,
+    pub(crate) line_number: usize,
+    /// The link's first byte in the note, where a click lands.
+    pub(crate) offset: usize,
+    /// The link's line, cut to some context around it.
+    pub(crate) excerpt: String,
+    /// The link's bytes in `excerpt`.
+    pub(crate) mark: Range<usize>,
+}
+
+/// What one scan found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BacklinkResults {
+    pub(crate) links: Vec<Backlink>,
+    /// `BACKLINKS_MAX` was reached: later notes were not read.
+    pub(crate) truncated: bool,
+    /// Notes left out for being larger than `HEADING_SCAN_MAX_BYTES`.
+    pub(crate) skipped_large: usize,
+}
+
+/// The explicit links of `content`: each destination (a wikilink's as the
+/// renderer gives it, `[[target]]`) with its source range. Bare mentions of
+/// a file name, which the viewer also makes clickable, are not links here.
+fn links_in(content: &str) -> Vec<(String, Range<usize>)> {
+    // The wikilinks the viewer draws come from its own parse (LESSONS:
+    // bracketed prose and `\(…\)` math are no wikilinks there); this parse
+    // only gives their places.
+    let drawn: HashSet<String> = if content.contains("[[") {
+        egui_commonmark_extended::wikilink_destinations(content, true, true)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut links = Vec::new();
+    for (event, range) in
+        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+    {
+        match event {
+            Event::Start(Tag::Link {
+                link_type: LinkType::WikiLink { .. },
+                dest_url,
+                ..
+            })
+            | Event::Start(Tag::Image {
+                link_type: LinkType::WikiLink { .. },
+                dest_url,
+                ..
+            }) => {
+                let destination = egui_commonmark_extended::wikilink_destination(&dest_url);
+                if drawn.contains(&destination) {
+                    links.push((destination, range));
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                links.push((dest_url.into_string(), range));
+            }
+            _ => {}
+        }
+    }
+    links
+}
+
+/// The file a link of a note in `note_dir` leads to, canonical.
+fn link_target(destination: &str, note_dir: &Path, index: &NoteIndex<'_>) -> Option<PathBuf> {
+    if let Some((note, _heading)) = split_wikilink(destination) {
+        // `[[#Heading]]` is the note itself.
+        if note.is_empty() {
+            return None;
+        }
+        return resolve_wikilink(note, note_dir, Some(index));
+    }
+    resolve_local_link_path(destination, note_dir)
+        .ok()
+        .flatten()?
+        .canonicalize()
+        .ok()
+}
+
+/// Whether `content` can link to a file named `stem`: a link names it, unless
+/// it is percent-encoded. Spares parsing the notes that cannot.
+fn may_link_to(content: &str, stem: &str) -> bool {
+    content.contains('%') || content.to_lowercase().contains(stem)
+}
+
+/// The links in `paths` (notes under `root`, read from disk) to `document`.
+/// Stops early, returning `None`, once `cancel` is set.
+pub(crate) fn find_backlinks(
+    document: &Path,
+    paths: &[PathBuf],
+    root: &Path,
+    cancel: &AtomicBool,
+) -> Option<BacklinkResults> {
+    let mut results = BacklinkResults::default();
+    let Ok(document) = document.canonicalize() else {
+        return Some(results);
+    };
+    let stem = document
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let notes = FolderNotes::from_paths(root, paths.to_vec());
+    let index = NoteIndex::new(root, &[], Some(&notes));
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > HEADING_SCAN_MAX_BYTES {
+            results.skipped_large += 1;
+            continue;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if canonical == document {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if !may_link_to(&content, &stem) {
+            continue;
+        }
+        let note_dir = path.parent().unwrap_or(root);
+        for (destination, range) in links_in(&content) {
+            if link_target(&destination, note_dir, &index).as_deref() != Some(document.as_path()) {
+                continue;
+            }
+            if results.links.len() == BACKLINKS_MAX {
+                results.truncated = true;
+                return Some(results);
+            }
+            // A link's text can run onto the next line: the excerpt is the
+            // line it starts on.
+            let end = content[range.start..range.end]
+                .find('\n')
+                .map_or(range.end, |i| range.start + i);
+            let (excerpt, mark) =
+                excerpt_with(&content, range.start, end, BACKLINK_EXCERPT_CONTEXT);
+            results.links.push(Backlink {
+                path: canonical.clone(),
+                shown: shown_path(path, Some(root)),
+                name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                line_number: content[..range.start].matches('\n').count() + 1,
+                offset: range.start,
+                excerpt,
+                mark,
+            });
+        }
+    }
+    Some(results)
+}
+
+/// What the backlinks were found for: a new scan is needed when this changes.
+/// An edit to a note that does not add or remove one leaves it as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BacklinksKey {
+    pub(crate) root: PathBuf,
+    pub(crate) tree_version: u64,
+    pub(crate) document: PathBuf,
+}
+
+impl BacklinksKey {
+    /// Whether both are for the same document in the same folder, whatever
+    /// the folder's notes.
+    fn same_document(&self, other: &Self) -> bool {
+        self.root == other.root && self.document == other.document
+    }
+}
+
+/// A `backlinks` thread in flight.
+struct PendingScan {
+    key: BacklinksKey,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<Option<BacklinkResults>>,
+}
+
+/// The "Linked from" section's state, on `MarkdownApp`.
+#[derive(Default)]
+pub(crate) struct BacklinksState {
+    /// What the section is for this frame: `None` with no folder open or a
+    /// document read from standard input, and then the section is not shown.
+    current: Option<BacklinksKey>,
+    results: BacklinkResults,
+    results_key: Option<BacklinksKey>,
+    pending: Option<PendingScan>,
+    /// The section's height when it was last drawn: its panel is given that
+    /// height (`panel_height`), since a bottom panel neither grows to its
+    /// content (a scroll area in it takes the room it is given) nor shrinks.
+    height: f32,
+}
+
+/// A backlink clicked: open `path` and land on `offset`.
+pub(crate) struct BacklinkOpen {
+    pub(crate) path: PathBuf,
+    pub(crate) offset: usize,
+    pub(crate) new_tab: bool,
+}
+
+impl BacklinksState {
+    /// Whether the results, or the scan running, are for `key`.
+    pub(crate) fn has(&self, key: &BacklinksKey) -> bool {
+        self.results_key.as_ref() == Some(key)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.key == *key)
+    }
+
+    /// Take a finished scan's results, and start a scan for `key` unless the
+    /// results or the running scan are for it. A running scan for another key
+    /// is cancelled. While `walking` (the folder's notes are being walked)
+    /// nothing starts: the walk's end changes the key. Returns how long to
+    /// wait before calling again, if anything is left to do.
+    pub(crate) fn update(
+        &mut self,
+        key: Option<BacklinksKey>,
+        walking: bool,
+        paths: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Option<Duration> {
+        if let Some(pending) = &self.pending {
+            match pending.receiver.try_recv() {
+                Ok(Some(results)) => {
+                    self.results_key = Some(pending.key.clone());
+                    self.results = results;
+                    self.pending = None;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => self.pending = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.current = key.clone();
+        let Some(key) = key else {
+            if let Some(pending) = self.pending.take() {
+                pending.cancel.store(true, Ordering::Relaxed);
+            }
+            return None;
+        };
+        if self.results_key.as_ref() == Some(&key) {
+            return None;
+        }
+        if let Some(pending) = &self.pending {
+            if pending.key == key {
+                return Some(Duration::from_millis(50));
+            }
+            pending.cancel.store(true, Ordering::Relaxed);
+            self.pending = None;
+        }
+        if walking {
+            return Some(Duration::from_millis(100));
+        }
+        let paths = paths();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let thread_key = key.clone();
+        let thread_cancel = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("backlinks".to_owned())
+            .spawn(move || {
+                let results = find_backlinks(
+                    &thread_key.document,
+                    &paths,
+                    &thread_key.root,
+                    &thread_cancel,
+                );
+                let _ = tx.send(results);
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending = Some(PendingScan {
+                    key,
+                    cancel,
+                    receiver: rx,
+                });
+                Some(Duration::from_millis(50))
+            }
+            Err(error) => {
+                log::error!("Unable to start the backlinks scan: {error}");
+                self.results = BacklinkResults::default();
+                self.results_key = Some(key);
+                None
+            }
+        }
+    }
+
+    /// The results to show: the last ones for the current document, even
+    /// while a change to the folder's notes is scanned again.
+    fn shown(&self) -> Option<&BacklinkResults> {
+        let current = self.current.as_ref()?;
+        self.results_key
+            .as_ref()
+            .filter(|key| key.same_document(current))
+            .map(|_| &self.results)
+    }
+
+    /// Whether the section is shown: a folder is open and the document is a
+    /// file.
+    pub(crate) fn visible(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// The height to give the section's panel: what it took last frame.
+    pub(crate) fn panel_height(&self) -> f32 {
+        self.height
+    }
+
+    /// The section, recording its height; a change asks for another frame,
+    /// which gives the panel that height.
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> Option<BacklinkOpen> {
+        let shown = ui.vertical(|ui| self.show_section(ui));
+        let height = shown.response.rect.height();
+        if (height - self.height).abs() > 0.5 {
+            self.height = height;
+            ui.ctx().request_repaint();
+        }
+        shown.inner
+    }
+
+    /// The "Linked from" section, collapsible: one row per link, the note's
+    /// name and the link's line, its excerpt below. Returns the link clicked.
+    fn show_section(&self, ui: &mut egui::Ui) -> Option<BacklinkOpen> {
+        let results = self.shown();
+        let title = match results {
+            Some(results) if results.truncated => format!("Linked from ({}+)", results.links.len()),
+            Some(results) => format!("Linked from ({})", results.links.len()),
+            None => "Linked from".to_owned(),
+        };
+        let mut clicked = None;
+        egui::CollapsingHeader::new(title)
+            .id_salt("backlinks")
+            .default_open(true)
+            .show(ui, |ui| {
+                let Some(results) = results else {
+                    ui.weak("Searching…");
+                    return;
+                };
+                if results.links.is_empty() {
+                    ui.weak("No notes link here");
+                    return;
+                }
+                let max_height = (ui.ctx().content_rect().height() * 0.35).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("backlinks_list")
+                    .max_height(max_height)
+                    // Not the height the panel has so far: the content's.
+                    .min_scrolled_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for link in &results.links {
+                            let response = ui
+                                .add(
+                                    egui::Button::selectable(false, row_job(ui, link))
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                )
+                                .on_hover_text(format!("{}:{}", link.shown, link.line_number));
+                            if response.clicked() {
+                                clicked = Some(BacklinkOpen {
+                                    path: link.path.clone(),
+                                    offset: link.offset,
+                                    new_tab: ui.input(|i| i.modifiers.command),
+                                });
+                            }
+                        }
+                    });
+            });
+        clicked
+    }
+}
+
+/// A row's text: the note's name and the line, then the excerpt, smaller and
+/// weak, the link in the normal text colour.
+fn row_job(ui: &egui::Ui, link: &Backlink) -> egui::text::LayoutJob {
+    let style = ui.style();
+    let visuals = ui.visuals();
+    let body = egui::TextStyle::Body.resolve(style);
+    let small = egui::TextStyle::Small.resolve(style);
+    let format = |font_id: &egui::FontId, color| egui::TextFormat {
+        font_id: font_id.clone(),
+        color,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&link.name, 0.0, format(&body, visuals.text_color()));
+    job.append(
+        &format!("  {}\n", link.line_number),
+        0.0,
+        format(&body, visuals.weak_text_color()),
+    );
+    let mark = link.mark.clone();
+    job.append(
+        &link.excerpt[..mark.start],
+        0.0,
+        format(&small, visuals.weak_text_color()),
+    );
+    job.append(
+        &link.excerpt[mark.clone()],
+        0.0,
+        format(&small, visuals.text_color()),
+    );
+    job.append(
+        &link.excerpt[mark.end..],
+        0.0,
+        format(&small, visuals.weak_text_color()),
+    );
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Vec<PathBuf>) {
+        let root =
+            std::env::temp_dir().join(format!("md-viewer-backlinks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut paths = Vec::new();
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            paths.push(path);
+        }
+        let root = root.canonicalize().unwrap();
+        // Sorted, as `FileExplorer::note_paths` gives them.
+        let mut paths: Vec<PathBuf> = paths.iter().map(|p| p.canonicalize().unwrap()).collect();
+        paths.sort();
+        (root, paths)
+    }
+
+    fn scan(root: &Path, paths: &[PathBuf], document: &str) -> BacklinkResults {
+        find_backlinks(&root.join(document), paths, root, &AtomicBool::new(false)).unwrap()
+    }
+
+    /// (shown path, line) of each backlink.
+    fn rows(results: &BacklinkResults) -> Vec<(String, usize)> {
+        results
+            .links
+            .iter()
+            .map(|link| (link.shown.replace('\\', "/"), link.line_number))
+            .collect()
+    }
+
+    #[test]
+    fn markdown_links_resolve_relative_to_the_linking_note() {
+        let (root, paths) = folder(
+            "markdown",
+            &[
+                ("target.md", "# Target\n"),
+                ("a.md", "# A\n\nSee [the target](target.md).\n"),
+                ("sub/b.md", "Up: [target](../target.md)\n"),
+                ("sub/c.md", "Wrong folder: [target](target.md)\n"),
+                ("d.md", "Line 1\n\nA [section](target.md#setup) link.\n"),
+            ],
+        );
+        let results = scan(&root, &paths, "target.md");
+        assert_eq!(
+            rows(&results),
+            vec![
+                ("a.md".to_owned(), 3),
+                ("d.md".to_owned(), 3),
+                ("sub/b.md".to_owned(), 1),
+            ],
+            "sub/c.md links to sub/target.md, which does not exist"
+        );
+        let a = &results.links[0];
+        assert_eq!(a.excerpt, "See [the target](target.md).");
+        assert_eq!(&a.excerpt[a.mark.clone()], "[the target](target.md)");
+        assert_eq!(a.offset, "# A\n\nSee ".len());
+    }
+
+    #[test]
+    fn wikilinks_resolve_by_name_and_by_path() {
+        let (root, paths) = folder(
+            "wiki",
+            &[
+                ("notes/target.md", "# Target\n"),
+                ("a.md", "By name: [[target]]\n"),
+                (
+                    "deep/b.md",
+                    "With a path: [[notes/target]] and a heading [[Target#Setup]]\n",
+                ),
+                ("c.md", "Labelled: [[target|the target]]\n"),
+                ("other/target2.md", "[[target2]] is not it\n"),
+            ],
+        );
+        let results = scan(&root, &paths, "notes/target.md");
+        assert_eq!(
+            rows(&results),
+            vec![
+                ("a.md".to_owned(), 1),
+                ("c.md".to_owned(), 1),
+                ("deep/b.md".to_owned(), 1),
+                ("deep/b.md".to_owned(), 1),
+            ]
+        );
+        assert_eq!(
+            &results.links[2].excerpt[results.links[2].mark.clone()],
+            "[[notes/target]]"
+        );
+    }
+
+    #[test]
+    fn mentions_that_are_no_links_do_not_count() {
+        let (root, paths) = folder(
+            "mentions",
+            &[
+                ("target.md", "# Target\n"),
+                (
+                    "a.md",
+                    "The target, target.md and `target.md` are mentions.\n\n```\n[x](target.md)\n[[target]]\n```\n",
+                ),
+                ("b.md", "Math \\([[target]]\\) and an image ![t](target.md)\n"),
+            ],
+        );
+        assert_eq!(rows(&scan(&root, &paths, "target.md")), vec![]);
+    }
+
+    #[test]
+    fn a_notes_links_to_itself_are_left_out() {
+        let (root, paths) = folder(
+            "self",
+            &[
+                (
+                    "target.md",
+                    "# Target\n\n[top](#target) [me](target.md) [[target]]\n",
+                ),
+                ("a.md", "[[target]]\n"),
+            ],
+        );
+        assert_eq!(
+            rows(&scan(&root, &paths, "target.md")),
+            vec![("a.md".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_note_over_the_size_cap_is_skipped() {
+        let big = format!(
+            "[[target]]\n{}",
+            "x ".repeat((HEADING_SCAN_MAX_BYTES as usize) / 2 + 10)
+        );
+        let (root, paths) = folder(
+            "size",
+            &[
+                ("target.md", "# T\n"),
+                ("big.md", big.as_str()),
+                ("small.md", "[[target]]\n"),
+            ],
+        );
+        let results = scan(&root, &paths, "target.md");
+        assert_eq!(results.skipped_large, 1);
+        assert_eq!(rows(&results), vec![("small.md".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn a_percent_encoded_link_is_found() {
+        let (root, paths) = folder(
+            "encoded",
+            &[("my note.md", "# N\n"), ("a.md", "[n](my%20note.md)\n")],
+        );
+        assert_eq!(
+            rows(&scan(&root, &paths, "my note.md")),
+            vec![("a.md".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_scan_returns_nothing() {
+        let (root, paths) = folder(
+            "cancel",
+            &[("target.md", "# T\n"), ("a.md", "[[target]]\n")],
+        );
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            find_backlinks(&root.join("target.md"), &paths, &root, &cancel),
+            None
+        );
+    }
+
+    #[test]
+    fn the_state_scans_once_per_key_and_keeps_results_for_the_same_document() {
+        let (root, paths) = folder("state", &[("target.md", "# T\n"), ("a.md", "[[target]]\n")]);
+        let key = |tree_version| BacklinksKey {
+            root: root.clone(),
+            tree_version,
+            document: root.join("target.md"),
+        };
+        let mut state = BacklinksState::default();
+        // While the folder is walked nothing starts.
+        assert!(state.update(Some(key(1)), true, || paths.clone()).is_some());
+        assert!(!state.has(&key(1)));
+        state.update(Some(key(1)), false, || paths.clone());
+        assert!(state.has(&key(1)));
+        let mut tries = 0;
+        while state.results_key.is_none() && tries < 200 {
+            state.update(Some(key(1)), false, || panic!("no second scan"));
+            std::thread::sleep(Duration::from_millis(5));
+            tries += 1;
+        }
+        assert_eq!(state.shown().map(|r| r.links.len()), Some(1));
+        // The folder's notes changed: the old results stay shown meanwhile.
+        state.update(Some(key(2)), false, || paths.clone());
+        assert_eq!(state.shown().map(|r| r.links.len()), Some(1));
+        // No folder: nothing is shown.
+        state.update(None, false, Vec::new);
+        assert!(state.shown().is_none());
+    }
+}
