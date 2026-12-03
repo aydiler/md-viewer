@@ -390,9 +390,65 @@ pub fn code_block(
     ui: &mut Ui,
     text: &str,
     layout_job: egui::text::LayoutJob,
-    _max_width: f32,
+    max_width: f32,
     id: egui::Id,
 ) -> egui::Rect {
+    code_block_with_line_numbers(ui, text, layout_job, max_width, id, false)
+}
+
+/// The text of a code block's line-number gutter: `1` to `lines`, one per
+/// row, right-aligned to the widest number (devlog 189). The gutter is laid
+/// out in the code's own monospace font, so equal-width digits line up.
+pub fn line_number_gutter_text(lines: usize) -> String {
+    let width = lines.max(1).to_string().len();
+    (1..=lines.max(1))
+        .map(|n| format!("{n:>width$}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The number of lines a code block's text shows: its trailing newline ends
+/// the last line rather than starting another.
+pub fn code_block_line_count(text: &str) -> usize {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n').count()
+}
+
+/// Paint the line numbers of a code block left of its text, in the format of
+/// the code's first section (font and line height), so each number sits on
+/// its line. Painted, not a label: selecting the code never takes the numbers.
+fn line_number_gutter(ui: &mut Ui, lines: usize, format: &egui::TextFormat) {
+    let mut job = egui::text::LayoutJob::default();
+    let mut number_format = format.clone();
+    number_format.color = ui.visuals().weak_text_color();
+    number_format.background = egui::Color32::TRANSPARENT;
+    job.append(&line_number_gutter_text(lines), 0.0, number_format);
+    job.wrap.max_width = f32::INFINITY;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    // One em between the numbers and the code: the reading column sets the
+    // item spacing to 0, so nothing else separates them.
+    let gap = format.font_id.size;
+    let (rect, _) =
+        ui.allocate_exact_size(galley.size() + egui::vec2(gap, 0.0), egui::Sense::hover());
+    ui.painter()
+        .galley(rect.min, galley, ui.visuals().weak_text_color());
+}
+
+/// [`code_block`], with a gutter of line numbers on the left when
+/// `line_numbers` is set (devlog 189). The returned rect is the code text's
+/// own, as without numbers: its rows are what the scroll anchor measures.
+pub fn code_block_with_line_numbers(
+    ui: &mut Ui,
+    text: &str,
+    layout_job: egui::text::LayoutJob,
+    _max_width: f32,
+    id: egui::Id,
+    line_numbers: bool,
+) -> egui::Rect {
+    let gutter_format = line_numbers
+        .then(|| layout_job.sections.first().map(|s| s.format.clone()))
+        .flatten();
+    let line_count = code_block_line_count(text);
     let text = text.strip_suffix('\n').unwrap_or(text);
 
     // Reserve space for background drawing
@@ -410,16 +466,30 @@ pub fn code_block(
             // so an unclamped fill used to paint over the right sidebar.
             let visible_width = (ui.clip_rect().right() - ui.max_rect().left()).max(0.0);
             ui.set_min_width(ui.available_width().min(visible_width));
-            egui::ScrollArea::horizontal()
-                .id_salt(id)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(layout_job)
-                            .selectable(true)
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                })
-                .inner
+            let code = |ui: &mut Ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt(id)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(layout_job)
+                                .selectable(true)
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                    })
+                    .inner
+            };
+            match gutter_format {
+                // Top-aligned, so the first number and the first line of
+                // code share their row top.
+                Some(format) => {
+                    ui.horizontal_top(|ui| {
+                        line_number_gutter(ui, line_count, &format);
+                        code(ui)
+                    })
+                    .inner
+                }
+                None => code(ui),
+            }
         });
 
     let frame_rect = frame_response.response.rect;
@@ -613,4 +683,29 @@ pub fn paint_blockquote_bar(
             egui::Stroke::new(3.0_f32, accent),
         ),
     );
+}
+
+#[cfg(test)]
+mod line_number_tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_right_aligned_to_the_widest() {
+        assert_eq!(line_number_gutter_text(3), "1\n2\n3");
+        let ten = line_number_gutter_text(10);
+        let rows: Vec<&str> = ten.split('\n').collect();
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0], " 1");
+        assert_eq!(rows[9], "10");
+        assert!(rows.iter().all(|r| r.len() == 2));
+        assert_eq!(line_number_gutter_text(100).split('\n').next(), Some("  1"));
+    }
+
+    #[test]
+    fn the_trailing_newline_ends_the_last_line() {
+        assert_eq!(code_block_line_count("a\nb\n"), 2);
+        assert_eq!(code_block_line_count("a\nb"), 2);
+        assert_eq!(code_block_line_count("a\n\nb\n"), 3);
+        assert_eq!(code_block_line_count(""), 1);
+    }
 }
