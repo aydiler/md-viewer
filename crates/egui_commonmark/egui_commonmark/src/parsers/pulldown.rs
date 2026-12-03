@@ -333,8 +333,9 @@ fn render_frontmatter_table(ui: &mut Ui, raw: &str, options: &CommonMarkOptions,
 /// (`inline_code_wrap_segments`).
 const INLINE_CODE_SEGMENT_CHARS: usize = 56;
 
-/// The widest a footnote reference's hover preview gets, in points.
-const FOOTNOTE_PREVIEW_WIDTH: f32 = 360.0;
+/// The widest a footnote reference's hover preview gets, in points: as
+/// wide as a link's.
+const FOOTNOTE_PREVIEW_WIDTH: f32 = HOVER_PREVIEW_WIDTH;
 
 fn inline_code_wrap_segments(text: &str) -> Vec<String> {
     const MAX_SEGMENT_CHARS: usize = INLINE_CODE_SEGMENT_CHARS;
@@ -1113,7 +1114,13 @@ fn render_rtl_block(
         if response.clicked() || response.middle_clicked() {
             egui_commonmark_backend_extended::misc::follow_link(ui, cache, &destination);
         }
-        if !cache.link_hooks().contains_key(&destination) {
+        if cache.link_hooks().contains_key(&destination) {
+            // The app describes a hook (devlog 194), as `Link::end` does.
+            cache.record_hovered_link(&destination);
+            if let Some(preview) = cache.link_preview(&destination).cloned() {
+                response.on_hover_ui_at_pointer(|ui| show_link_preview(ui, &preview));
+            }
+        } else {
             response.on_hover_text_at_pointer(destination);
         }
     }
