@@ -750,6 +750,9 @@ struct PersistedState {
     show_outline: Option<bool>,
     /// Tab bar visibility (#208). `None` (older state files) shows it.
     show_tab_bar: Option<bool>,
+    /// Line numbers beside code blocks (devlog 189). `None` (older state
+    /// files) leaves them off.
+    code_line_numbers: Option<bool>,
     full_width_content: Option<bool>,
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
@@ -6026,6 +6029,8 @@ struct MarkdownApp {
     /// active tab is in Edit mode, because it holds the Preview|Edit toggle
     /// and the unsaved-changes marker.
     show_tab_bar: bool,
+    /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
+    code_line_numbers: bool,
     full_width_content: bool,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
@@ -6242,6 +6247,7 @@ impl MarkdownApp {
         let zoom_level = persisted.zoom_level.unwrap_or(1.0).clamp(0.5, 3.0);
         let show_outline = persisted.show_outline.unwrap_or(true);
         let show_tab_bar = persisted.show_tab_bar.unwrap_or(true);
+        let code_line_numbers = persisted.code_line_numbers.unwrap_or(false);
         let full_width_content = persisted.full_width_content.unwrap_or(true);
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
@@ -6358,6 +6364,7 @@ impl MarkdownApp {
             zoom_level,
             show_outline,
             show_tab_bar,
+            code_line_numbers,
             full_width_content,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
@@ -8665,6 +8672,7 @@ impl MarkdownApp {
                             .details(true)
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
+                            .code_line_numbers(self.code_line_numbers)
                             .show_alt_text_on_hover(true)
                             .syntax_theme_dark("base16-ocean.dark")
                             .syntax_theme_light("base16-ocean.light")
@@ -10470,6 +10478,7 @@ impl eframe::App for MarkdownApp {
             zoom_level: Some(self.zoom_level),
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
+            code_line_numbers: Some(self.code_line_numbers),
             full_width_content: Some(self.full_width_content),
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -11437,6 +11446,24 @@ impl eframe::App for MarkdownApp {
                     );
                     if tab_bar_btn.clicked() {
                         self.show_tab_bar = !self.show_tab_bar;
+                        ui.close();
+                    }
+
+                    let line_numbers_text = if self.code_line_numbers {
+                        "✓ Code Line Numbers"
+                    } else {
+                        "Code Line Numbers"
+                    };
+                    let line_numbers_btn = ui.add(egui::Button::new(line_numbers_text));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Code Line Numbers",
+                        "button",
+                        &line_numbers_btn,
+                        Some(if self.code_line_numbers { "on" } else { "off" }),
+                    );
+                    if line_numbers_btn.clicked() {
+                        self.code_line_numbers = !self.code_line_numbers;
                         ui.close();
                     }
 
@@ -16082,6 +16109,25 @@ mod tests {
         assert!(tab_bar_visible(true, true));
         assert!(!tab_bar_visible(false, false));
         assert!(tab_bar_visible(false, true));
+    }
+
+    #[test]
+    fn code_line_numbers_survive_a_persistence_roundtrip() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let app_state = PersistedState {
+            code_line_numbers: Some(true),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &app_state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        assert_eq!(restored.code_line_numbers, Some(true));
+
+        // A state file from before devlog 189 has no field: numbers stay off.
+        let mut old_storage = MemoryStorage(HashMap::new());
+        eframe::Storage::set_string(&mut old_storage, APP_KEY, "()".to_owned());
+        let old: PersistedState =
+            eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
+        assert!(!old.code_line_numbers.unwrap_or(false));
     }
 
     #[test]
