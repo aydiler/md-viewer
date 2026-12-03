@@ -13353,8 +13353,8 @@ mod tests {
         let found = find_matches_with(content, "cat", all, &[]);
         let starts: Vec<usize> = found.iter().map(|m| m.byte_start).collect();
         assert_eq!(starts, vec![1, 14], "the URL's `cat` is skipped");
-        let hidden = [14..17];
-        assert_eq!(find_matches_with(content, "cat", all, &hidden).len(), 1);
+        let hidden = std::slice::from_ref(&(14..17));
+        assert_eq!(find_matches_with(content, "cat", all, hidden).len(), 1);
     }
 
     #[test]
