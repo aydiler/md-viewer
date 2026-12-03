@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 mod desktop_launch;
 mod export_html;
+mod heading_slug;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -1479,6 +1480,12 @@ struct Header {
     /// level, or to the end of the text. "Copy Section as Markdown" copies
     /// it (devlog 146).
     section: std::ops::Range<usize>,
+    /// The heading's `#fragment` anchor as GitHub and the HTML export make
+    /// it: its explicit `{#id}`, or the slug of its text with `-1`, `-2` …
+    /// after a repeat (`heading_slug::HeadingAnchors`, devlog 188). Empty for
+    /// a heading built by hand in a test: fragments then fall back to the
+    /// title's slug.
+    anchor: String,
 }
 
 /// Result of parsing markdown headers
@@ -3751,6 +3758,20 @@ impl Tab {
     /// fit it: the text is parsed again and the row's heading found there by
     /// its title, counting the earlier headings with that title. `None` when
     /// the edited text no longer has the heading.
+    /// An outline heading's link (devlog 188): `#anchor`, or with `with_file`
+    /// the document's path before it. The anchor is the one the HTML export
+    /// and GitHub give the heading, so the link reaches it in md-viewer
+    /// (`find_fragment_target`), in an exported page and on GitHub.
+    fn heading_link(&self, index: usize, with_file: bool) -> Option<String> {
+        let header = self.outline_headers.get(index)?;
+        let anchor = if header.anchor.is_empty() {
+            heading_slug::heading_slug(&header.title)
+        } else {
+            header.anchor.clone()
+        };
+        Some(heading_link_text(&self.path, &anchor, with_file))
+    }
+
     fn section_source(&self, index: usize) -> Option<&str> {
         let header = self.outline_headers.get(index)?;
         if !self.outline_stale {
@@ -4243,26 +4264,19 @@ fn split_link_fragment(link: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// GitHub-style anchor slug for a heading title: lowercased, whitespace runs
-/// become hyphens, and anything that is not a letter, number, hyphen or
-/// underscore is dropped. This is the convention most markdown sites use for
-/// `#fragment` anchors, so `#settings--config` matches a `Settings & Config`
-/// heading.
-fn slugify_heading(title: &str) -> String {
-    title
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else if c.is_whitespace() {
-                '-'
-            } else {
-                '\u{0}'
-            }
-        })
-        .filter(|c| *c != '\u{0}')
-        .collect()
+/// The text "Copy Link to Heading" copies: `#anchor`, or the file's path
+/// and the anchor. A path with a space is written in angle brackets, as a
+/// Markdown link destination must be.
+fn heading_link_text(path: &Path, anchor: &str, with_file: bool) -> String {
+    if !with_file {
+        return format!("#{anchor}");
+    }
+    let path = path.display().to_string();
+    if path.contains(char::is_whitespace) {
+        format!("<{path}#{anchor}>")
+    } else {
+        format!("{path}#{anchor}")
+    }
 }
 
 /// Where a `#fragment` landed inside a document.
@@ -4282,18 +4296,26 @@ fn find_fragment_target<'a>(
     headers: &'a [Header],
     fragment: &str,
 ) -> FragmentTarget<'a> {
-    let wanted = slugify_heading(fragment);
+    let wanted = heading_slug::heading_slug(fragment);
     if wanted.is_empty() {
         return FragmentTarget::Missing;
     }
     if let Some(title) = document_title {
-        if slugify_heading(title) == wanted {
+        if heading_slug::heading_slug(title) == wanted {
             return FragmentTarget::DocumentTop;
         }
     }
+    // A heading's own anchor first, so `#setup-1` reaches the second "Setup"
+    // and `#custom` a heading written `{#custom}` (devlog 188); then any
+    // heading whose title slugs to the fragment.
     headers
         .iter()
-        .find(|header| slugify_heading(&header.title) == wanted)
+        .find(|header| !header.anchor.is_empty() && header.anchor == wanted)
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|header| heading_slug::heading_slug(&header.title) == wanted)
+        })
         .map(FragmentTarget::Header)
         .unwrap_or(FragmentTarget::Missing)
 }
@@ -5098,6 +5120,12 @@ struct HeaderCollector {
     text_len: usize,
     all_headers: Vec<Header>,
     current: Option<(u8, usize, usize, String)>,
+    /// The open heading's explicit `{#id}` and the text its anchor is made
+    /// of: what the HTML export reads (text, code, math), without the
+    /// footnote labels the title shows.
+    current_anchor: Option<(Option<String>, String)>,
+    /// Each collected heading's explicit id and anchor text, in order.
+    anchor_sources: Vec<(Option<String>, String)>,
 }
 
 impl HeaderCollector {
@@ -5109,6 +5137,8 @@ impl HeaderCollector {
             text_len: content.len(),
             all_headers: Vec::new(),
             current: None,
+            current_anchor: None,
+            anchor_sources: Vec::new(),
         }
     }
 
@@ -5127,7 +5157,8 @@ impl HeaderCollector {
         }
 
         match event {
-            Event::Start(Tag::Heading { level, .. }) => {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                self.current_anchor = Some((id.as_ref().map(|id| id.to_string()), String::new()));
                 let line_number = self
                     .line_starts
                     .partition_point(|line_start| *line_start <= range.start)
@@ -5150,17 +5181,26 @@ impl HeaderCollector {
                         source_start,
                         line_number,
                         section: line_start..self.text_len,
+                        anchor: String::new(),
                     });
+                    self.anchor_sources
+                        .push(self.current_anchor.take().unwrap_or_default());
                 }
             }
             Event::Text(text) | Event::Code(text) => {
                 if let Some((_, _, _, title)) = self.current.as_mut() {
                     title.push_str(text);
                 }
+                if let Some((_, anchor_text)) = self.current_anchor.as_mut() {
+                    anchor_text.push_str(text);
+                }
             }
             Event::InlineMath(text) | Event::DisplayMath(text) => {
                 if let Some((_, _, _, title)) = self.current.as_mut() {
                     title.push_str(text);
+                }
+                if let Some((_, anchor_text)) = self.current_anchor.as_mut() {
+                    anchor_text.push_str(text);
                 }
             }
             Event::FootnoteReference(label) => {
@@ -5181,6 +5221,12 @@ impl HeaderCollector {
 
     fn finish(self) -> ParsedHeaders {
         let mut all_headers = self.all_headers;
+        // Anchors are numbered over every heading in order, untitled ones
+        // included, as the HTML export and GitHub number them.
+        let mut anchors = heading_slug::HeadingAnchors::new();
+        for (header, (explicit, text)) in all_headers.iter_mut().zip(&self.anchor_sources) {
+            header.anchor = anchors.next(text, explicit.as_deref());
+        }
         // A section ends where the next heading of the same or a higher level
         // starts. A scan only passes deeper headings, and there are six
         // levels, so all the scans together stay linear in the headings.
@@ -7835,6 +7881,10 @@ impl MarkdownApp {
         let mut clicked_header_index: Option<usize> = None;
         // A row's context menu asked to copy its section (devlog 146).
         let mut copy_section_index: Option<usize> = None;
+        // An outline row's "Copy Link to Heading" (false) or "Copy Link with
+        // File" (true), devlog 188.
+        let mut copy_link: Option<(usize, bool)> = None;
+        let link_with_file = !tab.is_stdin();
 
         // Collect widget data for MCP registration (name, widget_type, rect, value)
         #[cfg(feature = "mcp")]
@@ -8112,6 +8162,32 @@ impl MarkdownApp {
                                         copy_section_index = Some(idx);
                                         ui.close();
                                     }
+                                    let link = ui.button("Copy Link to Heading");
+                                    #[cfg(feature = "mcp")]
+                                    widget_data.push((
+                                        "Outline: Copy Link to Heading".to_string(),
+                                        "button",
+                                        link.rect,
+                                        None,
+                                    ));
+                                    if link.clicked() {
+                                        copy_link = Some((idx, false));
+                                        ui.close();
+                                    }
+                                    if link_with_file {
+                                        let with_file = ui.button("Copy Link with File");
+                                        #[cfg(feature = "mcp")]
+                                        widget_data.push((
+                                            "Outline: Copy Link with File".to_string(),
+                                            "button",
+                                            with_file.rect,
+                                            None,
+                                        ));
+                                        if with_file.clicked() {
+                                            copy_link = Some((idx, true));
+                                            ui.close();
+                                        }
+                                    }
                                 });
                             });
                         }
@@ -8157,6 +8233,12 @@ impl MarkdownApp {
         // Calculate scroll target if header was clicked
         if let Some(idx) = clicked_header_index {
             tab.jump_to_header(idx);
+        }
+
+        if let Some((idx, with_file)) = copy_link {
+            if let Some(link) = tab.heading_link(idx, with_file) {
+                ctx.copy_text(link);
+            }
         }
 
         if let Some(idx) = copy_section_index {
@@ -11967,6 +12049,7 @@ mod tests {
                     source_start: i,
                     line_number: i,
                     section: 0..0,
+                    anchor: String::new(),
                 })
                 .collect();
             let collapsed: HashSet<usize> = (0..count).filter(|_| next(3) == 0).collect();
@@ -11996,6 +12079,7 @@ mod tests {
                 source_start: i,
                 line_number: i,
                 section: 0..0,
+                anchor: String::new(),
             })
             .collect();
         let collapsed = HashSet::new();
@@ -13368,7 +13452,7 @@ mod tests {
         ];
         for (title, expected) in cases {
             assert_eq!(
-                slugify_heading(title),
+                heading_slug::heading_slug(title),
                 expected,
                 "slug of {title:?} must match the GitHub anchor convention"
             );
@@ -13384,6 +13468,7 @@ mod tests {
                 source_start: 10,
                 line_number: 4,
                 section: 10..90,
+                anchor: String::new(),
             },
             Header {
                 level: 2,
@@ -13391,6 +13476,7 @@ mod tests {
                 source_start: 90,
                 line_number: 20,
                 section: 90..120,
+                anchor: String::new(),
             },
         ];
 
@@ -13421,6 +13507,102 @@ mod tests {
             find_fragment_target(Some("My Manual"), &headers, "#"),
             FragmentTarget::Missing
         ));
+    }
+
+    /// A document whose headings repeat, carry code, a footnote, an explicit
+    /// id and Unicode: the cases where anchors could drift apart.
+    const ANCHOR_DOC: &str = "# Guide\n\n## Setup\n\ntext\n\n## Setup\n\n### Setup\n\n\
+## The `cfg` file[^n]\n\n## Custom {#own-id}\n\n## Ünïcode Tïtle\n\n## 日本語\n\n\
+## C++ & Rust?\n\n[^n]: A note.\n";
+
+    #[test]
+    fn outline_anchors_match_the_html_exports_ids() {
+        let parsed = parse_headers(ANCHOR_DOC);
+        let anchors: Vec<&str> = parsed
+            .outline_headers
+            .iter()
+            .map(|h| h.anchor.as_str())
+            .collect();
+        let events: Vec<pulldown_cmark::Event> =
+            pulldown_cmark::Parser::new_ext(ANCHOR_DOC, pulldown_cmark::Options::all()).collect();
+        let exported: Vec<String> = export_html::heading_ids(&events)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(anchors, exported);
+        assert_eq!(
+            anchors,
+            [
+                "guide",
+                "setup",
+                "setup-1",
+                "setup-2",
+                "the-cfg-file",
+                "own-id",
+                "ünïcode-tïtle",
+                "日本語",
+                "c--rust",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repeated_headings_anchor_reaches_that_heading() {
+        let parsed = parse_headers(ANCHOR_DOC);
+        let headers = &parsed.outline_headers;
+        let target = |fragment| match find_fragment_target(None, headers, fragment) {
+            FragmentTarget::Header(header) => Some(header.source_start),
+            _ => None,
+        };
+        // The second and third "Setup", not the first.
+        assert_eq!(target("setup-1"), Some(headers[2].source_start));
+        assert_eq!(target("setup-2"), Some(headers[3].source_start));
+        assert_eq!(target("setup"), Some(headers[1].source_start));
+        // An explicit id, and the slug its text would have had.
+        assert_eq!(target("own-id"), Some(headers[5].source_start));
+        assert_eq!(target("custom"), Some(headers[5].source_start));
+        assert_eq!(target("日本語"), Some(headers[7].source_start));
+        assert_eq!(target("Ünïcode Tïtle"), Some(headers[6].source_start));
+        assert!(target("setup-9").is_none());
+    }
+
+    #[test]
+    fn a_copied_heading_link_navigates_back_to_its_heading() {
+        let root = std::env::temp_dir().join(format!(
+            "md-viewer-188-heading-link-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let document = root.join("guide.md");
+        fs::write(&document, ANCHOR_DOC).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        for index in 1..tab.outline_headers.len() {
+            let link = tab.heading_link(index, false).unwrap();
+            let fragment = link.strip_prefix('#').unwrap();
+            assert!(apply_fragment_navigation(&mut tab, fragment), "{link}");
+            assert_eq!(
+                tab.jumped_header.as_ref().map(|j| j.index),
+                Some(index),
+                "{link} lands on its own heading"
+            );
+        }
+        let with_file = tab.heading_link(2, true).unwrap();
+        assert_eq!(with_file, format!("{}#setup-1", tab.path.display()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_heading_link_with_a_spaced_path_is_bracketed() {
+        assert_eq!(heading_link_text(Path::new("/a/b.md"), "x", false), "#x");
+        assert_eq!(
+            heading_link_text(Path::new("/a/b.md"), "x", true),
+            "/a/b.md#x"
+        );
+        assert_eq!(
+            heading_link_text(Path::new("/my docs/b.md"), "x", true),
+            "</my docs/b.md#x>"
+        );
     }
 
     #[test]

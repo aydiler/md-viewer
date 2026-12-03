@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use crate::heading_slug::{heading_slug, HeadingAnchors};
 use base64::Engine as _;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -61,42 +62,29 @@ pub fn export_html(input: &ExportInput, out_dir: &Path) -> String {
     page
 }
 
-/// Each heading's `id`, as GitHub makes them: the heading's text in lower
-/// case, letters, digits, `-` and `_` kept, spaces turned into `-`, and
-/// `-1`, `-2` … after a repeat. A heading with an `{#id}` keeps it.
-fn heading_ids(events: &[Event]) -> Vec<Option<String>> {
+/// Each heading's `id`, as GitHub makes them (`HeadingAnchors`, shared with
+/// the outline's "Copy Link to Heading" and `#fragment` navigation): the
+/// slug of its text, `-1`, `-2` … after a repeat, or its `{#id}`.
+pub(crate) fn heading_ids(events: &[Event]) -> Vec<Option<String>> {
     let mut ids = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut text: Option<String> = None;
+    let mut anchors = HeadingAnchors::new();
+    // The open heading's explicit `{#id}`, and its text so far.
+    let mut current: Option<(Option<String>, String)> = None;
     for event in events {
         match event {
             Event::Start(Tag::Heading { id, .. }) => {
-                if let Some(id) = id {
-                    ids.push(Some(id.to_string()));
-                    seen.entry(id.to_string()).or_insert(0);
-                    text = None;
-                } else {
-                    ids.push(None);
-                    text = Some(String::new());
-                }
+                ids.push(None);
+                current = Some((id.as_ref().map(|id| id.to_string()), String::new()));
             }
             Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => {
-                if let Some(text) = text.as_mut() {
+                if let Some((_, text)) = current.as_mut() {
                     text.push_str(t);
                 }
             }
             Event::End(TagEnd::Heading(_)) => {
-                if let Some(text) = text.take() {
-                    let base = slug(&text);
-                    let count = seen.entry(base.clone()).or_insert(0);
-                    let id = if *count == 0 {
-                        base.clone()
-                    } else {
-                        format!("{base}-{count}")
-                    };
-                    *count += 1;
+                if let Some((explicit, text)) = current.take() {
                     if let Some(last) = ids.last_mut() {
-                        *last = Some(id);
+                        *last = Some(anchors.next(&text, explicit.as_deref()));
                     }
                 }
             }
@@ -104,21 +92,6 @@ fn heading_ids(events: &[Event]) -> Vec<Option<String>> {
         }
     }
     ids
-}
-
-fn slug(text: &str) -> String {
-    text.trim()
-        .chars()
-        .filter_map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                Some(c.to_lowercase().next().unwrap_or(c))
-            } else if c.is_whitespace() {
-                Some('-')
-            } else {
-                None
-            }
-        })
-        .collect()
 }
 
 /// The viewer's drawing of the parts `push_html` would leave plain.
@@ -257,7 +230,7 @@ fn rewrite_events<'a>(
                 };
                 if !heading.is_empty() {
                     href.push('#');
-                    href.push_str(&slug(heading));
+                    href.push_str(&heading_slug(heading));
                 }
                 out.push(Event::Start(Tag::Link {
                     link_type: LinkType::WikiLink { has_pothole },
