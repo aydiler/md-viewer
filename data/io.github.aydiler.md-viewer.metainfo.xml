@@ -86,6 +86,19 @@
   </provides>
 
   <releases>
+    <release version="0.3.21" date="2026-12-03">
+      <description>
+        <p>Export as HTML, links to source files, find options, footnotes you can follow, and a fix for text after line breaks.</p>
+        <ul>
+          <li>Text after a line break inside a paragraph no longer drops below the line with some system fonts</li>
+          <li>File → Export as HTML writes one self-contained page, with diagrams, formulas and images</li>
+          <li>Links to source files open them in your editor, at the line for #L42</li>
+          <li>Find can match case, whole words or a regular expression</li>
+          <li>Footnotes lead to their notes and back; Home, End, Space and Ctrl+↑/↓ move through a document</li>
+          <li>The top bar shows the word count, and a tab's menu copies its path or opens it in an editor</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.20" date="2026-11-30">
       <description>
         <p>Quick open finds headings, and a live reload keeps your line inside long paragraphs.</p>

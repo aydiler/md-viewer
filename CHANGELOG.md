@@ -4,6 +4,10 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-03
+
+Text after a line break inside a paragraph no longer drops below the line with tall system fonts (#369), and md-viewer can now export a document as one HTML file, open the source files an agent's report links to, find with match case, whole words or a regular expression, and lead from a footnote to its note and back.
+
 ### Fixed
 - **Text after a line break inside a paragraph no longer drops below the line (#374, fixes #369).** In a paragraph written with line breaks, as agents and many editors wrap them, the words after each break sat about half a line lower than the words before them, with some system fonts and the Default font preset. They now share the line.
 - **Quick keyboard shortcuts no longer get lost (#368).** A shortcut pressed and released very fast, as automation tools and remote desktops send them and quick typists sometimes do, reached md-viewer as the bare key, so Ctrl+E, for example, did nothing instead of opening the editor. Every shortcut now checks the keys held when its own key went down.
