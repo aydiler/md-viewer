@@ -678,6 +678,45 @@ struct RecentEntry {
     path: PathBuf,
     /// Seconds since the Unix epoch when the file was last opened.
     last_opened: u64,
+    /// Where the reader was when the file was last left (devlog 192);
+    /// opening it again goes back there. `None` is the top, and what state
+    /// written before devlog 192 holds.
+    #[serde(default)]
+    place: Option<ReadingPlace>,
+}
+
+/// A reading position that survives a new layout (devlog 192): the source
+/// byte of the unit at the top of the pane and how far the pane's top is
+/// below that unit's top, the `ScrollAnchor::Source` a live reload and
+/// leaving Edit mode use.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+struct ReadingPlace {
+    source: usize,
+    delta: f32,
+}
+
+impl ReadingPlace {
+    /// This place in `content`, which may have changed since it was taken:
+    /// the source byte moved back to a character boundary, or `None` (the
+    /// top) when the text is now shorter than that.
+    fn within(self, content: &str) -> Option<ReadingPlace> {
+        if self.source >= content.len() || !self.delta.is_finite() {
+            return None;
+        }
+        let mut source = self.source;
+        while !content.is_char_boundary(source) {
+            source -= 1;
+        }
+        Some(ReadingPlace { source, ..self })
+    }
+}
+
+/// A step of a tab's Back / Forward history (devlog 192): a document and
+/// where the reader was in it (`None`: the top).
+#[derive(Clone, Debug, PartialEq)]
+struct HistoryEntry {
+    path: PathBuf,
+    place: Option<ReadingPlace>,
 }
 
 /// Current time in seconds since the Unix epoch (0 if the clock is before epoch).
@@ -690,15 +729,27 @@ fn now_epoch_secs() -> u64 {
 
 /// Push a path to the front of the recent list, deduped and capped (most-recent first).
 fn push_recent(list: &mut Vec<RecentEntry>, path: &Path, now: u64) {
+    let place = list
+        .iter()
+        .find(|e| e.path.as_path() == path)
+        .and_then(|e| e.place);
     list.retain(|e| e.path.as_path() != path);
     list.insert(
         0,
         RecentEntry {
             path: path.to_path_buf(),
             last_opened: now,
+            place,
         },
     );
     list.truncate(RECENT_FILES_CAP);
+}
+
+/// Set the place of `left.path`'s recent entry, if it has one (devlog 192).
+fn remember_place(list: &mut [RecentEntry], left: HistoryEntry) {
+    if let Some(entry) = list.iter_mut().find(|entry| entry.path == left.path) {
+        entry.place = left.place;
+    }
 }
 
 fn push_recent_folder(folders: &mut Vec<PathBuf>, path: &Path) {
@@ -3279,8 +3330,13 @@ struct Tab {
     details_hidden: Vec<std::ops::Range<usize>>,
     /// Cached base URI for markdown image/link resolution (e.g. "file:///path/to/dir/")
     base_uri: String,
-    history_back: Vec<PathBuf>,
-    history_forward: Vec<PathBuf>,
+    /// Back / Forward steps (devlog 192): other documents, and places in
+    /// this one an outline click, a `#fragment` link or a footnote left.
+    history_back: Vec<HistoryEntry>,
+    history_forward: Vec<HistoryEntry>,
+    /// The document this tab last left and where (devlog 192), for the app
+    /// to remember in the recent files (`take_left_place`).
+    left_place: Option<HistoryEntry>,
     /// Cached matches for the current search query; empty when bar is closed or query is empty
     search_matches: Vec<SearchMatch>,
     /// Monotonic counter bumped on every content load/reload. Used as the
@@ -3435,6 +3491,7 @@ impl Tab {
             base_uri,
             history_back: Vec::new(),
             history_forward: Vec::new(),
+            left_place: None,
             search_matches: Vec::new(),
             content_version: 1,
             is_editing: false,
@@ -4007,7 +4064,12 @@ impl Tab {
         // outline. Unmatched fragments do nothing rather than error: the
         // document opened fine, the anchor simply does not exist.
         if let Some(fragment) = link.strip_prefix('#') {
-            return Ok(apply_fragment_navigation(self, fragment));
+            let here = self.here();
+            let jumped = apply_fragment_navigation(self, fragment);
+            if jumped {
+                self.push_history_step(here);
+            }
+            return Ok(jumped);
         }
 
         // Share resolution and error handling with the ctrl+click path. These
@@ -4023,7 +4085,7 @@ impl Tab {
         if target_path == self.path || !target_path.is_file() {
             return Ok(false);
         }
-        let previous_path = self.path.clone();
+        let previous = self.here();
         self.load_file(&target_path)?;
         // `guide.md#section` opens the document *and* lands on the heading —
         // the #141 decision that an anchor selects a place in the document,
@@ -4032,8 +4094,8 @@ impl Tab {
         if let Some(fragment) = &fragment {
             apply_fragment_navigation(self, fragment);
         }
-        self.history_back.push(previous_path);
-        self.history_forward.clear();
+        self.left_place = Some(previous.clone());
+        self.push_history_step(previous);
         Ok(true)
     }
 
@@ -4233,10 +4295,10 @@ impl Tab {
             return Ok(false);
         }
 
-        let previous_path = self.path.clone();
+        let previous = self.here();
         self.load_file(&target_path)?;
-        self.history_back.push(previous_path);
-        self.history_forward.clear();
+        self.left_place = Some(previous.clone());
+        self.push_history_step(previous);
         Ok(true)
     }
 
@@ -4301,25 +4363,103 @@ impl Tab {
     }
 
     fn navigate_back(&mut self) -> io::Result<bool> {
-        let Some(prev_path) = self.history_back.last().cloned() else {
+        let Some(entry) = self.history_back.last().cloned() else {
             return Ok(false);
         };
-        let current_path = self.path.clone();
-        self.load_file(&prev_path)?;
+        let here = self.here();
+        self.step_to(&entry)?;
         self.history_back.pop();
-        self.history_forward.push(current_path);
+        self.history_forward.push(here);
         Ok(true)
     }
 
     fn navigate_forward(&mut self) -> io::Result<bool> {
-        let Some(next_path) = self.history_forward.last().cloned() else {
+        let Some(entry) = self.history_forward.last().cloned() else {
             return Ok(false);
         };
-        let current_path = self.path.clone();
-        self.load_file(&next_path)?;
+        let here = self.here();
+        self.step_to(&entry)?;
         self.history_forward.pop();
-        self.history_back.push(current_path);
+        self.history_back.push(here);
         Ok(true)
+    }
+
+    /// Back or Forward to `entry` (devlog 192): its document, loaded only
+    /// when it is another one, and the place the reader left there.
+    fn step_to(&mut self, entry: &HistoryEntry) -> io::Result<()> {
+        if entry.path != self.path {
+            let left = self.here();
+            self.load_file(&entry.path)?;
+            self.left_place = Some(left);
+        }
+        self.go_to_place(entry.place);
+        Ok(())
+    }
+
+    /// Where the reader is (devlog 192): the unit at the top of the pane and
+    /// how far the pane's top is below it, as entering Edit mode takes it.
+    /// `None` at the top, in Edit mode, or before anything is measured.
+    fn reading_place(&self) -> Option<ReadingPlace> {
+        if self.is_editing || self.scroll_offset < 0.5 {
+            return None;
+        }
+        self.cache
+            .measured_units(self.id, self.scroll_offset..self.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .map(|unit| ReadingPlace {
+                source: unit.source.start,
+                delta: self.scroll_offset - unit.top,
+            })
+    }
+
+    /// This document and the reader's place in it, as a history step.
+    fn here(&self) -> HistoryEntry {
+        HistoryEntry {
+            path: self.path.clone(),
+            place: self.reading_place(),
+        }
+    }
+
+    /// Scroll to `place` in this document (devlog 192) through the reload
+    /// anchor, so the renderer measures to it and it holds while the
+    /// document is measured; `None`, or a place past the end of a text that
+    /// got shorter, is the top. Jumps in progress are dropped.
+    fn go_to_place(&mut self, place: Option<ReadingPlace>) {
+        self.pending_header_jump = None;
+        self.pending_search_jump = None;
+        self.pending_change_jump = None;
+        self.change_jump_reveal = None;
+        self.jumped_header = None;
+        match place.and_then(|place| place.within(&self.content)) {
+            Some(ReadingPlace { source, delta }) => {
+                self.pending_scroll_offset = None;
+                self.reload_anchor = Some(ReloadAnchor {
+                    anchor: ScrollAnchor::Source { source, delta },
+                    base: None,
+                });
+            }
+            None => {
+                self.reload_anchor = None;
+                self.pending_scroll_offset = Some(0.0);
+            }
+        }
+    }
+
+    /// The reader left `here` for another document, or jumped within this
+    /// one with an outline click, a `#fragment` link or a footnote (devlog
+    /// 192): Back returns there. The same place is not recorded twice in a
+    /// row.
+    fn push_history_step(&mut self, here: HistoryEntry) {
+        if self.history_back.last() != Some(&here) {
+            self.history_back.push(here);
+        }
+        self.history_forward.clear();
+    }
+
+    /// The document this tab last left and where, once (devlog 192).
+    fn take_left_place(&mut self) -> Option<HistoryEntry> {
+        self.left_place.take()
     }
 
     fn resolve_link(&self, link: &str) -> io::Result<Option<PathBuf>> {
@@ -4454,7 +4594,9 @@ fn jump_to_named_heading(tab: &mut Tab, path: &Path, index: usize, title: &str) 
     let Some(index) = tab.outline_heading(index, title) else {
         return false;
     };
+    let here = tab.here();
     tab.jump_to_header(index);
+    tab.push_history_step(here);
     true
 }
 
@@ -4520,7 +4662,8 @@ fn handle_wikilink_click(
     if open_in_new_tab {
         return (Some((target, heading)), None);
     }
-    if target != tab.path {
+    let same_document = target == tab.path;
+    if !same_document {
         match tab.navigate_to_path(&target) {
             Ok(true) => {}
             Ok(false) => return (None, None),
@@ -4528,7 +4671,10 @@ fn handle_wikilink_click(
         }
     }
     if let Some(heading) = &heading {
-        apply_fragment_navigation(tab, heading);
+        let here = tab.here();
+        if apply_fragment_navigation(tab, heading) && same_document {
+            tab.push_history_step(here);
+        }
     }
     (None, None)
 }
@@ -6377,12 +6523,23 @@ impl MarkdownApp {
         } else if let StartupTarget::Stdin(markdown) = &target {
             vec![Tab::from_stdin(markdown, &stdin_base_dir())]
         } else if let Some(paths) = persisted.open_tabs {
-            // Restore previous session tabs
+            // Restore previous session tabs, each where it was read (devlog
+            // 192).
+            let recent = persisted.recent_files.as_deref().unwrap_or_default();
             paths
                 .into_iter()
                 .filter(|p| p.exists())
                 .filter_map(|path| match Tab::new(path.clone()) {
-                    Ok(tab) => Some(tab),
+                    Ok(mut tab) => {
+                        let place = recent
+                            .iter()
+                            .find(|entry| entry.path == tab.path)
+                            .and_then(|entry| entry.place);
+                        if place.is_some() {
+                            tab.go_to_place(place);
+                        }
+                        Some(tab)
+                    }
                     Err(error) => {
                         log::warn!("Unable to restore {}: {error}", path.display());
                         None
@@ -6798,7 +6955,10 @@ impl MarkdownApp {
             self.title_dirty = true;
             if let Some(fragment) = &fragment {
                 if let Some(tab) = self.tabs.get_mut(idx) {
-                    apply_fragment_navigation(tab, fragment);
+                    let here = tab.here();
+                    if apply_fragment_navigation(tab, fragment) {
+                        tab.push_history_step(here);
+                    }
                 }
             }
             return;
@@ -6814,6 +6974,8 @@ impl MarkdownApp {
         };
         if let Some(fragment) = &fragment {
             apply_fragment_navigation(&mut tab, fragment);
+        } else if let Some(place) = self.remembered_place(&tab.path) {
+            tab.go_to_place(Some(place));
         }
         self.record_recent(&path);
         self.tabs.push(tab);
@@ -6842,6 +7004,9 @@ impl MarkdownApp {
         }
 
         let opened_path = self.tabs[self.active_tab].path.clone();
+        if let Some(place) = self.remembered_place(&opened_path) {
+            self.tabs[self.active_tab].go_to_place(Some(place));
+        }
         self.record_recent(&opened_path);
         self.title_dirty = true;
         self.refresh_open_tab_paths();
@@ -6898,12 +7063,44 @@ impl MarkdownApp {
         push_recent(&mut self.recent_files, path, now_epoch_secs());
     }
 
+    /// Note where the reader left a document (devlog 192), in its recent
+    /// file entry, so opening it again goes back there.
+    fn remember_place(&mut self, left: HistoryEntry) {
+        remember_place(&mut self.recent_files, left);
+    }
+
+    /// Every tab's place, and the places tabs left since the last frame.
+    fn remember_tab_places(&mut self, all: bool) {
+        let mut left: Vec<HistoryEntry> = self
+            .tabs
+            .iter_mut()
+            .filter_map(Tab::take_left_place)
+            .collect();
+        if all {
+            left.extend(self.tabs.iter().filter(|tab| tab.has_file()).map(Tab::here));
+        }
+        for entry in left {
+            self.remember_place(entry);
+        }
+    }
+
+    /// Where the reader last left `path`, from its recent file entry.
+    fn remembered_place(&self, path: &Path) -> Option<ReadingPlace> {
+        self.recent_files
+            .iter()
+            .find(|entry| entry.path == path)
+            .and_then(|entry| entry.place)
+    }
+
     fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
 
-        self.tabs.remove(idx);
+        let closed = self.tabs.remove(idx);
+        if closed.has_file() {
+            self.remember_place(closed.here());
+        }
         self.title_dirty = true;
         self.refresh_open_tab_paths();
 
@@ -8339,7 +8536,9 @@ impl MarkdownApp {
 
         // Calculate scroll target if header was clicked
         if let Some(idx) = clicked_header_index {
+            let here = tab.here();
             tab.jump_to_header(idx);
+            tab.push_history_step(here);
         }
 
         if let Some((idx, with_file)) = copy_link {
@@ -10869,6 +11068,8 @@ impl eframe::App for MarkdownApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Where each open document is read, for the next session (devlog 192).
+        self.remember_tab_places(true);
         let state = PersistedState {
             dark_mode: Some(self.dark_mode),
             zoom_level: Some(self.zoom_level),
@@ -12363,6 +12564,7 @@ impl eframe::App for MarkdownApp {
         // A primary-clicked document link navigates inside Tab while it is
         // rendered. Synchronize the app-level state that depends on tab paths.
         let path_after_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
+        self.remember_tab_places(false);
         if path_after_render != path_before_render {
             if let Some(path) = path_after_render {
                 self.record_recent(&path);
@@ -12392,7 +12594,9 @@ impl eframe::App for MarkdownApp {
             }
             // A footnote reference or a definition's number was clicked.
             if let Some(target) = tab.cache.take_footnote_jump() {
+                let here = tab.here();
                 tab.jump_to_source(target);
+                tab.push_history_step(here);
                 ctx.request_repaint();
             }
             let gallery = tab.cache.take_clicked_image_gallery();
@@ -14087,7 +14291,7 @@ mod tests {
     }
 
     #[test]
-    fn same_document_fragment_scrolls_without_touching_history() {
+    fn same_document_fragment_scrolls_and_is_a_back_step() {
         let root = std::env::temp_dir().join(format!(
             "md-viewer-141-same-doc-{}-{}",
             std::process::id(),
@@ -14108,7 +14312,16 @@ mod tests {
             tab.path, original_path,
             "same-document navigation stays put"
         );
-        assert!(tab.history_back.is_empty(), "no history entry for a scroll");
+        // A jump within the document is a Back step to where it left
+        // (devlog 192): here the top.
+        assert_eq!(
+            tab.history_back,
+            [HistoryEntry {
+                path: original_path.clone(),
+                place: None
+            }],
+            "Back returns to where the jump left"
+        );
         assert!(
             tab.pending_header_jump.is_some() || tab.pending_scroll_offset.is_some(),
             "the click must schedule the scroll"
@@ -14726,13 +14939,14 @@ mod tests {
         );
         assert_eq!(tab.path, home);
 
-        // A heading in the same document scrolls, without a history entry.
+        // A heading in the same document scrolls, and Back returns to
+        // where it left (devlog 192).
         assert_eq!(
             handle_wikilink_click(&mut tab, "[[#Tail]]", false),
             (None, None)
         );
         assert_eq!(tab.path, home);
-        assert!(tab.history_back.is_empty());
+        assert_eq!(tab.history_back.len(), 1);
         assert!(tab.pending_header_jump.is_some() || tab.pending_scroll_offset.is_some());
 
         // A plain click opens the note in this tab, and Back returns.
@@ -14741,7 +14955,8 @@ mod tests {
             (None, None)
         );
         assert_eq!(tab.path, alpha);
-        assert_eq!(tab.history_back, std::slice::from_ref(&home));
+        let back: Vec<&PathBuf> = tab.history_back.iter().map(|entry| &entry.path).collect();
+        assert_eq!(back, [&home]);
         assert!(tab.navigate_back().unwrap());
         assert_eq!(tab.path, home);
 
@@ -16932,6 +17147,164 @@ mod tests {
             (first.source, first.into, 1.5625)
         );
         tab.is_editing = false;
+    }
+
+    #[test]
+    fn a_reading_place_is_kept_inside_a_text_that_changed() {
+        let place = |source| ReadingPlace {
+            source,
+            delta: 12.0,
+        };
+        assert_eq!(place(3).within("abcdef"), Some(place(3)));
+        // Past the end of a text that got shorter: the top.
+        assert_eq!(place(6).within("abcdef"), None);
+        assert_eq!(place(40).within("abcdef"), None);
+        // Inside a character: back to its first byte.
+        assert_eq!(place(2).within("aé b"), Some(place(1)));
+        let lost = ReadingPlace {
+            source: 1,
+            delta: f32::NAN,
+        };
+        assert_eq!(lost.within("abcdef"), None);
+    }
+
+    #[test]
+    fn recent_files_keep_where_they_were_left() {
+        let mut recent = Vec::new();
+        push_recent(&mut recent, Path::new("/a.md"), 1);
+        push_recent(&mut recent, Path::new("/b.md"), 2);
+        let place = ReadingPlace {
+            source: 120,
+            delta: 4.0,
+        };
+        remember_place(
+            &mut recent,
+            HistoryEntry {
+                path: PathBuf::from("/a.md"),
+                place: Some(place),
+            },
+        );
+        // Opening it again moves it to the front and keeps the place.
+        push_recent(&mut recent, Path::new("/a.md"), 3);
+        assert_eq!(recent[0].path, Path::new("/a.md"));
+        assert_eq!(recent[0].place, Some(place));
+        // A file with no entry is not added.
+        remember_place(
+            &mut recent,
+            HistoryEntry {
+                path: PathBuf::from("/c.md"),
+                place: Some(place),
+            },
+        );
+        assert_eq!(recent.len(), 2);
+        // State written before devlog 192 has no place; the place
+        // survives a save.
+        let legacy: PersistedState = eframe::get_value(
+            &MemoryStorage(HashMap::from([(
+                APP_KEY.to_owned(),
+                r#"(recent_files: Some([(path: "/a.md", last_opened: 5)]))"#.to_owned(),
+            )])),
+            APP_KEY,
+        )
+        .expect("legacy state decodes");
+        assert_eq!(legacy.recent_files.unwrap()[0].place, None);
+        let mut storage = MemoryStorage(HashMap::new());
+        let state = PersistedState {
+            recent_files: Some(recent.clone()),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).unwrap();
+        assert_eq!(restored.recent_files.unwrap()[0].place, Some(place));
+    }
+
+    #[test]
+    fn back_returns_to_the_place_left_in_another_document() {
+        let document = reload_test_folder("history");
+        fs::write(&document, numbered_paragraphs("Paragraph", 120)).unwrap();
+        let other = document.with_file_name("other.md");
+        fs::write(&other, numbered_paragraphs("Other", 60)).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+        let (text, delta) = top_of_pane(&tab);
+
+        assert!(tab.navigate_to_path(&other).unwrap());
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            tab.scroll_offset < 1.0,
+            "the other document opens at its top"
+        );
+
+        assert!(tab.navigate_back().unwrap());
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (distance_above_pane(&tab, &text) - delta).abs() <= 1.0,
+            "{text:?} is {:.1} above the pane, was {delta:.1}",
+            distance_above_pane(&tab, &text)
+        );
+        // Forward goes back to the other document's top.
+        assert!(tab.navigate_forward().unwrap());
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert_eq!(tab.path, other.canonicalize().unwrap());
+        assert!(tab.scroll_offset < 1.0);
+    }
+
+    #[test]
+    fn back_undoes_a_jump_within_the_document() {
+        let document = reload_test_folder("history-jump");
+        fs::write(
+            &document,
+            format!(
+                "# Top\n\n{}## Far\n\n{}",
+                numbered_paragraphs("Paragraph", 50),
+                numbered_paragraphs("Later", 30)
+            ),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 600.0);
+        let (text, delta) = top_of_pane(&tab);
+        let far = tab
+            .outline_headers
+            .iter()
+            .position(|header| header.title == "Far")
+            .unwrap();
+
+        // An outline click, as `render_outline` makes it.
+        let here = tab.here();
+        tab.jump_to_header(far);
+        tab.push_history_step(here);
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let landed = tab.scroll_offset;
+        assert!(landed > 1500.0, "the jump went to Far: {landed}");
+
+        assert!(tab.navigate_back().unwrap());
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (distance_above_pane(&tab, &text) - delta).abs() <= 1.0,
+            "{text:?} is {:.1} above the pane, was {delta:.1}",
+            distance_above_pane(&tab, &text)
+        );
+        // And Forward goes to Far again.
+        assert!(tab.navigate_forward().unwrap());
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(
+            (tab.scroll_offset - landed).abs() <= 1.0,
+            "{} != {landed}",
+            tab.scroll_offset
+        );
     }
 
     #[test]

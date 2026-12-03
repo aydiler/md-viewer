@@ -38,8 +38,8 @@ With nothing typed, the palette lists recent files (the one before the current d
 
 | Shortcut | Action |
 |----------|--------|
-| Alt+Left | Navigate back in history |
-| Alt+Right | Navigate forward in history |
+| Alt+Left | Back: to the previous document, or to where a jump within this one left, at the same place |
+| Alt+Right | Forward |
 | F7 | Go to the next change the last live reload marked |
 | Shift+F7 | Go to the previous change |
 | Ctrl+↓ | Go to the next heading |
@@ -48,6 +48,8 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+Click link | Open link in new tab |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
+
+Outline clicks, `#heading` links, Quick Open headings and footnote jumps are Back steps. A document you open again (or a tab restored at start) opens where you left it.
 
 After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a change you went to is on screen) goes to the next change on a click, and a dot marks the outline headings whose text changed.
 

@@ -36,7 +36,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `scroll_offset`, `pending_scroll_offset`, `last_content_height`, `last_viewport_height` - scroll state
   - `local_links: Vec<String>` - cached local markdown links, and the `[[target]]` hook of each wikilink
   - `wikilink_paths: HashMap<String, PathBuf>` - the file each wikilink resolved to, kept by `resolve_wikilinks` (devlog 149)
-  - `history_back`, `history_forward: Vec<PathBuf>` - per-tab navigation history
+  - `history_back`, `history_forward: Vec<HistoryEntry>` - per-tab navigation history (devlog 192): each step a document and the `ReadingPlace` left there (`Tab::here`, `reading_place`: the top unit's source byte and the pane top's distance below it, as Ctrl+E takes it). Other documents and in-document jumps (an outline click, a `#fragment` link, a same-document wikilink heading, Quick Open's `#heading`, a footnote) push a step (`push_history_step`, never the same entry twice in a row); Ctrl+↑/↓, F7 and find jumps do not. Back/Forward (`step_to`) load only another document and go to the place with the reload anchor (`go_to_place`, `ReadingPlace::within` for a text that changed). `left_place` holds the document a tab last left, for the recent files
   - `stdin_markdown: Option<String>` - the text of a tab opened from standard input (`md-viewer -`), kept so Back can return to it; see "Command line"
   - `pending_edit_target`, `edit_top: Option<(usize, f32)>` - Preview↔Edit keeps the text at the top of the pane (devlog 175): entering Edit takes the source byte of the preview's top unit (`measured_units`) and how far the pane top is below it, and `Tab::editor_frame` scrolls the editor's galley (`TextEdit::show`, `pos_from_cursor`) there; each editor frame records the byte at its top (`cursor_from_pos`, skipping a blank line to the text after it, which then starts below the pane top), and leaving Edit anchors the preview there with a `ReloadAnchor` (`ScrollAnchor::Source`), the path a live reload takes. A scroll ratio (`pending_edit_scroll`) is only the fallback when nothing is measured
 
@@ -52,7 +52,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
   - `expanded_dirs: Option<Vec<PathBuf>>` - expanded directories in explorer
   - `open_tabs: Option<Vec<PathBuf>>` - restore tabs on startup; only tabs showing a file that exists (`Tab::has_file`), so no stdin tab
   - `active_tab: Option<usize>` - restore active tab position, counted among the saved tabs (`saved_tab_index`)
-  - `recent_files: Option<Vec<RecentEntry>>` - recently opened files (welcome page)
+  - `recent_files: Option<Vec<RecentEntry>>` - recently opened files (welcome page), each with the `place` it was left at (devlog 192): `remember_tab_places` records the places tabs left (each frame), every open tab's (on save) and a closed tab's; opening a file in a new tab or the current one (`remembered_place`) and session restore go back there
   - `explorer_width`, `outline_width: Option<f32>` - the chosen sidebar widths, never a capped one (`restored_sidebar_width` sanitizes them on load)
 
 - **FileExplorer**: Left sidebar showing markdown files in a directory tree:
