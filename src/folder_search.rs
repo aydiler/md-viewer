@@ -98,6 +98,17 @@ fn hidden_spans(content: &str) -> Vec<Range<usize>> {
 /// The line holding `start..end`, cut to `EXCERPT_CONTEXT` characters each
 /// side, with "…" where it was cut; and the match's bytes in it.
 fn excerpt(content: &str, start: usize, end: usize) -> (String, Range<usize>) {
+    excerpt_with(content, start, end, EXCERPT_CONTEXT)
+}
+
+/// [`excerpt`] with `context` characters each side; the backlinks list
+/// (devlog 193) keeps fewer.
+pub(crate) fn excerpt_with(
+    content: &str,
+    start: usize,
+    end: usize,
+    context: usize,
+) -> (String, Range<usize>) {
     let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
     let line_end = content[end..].find('\n').map_or(content.len(), |i| end + i);
     let before = &content[line_start..start];
@@ -105,9 +116,9 @@ fn excerpt(content: &str, start: usize, end: usize) -> (String, Range<usize>) {
     let before_cut = before
         .char_indices()
         .rev()
-        .nth(EXCERPT_CONTEXT)
+        .nth(context)
         .map(|(i, c)| i + c.len_utf8());
-    let after_cut = after.char_indices().nth(EXCERPT_CONTEXT).map(|(i, _)| i);
+    let after_cut = after.char_indices().nth(context).map(|(i, _)| i);
     let mut text = String::new();
     match before_cut {
         Some(cut) => {
@@ -132,7 +143,7 @@ fn excerpt(content: &str, start: usize, end: usize) -> (String, Range<usize>) {
 /// The path shown for `path`: relative to `root` when inside it, with the
 /// platform's own separator (a path built with `/` on Windows would
 /// otherwise show it).
-fn shown_path(path: &Path, root: Option<&Path>) -> String {
+pub(crate) fn shown_path(path: &Path, root: Option<&Path>) -> String {
     root.and_then(|root| path.strip_prefix(root).ok())
         .unwrap_or(path)
         .components()
