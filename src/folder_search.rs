@@ -129,10 +129,14 @@ fn excerpt(content: &str, start: usize, end: usize) -> (String, Range<usize>) {
     (text, mark)
 }
 
-/// The path shown for `path`: relative to `root` when inside it.
+/// The path shown for `path`: relative to `root` when inside it, with the
+/// platform's own separator (a path built with `/` on Windows would
+/// otherwise show it).
 fn shown_path(path: &Path, root: Option<&Path>) -> String {
     root.and_then(|root| path.strip_prefix(root).ok())
         .unwrap_or(path)
+        .components()
+        .collect::<std::path::PathBuf>()
         .to_string_lossy()
         .into_owned()
 }
