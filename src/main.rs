@@ -17269,12 +17269,24 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         let mut tab = tab_at(&ctx, &document, 600.0);
-        let (text, delta) = top_of_pane(&tab);
         let far = tab
             .outline_headers
             .iter()
             .position(|header| header.title == "Far")
             .unwrap();
+
+        // Measured as far as Far, so the click scrolls at once; how many
+        // passes that takes depends on the machine (progressive measuring
+        // has a time budget), and resolving a pending jump is the app's.
+        let far_key = header_position_key(tab.outline_headers[far].source_start);
+        for _ in 0..200 {
+            if tab.cache.get_header_position(&far_key).is_some() {
+                break;
+            }
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(tab.cache.get_header_position(&far_key).is_some());
+        let (text, delta) = top_of_pane(&tab);
 
         // An outline click, as `render_outline` makes it.
         let here = tab.here();
