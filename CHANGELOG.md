@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Copy a link to a heading (#PR).** Right-click a heading in the outline for Copy Link to Heading (`#setup-1`) or Copy Link with File (the document's path and the heading). The link is the one GitHub and md-viewer's HTML export give the heading, so it works there too; a link to the second of two headings with the same name (`#setup-1`) now reaches it in md-viewer as well.
+
 ## [0.3.21] - 2026-12-03
 
 Text after a line break inside a paragraph no longer drops below the line with tall system fonts (#369), and md-viewer can now export a document as one HTML file, open the source files an agent's report links to, find with match case, whole words or a regular expression, and lead from a footnote to its note and back.
