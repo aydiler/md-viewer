@@ -53,8 +53,12 @@ headings (`outline_shown`), so a document without headings shows no backlinks ei
 
 - `NoteIndex` borrows the Explorer's tree and walked notes, which cannot cross to a thread. Built from an empty tree
   and a `FolderNotes` made of `note_paths` (the tree's files and the walked notes), it gives the same answers.
-- The key does not include the notes' contents: editing a note to add a link to the document does not update the
-  list until something bumps `tree_version` (a note added or removed, Refresh) or the document changes.
+- The key does not include the notes' contents, and needs not: every change the watcher reports under the root
+  refreshes that folder in the Explorer (`reload_changed_tabs` → `refresh_directory`), which bumps `tree_version`,
+  so a note that gains or loses a link is scanned again. Checked on Xvfb: with `plan.md` open, appending a link to
+  it in another note of the root from a shell turned "Linked from (3)" into (4). The watcher sees the root, the
+  expanded folders and the open documents (non-recursive watches); an edit in a collapsed folder shows at the next
+  Refresh or document switch.
 
 ## Testing
 
@@ -82,5 +86,5 @@ headings (`outline_shown`), so a document without headings shows no backlinks ei
 
 ## Future Improvements
 
-- Watch the folder's notes for edits, so a link added to an open folder's note shows without a refresh.
+- Edits in collapsed folders: the Explorer does not watch them, so they show at the next Refresh.
 - Unlinked mentions (the document's name in prose), as Obsidian lists separately.

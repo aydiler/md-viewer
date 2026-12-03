@@ -203,7 +203,8 @@ pub(crate) fn find_backlinks(
 }
 
 /// What the backlinks were found for: a new scan is needed when this changes.
-/// An edit to a note that does not add or remove one leaves it as it is.
+/// A note the watcher saw change refreshes its folder in the Explorer, which
+/// bumps `tree_version`, so an edit that adds or removes a link is seen too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BacklinksKey {
     pub(crate) root: PathBuf,
