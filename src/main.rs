@@ -625,6 +625,43 @@ const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 1.25;
 
+/// Where a zoom step keeps the reader (#375, devlog 191): the source byte of
+/// the measured unit at the middle of the pane, how far the middle sits into
+/// that unit, and the zoom the anchor waits for. Zoom is egui's zoom factor,
+/// which applies a frame or two after it is set and changes the pane's height
+/// in points (and its width, so the layout is measured again); kept as is,
+/// the offset would keep the top line and lose the one being read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZoomAnchor {
+    source: usize,
+    into: f32,
+    zoom: f32,
+}
+
+/// The unit holding content y `mid` among `units`, and how far `mid` is into
+/// it: the first that spans it, else the first given.
+fn middle_unit(
+    units: &[egui_commonmark_extended::MeasuredBlock],
+    mid: f32,
+) -> Option<(usize, f32)> {
+    units
+        .iter()
+        .find(|unit| unit.top <= mid && mid < unit.bottom)
+        .or_else(|| units.first())
+        .map(|unit| (unit.source.start, mid - unit.top))
+}
+
+/// The scroll anchor that puts the point `into` points down a unit at the
+/// middle of a pane `pane_height` tall. A source anchor's `delta` is how far
+/// the pane's top is below the unit's top, so the middle takes half the pane
+/// off.
+fn zoom_scroll_anchor(anchor: ZoomAnchor, pane_height: f32) -> ScrollAnchor {
+    ScrollAnchor::Source {
+        source: anchor.source,
+        delta: anchor.into - pane_height / 2.0,
+    }
+}
+
 /// One multiplicative zoom step applied to `current`, clamped to the app's
 /// zoom bounds. Neutral, non-finite, or non-positive factors are no-ops —
 /// egui reports `zoom_delta() == 1.0` on frames without a zoom gesture.
@@ -3204,6 +3241,9 @@ struct Tab {
     /// reference (`jump_to_source`, devlog 177) whose unit may not be
     /// measured yet: its source offset.
     pending_change_jump: Option<usize>,
+    /// Where a zoom step keeps the reader until the new zoom is in effect
+    /// (#375, devlog 191).
+    pending_zoom_anchor: Option<ZoomAnchor>,
     /// The scroll offset when `settle_change_jump` last asked for one, and
     /// how many times it has: a jump near the end is clamped against an
     /// extent that may still grow, so it asks again until the offset holds.
@@ -3378,6 +3418,7 @@ impl Tab {
             change_marks: Vec::new(),
             changed_headers: Vec::new(),
             pending_change_jump: None,
+            pending_zoom_anchor: None,
             change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
@@ -3619,6 +3660,47 @@ impl Tab {
             .iter()
             .position(|found| found.byte_start >= now)
             .unwrap_or(0)
+    }
+
+    /// Where a step to `zoom` keeps this tab's reader (#375, devlog 191):
+    /// the unit at the middle of the pane. An anchor still waiting for an
+    /// earlier step keeps its text; none at the very top (the top stays) or
+    /// while the view follows the end, and none in Edit mode, whose editor
+    /// scrolls on its own.
+    fn zoom_anchor(&self, zoom: f32) -> Option<ZoomAnchor> {
+        if self.is_editing {
+            return None;
+        }
+        if let Some(waiting) = self.pending_zoom_anchor {
+            return Some(ZoomAnchor { zoom, ..waiting });
+        }
+        let following_end = self
+            .reload_anchor
+            .as_ref()
+            .is_some_and(|held| matches!(held.anchor, ScrollAnchor::End));
+        if self.scroll_offset < 0.5 || following_end {
+            return None;
+        }
+        let mid = self.scroll_offset + self.last_viewport_height / 2.0;
+        let units = self.cache.measured_units(self.id, mid..mid + 1.0);
+        middle_unit(&units, mid).map(|(source, into)| ZoomAnchor { source, into, zoom })
+    }
+
+    /// Turns a zoom step's anchor into the scroll anchor once `zoom_factor`
+    /// (the zoom egui lays out with) is the step's: the pane is then
+    /// `pane_height` tall, and the fresh anchor carries the new layout
+    /// signature, which the viewer would release an older one for.
+    fn apply_zoom_anchor(&mut self, zoom_factor: f32, pane_height: f32) {
+        let Some(zoom_anchor) = self.pending_zoom_anchor else {
+            return;
+        };
+        if (zoom_factor - zoom_anchor.zoom).abs() < 1e-4 {
+            self.pending_zoom_anchor = None;
+            self.reload_anchor = Some(ReloadAnchor {
+                anchor: zoom_scroll_anchor(zoom_anchor, pane_height),
+                base: None,
+            });
+        }
     }
 
     /// This frame's scroll requests for the preview: an offset asked for,
@@ -6581,6 +6663,20 @@ impl MarkdownApp {
         }
     }
 
+    /// Every document zoom change (keys, Ctrl+wheel, the View menu) goes
+    /// through here, so each tab keeps the text at the middle of its pane
+    /// (#375, devlog 191): the tab notes where, and the anchor is set once
+    /// the new zoom is in effect.
+    fn set_zoom(&mut self, zoom: f32) {
+        if zoom == self.zoom_level {
+            return;
+        }
+        for tab in &mut self.tabs {
+            tab.pending_zoom_anchor = tab.zoom_anchor(zoom);
+        }
+        self.zoom_level = zoom;
+    }
+
     /// Open a native folder picker and point the file explorer at the chosen
     /// directory (issue #28). The chosen root is persisted via `save()`.
     fn open_folder_dialog(&mut self) {
@@ -8641,6 +8737,10 @@ impl MarkdownApp {
                     // Heading and find-bar jumps never force a full layout:
                     // the renderer measures toward their target instead
                     // (devlogs 115, 130).
+                    // A zoom step's anchor (devlog 191), once the new zoom is
+                    // in effect: the pane's height is then the new one, and
+                    // a fresh anchor carries the new layout signature.
+                    tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
                     let (pending, measure_target) = tab.take_scroll_requests();
                     let default_width = content_default_width(self.full_width_content);
                     let content_width =
@@ -11017,6 +11117,7 @@ impl eframe::App for MarkdownApp {
         let mut quit_app = false;
         let mut zoom_factor_request: Option<f32> = None;
         let mut zoom_reset = false;
+        let mut wheel_zoom: Option<f32> = None;
         let mut go_back = false;
         let mut go_forward = false;
         let mut close_tab = false;
@@ -11071,11 +11172,11 @@ impl eframe::App for MarkdownApp {
             if let Some(lightbox) = &mut self.lightbox {
                 lightbox.zoom = (lightbox.zoom * factor).clamp(0.1, 10.0);
             } else {
-                self.zoom_level = zoomed(self.zoom_level, factor);
+                self.set_zoom(zoomed(self.zoom_level, factor));
             }
         }
         if zoom_reset && self.lightbox.is_none() {
-            self.zoom_level = 1.0;
+            self.set_zoom(1.0);
         }
 
         // Ctrl+Shift+Enter: open the active file in a text editor (devlog
@@ -11231,7 +11332,7 @@ impl eframe::App for MarkdownApp {
                 // raw_input_hook, so this only runs for the document.
                 let wheel_zoom_factor = i.zoom_delta();
                 if wheel_zoom_factor != 1.0 {
-                    self.zoom_level = zoomed(self.zoom_level, wheel_zoom_factor);
+                    wheel_zoom = Some(wheel_zoom_factor);
                 }
                 // F5: Toggle file watching
                 if i.key_pressed(egui::Key::F5) {
@@ -11315,6 +11416,10 @@ impl eframe::App for MarkdownApp {
                 }
             });
         } // end lightbox guard
+
+        if let Some(factor) = wheel_zoom {
+            self.set_zoom(zoomed(self.zoom_level, factor));
+        }
 
         if open_quick_open {
             self.open_quick_open();
@@ -11921,7 +12026,7 @@ impl eframe::App for MarkdownApp {
                         None,
                     );
                     if zoom_in_btn.clicked() {
-                        self.zoom_level = zoomed(self.zoom_level, ZOOM_STEP);
+                        self.set_zoom(zoomed(self.zoom_level, ZOOM_STEP));
                         ui.close();
                     }
                     let zoom_out_btn =
@@ -11934,7 +12039,7 @@ impl eframe::App for MarkdownApp {
                         None,
                     );
                     if zoom_out_btn.clicked() {
-                        self.zoom_level = zoomed(self.zoom_level, 1.0 / ZOOM_STEP);
+                        self.set_zoom(zoomed(self.zoom_level, 1.0 / ZOOM_STEP));
                         ui.close();
                     }
                     let reset_zoom_btn =
@@ -11947,7 +12052,7 @@ impl eframe::App for MarkdownApp {
                         None,
                     );
                     if reset_zoom_btn.clicked() {
-                        self.zoom_level = 1.0;
+                        self.set_zoom(1.0);
                         ui.close();
                     }
 
@@ -16683,6 +16788,150 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root.join("doc.md")
+    }
+
+    #[test]
+    fn the_unit_at_the_middle_of_the_pane_and_how_far_into_it() {
+        let unit = |start: usize, top: f32, bottom: f32| egui_commonmark_extended::MeasuredBlock {
+            source: start..start + 10,
+            top,
+            bottom,
+        };
+        let units = [
+            unit(0, 100.0, 140.0),
+            unit(20, 140.0, 200.0),
+            unit(40, 200.0, 260.0),
+        ];
+        // The middle at 150 is 10 points into the unit that starts at 140.
+        assert_eq!(middle_unit(&units, 150.0), Some((20, 10.0)));
+        // On a unit's top edge, that unit.
+        assert_eq!(middle_unit(&units, 200.0), Some((40, 0.0)));
+        // Nothing spans it: the first unit given, measured from its top.
+        assert_eq!(middle_unit(&units[..1], 90.0), Some((0, -10.0)));
+        assert_eq!(middle_unit(&[], 150.0), None);
+    }
+
+    #[test]
+    fn a_zoom_anchor_puts_its_point_at_the_middle_of_the_new_pane() {
+        let anchor = ZoomAnchor {
+            source: 7,
+            into: 30.0,
+            zoom: 1.25,
+        };
+        // A source anchor's delta is how far the pane's top is below the
+        // unit's top: the point 30 points into the unit sits 200 points down
+        // a 400-point pane when the pane's top is 170 points above the unit.
+        assert_eq!(
+            zoom_scroll_anchor(anchor, 400.0),
+            ScrollAnchor::Source {
+                source: 7,
+                delta: -170.0
+            }
+        );
+    }
+
+    /// `preview_pass`, with a zoom step's anchor applied as
+    /// `render_tab_content` does, in a window of 640 × `height` pixels: as
+    /// eframe does, the screen is given in points at the zoom in effect, so
+    /// a zoom step narrows and shortens it.
+    fn zoomed_preview_pass(ctx: &egui::Context, tab: &mut Tab, height: f32) {
+        let zoom = ctx.zoom_factor();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, height) / zoom,
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
+                    let (pending, measure_target) = tab.take_scroll_requests();
+                    let output = CommonMarkViewer::new()
+                        .default_width(Some(600))
+                        .progressive_measure(true)
+                        .content_version(tab.content_version)
+                        .pending_scroll_offset(pending)
+                        .measure_to_source(measure_target)
+                        .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
+                        .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
+                    let body = ui.text_style_height(&egui::TextStyle::Body);
+                    tab.record_preview_pass(&output, body);
+                });
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_zoom_step_keeps_the_text_at_the_middle_of_the_pane() {
+        let document = reload_test_folder("zoom");
+        fs::write(&document, numbered_paragraphs("Paragraph", 120)).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 1200.0);
+        let middle_source = |tab: &Tab| {
+            let mid = tab.scroll_offset + tab.last_viewport_height / 2.0;
+            let units = tab.cache.measured_units(tab.id, mid..mid + 1.0);
+            units
+                .into_iter()
+                .find(|unit| unit.top <= mid && mid < unit.bottom)
+                .map(|unit| unit.source)
+        };
+        // The byte that starts the row at the middle; a zoom rewraps the
+        // paragraph, so afterwards it is inside the middle row, not its start.
+        let before = middle_source(&tab).expect("a unit at the middle").start;
+
+        for zoom in [1.5, 2.0, 1.25, 1.0] {
+            tab.pending_zoom_anchor = tab.zoom_anchor(zoom);
+            assert!(tab.pending_zoom_anchor.is_some());
+            ctx.set_zoom_factor(zoom);
+            for _ in 0..6 {
+                zoomed_preview_pass(&ctx, &mut tab, 400.0);
+            }
+            assert_eq!(ctx.zoom_factor(), zoom);
+            assert_eq!(tab.pending_zoom_anchor, None, "applied at zoom {zoom}");
+            // The row holding it is within a line of the middle: each step
+            // anchors the row at the middle anew, at a new width.
+            let line = 20.0 * zoom.max(1.0);
+            let mid = tab.scroll_offset + tab.last_viewport_height / 2.0;
+            let near = tab.cache.measured_units(tab.id, mid - line..mid + line);
+            assert!(
+                near.iter().any(|unit| unit.source.contains(&before)),
+                "{:?} is within a line of the middle at zoom {zoom}: {:?}",
+                &tab.content[before..before + 14],
+                near.iter()
+                    .map(|unit| unit.source.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_zoom_step_at_the_top_or_in_edit_mode_has_no_anchor() {
+        let document = reload_test_folder("zoom-top");
+        fs::write(&document, numbered_paragraphs("Paragraph", 120)).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        assert_eq!(tab.zoom_anchor(1.5), None, "the top stays the top");
+        let mut tab_mid = tab_at(&ctx, &document, 1200.0);
+        tab_mid.is_editing = true;
+        assert_eq!(
+            tab_mid.zoom_anchor(1.5),
+            None,
+            "the editor scrolls on its own"
+        );
+        // A step while one waits keeps the first step's text.
+        tab_mid.is_editing = false;
+        let first = tab_mid.zoom_anchor(1.25).unwrap();
+        tab_mid.pending_zoom_anchor = Some(first);
+        let second = tab_mid.zoom_anchor(1.5625).unwrap();
+        assert_eq!(
+            (second.source, second.into, second.zoom),
+            (first.source, first.into, 1.5625)
+        );
+        tab.is_editing = false;
     }
 
     #[test]
