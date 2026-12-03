@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Zooming keeps your place (#381, from #375).** Zooming in or out with Ctrl++ / Ctrl+-, Ctrl+wheel or the View menu rewraps the document, and the view landed on other text: a few steps could move you thirty sections back. The text at the middle of the pane now stays there while you zoom.
+
 ### Added
 - **Search every note of the open folder (#379).** Ctrl+F searched one document and Ctrl+P only file names and headings: to find where a word is used across an agent's notes you opened them one by one. Search in Folder (Ctrl+Shift+F, or File → Search in Folder…) lists every match in the folder, grouped by file with its line, and opens the one you pick with the find bar on it. Match case, whole word and regular expressions work as in the find bar.
 - **Line numbers beside code blocks (#378).** When an agent's report pointed at "line 40" of a snippet, the only way to find it was to count. View → Code Line Numbers numbers the lines of every code block in a gutter on its left; selecting or copying the code leaves the numbers out. Off by default, and remembered.
