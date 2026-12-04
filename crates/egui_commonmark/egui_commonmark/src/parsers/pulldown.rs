@@ -4847,7 +4847,9 @@ impl CommonMarkViewerInternal {
             if self.source_id.is_none() {
                 self.details_base = Some(ui.scope_id());
             }
-            let _ = self.apply_details_changes(ui, options, cache, &[]);
+            // The events may not be parsed yet: restored fold states wait
+            // for a pass that knows the regions.
+            let _ = self.apply_details_changes(ui, options, cache, &[], false);
         }
         self.show_measuring(
             ui,
@@ -5249,7 +5251,7 @@ impl CommonMarkViewerInternal {
                 .into_iter()
                 .flatten()
                 .collect();
-            self.apply_details_changes(ui, options, cache, &reveal)
+            self.apply_details_changes(ui, options, cache, &reveal, true)
         } else {
             (0, Vec::new(), false)
         };
@@ -8280,16 +8282,41 @@ impl CommonMarkViewerInternal {
     /// visible text). Returns a digest of the regions' states, which makes the
     /// measured layout stale when it changes, and the source bytes of the
     /// outermost closed bodies, which have no height.
+    ///
+    /// Fold states restored by the app (`CommonMarkCache::restore_fold_states`,
+    /// devlog 200) are written first, for the regions the document has; with
+    /// no regions they wait, unless `regions_known` says the events are
+    /// parsed. The reader's choices are recorded in the cache whenever the
+    /// digest changes (`CommonMarkCache::fold_states`).
     fn apply_details_changes(
         &self,
         ui: &Ui,
         options: &CommonMarkOptions,
         cache: &mut CommonMarkCache,
         reveal: &[usize],
+        regions_known: bool,
     ) -> (u64, Vec<Range<usize>>, bool) {
         let details = cache.details();
+        let seed = cache.take_fold_seed();
         let toggles = cache.take_details_toggles();
         let toggled = !toggles.is_empty();
+        if let Some(seed) = seed {
+            if details.regions.is_empty() {
+                if !regions_known {
+                    cache.defer_fold_seed(seed);
+                }
+            } else {
+                let keys: std::collections::HashSet<u64> =
+                    details.regions.iter().map(|region| region.key).collect();
+                ui.ctx().data_mut(|data| {
+                    for (key, open) in seed {
+                        if keys.contains(&key) {
+                            data.insert_temp(self.details_id(ui, options, key), open);
+                        }
+                    }
+                });
+            }
+        }
         if toggled {
             ui.ctx().data_mut(|data| {
                 for (id, open) in toggles {
@@ -8298,6 +8325,9 @@ impl CommonMarkViewerInternal {
             });
         }
         if details.regions.is_empty() {
+            if regions_known {
+                cache.record_fold_states(0, Vec::new);
+            }
             return (0, Vec::new(), toggled);
         }
         for &offset in reveal {
@@ -8319,6 +8349,16 @@ impl CommonMarkViewerInternal {
             region.key.hash(&mut hasher);
             open.hash(&mut hasher);
         }
+        let digest = hasher.finish();
+        cache.record_fold_states(digest, || {
+            details
+                .regions
+                .iter()
+                .zip(&open)
+                .filter(|(region, &open)| open != region.default_open)
+                .map(|(region, &open)| (region.key, open))
+                .collect()
+        });
         // A closed region inside a closed one adds nothing.
         let closed = (0..details.regions.len())
             .filter(|&index| {
@@ -8330,7 +8370,7 @@ impl CommonMarkViewerInternal {
             })
             .map(|index| details.regions[index].body.clone())
             .collect();
-        (hasher.finish(), closed, toggled)
+        (digest, closed, toggled)
     }
 
     /// A heading's fold toggle (devlog 195): a disclosure triangle in the

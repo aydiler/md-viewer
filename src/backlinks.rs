@@ -50,6 +50,20 @@ pub(crate) struct Backlink {
     pub(crate) excerpt: String,
     /// The link's bytes in `excerpt`.
     pub(crate) mark: Range<usize>,
+    /// For a mention the "Link" button can turn into a wikilink (devlog
+    /// 199): the name as written and the target that leads back to the
+    /// document from this note.
+    pub(crate) link: Option<MentionLink>,
+}
+
+/// What turns a mention into a `[[wikilink]]`: the name's bytes in the
+/// note, the name as the scan read it (the write checks the note still
+/// has it there) and the wikilink target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionLink {
+    pub(crate) range: Range<usize>,
+    pub(crate) text: String,
+    pub(crate) target: String,
 }
 
 /// What one scan found.
@@ -277,9 +291,18 @@ pub(crate) fn find_backlinks(
                 .filter(|pattern| pattern.is_match(&content))
                 .and_then(|pattern| first_mention(&content, pattern))
             {
-                results
-                    .mentions
-                    .push(row_at(&content, range, path, &canonical, root));
+                let mut row = row_at(&content, range.clone(), path, &canonical, root);
+                row.link = mention_target(&document, root, note_dir, &index).and_then(|target| {
+                    let text = content[range.clone()].to_owned();
+                    // A name holding brackets or a pipe cannot be a
+                    // wikilink's text.
+                    (!text.contains(['[', ']', '|'])).then_some(MentionLink {
+                        range,
+                        text,
+                        target,
+                    })
+                });
+                results.mentions.push(row);
             }
         }
         for range in links {
@@ -293,6 +316,69 @@ pub(crate) fn find_backlinks(
         }
     }
     Some(results)
+}
+
+/// The wikilink target that leads from a note in `note_dir` back to
+/// `document`: its file name without the extension, or its path from `root`
+/// when the name leads elsewhere (another note of that name is nearer).
+/// `None` when neither does.
+fn mention_target(
+    document: &Path,
+    root: &Path,
+    note_dir: &Path,
+    index: &NoteIndex<'_>,
+) -> Option<String> {
+    let stem = document.file_stem()?.to_string_lossy().into_owned();
+    let relative = document
+        .strip_prefix(root)
+        .ok()?
+        .with_extension("")
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    [stem, relative].into_iter().find(|target| {
+        !target.contains(['[', ']', '|', '#'])
+            && resolve_wikilink(target, note_dir, Some(index)).as_deref() == Some(document)
+    })
+}
+
+/// `content` with the mention `link` describes turned into a wikilink:
+/// `[[target]]` when the name is the target as written, else
+/// `[[target|name]]`, so the text reads as before. `None` when `content`
+/// no longer has the name at that place.
+pub(crate) fn link_mention(content: &str, link: &MentionLink) -> Option<String> {
+    if content.get(link.range.clone()) != Some(link.text.as_str()) {
+        return None;
+    }
+    let wikilink = if link.text == link.target {
+        format!("[[{}]]", link.target)
+    } else {
+        format!("[[{}|{}]]", link.target, link.text)
+    };
+    let mut linked = String::with_capacity(content.len() + wikilink.len());
+    linked.push_str(&content[..link.range.start]);
+    linked.push_str(&wikilink);
+    linked.push_str(&content[link.range.end..]);
+    Some(linked)
+}
+
+/// Turn the mention into a wikilink in the note at `path`, on disk: read,
+/// check, write a temporary file beside it and rename it over the note.
+pub(crate) fn write_mention_link(path: &Path, link: &MentionLink) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let content =
+        std::fs::read_to_string(path).map_err(|error| format!("Unable to read {name}: {error}"))?;
+    let linked = link_mention(&content, link).ok_or_else(|| {
+        format!("{name} changed since it was searched; its mentions are searched again")
+    })?;
+    let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
+    std::fs::write(&tmp, linked).map_err(|error| format!("Unable to write {name}: {error}"))?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Unable to write {name}: {error}"));
+    }
+    Ok(())
 }
 
 /// The row for the link or mention at `range` of `content`, a note at
@@ -322,6 +408,7 @@ fn row_at(
         offset: range.start,
         excerpt,
         mark,
+        link: None,
     }
 }
 
@@ -365,6 +452,18 @@ pub(crate) struct BacklinksState {
     /// height (`panel_height`), since a bottom panel neither grows to its
     /// content (a scroll area in it takes the room it is given) nor shrinks.
     height: f32,
+    /// A note was changed here (a mention linked): the next `update` scans
+    /// again for the same key, keeping the results shown meanwhile.
+    stale: bool,
+    /// The `mention-link` write in flight (devlog 199).
+    linking: Option<Receiver<Result<(), String>>>,
+}
+
+/// What a click in the section asks for.
+pub(crate) enum BacklinkAction {
+    Open(BacklinkOpen),
+    /// The "Link" button of a mention in the note at `path`.
+    Link(PathBuf, MentionLink),
 }
 
 /// A backlink clicked: open `path` and land on `offset`.
@@ -377,7 +476,7 @@ pub(crate) struct BacklinkOpen {
 impl BacklinksState {
     /// Whether the results, or the scan running, are for `key`.
     pub(crate) fn has(&self, key: &BacklinksKey) -> bool {
-        self.results_key.as_ref() == Some(key)
+        (!self.stale && self.results_key.as_ref() == Some(key))
             || self
                 .pending
                 .as_ref()
@@ -413,7 +512,7 @@ impl BacklinksState {
             }
             return None;
         };
-        if self.results_key.as_ref() == Some(&key) {
+        if self.results_key.as_ref() == Some(&key) && !self.stale {
             return None;
         }
         if let Some(pending) = &self.pending {
@@ -426,6 +525,7 @@ impl BacklinksState {
         if walking {
             return Some(Duration::from_millis(100));
         }
+        self.stale = false;
         let paths = paths();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -461,6 +561,40 @@ impl BacklinksState {
         }
     }
 
+    /// Write the wikilink for a mention's "Link" button on a `mention-link`
+    /// thread; `take_link_result` reports how it went.
+    pub(crate) fn link_mention(&mut self, path: PathBuf, link: MentionLink) {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("mention-link".to_owned())
+            .spawn(move || {
+                let _ = tx.send(write_mention_link(&path, &link));
+            });
+        match spawned {
+            Ok(_) => self.linking = Some(rx),
+            Err(error) => log::error!("Unable to start the mention link: {error}"),
+        }
+    }
+
+    /// Whether a mention is being linked: its write has not finished.
+    pub(crate) fn linking(&self) -> bool {
+        self.linking.is_some()
+    }
+
+    /// The finished write of a mention's link: the note changed (or did not
+    /// hold the name any more), so the next `update` scans again either
+    /// way. `Some(Err)` carries the message for the error bar.
+    pub(crate) fn take_link_result(&mut self) -> Option<Result<(), String>> {
+        let result = match self.linking.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("Unable to link the mention".to_owned()),
+        };
+        self.linking = None;
+        self.stale = true;
+        Some(result)
+    }
+
     /// The results to show: the last ones for the current document, even
     /// while a change to the folder's notes is scanned again.
     fn shown(&self) -> Option<&BacklinkResults> {
@@ -484,7 +618,7 @@ impl BacklinksState {
 
     /// The section, recording its height; a change asks for another frame,
     /// which gives the panel that height.
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> Option<BacklinkOpen> {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> Option<BacklinkAction> {
         let shown = ui.vertical(|ui| self.show_section(ui));
         let height = shown.response.rect.height();
         if (height - self.height).abs() > 0.5 {
@@ -496,7 +630,7 @@ impl BacklinksState {
 
     /// The "Linked from" section, collapsible: one row per link, the note's
     /// name and the link's line, its excerpt below. Returns the link clicked.
-    fn show_section(&self, ui: &mut egui::Ui) -> Option<BacklinkOpen> {
+    fn show_section(&self, ui: &mut egui::Ui) -> Option<BacklinkAction> {
         let results = self.shown();
         let title = match results {
             Some(results) if results.truncated => format!("Linked from ({}+)", results.links.len()),
@@ -516,7 +650,7 @@ impl BacklinksState {
                     ui.weak("No notes link here");
                     return;
                 }
-                clicked = rows_list(ui, "backlinks_list", &results.links);
+                clicked = rows_list(ui, "backlinks_list", &results.links, false);
             });
         // Notes that name the document without a link (devlog 197), closed
         // at first: they are leads, not links.
@@ -525,7 +659,9 @@ impl BacklinksState {
                 .id_salt("unlinked_mentions")
                 .default_open(false)
                 .show(ui, |ui| {
-                    if let Some(open) = rows_list(ui, "mentions_list", &results.mentions) {
+                    let linking = self.linking.is_some();
+                    if let Some(open) = rows_list(ui, "mentions_list", &results.mentions, !linking)
+                    {
                         clicked = Some(open);
                     }
                 });
@@ -534,9 +670,15 @@ impl BacklinksState {
     }
 }
 
-/// A scrolled list of rows, one per link or mention. Returns the row
-/// clicked.
-fn rows_list(ui: &mut egui::Ui, id: &str, rows: &[Backlink]) -> Option<BacklinkOpen> {
+/// A scrolled list of rows, one per link or mention, a mention's with a
+/// "Link" button at its top right (enabled with `can_link`). Returns the row
+/// or button clicked.
+fn rows_list(
+    ui: &mut egui::Ui,
+    id: &str,
+    rows: &[Backlink],
+    can_link: bool,
+) -> Option<BacklinkAction> {
     let mut clicked = None;
     let max_height = (ui.ctx().content_rect().height() * 0.35).max(120.0);
     egui::ScrollArea::vertical()
@@ -554,11 +696,31 @@ fn rows_list(ui: &mut egui::Ui, id: &str, rows: &[Backlink]) -> Option<BacklinkO
                     )
                     .on_hover_text(format!("{}:{}", link.shown, link.line_number));
                 if response.clicked() {
-                    clicked = Some(BacklinkOpen {
+                    clicked = Some(BacklinkAction::Open(BacklinkOpen {
                         path: link.path.clone(),
                         offset: link.offset,
                         new_tab: ui.input(|i| i.modifiers.command),
-                    });
+                    }));
+                }
+                if let Some(mention) = &link.link {
+                    // At the list's right edge on the row's first line, put
+                    // after the row so it takes the click there.
+                    let button = egui::Button::new("Link").small();
+                    let size = egui::vec2(
+                        ui.spacing().interact_size.x,
+                        ui.text_style_height(&egui::TextStyle::Button) + 2.0,
+                    );
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().right() - size.x - 6.0, response.rect.top()),
+                        size,
+                    );
+                    let linked = ui
+                        .add_enabled_ui(can_link, |ui| ui.put(rect, button))
+                        .inner
+                        .on_hover_text(format!("Link to the note here: [[{}]]", mention.target));
+                    if linked.clicked() {
+                        clicked = Some(BacklinkAction::Link(link.path.clone(), mention.clone()));
+                    }
                 }
             }
         });
@@ -699,6 +861,86 @@ mod tests {
         );
         let a = &results.mentions[0];
         assert_eq!(a.offset, "# A\n\nThe ".len());
+    }
+
+    #[test]
+    fn a_mention_becomes_a_wikilink_that_reads_the_same() {
+        let link = |range: Range<usize>, text: &str, target: &str| MentionLink {
+            range,
+            text: text.to_owned(),
+            target: target.to_owned(),
+        };
+        let content = "See the roadmap and link preview.";
+        assert_eq!(
+            link_mention(content, &link(8..15, "roadmap", "roadmap")).as_deref(),
+            Some("See the [[roadmap]] and link preview.")
+        );
+        assert_eq!(
+            link_mention(content, &link(20..32, "link preview", "link-preview")).as_deref(),
+            Some("See the roadmap and [[link-preview|link preview]].")
+        );
+        assert_eq!(
+            link_mention(content, &link(8..15, "Roadmap", "roadmap")).as_deref(),
+            None,
+            "the name is no longer there as the scan read it"
+        );
+        assert_eq!(
+            link_mention(content, &link(30..40, "roadmap", "roadmap")),
+            None
+        );
+    }
+
+    #[test]
+    fn linking_a_mention_moves_the_note_to_linked_from() {
+        let (root, paths) = folder(
+            "link-mention",
+            &[
+                ("notes/plan.md", "# Plan\n"),
+                ("other/plan.md", "# Elsewhere\n"),
+                ("other/log.md", "Day one: the PLAN is set.\n"),
+                ("journal.md", "Following the plan today.\n"),
+            ],
+        );
+        let results = scan(&root, &paths, "notes/plan.md");
+        assert!(results.links.is_empty());
+        let targets: Vec<(String, String)> = results
+            .mentions
+            .iter()
+            .map(|m| {
+                let link = m.link.as_ref().unwrap();
+                (m.shown.replace('\\', "/"), link.target.clone())
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                ("journal.md".to_owned(), "plan".to_owned()),
+                ("other/log.md".to_owned(), "notes/plan".to_owned()),
+            ],
+            "from other/, [[plan]] would lead to other/plan.md"
+        );
+        for mention in &results.mentions {
+            write_mention_link(&mention.path, mention.link.as_ref().unwrap()).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("other/log.md")).unwrap(),
+            "Day one: the [[notes/plan|PLAN]] is set.\n"
+        );
+        let after = scan(&root, &paths, "notes/plan.md");
+        assert_eq!(
+            rows(&after),
+            vec![("journal.md".to_owned(), 1), ("other/log.md".to_owned(), 1)]
+        );
+        assert!(after.mentions.is_empty());
+        let stale = &results.mentions[0];
+        assert!(
+            write_mention_link(&stale.path, stale.link.as_ref().unwrap()).is_err(),
+            "the note changed: nothing is written twice"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("journal.md")).unwrap(),
+            "Following the [[plan]] today.\n"
+        );
     }
 
     #[test]
@@ -874,6 +1116,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             tries += 1;
         }
+        assert_eq!(state.shown().map(|r| r.links.len()), Some(1));
+        // A mention linked here (or a stale one refused) scans the same key
+        // again, the old results shown meanwhile.
+        let missing = MentionLink {
+            range: 0..1,
+            text: "x".to_owned(),
+            target: "target".to_owned(),
+        };
+        state.link_mention(root.join("gone.md"), missing);
+        assert!(state.linking());
+        let mut result = None;
+        for _ in 0..200 {
+            result = state.take_link_result();
+            if result.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(result, Some(Err(_))), "the note is not there");
+        assert!(!state.has(&key(1)));
+        let mut rescanned = false;
+        state.update(Some(key(1)), false, || {
+            rescanned = true;
+            paths.clone()
+        });
+        assert!(rescanned);
         assert_eq!(state.shown().map(|r| r.links.len()), Some(1));
         // The folder's notes changed: the old results stay shown meanwhile.
         state.update(Some(key(2)), false, || paths.clone());
