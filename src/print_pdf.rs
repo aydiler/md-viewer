@@ -354,6 +354,7 @@ mod tests {
             document_path: dir.join("doc.md"),
             title: "Doc".to_owned(),
             wikilinks: HashMap::new(),
+            code_colours: None,
         }
     }
 
@@ -633,7 +634,8 @@ mod tests {
     }
 
     /// A real browser: `MDV_PDF_SAMPLE=<file.md> MDV_PDF_OUT=<file.pdf>
-    /// cargo test real_browser -- --ignored`.
+    /// cargo test real_browser -- --ignored`, with `MDV_PDF_CODE_THEME` to
+    /// print code in a bundled theme.
     #[test]
     #[ignore]
     fn real_browser_prints_a_pdf() {
@@ -644,6 +646,13 @@ mod tests {
             document_path: sample.canonicalize().unwrap(),
             title: "Sample".to_owned(),
             wikilinks: HashMap::new(),
+            // `MDV_PDF_CODE_THEME` names a bundled theme to print code in.
+            code_colours: std::env::var("MDV_PDF_CODE_THEME").ok().map(|name| {
+                crate::export_html::CodeColours {
+                    light: crate::export_html::ThemeSource::Bundled(name.clone()),
+                    dark: crate::export_html::ThemeSource::Bundled(name),
+                }
+            }),
         };
         let browser = system_browser().expect("no browser");
         eprintln!("browser: {}", browser.display());
