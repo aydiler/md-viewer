@@ -135,6 +135,17 @@ fn adjacent_heading(
     (target < len).then_some(target)
 }
 
+/// What folds in the preview: `<details>` blocks, as on GitHub (devlog
+/// 152), and the section under each top-level heading (devlog 195).
+/// A reader's choices are kept per document: a tab that moves to another
+/// document does not fold its headings of the same name.
+fn with_folding<'f>(viewer: CommonMarkViewer<'f>, document: &Path) -> CommonMarkViewer<'f> {
+    viewer
+        .details(true)
+        .heading_folding(true)
+        .fold_scope(document)
+}
+
 fn content_default_width(full_width_content: bool) -> Option<usize> {
     if full_width_content {
         None
@@ -9350,7 +9361,7 @@ impl MarkdownApp {
                     let (code_theme_dark, code_theme_light) =
                         self.code_themes.prepare(&mut tab.cache);
                     scroll_output = Some(
-                        CommonMarkViewer::new()
+                        with_folding(CommonMarkViewer::new(), &tab.path)
                             .default_implicit_uri_scheme(&tab.base_uri)
                             .max_image_width(Some(800))
                             .default_width(default_width)
@@ -9372,8 +9383,6 @@ impl MarkdownApp {
                             .render_frontmatter(true)
                             // `[[note]]` links between notes (devlog 149).
                             .wikilinks(true)
-                            // `<details>` blocks open and close as on GitHub (devlog 152).
-                            .details(true)
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
@@ -17546,6 +17555,173 @@ mod tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    /// `preview_pass` with md-viewer's folding (`with_folding`) and pointer
+    /// `events`. Returns each painted text with its rect, and the centres of
+    /// the filled triangles painted: the fold toggles.
+    fn folding_pass(
+        ctx: &egui::Context,
+        tab: &mut Tab,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Pos2>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 400.0),
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (pending, measure_target) = tab.take_scroll_requests();
+                    let output = with_folding(CommonMarkViewer::new(), &tab.path)
+                        .default_width(Some(600))
+                        .progressive_measure(true)
+                        .content_version(tab.content_version)
+                        .pending_scroll_offset(pending)
+                        .measure_to_source(measure_target)
+                        .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
+                        .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
+                    let body = ui.text_style_height(&egui::TextStyle::Body);
+                    tab.record_preview_pass(&output, body);
+                });
+            });
+        });
+        out.textures_delta.clear();
+        fn collect(
+            shape: &egui::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            toggles: &mut Vec<egui::Pos2>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Path(path) if path.points.len() == 3 && path.closed => {
+                    let sum = path
+                        .points
+                        .iter()
+                        .fold(egui::Vec2::ZERO, |sum, p| sum + p.to_vec2());
+                    toggles.push((sum / 3.0).to_pos2());
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts, toggles)),
+                _ => {}
+            }
+        }
+        let (mut texts, mut toggles) = (Vec::new(), Vec::new());
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts, &mut toggles);
+        }
+        (texts, toggles)
+    }
+
+    /// Click the fold toggle beside the heading that says `heading`.
+    fn click_fold_toggle(ctx: &egui::Context, tab: &mut Tab, heading: &str) {
+        let (texts, toggles) = folding_pass(ctx, tab, vec![]);
+        let rect = texts
+            .iter()
+            .find(|(text, _)| text == heading)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("{heading:?} not painted"));
+        let at = *toggles
+            .iter()
+            .find(|at| at.y >= rect.top() && at.y <= rect.bottom())
+            .expect("a toggle beside the heading");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        folding_pass(ctx, tab, vec![egui::Event::PointerMoved(at)]);
+        folding_pass(ctx, tab, vec![button(true)]);
+        folding_pass(ctx, tab, vec![button(false)]);
+        for _ in 0..4 {
+            folding_pass(ctx, tab, vec![]);
+        }
+    }
+
+    #[test]
+    fn jumps_into_a_folded_section_unfold_it() {
+        // Devlog 195: the outline, footnote and change jumps (`jump_to_source`)
+        // and a Back/Forward place (`go_to_place`) all land inside a folded
+        // section by unfolding it.
+        let document = reload_test_folder("heading-fold");
+        let content = format!(
+            "# Guide\n\nIntro.\n\n## Install\n\n{}### Deep\n\nDeep text.\n\n## Usage\n\nUsage text.\n",
+            "Install paragraph with a few words.\n\n".repeat(30)
+        );
+        fs::write(&document, &content).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tab, vec![]);
+        }
+        let deep = content.find("### Deep").unwrap();
+        let deep_text = content.find("Deep text").unwrap();
+        let deep_key = header_position_key(deep);
+        let deep_index = tab
+            .outline_headers
+            .iter()
+            .position(|header| header.source_start == deep)
+            .expect("the outline lists the heading inside the fold");
+        let fold = |tab: &mut Tab| {
+            tab.pending_scroll_offset = Some(0.0);
+            for _ in 0..3 {
+                folding_pass(&ctx, tab, vec![]);
+            }
+            if tab.cache.get_header_position(&deep_key).is_some() {
+                click_fold_toggle(&ctx, tab, "Install");
+            }
+            assert!(
+                tab.cache.get_header_position(&deep_key).is_none(),
+                "the section did not fold"
+            );
+            assert_eq!(
+                tab.outline_headers.len(),
+                4,
+                "the outline keeps every heading"
+            );
+        };
+        let lands = |tab: &mut Tab, how: &str| {
+            for _ in 0..8 {
+                folding_pass(&ctx, tab, vec![]);
+            }
+            assert!(
+                tab.cache.get_header_position(&deep_key).is_some(),
+                "{how} did not unfold the section"
+            );
+            // `render_tab_content` resolves a landed jump after the pass;
+            // this pass does not, so let go of it here.
+            tab.pending_header_jump = None;
+            tab.pending_change_jump = None;
+            tab.reload_anchor = None;
+        };
+
+        fold(&mut tab);
+        tab.jump_to_header(deep_index);
+        lands(&mut tab, "an outline click");
+
+        fold(&mut tab);
+        tab.jump_to_source(deep_text);
+        lands(&mut tab, "a source jump");
+
+        fold(&mut tab);
+        tab.go_to_place(Some(ReadingPlace {
+            source: deep_text,
+            delta: 0.0,
+        }));
+        lands(&mut tab, "a Back/Forward place");
+
+        // The find bar still finds text inside a fold.
+        fold(&mut tab);
+        assert_eq!(find_matches(&tab.content, "Deep text", &[]).len(), 1);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     /// `preview_pass`, with the outline's active heading updated inside each

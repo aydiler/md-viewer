@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `CommonMarkViewer::heading_folding(bool)`, off by default: a ▸/▾ toggle beside each top-level heading hides its section, up to the next heading of the same or a higher level, the end of a `<details>` body that holds it, or the end of the document (md-viewer devlog 195). Sections are regions of the `<details>` machinery (`DetailsRegion::heading`, `DetailsMap::headings`, `details::folding_map`, `DetailsCollector::fold_headings`): a folded section is not laid out, its bytes are left out of the extent estimate, and the state is kept by heading text and occurrence. The toggle is an AccessKit disclosure triangle in the margin before the heading (after its text when there is no margin; on the right for a right-to-left heading). A `measure_to_source` target, and now also a new `ScrollAnchor::Source`, inside a folded section or a closed `<details>` body unfolds it.
 - Code colour themes parsed once and shared: `parse_syntax_theme` (a `.tmTheme`'s bytes to a `SyntaxTheme`), `CommonMarkCache::add_syntax_theme` and `has_syntax_theme`, and `bundled_syntax_themes()` for the names every cache has (md-viewer devlog 197).
 - Hover previews for hooked links: `CommonMarkCache::take_hovered_link` reports the hooked link under the pointer, and `set_link_preview` supplies a `LinkPreview` (title and text) that such a link then shows as its tooltip, after egui's hover delay (md-viewer devlog 194). Without a preview nothing changes. `footnote_preview` and `FOOTNOTE_PREVIEW_CHARS` are exported, so a caller can cut its text the same way.
 
