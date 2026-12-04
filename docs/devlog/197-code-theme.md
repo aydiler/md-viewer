@@ -47,5 +47,5 @@ While checking it on screen, a fenced block tagged with a language's name (```` 
 
 ## Future Improvements
 
-- The HTML export still uses base16-ocean's light and dark colours (`highlight_css`); it could follow the chosen themes.
+- ~~The HTML export still uses base16-ocean's light and dark colours (`highlight_css`); it could follow the chosen themes.~~ Done in devlog 201.
 - A theme's own background could also tint inline code.
