@@ -27,6 +27,7 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod backlinks;
+mod code_theme;
 mod desktop_launch;
 mod export_html;
 mod folder_search;
@@ -885,6 +886,10 @@ struct PersistedState {
     /// Line numbers beside code blocks (devlog 189). `None` (older state
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
+    /// The code colour theme in dark and light mode (devlog 197): a bundled
+    /// syntect theme or a `.tmTheme` file's stem. `None` is base16-ocean.
+    code_theme_dark: Option<String>,
+    code_theme_light: Option<String>,
     full_width_content: Option<bool>,
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
@@ -6406,6 +6411,8 @@ struct MarkdownApp {
     show_tab_bar: bool,
     /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
     code_line_numbers: bool,
+    /// The code colour themes and the ones to choose from (devlog 197).
+    code_themes: code_theme::CodeThemes,
     full_width_content: bool,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
@@ -6630,6 +6637,12 @@ impl MarkdownApp {
         let show_outline = persisted.show_outline.unwrap_or(true);
         let show_tab_bar = persisted.show_tab_bar.unwrap_or(true);
         let code_line_numbers = persisted.code_line_numbers.unwrap_or(false);
+        let mut code_themes = code_theme::CodeThemes::new(
+            persisted.code_theme_dark.clone(),
+            persisted.code_theme_light.clone(),
+        );
+        // A custom theme chosen last time is read before code needs it.
+        code_themes.rescan();
         let full_width_content = persisted.full_width_content.unwrap_or(true);
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
@@ -6758,6 +6771,7 @@ impl MarkdownApp {
             show_outline,
             show_tab_bar,
             code_line_numbers,
+            code_themes,
             full_width_content,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
@@ -7971,6 +7985,107 @@ impl MarkdownApp {
 
     /// Open `path` in a text editor (devlog 180): on a thread, since finding
     /// the system's editor starts `xdg-mime` and a launcher is waited for.
+    /// View → Code Theme (devlog 197): a submenu per mode listing the
+    /// bundled themes, then the themes folder's, and the folder itself.
+    fn render_code_theme_menu(&mut self, ui: &mut egui::Ui) {
+        for dark in [true, false] {
+            let label = if dark { "Dark Mode" } else { "Light Mode" };
+            ui.menu_button(label, |ui| {
+                let bundled = self.code_themes.bundled().to_vec();
+                let custom = self.code_themes.custom_names().to_vec();
+                if bundled.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Reading themes…")
+                            .text_style(egui::TextStyle::Button)
+                            .weak(),
+                    );
+                }
+                let mut chosen = None;
+                for (index, name) in bundled.iter().chain(custom.iter()).enumerate() {
+                    if index == bundled.len() && !custom.is_empty() {
+                        ui.separator();
+                    }
+                    let current = if dark {
+                        &self.code_themes.dark
+                    } else {
+                        &self.code_themes.light
+                    };
+                    let text = if name == current {
+                        format!("✓ {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let btn = ui.add(egui::Button::new(text));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        &format!("Menu: Code Theme {label} → {name}"),
+                        "button",
+                        &btn,
+                        Some(if name == current { "on" } else { "off" }),
+                    );
+                    if btn.clicked() {
+                        chosen = Some(name.clone());
+                    }
+                }
+                if let Some(name) = chosen {
+                    if dark {
+                        self.code_themes.dark = name;
+                    } else {
+                        self.code_themes.light = name;
+                    }
+                    ui.close();
+                }
+            });
+        }
+        ui.separator();
+        let skipped = self.code_themes.skipped();
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped
+                .iter()
+                .map(|(name, reason)| format!("{name}.tmTheme: {reason}"))
+                .collect();
+            ui.label(
+                egui::RichText::new(format!("{} theme file(s) not loaded", skipped.len()))
+                    .text_style(egui::TextStyle::Button)
+                    .weak(),
+            )
+            .on_hover_text(names.join("\n"));
+        }
+        let folder_btn = ui
+            .add(egui::Button::new("Open Themes Folder"))
+            .on_hover_text("Put .tmTheme files here; they show up the next time this menu opens");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Menu: Open Themes Folder", "button", &folder_btn, None);
+        if folder_btn.clicked() {
+            ui.close();
+            match code_theme::themes_dir() {
+                Some(dir) => match std::fs::create_dir_all(&dir) {
+                    Ok(()) => {
+                        self.launch_in_background(dir, ui.ctx(), "in the file manager", |path| {
+                            vec![desktop_launch::default_app_launch(
+                                path,
+                                desktop_launch::DesktopPlatform::current(),
+                            )]
+                        })
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .launch_errors
+                            .0
+                            .send(format!("Unable to create {}: {error}", dir.display()));
+                    }
+                },
+                None => {
+                    let _ = self
+                        .launch_errors
+                        .0
+                        .send("No folder for themes: the home folder is unknown".to_owned());
+                }
+            }
+        }
+    }
+
     fn open_in_editor(&self, path: PathBuf, ctx: &egui::Context) {
         self.launch_in_background(path, ctx, "in an editor", |path| {
             let platform = desktop_launch::DesktopPlatform::current();
@@ -9229,6 +9344,10 @@ impl MarkdownApp {
                     // VS Code preview 1.6/1.36); the font preset owns the metrics.
                     let (preset_line_height, preset_code_line_height) =
                         self.font_preset.line_heights();
+                    // The chosen code colours (devlog 197), or the default
+                    // while a custom theme is not read yet.
+                    let (code_theme_dark, code_theme_light) =
+                        self.code_themes.prepare(&mut tab.cache);
                     scroll_output = Some(
                         CommonMarkViewer::new()
                             .default_implicit_uri_scheme(&tab.base_uri)
@@ -9258,8 +9377,8 @@ impl MarkdownApp {
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
                             .show_alt_text_on_hover(true)
-                            .syntax_theme_dark("base16-ocean.dark")
-                            .syntax_theme_light("base16-ocean.light")
+                            .syntax_theme_dark(code_theme_dark)
+                            .syntax_theme_light(code_theme_light)
                             .line_height(preset_line_height)
                             .code_line_height(preset_code_line_height)
                             .paragraph_spacing(2.0)
@@ -11376,6 +11495,8 @@ impl eframe::App for MarkdownApp {
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
+            code_theme_dark: self.code_themes.persisted().0,
+            code_theme_light: self.code_themes.persisted().1,
             full_width_content: Some(self.full_width_content),
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -11538,6 +11659,12 @@ impl eframe::App for MarkdownApp {
         // channel, never block the UI thread). The list may land while the
         // font dialog is open; repaint so it appears without input.
         if self.font_families.poll() {
+            self.egui_ctx.request_repaint();
+        }
+        // The themes folder's scan (devlog 197): read again when the Code
+        // Theme menu opened in the last frame.
+        self.code_themes.end_frame();
+        if self.code_themes.poll() {
             self.egui_ctx.request_repaint();
         }
 
@@ -12442,6 +12569,12 @@ impl eframe::App for MarkdownApp {
                         self.code_line_numbers = !self.code_line_numbers;
                         ui.close();
                     }
+
+                    // Code colours per light and dark mode (devlog 197).
+                    ui.menu_button("Code Theme", |ui| {
+                        self.code_themes.menu_shown();
+                        self.render_code_theme_menu(ui);
+                    });
 
                     let editing = self
                         .tabs
@@ -17282,6 +17415,21 @@ mod tests {
         let old: PersistedState =
             eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
         assert!(!old.code_line_numbers.unwrap_or(false));
+    }
+
+    #[test]
+    fn code_themes_survive_a_persistence_roundtrip() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let app_state = PersistedState {
+            code_theme_dark: Some("Mine".to_owned()),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &app_state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        let themes =
+            code_theme::CodeThemes::new(restored.code_theme_dark, restored.code_theme_light);
+        assert_eq!(themes.dark, "Mine");
+        assert_eq!(themes.light, code_theme::DEFAULT_CODE_THEME_LIGHT);
     }
 
     #[test]
