@@ -8,6 +8,10 @@
 //! `Tab::resolve_wikilinks` does (`resolve_wikilink` over a `NoteIndex` of
 //! the same notes). A link whose file is the document is a backlink; a
 //! note's links to itself are not.
+//!
+//! The same scan lists unlinked mentions (devlog 197): notes that do not
+//! link to the document but name it in their prose, by its title or its
+//! file name (`mention_pattern`), the first place in each.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -52,6 +56,9 @@ pub(crate) struct Backlink {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BacklinkResults {
     pub(crate) links: Vec<Backlink>,
+    /// Notes that name the document without linking to it: the first
+    /// mention in each, `mark` on the name.
+    pub(crate) mentions: Vec<Backlink>,
     /// `BACKLINKS_MAX` was reached: later notes were not read.
     pub(crate) truncated: bool,
     /// Notes left out for being larger than `HEADING_SCAN_MAX_BYTES`.
@@ -123,10 +130,92 @@ fn may_link_to(content: &str, stem: &str) -> bool {
     content.contains('%') || content.to_lowercase().contains(stem)
 }
 
-/// The links in `paths` (notes under `root`, read from disk) to `document`.
+/// Names shorter than this are not looked for as mentions: "a.md" or a
+/// title "Go" would match half the folder.
+const MENTION_MIN_CHARS: usize = 3;
+
+/// The names a note can mention the document by, as one case-insensitive
+/// whole-word pattern: its title, its file name without the extension, and
+/// that name with `-` and `_` read as spaces (`link-preview` as "link
+/// preview"). `None` when every name is too short.
+fn mention_pattern(stem: &str, title: Option<&str>) -> Option<regex::Regex> {
+    let mut names: Vec<String> = Vec::new();
+    let spaced = stem.replace(['-', '_'], " ");
+    for name in [title.unwrap_or(""), stem, spaced.as_str()] {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.chars().count() >= MENTION_MIN_CHARS
+            && !names.iter().any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    // Longest first, so the mark covers "Link preview design" before "Link
+    // preview". Spaces match any run of whitespace, a line break included.
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let alternatives: Vec<String> = names
+        .iter()
+        .map(|name| {
+            name.split(' ')
+                .map(regex::escape)
+                .collect::<Vec<_>>()
+                .join(r"\s+")
+        })
+        .collect();
+    regex::RegexBuilder::new(&format!(r"\b(?:{})\b", alternatives.join("|")))
+        .case_insensitive(true)
+        .build()
+        .ok()
+}
+
+/// The first mention of `pattern` in the prose of `content`: in its text,
+/// not in code, HTML, front matter, a link's or an image's text, or a
+/// heading's anchor. Each text event is searched on its own, so a name the
+/// parser splits (around `[`, an emphasis) is not found.
+fn first_mention(content: &str, pattern: &regex::Regex) -> Option<Range<usize>> {
+    let mut hidden = 0usize;
+    for (event, range) in
+        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+    {
+        match event {
+            Event::Start(
+                Tag::Link { .. }
+                | Tag::Image { .. }
+                | Tag::CodeBlock(_)
+                | Tag::HtmlBlock
+                | Tag::MetadataBlock(_),
+            ) => hidden += 1,
+            Event::End(
+                pulldown_cmark::TagEnd::Link
+                | pulldown_cmark::TagEnd::Image
+                | pulldown_cmark::TagEnd::CodeBlock
+                | pulldown_cmark::TagEnd::HtmlBlock
+                | pulldown_cmark::TagEnd::MetadataBlock(_),
+            ) => hidden = hidden.saturating_sub(1),
+            Event::Text(text) if hidden == 0 => {
+                // A text event's range is its source, which equals the text
+                // unless escapes or entities were resolved; skip those.
+                if content.get(range.clone()) != Some(text.as_ref()) {
+                    continue;
+                }
+                if let Some(found) = pattern.find(&text) {
+                    return Some(range.start + found.start()..range.start + found.end());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The links in `paths` (notes under `root`, read from disk) to `document`,
+/// and the notes that mention it by `title` or file name without a link.
 /// Stops early, returning `None`, once `cancel` is set.
 pub(crate) fn find_backlinks(
     document: &Path,
+    title: Option<&str>,
     paths: &[PathBuf],
     root: &Path,
     cancel: &AtomicBool,
@@ -140,6 +229,10 @@ pub(crate) fn find_backlinks(
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    let mentions = mention_pattern(
+        &document.file_stem().unwrap_or_default().to_string_lossy(),
+        title,
+    );
     let notes = FolderNotes::from_paths(root, paths.to_vec());
     let index = NoteIndex::new(root, &[], Some(&notes));
     for path in paths {
@@ -165,41 +258,71 @@ pub(crate) fn find_backlinks(
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
-        if !may_link_to(&content, &stem) {
-            continue;
-        }
         let note_dir = path.parent().unwrap_or(root);
-        for (destination, range) in links_in(&content) {
-            if link_target(&destination, note_dir, &index).as_deref() != Some(document.as_path()) {
-                continue;
+        let links: Vec<Range<usize>> = if may_link_to(&content, &stem) {
+            links_in(&content)
+                .into_iter()
+                .filter(|(destination, _)| {
+                    link_target(destination, note_dir, &index).as_deref()
+                        == Some(document.as_path())
+                })
+                .map(|(_, range)| range)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if links.is_empty() && results.mentions.len() < BACKLINKS_MAX {
+            if let Some(range) = mentions
+                .as_ref()
+                .filter(|pattern| pattern.is_match(&content))
+                .and_then(|pattern| first_mention(&content, pattern))
+            {
+                results
+                    .mentions
+                    .push(row_at(&content, range, path, &canonical, root));
             }
+        }
+        for range in links {
             if results.links.len() == BACKLINKS_MAX {
                 results.truncated = true;
                 return Some(results);
             }
-            // A link's text can run onto the next line: the excerpt is the
-            // line it starts on.
-            let end = content[range.start..range.end]
-                .find('\n')
-                .map_or(range.end, |i| range.start + i);
-            let (excerpt, mark) =
-                excerpt_with(&content, range.start, end, BACKLINK_EXCERPT_CONTEXT);
-            results.links.push(Backlink {
-                path: canonical.clone(),
-                shown: shown_path(path, Some(root)),
-                name: path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                line_number: content[..range.start].matches('\n').count() + 1,
-                offset: range.start,
-                excerpt,
-                mark,
-            });
+            results
+                .links
+                .push(row_at(&content, range, path, &canonical, root));
         }
     }
     Some(results)
+}
+
+/// The row for the link or mention at `range` of `content`, a note at
+/// `path` (canonical: `canonical`) under `root`.
+fn row_at(
+    content: &str,
+    range: Range<usize>,
+    path: &Path,
+    canonical: &Path,
+    root: &Path,
+) -> Backlink {
+    // A link's text, or a name, can run onto the next line: the excerpt is
+    // the line it starts on.
+    let end = content[range.start..range.end]
+        .find('\n')
+        .map_or(range.end, |i| range.start + i);
+    let (excerpt, mark) = excerpt_with(content, range.start, end, BACKLINK_EXCERPT_CONTEXT);
+    Backlink {
+        path: canonical.to_path_buf(),
+        shown: shown_path(path, Some(root)),
+        name: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        line_number: content[..range.start].matches('\n').count() + 1,
+        offset: range.start,
+        excerpt,
+        mark,
+    }
 }
 
 /// What the backlinks were found for: a new scan is needed when this changes.
@@ -210,6 +333,8 @@ pub(crate) struct BacklinksKey {
     pub(crate) root: PathBuf,
     pub(crate) tree_version: u64,
     pub(crate) document: PathBuf,
+    /// The document's title, which mentions are looked for by.
+    pub(crate) title: Option<String>,
 }
 
 impl BacklinksKey {
@@ -311,6 +436,7 @@ impl BacklinksState {
             .spawn(move || {
                 let results = find_backlinks(
                     &thread_key.document,
+                    thread_key.title.as_deref(),
                     &paths,
                     &thread_key.root,
                     &thread_cancel,
@@ -390,33 +516,53 @@ impl BacklinksState {
                     ui.weak("No notes link here");
                     return;
                 }
-                let max_height = (ui.ctx().content_rect().height() * 0.35).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("backlinks_list")
-                    .max_height(max_height)
-                    // Not the height the panel has so far: the content's.
-                    .min_scrolled_height(max_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for link in &results.links {
-                            let response = ui
-                                .add(
-                                    egui::Button::selectable(false, row_job(ui, link))
-                                        .wrap_mode(egui::TextWrapMode::Wrap),
-                                )
-                                .on_hover_text(format!("{}:{}", link.shown, link.line_number));
-                            if response.clicked() {
-                                clicked = Some(BacklinkOpen {
-                                    path: link.path.clone(),
-                                    offset: link.offset,
-                                    new_tab: ui.input(|i| i.modifiers.command),
-                                });
-                            }
-                        }
-                    });
+                clicked = rows_list(ui, "backlinks_list", &results.links);
             });
+        // Notes that name the document without a link (devlog 197), closed
+        // at first: they are leads, not links.
+        if let Some(results) = results.filter(|results| !results.mentions.is_empty()) {
+            egui::CollapsingHeader::new(format!("Unlinked mentions ({})", results.mentions.len()))
+                .id_salt("unlinked_mentions")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if let Some(open) = rows_list(ui, "mentions_list", &results.mentions) {
+                        clicked = Some(open);
+                    }
+                });
+        }
         clicked
     }
+}
+
+/// A scrolled list of rows, one per link or mention. Returns the row
+/// clicked.
+fn rows_list(ui: &mut egui::Ui, id: &str, rows: &[Backlink]) -> Option<BacklinkOpen> {
+    let mut clicked = None;
+    let max_height = (ui.ctx().content_rect().height() * 0.35).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(max_height)
+        // Not the height the panel has so far: the content's.
+        .min_scrolled_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for link in rows {
+                let response = ui
+                    .add(
+                        egui::Button::selectable(false, row_job(ui, link))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    )
+                    .on_hover_text(format!("{}:{}", link.shown, link.line_number));
+                if response.clicked() {
+                    clicked = Some(BacklinkOpen {
+                        path: link.path.clone(),
+                        offset: link.offset,
+                        new_tab: ui.input(|i| i.modifiers.command),
+                    });
+                }
+            }
+        });
+    clicked
 }
 
 /// A row's text: the note's name and the line, then the excerpt, smaller and
@@ -480,7 +626,14 @@ mod tests {
     }
 
     fn scan(root: &Path, paths: &[PathBuf], document: &str) -> BacklinkResults {
-        find_backlinks(&root.join(document), paths, root, &AtomicBool::new(false)).unwrap()
+        find_backlinks(
+            &root.join(document),
+            None,
+            paths,
+            root,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 
     /// (shown path, line) of each backlink.
@@ -490,6 +643,71 @@ mod tests {
             .iter()
             .map(|link| (link.shown.replace('\\', "/"), link.line_number))
             .collect()
+    }
+
+    /// (shown path, line, the marked text) of each mention.
+    fn mentions(results: &BacklinkResults) -> Vec<(String, usize, String)> {
+        results
+            .mentions
+            .iter()
+            .map(|m| {
+                (
+                    m.shown.replace('\\', "/"),
+                    m.line_number,
+                    m.excerpt[m.mark.clone()].to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notes_naming_the_document_without_a_link_are_mentions() {
+        let (root, paths) = folder(
+            "unlinked",
+            &[
+                ("link-preview.md", "# Hover Cards\n"),
+                (
+                    "a.md",
+                    "# A\n\nThe link preview shows a note.\nAnd hover cards too.\n",
+                ),
+                (
+                    "b.md",
+                    "Read about Hover Cards in [the note](link-preview.md).\n",
+                ),
+                ("c.md", "`link-preview` and\n\n```\nlink-preview\n```\n"),
+                ("d.md", "A [link preview](https://example.com) elsewhere.\n"),
+                ("e.md", "No linkpreview here, nor hover-cardsx.\n"),
+                ("f.md", "Two words: Hover\ncards, across a line.\n"),
+            ],
+        );
+        let notes = &paths;
+        let results = find_backlinks(
+            &root.join("link-preview.md"),
+            Some("Hover Cards"),
+            notes,
+            &root,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(rows(&results), vec![("b.md".to_owned(), 1)]);
+        assert_eq!(
+            mentions(&results),
+            vec![("a.md".to_owned(), 3, "link preview".to_owned())],
+            "b.md links (not a mention too); c.md names it in code only; \
+             d.md only in a link's text; e.md not as a whole word; f.md \
+             splits it across a line break, which ends a text event"
+        );
+        let a = &results.mentions[0];
+        assert_eq!(a.offset, "# A\n\nThe ".len());
+    }
+
+    #[test]
+    fn short_names_are_not_looked_for() {
+        assert!(mention_pattern("ab", None).is_none());
+        assert!(mention_pattern("ab", Some("Go")).is_none());
+        let pattern = mention_pattern("ab", Some("Roadmap")).unwrap();
+        assert!(pattern.is_match("the ROADMAP says"));
+        assert!(!pattern.is_match("an ab test"));
     }
 
     #[test]
@@ -564,7 +782,13 @@ mod tests {
                 ("b.md", "Math \\([[target]]\\) and an image ![t](target.md)\n"),
             ],
         );
-        assert_eq!(rows(&scan(&root, &paths, "target.md")), vec![]);
+        let results = scan(&root, &paths, "target.md");
+        assert_eq!(rows(&results), vec![]);
+        // They are listed as unlinked mentions instead (devlog 197).
+        assert_eq!(
+            mentions(&results).first(),
+            Some(&("a.md".to_owned(), 1, "target".to_owned()))
+        );
     }
 
     #[test]
@@ -624,7 +848,7 @@ mod tests {
         );
         let cancel = AtomicBool::new(true);
         assert_eq!(
-            find_backlinks(&root.join("target.md"), &paths, &root, &cancel),
+            find_backlinks(&root.join("target.md"), None, &paths, &root, &cancel),
             None
         );
     }
@@ -636,6 +860,7 @@ mod tests {
             root: root.clone(),
             tree_version,
             document: root.join("target.md"),
+            title: None,
         };
         let mut state = BacklinksState::default();
         // While the folder is walked nothing starts.

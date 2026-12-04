@@ -1786,6 +1786,8 @@ impl CodeBlock {
                 self.content.hash(&mut h);
                 self.lang.hash(&mut h);
                 ui.style().visuals.dark_mode.hash(&mut h);
+                #[cfg(feature = "better_syntax_highlighting")]
+                options.curr_theme(ui).hash(&mut h);
                 mono_font_size.to_bits().hash(&mut h);
                 code_line_height.map(f32::to_bits).hash(&mut h);
                 h.finish()
@@ -1880,6 +1882,25 @@ static MERMAID_FONTDB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::
 #[cfg(feature = "better_syntax_highlighting")]
 const EXPORT_CLASS_STYLE: syntect::html::ClassStyle =
     syntect::html::ClassStyle::SpacedPrefixed { prefix: "hl-" };
+
+/// A parsed code color theme (a syntect `.tmTheme`).
+#[cfg(feature = "better_syntax_highlighting")]
+pub type SyntaxTheme = Theme;
+
+/// The names of the code color themes every [`CommonMarkCache`] has,
+/// sorted.
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn bundled_syntax_themes() -> Vec<String> {
+    let mut names: Vec<String> = ThemeSet::load_defaults().themes.into_keys().collect();
+    names.sort();
+    names
+}
+
+/// Parse a `.tmTheme` file's bytes, for [`CommonMarkCache::add_syntax_theme`].
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn parse_syntax_theme(bytes: &[u8]) -> Result<SyntaxTheme, String> {
+    ThemeSet::load_from_reader(&mut std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
+}
 
 /// A fenced code block as classed HTML spans for the HTML export, highlighted
 /// with the syntaxes the viewer uses. `None` for a language syntect does not
@@ -3691,7 +3712,10 @@ impl CodeBlock {
         text: &str,
         code_line_height: Option<f32>,
     ) -> egui::text::LayoutJob {
-        if let Some(syntax) = cache.ps.find_syntax_by_extension(extension) {
+        // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
+        // export's `highlight_code_html` does: an extension-only lookup left
+        // ```rust and ```python to egui's plain highlighter (devlog 197).
+        if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
             let mut job = egui::text::LayoutJob::default();
             let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
 
@@ -4056,6 +4080,21 @@ impl CommonMarkCache {
             .themes
             .insert(name.into(), ThemeSet::load_from_reader(&mut cursor)?);
         Ok(())
+    }
+
+    #[cfg(feature = "better_syntax_highlighting")]
+    /// Add a color theme for code blocks that was already parsed, for
+    /// example by [`parse_syntax_theme`] on another thread, so a theme file is
+    /// read once however many caches use it.
+    pub fn add_syntax_theme(&mut self, name: impl Into<String>, theme: SyntaxTheme) {
+        self.ts.themes.insert(name.into(), theme);
+    }
+
+    #[cfg(feature = "better_syntax_highlighting")]
+    /// Whether this cache has a code color theme with this name. A name it
+    /// lacks draws with the default theme.
+    pub fn has_syntax_theme(&self, name: &str) -> bool {
+        self.ts.themes.contains_key(name)
     }
 
     /// Take the clicked mermaid texture and size (if any). Returns `Some` once per click.

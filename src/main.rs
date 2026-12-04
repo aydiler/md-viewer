@@ -27,11 +27,13 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod backlinks;
+mod code_theme;
 mod desktop_launch;
 mod export_html;
 mod folder_search;
 mod heading_slug;
 mod link_preview;
+mod print_pdf;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -554,6 +556,7 @@ fn pick_folder(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
 fn save_file_with_tkinter(
     initial_dir: Option<&Path>,
     file_name: &str,
+    kind: SaveKind,
 ) -> Result<Option<PathBuf>, String> {
     const SCRIPT: &str = r#"
 import os
@@ -565,14 +568,14 @@ root = tk.Tk()
 root.withdraw()
 try:
     options = {
-        "title": "Export as HTML",
+        "title": sys.argv[2],
         "parent": root,
         "initialfile": sys.argv[1],
-        "defaultextension": ".html",
-        "filetypes": [("HTML", ("*.html", "*.htm")), ("All Files", "*")],
+        "defaultextension": "." + sys.argv[4].split()[0],
+        "filetypes": [(sys.argv[3], tuple("*." + ext for ext in sys.argv[4].split())), ("All Files", "*")],
     }
-    if len(sys.argv) > 2 and os.path.isdir(sys.argv[2]):
-        options["initialdir"] = sys.argv[2]
+    if len(sys.argv) > 5 and os.path.isdir(sys.argv[5]):
+        options["initialdir"] = sys.argv[5]
     selected = filedialog.asksaveasfilename(**options)
     if selected:
         sys.stdout.buffer.write(os.fsencode(selected))
@@ -585,6 +588,9 @@ finally:
         .arg("-c")
         .arg(SCRIPT)
         .arg(file_name)
+        .arg(kind.title())
+        .arg(kind.filter_name())
+        .arg(kind.extensions().join(" "))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
@@ -605,12 +611,48 @@ finally:
     Ok(path_from_picker_output(output.stdout))
 }
 
-/// Ask where to save a file, starting in `initial_dir` with `file_name`.
-fn pick_save_file(initial_dir: Option<&Path>, file_name: &str) -> Result<Option<PathBuf>, String> {
+/// What a save dialog asks for: an HTML page or a PDF (devlog 196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKind {
+    Html,
+    Pdf,
+}
+
+impl SaveKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Html => "Export as HTML",
+            Self::Pdf => "Export as PDF",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::Pdf => "PDF",
+        }
+    }
+
+    /// The extensions offered, the default first.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Html => &["html", "htm"],
+            Self::Pdf => &["pdf"],
+        }
+    }
+}
+
+/// Ask where to save a file of `kind`, starting in `initial_dir` with
+/// `file_name`.
+fn pick_save_file(
+    initial_dir: Option<&Path>,
+    file_name: &str,
+    kind: SaveKind,
+) -> Result<Option<PathBuf>, String> {
     let mut dialog = rfd::FileDialog::new()
-        .set_title("Export as HTML")
+        .set_title(kind.title())
         .set_file_name(file_name)
-        .add_filter("HTML", &["html", "htm"]);
+        .add_filter(kind.filter_name(), kind.extensions());
     if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
         dialog = dialog.set_directory(directory);
     }
@@ -622,7 +664,7 @@ fn pick_save_file(initial_dir: Option<&Path>, file_name: &str) -> Result<Option<
         }
 
         log::info!("XDG Desktop Portal FileChooser is unavailable; using the Tkinter save dialog");
-        save_file_with_tkinter(initial_dir, file_name)
+        save_file_with_tkinter(initial_dir, file_name, kind)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -855,6 +897,10 @@ struct PersistedState {
     /// Line numbers beside code blocks (devlog 189). `None` (older state
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
+    /// The code colour theme in dark and light mode (devlog 197): a bundled
+    /// syntect theme or a `.tmTheme` file's stem. `None` is base16-ocean.
+    code_theme_dark: Option<String>,
+    code_theme_light: Option<String>,
     full_width_content: Option<bool>,
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
@@ -1450,8 +1496,52 @@ enum TabPathAction {
     RevealInFolder,
 }
 
-/// How long the top bar says where an HTML export went.
+/// How long the top bar says where an export went.
 const EXPORT_NOTICE: Duration = Duration::from_secs(8);
+
+/// What File → Export as HTML…, Export as PDF… and Print… make (devlog 196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportKind {
+    Html,
+    Pdf,
+    Print,
+}
+
+impl ExportKind {
+    /// The top bar's label while the export runs.
+    fn running_label(self) -> &'static str {
+        match self {
+            Self::Html | Self::Pdf => "Exporting…",
+            Self::Print => "Preparing to print…",
+        }
+    }
+
+    /// The top bar's label once it is done, for the file `name`.
+    fn done_label(self, name: &str) -> String {
+        match self {
+            Self::Html | Self::Pdf => format!("Exported to {name}"),
+            Self::Print => "Opened in the browser to print".to_owned(),
+        }
+    }
+
+    /// The thread's name.
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Html => "export-html",
+            Self::Pdf => "export-pdf",
+            Self::Print => "print-page",
+        }
+    }
+
+    /// What the error bar says when the thread ends without an answer.
+    fn stopped_message(self) -> &'static str {
+        match self {
+            Self::Html => "The HTML export stopped unexpectedly",
+            Self::Pdf => "The PDF export stopped unexpectedly",
+            Self::Print => "Preparing the page to print stopped unexpectedly",
+        }
+    }
+}
 
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
 /// reader is on the second (devlog 171).
@@ -6332,6 +6422,8 @@ struct MarkdownApp {
     show_tab_bar: bool,
     /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
     code_line_numbers: bool,
+    /// The code colour themes and the ones to choose from (devlog 197).
+    code_themes: code_theme::CodeThemes,
     full_width_content: bool,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
@@ -6373,10 +6465,11 @@ struct MarkdownApp {
     /// Why an Open in Editor or Reveal in Folder failed, sent by its
     /// `desktop-launch` thread and shown in the error bar (devlog 180).
     launch_errors: (mpsc::Sender<String>, Receiver<String>),
-    /// An HTML export in flight: the `export-html` thread's answer (devlog 181).
-    export_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// An export in flight (HTML, PDF or the Print page): its kind and the
+    /// export thread's answer (devlogs 181, 196).
+    export_rx: Option<(ExportKind, mpsc::Receiver<Result<PathBuf, String>>)>,
     /// The last export that finished, shown in the top bar for a while.
-    export_done: Option<(PathBuf, Instant)>,
+    export_done: Option<(ExportKind, PathBuf, Instant)>,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
     /// lightbox backdrop and the drop overlay cover exactly this area; egui
@@ -6555,6 +6648,12 @@ impl MarkdownApp {
         let show_outline = persisted.show_outline.unwrap_or(true);
         let show_tab_bar = persisted.show_tab_bar.unwrap_or(true);
         let code_line_numbers = persisted.code_line_numbers.unwrap_or(false);
+        let mut code_themes = code_theme::CodeThemes::new(
+            persisted.code_theme_dark.clone(),
+            persisted.code_theme_light.clone(),
+        );
+        // A custom theme chosen last time is read before code needs it.
+        code_themes.rescan();
         let full_width_content = persisted.full_width_content.unwrap_or(true);
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
@@ -6683,6 +6782,7 @@ impl MarkdownApp {
             show_outline,
             show_tab_bar,
             code_line_numbers,
+            code_themes,
             full_width_content,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
@@ -6925,9 +7025,9 @@ impl MarkdownApp {
         }
     }
 
-    /// Whether File → Export as HTML… has a document to export: a tab with
-    /// text that is not being exported already.
-    fn can_export_html(&self) -> bool {
+    /// Whether File → Export as HTML…, Export as PDF… and Print… have a
+    /// document to export: a tab with text, and no export running already.
+    fn can_export(&self) -> bool {
         self.export_rx.is_none()
             && self
                 .tabs
@@ -6935,34 +7035,9 @@ impl MarkdownApp {
                 .is_some_and(|tab| !tab.content.is_empty())
     }
 
-    /// File → Export as HTML… (devlog 181): ask where to save the active
-    /// tab's text (next to its file, named after it) and write the page on an
-    /// `export-html` thread, since formulas and diagrams take a while.
-    fn export_active_tab_html(&mut self) {
-        if !self.can_export_html() {
-            return;
-        }
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let initial_dir = tab.path.parent().map(Path::to_path_buf);
-        let file_name = if tab.is_stdin() {
-            "stdin.html".to_owned()
-        } else {
-            export_html::default_export_name(&tab.path)
-        };
-        let out = match pick_save_file(initial_dir.as_deref(), &file_name) {
-            Ok(Some(out)) => out,
-            Ok(None) => return,
-            Err(error) => {
-                log::error!("Unable to open save dialog: {error}");
-                self.error_message = Some(format!("Unable to open save dialog: {error}"));
-                return;
-            }
-        };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
+    /// What the export of the active tab needs from it, off the UI thread.
+    fn active_export_input(&self) -> Option<export_html::ExportInput> {
+        let tab = self.tabs.get(self.active_tab)?;
         let title = if tab.is_stdin() {
             tab.document_title
                 .clone()
@@ -6970,32 +7045,120 @@ impl MarkdownApp {
         } else {
             export_html::page_title(tab.document_title.as_deref(), &tab.path)
         };
-        let input = export_html::ExportInput {
+        Some(export_html::ExportInput {
             markdown: tab.content.clone(),
             document_path: tab.path.clone(),
             title,
             wikilinks: tab.wikilink_paths.clone(),
+        })
+    }
+
+    /// Ask where to save the active tab's export of `kind`: next to its
+    /// file, named after it. `None` when the user cancels or the dialog
+    /// fails (the error bar says why).
+    fn ask_export_path(&mut self, kind: SaveKind) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let initial_dir = tab.path.parent().map(Path::to_path_buf);
+        let file_name = match (kind, tab.is_stdin()) {
+            (SaveKind::Html, true) => "stdin.html".to_owned(),
+            (SaveKind::Pdf, true) => "stdin.pdf".to_owned(),
+            (SaveKind::Html, false) => export_html::default_export_name(&tab.path),
+            (SaveKind::Pdf, false) => print_pdf::default_pdf_name(&tab.path),
         };
+        match pick_save_file(initial_dir.as_deref(), &file_name, kind) {
+            Ok(out) => out,
+            Err(error) => {
+                log::error!("Unable to open save dialog: {error}");
+                self.error_message = Some(format!("Unable to open save dialog: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Run `job` on a thread of its own and show its progress and answer in
+    /// the top bar (devlogs 181, 196).
+    fn start_export(
+        &mut self,
+        kind: ExportKind,
+        job: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) {
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
-            .name("export-html".to_owned())
+            .name(kind.thread_name().to_owned())
             .spawn(move || {
-                let out_dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
-                let html = export_html::export_html(&input, &out_dir);
-                let result = fs::write(&out, html)
-                    .map(|()| out.clone())
-                    .map_err(|error| format!("Could not write {}: {error}", out.display()));
-                let _ = tx.send(result);
+                let _ = tx.send(job());
             });
         match spawned {
             Ok(_) => {
                 self.export_done = None;
-                self.export_rx = Some(rx);
+                self.export_rx = Some((kind, rx));
             }
             Err(error) => {
-                self.error_message = Some(format!("Could not start the HTML export: {error}"));
+                self.error_message = Some(format!("Could not start the export: {error}"));
             }
         }
+    }
+
+    /// File → Export as HTML… (devlog 181): ask where to save the active
+    /// tab's text (next to its file, named after it) and write the page on an
+    /// `export-html` thread, since formulas and diagrams take a while.
+    fn export_active_tab_html(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(out) = self.ask_export_path(SaveKind::Html) else {
+            return;
+        };
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Html, move || {
+            let out_dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+            let html = export_html::export_html(&input, &out_dir);
+            fs::write(&out, html)
+                .map(|()| out.clone())
+                .map_err(|error| format!("Could not write {}: {error}", out.display()))
+        });
+    }
+
+    /// File → Export as PDF… (devlog 196): ask where to save the PDF, then
+    /// on an `export-pdf` thread write the HTML export to the temp folder and
+    /// have a headless Chromium-family browser print it there.
+    fn export_active_tab_pdf(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(out) = self.ask_export_path(SaveKind::Pdf) else {
+            return;
+        };
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Pdf, move || {
+            let browser = print_pdf::system_browser();
+            print_pdf::export_pdf(&input, &out, browser.as_deref(), print_pdf::PDF_TIMEOUT)
+        });
+    }
+
+    /// File → Print… (devlog 196): write the HTML export, with a script that
+    /// opens the print dialog, to the temp folder on a `print-page` thread
+    /// and open it in the default browser.
+    fn print_active_tab(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Print, move || {
+            let page = print_pdf::write_print_page(&input)?;
+            let platform = desktop_launch::DesktopPlatform::current();
+            desktop_launch::launch(vec![desktop_launch::default_app_launch(&page, platform)])
+                .map_err(|error| {
+                    format!("Unable to open the page to print in a browser: {error}")
+                })?;
+            Ok(page)
+        });
     }
 
     fn open_folder(&mut self, path: PathBuf) {
@@ -7833,6 +7996,107 @@ impl MarkdownApp {
 
     /// Open `path` in a text editor (devlog 180): on a thread, since finding
     /// the system's editor starts `xdg-mime` and a launcher is waited for.
+    /// View → Code Theme (devlog 197): a submenu per mode listing the
+    /// bundled themes, then the themes folder's, and the folder itself.
+    fn render_code_theme_menu(&mut self, ui: &mut egui::Ui) {
+        for dark in [true, false] {
+            let label = if dark { "Dark Mode" } else { "Light Mode" };
+            ui.menu_button(label, |ui| {
+                let bundled = self.code_themes.bundled().to_vec();
+                let custom = self.code_themes.custom_names().to_vec();
+                if bundled.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Reading themes…")
+                            .text_style(egui::TextStyle::Button)
+                            .weak(),
+                    );
+                }
+                let mut chosen = None;
+                for (index, name) in bundled.iter().chain(custom.iter()).enumerate() {
+                    if index == bundled.len() && !custom.is_empty() {
+                        ui.separator();
+                    }
+                    let current = if dark {
+                        &self.code_themes.dark
+                    } else {
+                        &self.code_themes.light
+                    };
+                    let text = if name == current {
+                        format!("✓ {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let btn = ui.add(egui::Button::new(text));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        &format!("Menu: Code Theme {label} → {name}"),
+                        "button",
+                        &btn,
+                        Some(if name == current { "on" } else { "off" }),
+                    );
+                    if btn.clicked() {
+                        chosen = Some(name.clone());
+                    }
+                }
+                if let Some(name) = chosen {
+                    if dark {
+                        self.code_themes.dark = name;
+                    } else {
+                        self.code_themes.light = name;
+                    }
+                    ui.close();
+                }
+            });
+        }
+        ui.separator();
+        let skipped = self.code_themes.skipped();
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped
+                .iter()
+                .map(|(name, reason)| format!("{name}.tmTheme: {reason}"))
+                .collect();
+            ui.label(
+                egui::RichText::new(format!("{} theme file(s) not loaded", skipped.len()))
+                    .text_style(egui::TextStyle::Button)
+                    .weak(),
+            )
+            .on_hover_text(names.join("\n"));
+        }
+        let folder_btn = ui
+            .add(egui::Button::new("Open Themes Folder"))
+            .on_hover_text("Put .tmTheme files here; they show up the next time this menu opens");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Menu: Open Themes Folder", "button", &folder_btn, None);
+        if folder_btn.clicked() {
+            ui.close();
+            match code_theme::themes_dir() {
+                Some(dir) => match std::fs::create_dir_all(&dir) {
+                    Ok(()) => {
+                        self.launch_in_background(dir, ui.ctx(), "in the file manager", |path| {
+                            vec![desktop_launch::default_app_launch(
+                                path,
+                                desktop_launch::DesktopPlatform::current(),
+                            )]
+                        })
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .launch_errors
+                            .0
+                            .send(format!("Unable to create {}: {error}", dir.display()));
+                    }
+                },
+                None => {
+                    let _ = self
+                        .launch_errors
+                        .0
+                        .send("No folder for themes: the home folder is unknown".to_owned());
+                }
+            }
+        }
+    }
+
     fn open_in_editor(&self, path: PathBuf, ctx: &egui::Context) {
         self.launch_in_background(path, ctx, "in an editor", |path| {
             let platform = desktop_launch::DesktopPlatform::current();
@@ -8663,16 +8927,17 @@ impl MarkdownApp {
             .tabs
             .get(self.active_tab)
             .filter(|tab| !tab.is_stdin())
-            .map(|tab| tab.path.clone());
+            .map(|tab| (tab.path.clone(), tab.document_title.clone()));
         let key = self
             .file_explorer
             .root
             .clone()
             .zip(document)
-            .map(|(root, document)| backlinks::BacklinksKey {
+            .map(|(root, (document, title))| backlinks::BacklinksKey {
                 root,
                 tree_version: self.file_explorer.tree_version,
                 document,
+                title,
             });
         if key.as_ref().is_some_and(|key| !self.backlinks.has(key)) {
             self.file_explorer.request_folder_notes();
@@ -9091,6 +9356,10 @@ impl MarkdownApp {
                     // VS Code preview 1.6/1.36); the font preset owns the metrics.
                     let (preset_line_height, preset_code_line_height) =
                         self.font_preset.line_heights();
+                    // The chosen code colours (devlog 197), or the default
+                    // while a custom theme is not read yet.
+                    let (code_theme_dark, code_theme_light) =
+                        self.code_themes.prepare(&mut tab.cache);
                     scroll_output = Some(
                         with_folding(CommonMarkViewer::new(), &tab.path)
                             .default_implicit_uri_scheme(&tab.base_uri)
@@ -9118,8 +9387,8 @@ impl MarkdownApp {
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
                             .show_alt_text_on_hover(true)
-                            .syntax_theme_dark("base16-ocean.dark")
-                            .syntax_theme_light("base16-ocean.light")
+                            .syntax_theme_dark(code_theme_dark)
+                            .syntax_theme_light(code_theme_light)
                             .line_height(preset_line_height)
                             .code_line_height(preset_code_line_height)
                             .paragraph_spacing(2.0)
@@ -11236,6 +11505,8 @@ impl eframe::App for MarkdownApp {
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
+            code_theme_dark: self.code_themes.persisted().0,
+            code_theme_light: self.code_themes.persisted().1,
             full_width_content: Some(self.full_width_content),
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -11307,12 +11578,13 @@ impl eframe::App for MarkdownApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        // Poll for an HTML export (devlog 181).
-        if let Some(rx) = &self.export_rx {
+        // Poll for an export (devlogs 181, 196).
+        if let Some((kind, rx)) = &self.export_rx {
+            let kind = *kind;
             match rx.try_recv() {
                 Ok(Ok(path)) => {
                     self.export_rx = None;
-                    self.export_done = Some((path, Instant::now()));
+                    self.export_done = Some((kind, path, Instant::now()));
                 }
                 Ok(Err(error)) => {
                     self.export_rx = None;
@@ -11320,14 +11592,14 @@ impl eframe::App for MarkdownApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.export_rx = None;
-                    self.error_message = Some("The HTML export stopped unexpectedly".to_owned());
+                    self.error_message = Some(kind.stopped_message().to_owned());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
             }
         }
-        if let Some((_, at)) = self.export_done {
+        if let Some((_, _, at)) = self.export_done {
             let left = EXPORT_NOTICE.saturating_sub(at.elapsed());
             if left.is_zero() {
                 self.export_done = None;
@@ -11397,6 +11669,12 @@ impl eframe::App for MarkdownApp {
         // channel, never block the UI thread). The list may land while the
         // font dialog is open; repaint so it appears without input.
         if self.font_families.poll() {
+            self.egui_ctx.request_repaint();
+        }
+        // The themes folder's scan (devlog 197): read again when the Code
+        // Theme menu opened in the last frame.
+        self.code_themes.end_frame();
+        if self.code_themes.poll() {
             self.egui_ctx.request_repaint();
         }
 
@@ -11497,6 +11775,7 @@ impl eframe::App for MarkdownApp {
         let typing = ctx.text_edit_focused();
         let mut save_request = false;
         let mut open_quick_open = false;
+        let mut print_request = false;
         let mut quick_open_move: i32 = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
@@ -11607,6 +11886,10 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
+                }
+                // Ctrl+Shift+P: print (devlog 196)
+                if chord(egui::Key::P, |m| m.ctrl && m.shift) {
+                    print_request = true;
                 }
                 // Ctrl+Shift+F: search in folder
                 if chord(egui::Key::F, |m| m.ctrl && m.shift) {
@@ -11782,6 +12065,9 @@ impl eframe::App for MarkdownApp {
             self.set_zoom(zoomed(self.zoom_level, factor));
         }
 
+        if print_request {
+            self.print_active_tab();
+        }
         if open_quick_open {
             self.open_quick_open();
         }
@@ -12017,13 +12303,29 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add_enabled(
-                            self.can_export_html(),
-                            egui::Button::new("Export as HTML..."),
-                        )
+                        .add_enabled(self.can_export(), egui::Button::new("Export as HTML..."))
                         .clicked()
                     {
                         self.export_active_tab_html();
+                        ui.close();
+                    }
+
+                    if ui
+                        .add_enabled(self.can_export(), egui::Button::new("Export as PDF..."))
+                        .clicked()
+                    {
+                        self.export_active_tab_pdf();
+                        ui.close();
+                    }
+
+                    if ui
+                        .add_enabled(
+                            self.can_export(),
+                            egui::Button::new("Print...").shortcut_text("Ctrl+Shift+P"),
+                        )
+                        .clicked()
+                    {
+                        self.print_active_tab();
                         ui.close();
                     }
 
@@ -12278,6 +12580,12 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
+                    // Code colours per light and dark mode (devlog 197).
+                    ui.menu_button("Code Theme", |ui| {
+                        self.code_themes.menu_shown();
+                        self.render_code_theme_menu(ui);
+                    });
+
                     let editing = self
                         .tabs
                         .get(self.active_tab)
@@ -12520,21 +12828,21 @@ impl eframe::App for MarkdownApp {
                         ui.separator();
                     }
 
-                    // An HTML export in flight, or the one just finished.
-                    if self.export_rx.is_some() {
+                    // An export in flight, or the one just finished.
+                    if let Some((kind, _)) = &self.export_rx {
                         ui.label(
-                            egui::RichText::new("Exporting…")
+                            egui::RichText::new(kind.running_label())
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         );
                         ui.separator();
-                    } else if let Some((path, _)) = &self.export_done {
+                    } else if let Some((kind, path, _)) = &self.export_done {
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         ui.label(
-                            egui::RichText::new(format!("Exported to {name}"))
+                            egui::RichText::new(kind.done_label(&name))
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         )
@@ -17117,6 +17425,21 @@ mod tests {
         let old: PersistedState =
             eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
         assert!(!old.code_line_numbers.unwrap_or(false));
+    }
+
+    #[test]
+    fn code_themes_survive_a_persistence_roundtrip() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let app_state = PersistedState {
+            code_theme_dark: Some("Mine".to_owned()),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &app_state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        let themes =
+            code_theme::CodeThemes::new(restored.code_theme_dark, restored.code_theme_light);
+        assert_eq!(themes.dark, "Mine");
+        assert_eq!(themes.light, code_theme::DEFAULT_CODE_THEME_LIGHT);
     }
 
     #[test]
