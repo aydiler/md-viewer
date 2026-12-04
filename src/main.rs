@@ -30,6 +30,7 @@ mod backlinks;
 mod code_theme;
 mod desktop_launch;
 mod export_html;
+mod fold_memory;
 mod folder_search;
 mod heading_slug;
 mod link_preview;
@@ -800,6 +801,34 @@ fn push_recent(list: &mut Vec<RecentEntry>, path: &Path, now: u64) {
     list.truncate(RECENT_FILES_CAP);
 }
 
+/// Folds across documents and restarts (devlog 200): remember the folds of
+/// the documents `tabs` left, and give each newly loaded document the folds
+/// remembered for it, before its first preview pass.
+fn sync_folds(memory: &mut fold_memory::FoldMemory, tabs: &mut [Tab]) {
+    for tab in tabs {
+        for (path, states) in tab.take_left_folds() {
+            memory.record(&path, &states);
+        }
+        if tab.folds_wanted {
+            tab.folds_wanted = false;
+            if let Some(states) = memory.get(&tab.path).filter(|_| tab.has_file()) {
+                tab.cache.restore_fold_states(states.to_vec());
+            }
+        }
+    }
+}
+
+/// Remember a tab's folds (devlog 200): those of the documents it left, and
+/// of the one it shows.
+fn remember_tab_folds(memory: &mut fold_memory::FoldMemory, tab: &mut Tab) {
+    for (path, states) in tab.take_left_folds() {
+        memory.record(&path, &states);
+    }
+    if let Some(states) = tab.folds_to_remember() {
+        memory.record(&tab.path, states);
+    }
+}
+
 /// Set the place of `left.path`'s recent entry, if it has one (devlog 192).
 fn remember_place(list: &mut [RecentEntry], left: HistoryEntry) {
     if let Some(entry) = list.iter_mut().find(|entry| entry.path == left.path) {
@@ -939,6 +968,9 @@ struct PersistedState {
     recent_folders: Option<Vec<PathBuf>>,
     /// The find bar's options (devlog 187); `None` in older state.
     search_options: Option<SearchOptions>,
+    /// Folded headings and opened or closed `<details>` blocks per document
+    /// (devlog 200), most recently used first; `None` in older state.
+    fold_states: Option<Vec<fold_memory::FoldEntry>>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -3451,6 +3483,13 @@ struct Tab {
     /// The document this tab last left and where (devlog 192), for the app
     /// to remember in the recent files (`take_left_place`).
     left_place: Option<HistoryEntry>,
+    /// Documents this tab left since the app last took them, with the
+    /// reader's fold choices there (devlog 200; `take_left_folds`).
+    left_folds: Vec<(PathBuf, Vec<(u64, bool)>)>,
+    /// The document was loaded and has not been given its remembered fold
+    /// choices yet (`MarkdownApp::sync_tab_folds`). Its cache's states are
+    /// not the reader's until then, so nothing records them.
+    folds_wanted: bool,
     /// Cached matches for the current search query; empty when bar is closed or query is empty
     search_matches: Vec<SearchMatch>,
     /// Monotonic counter bumped on every content load/reload. Used as the
@@ -3606,6 +3645,8 @@ impl Tab {
             history_back: Vec::new(),
             history_forward: Vec::new(),
             left_place: None,
+            left_folds: Vec::new(),
+            folds_wanted: true,
             search_matches: Vec::new(),
             content_version: 1,
             is_editing: false,
@@ -4131,12 +4172,29 @@ impl Tab {
     }
 
     fn apply_loaded_content(&mut self, path: PathBuf, content: String, reset_scroll: bool) {
+        // Another document (devlog 200): the one left keeps its folds for
+        // the app to remember, and the new one waits for its own. A reload
+        // carries the folds over the new cache, so they are still there to
+        // save even when the tab is not shown before then.
+        let kept_folds = if reset_scroll {
+            if !self.folds_wanted && !self.is_stdin() {
+                self.left_folds
+                    .push((self.path.clone(), self.cache.fold_states().to_vec()));
+            }
+            self.folds_wanted = true;
+            Vec::new()
+        } else {
+            self.cache.fold_states().to_vec()
+        };
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
         self.path = path;
         self.id = egui::Id::unique(&self.path);
         self.cache = CommonMarkCache::default();
+        if !kept_folds.is_empty() {
+            self.cache.restore_fold_states(kept_folds);
+        }
         self.content_version = self.content_version.wrapping_add(1);
         // The jumped-to heading may have moved or gone.
         self.jumped_header = None;
@@ -4574,6 +4632,19 @@ impl Tab {
     /// The document this tab last left and where, once (devlog 192).
     fn take_left_place(&mut self) -> Option<HistoryEntry> {
         self.left_place.take()
+    }
+
+    /// The documents this tab left since the last call, with their fold
+    /// choices (devlog 200).
+    fn take_left_folds(&mut self) -> Vec<(PathBuf, Vec<(u64, bool)>)> {
+        std::mem::take(&mut self.left_folds)
+    }
+
+    /// The reader's fold choices in the document shown, to remember for
+    /// it: none for standard input, a deleted file, or a document not given
+    /// its remembered choices yet.
+    fn folds_to_remember(&self) -> Option<&[(u64, bool)]> {
+        (!self.folds_wanted && self.has_file()).then(|| self.cache.fold_states())
     }
 
     fn resolve_link(&self, link: &str) -> io::Result<Option<PathBuf>> {
@@ -6537,6 +6608,8 @@ struct MarkdownApp {
     backlinks: backlinks::BacklinksState,
     /// The hover preview of a linked note (devlog 194).
     link_preview: link_preview::LinkPreviewState,
+    /// Fold choices per document, kept across restarts (devlog 200).
+    fold_memory: fold_memory::FoldMemory,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -6856,6 +6929,9 @@ impl MarkdownApp {
             folder_search: folder_search::FolderSearchState::default(),
             backlinks: backlinks::BacklinksState::default(),
             link_preview: link_preview::LinkPreviewState::default(),
+            fold_memory: fold_memory::FoldMemory::from_saved(
+                persisted.fold_states.unwrap_or_default(),
+            ),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -7325,6 +7401,15 @@ impl MarkdownApp {
         }
     }
 
+    /// Folds across documents and restarts (devlog 200): remember the folds
+    /// of the documents tabs left, and give each newly loaded document the
+    /// folds remembered for it before its first preview pass. Called before
+    /// and after the document pass; it costs a flag check per tab when
+    /// nothing was loaded.
+    fn sync_tab_folds(&mut self) {
+        sync_folds(&mut self.fold_memory, &mut self.tabs);
+    }
+
     /// Where the reader last left `path`, from its recent file entry.
     fn remembered_place(&self, path: &Path) -> Option<ReadingPlace> {
         self.recent_files
@@ -7338,10 +7423,11 @@ impl MarkdownApp {
             return;
         }
 
-        let closed = self.tabs.remove(idx);
+        let mut closed = self.tabs.remove(idx);
         if closed.has_file() {
             self.remember_place(closed.here());
         }
+        remember_tab_folds(&mut self.fold_memory, &mut closed);
         self.title_dirty = true;
         self.refresh_open_tab_paths();
 
@@ -11499,6 +11585,11 @@ impl eframe::App for MarkdownApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // Where each open document is read, for the next session (devlog 192).
         self.remember_tab_places(true);
+        // And how each was folded (devlog 200).
+        self.sync_tab_folds();
+        for tab in &mut self.tabs {
+            remember_tab_folds(&mut self.fold_memory, tab);
+        }
         let state = PersistedState {
             dark_mode: Some(self.dark_mode),
             zoom_level: Some(self.zoom_level),
@@ -11533,6 +11624,7 @@ impl eframe::App for MarkdownApp {
             recent_files: Some(self.recent_files.clone()),
             recent_folders: Some(self.recent_folders.clone()),
             search_options: Some(self.search.options()),
+            fold_states: Some(self.fold_memory.saved()),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -13021,6 +13113,9 @@ impl eframe::App for MarkdownApp {
 
         // Main content area
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
+        // A document loaded since the last frame gets its folds before its
+        // first pass (devlog 200).
+        self.sync_tab_folds();
         let path_before_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::ZERO))
@@ -13033,6 +13128,7 @@ impl eframe::App for MarkdownApp {
         // rendered. Synchronize the app-level state that depends on tab paths.
         let path_after_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
         self.remember_tab_places(false);
+        self.sync_tab_folds();
         if path_after_render != path_before_render {
             if let Some(path) = path_after_render {
                 self.record_recent(&path);
@@ -17803,6 +17899,100 @@ mod tests {
             .measured_block_top(tab.id, source)
             .expect("measured");
         tab.scroll_offset - top
+    }
+
+    #[test]
+    fn folds_are_remembered_per_document_and_survive_a_restart() {
+        // Devlog 200: a tab that leaves a document keeps its folds for the
+        // app, the session state carries them, and a new run's tab on the
+        // same file is folded from its first pass.
+        let document = reload_test_folder("fold-memory");
+        fs::write(
+            &document,
+            "# Guide\n\nIntro.\n\n## Install\n\nInstall text.\n\n## Usage\n\nUsage text.\n",
+        )
+        .unwrap();
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "# Other\n\n## Install\n\nOther install text.\n").unwrap();
+        let painted = |texts: &[(String, egui::Rect)], needle: &str| {
+            texts.iter().any(|(text, _)| text.contains(needle))
+        };
+
+        let ctx = egui::Context::default();
+        let mut memory = fold_memory::FoldMemory::default();
+        let mut tabs = vec![Tab::new(document.clone()).unwrap()];
+        let path = tabs[0].path.clone();
+        sync_folds(&mut memory, &mut tabs);
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tabs[0], vec![]);
+        }
+        click_fold_toggle(&ctx, &mut tabs[0], "Install");
+        let (texts, _) = folding_pass(&ctx, &mut tabs[0], vec![]);
+        assert!(!painted(&texts, "Install text"), "the section did not fold");
+
+        // Another document in the same tab: the first one's folds are
+        // remembered, and the other's heading of the same name is open.
+        assert!(tabs[0].navigate_to_path(&other).unwrap());
+        sync_folds(&mut memory, &mut tabs);
+        let states = memory
+            .get(&path)
+            .expect("the folds were remembered")
+            .to_vec();
+        assert_eq!(states.len(), 1);
+        assert!(!states[0].1);
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tabs[0], vec![]);
+        }
+        let (texts, _) = folding_pass(&ctx, &mut tabs[0], vec![]);
+        assert!(painted(&texts, "Other install text"));
+
+        // The session state carries them.
+        let mut storage = MemoryStorage(HashMap::new());
+        let state = PersistedState {
+            fold_states: Some(memory.saved()),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).unwrap();
+        let mut memory = fold_memory::FoldMemory::from_saved(restored.fold_states.unwrap());
+        assert_eq!(memory.get(&path), Some(&states[..]));
+        // State written before devlog 200 has none.
+        let legacy: PersistedState = eframe::get_value(
+            &MemoryStorage(HashMap::from([(APP_KEY.to_owned(), "()".to_owned())])),
+            APP_KEY,
+        )
+        .expect("legacy state decodes");
+        assert!(legacy.fold_states.is_none());
+
+        // A new run: a new context and tab, folded from the first pass.
+        let ctx = egui::Context::default();
+        let mut tabs = vec![Tab::new(document.clone()).unwrap()];
+        sync_folds(&mut memory, &mut tabs);
+        let (texts, _) = folding_pass(&ctx, &mut tabs[0], vec![]);
+        assert!(painted(&texts, "Install"), "the heading row stays");
+        assert!(
+            !painted(&texts, "Install text"),
+            "the restored document was not folded"
+        );
+        assert!(painted(&texts, "Usage text"));
+
+        // A reload keeps them in the tab, so saving still finds them.
+        fs::write(
+            &document,
+            "# Guide\n\nIntro, edited.\n\n## Install\n\nInstall text.\n\n## Usage\n\nUsage text.\n",
+        )
+        .unwrap();
+        tabs[0].reload().unwrap();
+        assert_eq!(tabs[0].folds_to_remember(), Some(&states[..]));
+
+        // Unfolded again and closed: nothing is kept for the document.
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tabs[0], vec![]);
+        }
+        click_fold_toggle(&ctx, &mut tabs[0], "Install");
+        let mut closed = tabs.remove(0);
+        remember_tab_folds(&mut memory, &mut closed);
+        assert_eq!(memory.get(&path), None);
     }
 
     fn reload_test_folder(name: &str) -> PathBuf {
