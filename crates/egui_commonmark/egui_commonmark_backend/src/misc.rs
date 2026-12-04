@@ -410,6 +410,24 @@ mod tests {
     }
 
     #[test]
+    fn a_link_preview_is_for_its_destination_and_a_hover_is_taken_once() {
+        let mut cache = CommonMarkCache::default();
+        let preview = LinkPreview {
+            title: "Note".to_owned(),
+            text: "Its text.".to_owned(),
+        };
+        cache.set_link_preview(Some(("note.md".to_owned(), preview.clone())));
+        assert_eq!(cache.link_preview("note.md"), Some(&preview));
+        assert_eq!(cache.link_preview("other.md"), None);
+        cache.set_link_preview(None);
+        assert_eq!(cache.link_preview("note.md"), None);
+
+        cache.record_hovered_link("note.md");
+        assert_eq!(cache.take_hovered_link().as_deref(), Some("note.md"));
+        assert_eq!(cache.take_hovered_link(), None);
+    }
+
+    #[test]
     fn a_gallery_lists_the_documents_images_around_the_clicked_one() {
         let options_loading = |load_remote_images| CommonMarkOptions {
             default_implicit_uri_scheme: "file:///docs/".to_owned(),
@@ -1433,13 +1451,44 @@ impl Link {
             follow_link(ui, cache, &destination);
         }
 
-        // Show pointer cursor and URL on hover
+        // Show pointer cursor and URL on hover. A hook is the app's to
+        // describe: it is recorded, and shows the preview the app supplied
+        // for it, if any.
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if !is_hook {
+            if is_hook {
+                cache.record_hovered_link(&destination);
+                if let Some(preview) = cache.link_preview(&destination).cloned() {
+                    response.on_hover_ui(|ui| show_link_preview(ui, &preview));
+                }
+            } else {
                 response.on_hover_text(&destination);
             }
         }
+    }
+}
+
+/// The widest a hover preview (a footnote's or a link's) gets, in points.
+pub const HOVER_PREVIEW_WIDTH: f32 = 360.0;
+
+/// What a hooked link shows on hover, supplied by the app with
+/// [`CommonMarkCache::set_link_preview`]: a title and a plain-text excerpt,
+/// as a footnote reference shows its note (md-viewer devlog 194).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub title: String,
+    pub text: String,
+}
+
+/// A link preview's tooltip: the title in strong text above the excerpt,
+/// as wide as a footnote's.
+pub fn show_link_preview(ui: &mut Ui, preview: &LinkPreview) {
+    ui.set_max_width(HOVER_PREVIEW_WIDTH);
+    if !preview.title.is_empty() {
+        ui.strong(&preview.title);
+    }
+    if !preview.text.is_empty() {
+        ui.label(&preview.text);
     }
 }
 
@@ -1601,8 +1650,8 @@ pub fn footnote_index<'e>(
 }
 
 /// `text` with runs of whitespace as one space, trimmed, cut to
-/// [`FOOTNOTE_PREVIEW_CHARS`] characters.
-fn footnote_preview(text: &str) -> String {
+/// [`FOOTNOTE_PREVIEW_CHARS`] characters (then "…").
+pub fn footnote_preview(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     let joined = words.join(" ");
     if joined.chars().count() <= FOOTNOTE_PREVIEW_CHARS {
@@ -3758,6 +3807,11 @@ pub struct CommonMarkCache {
     /// Set when a footnote reference or a definition's number is clicked:
     /// the source byte to bring into view. Taken by the caller.
     footnote_jump: Option<usize>,
+    /// The hooked link the pointer was on, recorded while it is drawn and
+    /// taken by the caller ([`CommonMarkCache::take_hovered_link`]).
+    hovered_link: Option<String>,
+    /// The preview to show for a hooked link: its destination and text.
+    link_preview: Option<(String, LinkPreview)>,
     /// Summary clicks of this frame, applied when the next frame starts so
     /// every pass of a frame sees one open or closed state: the egui temp
     /// data id that holds a region's state, and its new state.
@@ -3935,6 +3989,8 @@ impl Default for CommonMarkCache {
             footnotes: Default::default(),
             footnote_refs_used: HashMap::new(),
             footnote_jump: None,
+            hovered_link: None,
+            link_preview: None,
             details_toggles: Vec::new(),
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
@@ -4587,6 +4643,32 @@ impl CommonMarkCache {
     /// `Some` once per click.
     pub fn take_footnote_jump(&mut self) -> Option<usize> {
         self.footnote_jump.take()
+    }
+
+    /// Record that the pointer is on the hooked link `destination`.
+    pub fn record_hovered_link(&mut self, destination: &str) {
+        self.hovered_link = Some(destination.to_owned());
+    }
+
+    /// The hooked link the pointer was on while the viewer drew it, since
+    /// the last call: taken once per frame, it is the link hovered in that
+    /// frame. Links that are no hooks show their destination instead.
+    pub fn take_hovered_link(&mut self) -> Option<String> {
+        self.hovered_link.take()
+    }
+
+    /// The preview a hooked link shows on hover, after egui's tooltip
+    /// delay: `Some((destination, preview))` for one link, `None` for none.
+    pub fn set_link_preview(&mut self, preview: Option<(String, LinkPreview)>) {
+        self.link_preview = preview;
+    }
+
+    /// The preview set for `destination`, if any.
+    pub fn link_preview(&self, destination: &str) -> Option<&LinkPreview> {
+        self.link_preview
+            .as_ref()
+            .filter(|(shown, _)| shown == destination)
+            .map(|(_, preview)| preview)
     }
 
     /// The `<details>` regions of the cached events (devlog 152).

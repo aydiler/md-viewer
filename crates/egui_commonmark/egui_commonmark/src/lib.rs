@@ -96,8 +96,8 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 pub use egui_commonmark_backend_extended::details;
 pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::misc::{
-    header_position_key, wikilink_destination, wikilink_target, CommonMarkCache, ImageGallery,
-    STRONG_FONT_FAMILY,
+    footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
+    ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
     MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,

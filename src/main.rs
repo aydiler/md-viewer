@@ -31,6 +31,7 @@ mod desktop_launch;
 mod export_html;
 mod folder_search;
 mod heading_slug;
+mod link_preview;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -4691,6 +4692,54 @@ fn handle_wikilink_click(
     (None, None)
 }
 
+/// What the hooked link `destination` of `tab` leads to, for its hover
+/// preview (devlog 194): resolved as a click resolves it
+/// (`handle_wikilink_click`, `navigate_to_link`), without reading the note.
+fn link_preview_target(tab: &Tab, destination: &str) -> link_preview::LinkTarget {
+    use link_preview::LinkTarget;
+    if let Some((note, heading)) = split_wikilink(destination) {
+        let fragment = heading.map(str::to_owned);
+        if note.is_empty() {
+            return LinkTarget::Note {
+                path: tab.path.clone(),
+                fragment,
+            };
+        }
+        return match tab.wikilink_paths.get(destination) {
+            Some(path) => LinkTarget::Note {
+                path: path.clone(),
+                fragment,
+            },
+            None => LinkTarget::Missing {
+                name: if has_markdown_extension(Path::new(note)) {
+                    note.to_owned()
+                } else {
+                    format!("{note}.md")
+                },
+            },
+        };
+    }
+    if let Some(fragment) = destination.strip_prefix('#') {
+        return LinkTarget::Note {
+            path: tab.path.clone(),
+            fragment: Some(fragment.to_owned()).filter(|fragment| !fragment.is_empty()),
+        };
+    }
+    if is_local_source_link(destination) {
+        return LinkTarget::Unpreviewed;
+    }
+    let (file, fragment) = split_link_fragment(destination);
+    match tab.resolve_link(file) {
+        Ok(Some(path)) => LinkTarget::Note {
+            path,
+            fragment: fragment.map(str::to_owned),
+        },
+        Ok(None) | Err(_) => LinkTarget::Missing {
+            name: file.to_owned(),
+        },
+    }
+}
+
 /// The note and heading a `[[wikilink]]` hook key names (devlog 149):
 /// `[[note#Heading]]` gives `("note", Some("Heading"))`, and `[[#Heading]]`
 /// gives an empty note, the current document. `None` for any other link.
@@ -6382,6 +6431,8 @@ struct MarkdownApp {
     folder_search: folder_search::FolderSearchState,
     /// The outline's "Linked from" section (devlog 193).
     backlinks: backlinks::BacklinksState,
+    /// The hover preview of a linked note (devlog 194).
+    link_preview: link_preview::LinkPreviewState,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -6693,6 +6744,7 @@ impl MarkdownApp {
             quick_open: QuickOpenState::default(),
             folder_search: folder_search::FolderSearchState::default(),
             backlinks: backlinks::BacklinksState::default(),
+            link_preview: link_preview::LinkPreviewState::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -8855,6 +8907,10 @@ impl MarkdownApp {
             return None;
         };
 
+        // The preview of the linked note under the pointer, if read (devlog
+        // 194): the renderer shows it after egui's tooltip delay.
+        tab.cache.set_link_preview(self.link_preview.shown());
+
         // Push current search match ranges into the cache so the renderer can paint highlights
         if search_is_open && !tab.search_matches.is_empty() {
             let ranges: Vec<_> = tab
@@ -9229,6 +9285,25 @@ impl MarkdownApp {
                 (open_in_new_tab, navigation_error) =
                     handle_local_link_click(tab, &clicked_link, ctrl_held);
             }
+        }
+        // The hooked link under the pointer this frame: a new one is
+        // resolved as a click would and its note read in the background.
+        let hovered = tab.cache.take_hovered_link();
+        let document = tab.path.clone();
+        let tab_view: &Tab = tab;
+        if let Some(after) = self.link_preview.update(
+            hovered,
+            &document,
+            |destination| link_preview_target(tab_view, destination),
+            |path| {
+                (path == tab_view.path).then(|| link_preview::OpenText {
+                    tab: tab_view.id,
+                    version: tab_view.content_version,
+                    text: tab_view.content.clone(),
+                })
+            },
+        ) {
+            ui.ctx().request_repaint_after(after);
         }
         if let Some((path, line)) = source_file {
             self.open_source_file(path, line, ui.ctx());
@@ -14970,6 +15045,166 @@ mod tests {
         assert_eq!(tab.wikilink_paths.get("[[Alpha]]"), Some(&alpha));
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn link_previews_resolve_links_as_a_click_does() {
+        use link_preview::LinkTarget;
+        let (root, explorer) = wikilink_vault("preview");
+        let home = root.join("home.md");
+        fs::write(
+            &home,
+            "# Home\n\n[same](same.md) [far](notes/deep/Gamma.md#far-away) [[Alpha]] \
+             [[Gamma#Far Away]] [[Missing]] [gone](gone.md) [[#Top]] [top](#home) \
+             [src](code.rs)\n",
+        )
+        .unwrap();
+        let mut tab = Tab::new(home.clone()).unwrap();
+        tab.resolve_wikilinks(&explorer);
+        let home = home.canonicalize().unwrap();
+        let file = |rel: &str| root.join(rel).canonicalize().unwrap();
+        let note = |path: PathBuf, fragment: Option<&str>| LinkTarget::Note {
+            path,
+            fragment: fragment.map(str::to_owned),
+        };
+        // A relative link, with and without a fragment.
+        assert_eq!(
+            link_preview_target(&tab, "same.md"),
+            note(file("same.md"), None)
+        );
+        assert_eq!(
+            link_preview_target(&tab, "notes/deep/Gamma.md#far-away"),
+            note(file("notes/deep/Gamma.md"), Some("far-away"))
+        );
+        // A wikilink, found in the open folder, with its heading.
+        assert_eq!(
+            link_preview_target(&tab, "[[Alpha]]"),
+            note(file("notes/Alpha.md"), None)
+        );
+        assert_eq!(
+            link_preview_target(&tab, "[[Gamma#Far Away]]"),
+            note(file("notes/deep/Gamma.md"), Some("Far Away"))
+        );
+        // Links to nothing, and links into this document.
+        assert_eq!(
+            link_preview_target(&tab, "[[Missing]]"),
+            LinkTarget::Missing {
+                name: "Missing.md".to_owned()
+            }
+        );
+        assert_eq!(
+            link_preview_target(&tab, "gone.md"),
+            LinkTarget::Missing {
+                name: "gone.md".to_owned()
+            }
+        );
+        assert_eq!(
+            link_preview_target(&tab, "[[#Top]]"),
+            note(home.clone(), Some("Top"))
+        );
+        assert_eq!(link_preview_target(&tab, "#home"), note(home, Some("home")));
+        // A source file opens elsewhere: no preview.
+        assert_eq!(
+            link_preview_target(&tab, "code.rs"),
+            LinkTarget::Unpreviewed
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Passes of `tab` with the pointer at `pointer`, until the viewer
+    /// reports a hovered hook or `passes` ran (egui hovers from the layout
+    /// of the pass before).
+    fn hover_passes(
+        ctx: &egui::Context,
+        tab: &mut Tab,
+        pointer: egui::Pos2,
+        passes: usize,
+    ) -> Option<String> {
+        for _ in 0..passes {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 400.0),
+                )),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_pass(input, |ctx| {
+                ctx.root_ui(|root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        tab.cache.set_link_preview(None);
+                        let (pending, measure_target) = tab.take_scroll_requests();
+                        let output = CommonMarkViewer::new()
+                            .default_width(Some(600))
+                            .progressive_measure(true)
+                            .content_version(tab.content_version)
+                            .pending_scroll_offset(pending)
+                            .measure_to_source(measure_target)
+                            .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content);
+                        let body = ui.text_style_height(&egui::TextStyle::Body);
+                        tab.record_preview_pass(&output, body);
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            if let Some(hovered) = tab.cache.take_hovered_link() {
+                return Some(hovered);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn hovering_a_note_link_reads_its_preview() {
+        let dir = std::env::temp_dir().join(format!("md-viewer-194-hover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("target.md"),
+            "# Target note\n\nWhat the target says.\n\n## Setup\n\nInstall.\n",
+        )
+        .unwrap();
+        let document = dir.join("doc.md");
+        fs::write(&document, "[the target note](target.md#setup)\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+
+        // Away from the link nothing is hovered.
+        assert_eq!(
+            hover_passes(&ctx, &mut tab, egui::pos2(630.0, 390.0), 3),
+            None
+        );
+        // Sweep the first line for the link.
+        let mut hovered = None;
+        'sweep: for y in [8.0, 14.0, 20.0, 26.0, 32.0] {
+            for x in (0..32).map(|i| 4.0 + i as f32 * 8.0) {
+                hovered = hover_passes(&ctx, &mut tab, egui::pos2(x, y), 2);
+                if hovered.is_some() {
+                    break 'sweep;
+                }
+            }
+        }
+        assert_eq!(hovered.as_deref(), Some("target.md#setup"));
+
+        // The app resolves it and reads the note's section in the background.
+        let mut state = link_preview::LinkPreviewState::default();
+        let mut tries = 0;
+        while state.shown().is_none() && tries < 400 {
+            state.update(
+                hovered.clone(),
+                &tab.path,
+                |destination| link_preview_target(&tab, destination),
+                |_| None,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            tries += 1;
+        }
+        let (destination, preview) = state.shown().expect("a preview");
+        assert_eq!(destination, "target.md#setup");
+        assert_eq!(preview.title, "Setup");
+        assert_eq!(preview.text, "Install.");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
