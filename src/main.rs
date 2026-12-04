@@ -7126,6 +7126,7 @@ impl MarkdownApp {
             document_path: tab.path.clone(),
             title,
             wikilinks: tab.wikilink_paths.clone(),
+            code_colours: Some(self.code_themes.export_colours()),
         })
     }
 
@@ -9000,8 +9001,14 @@ impl MarkdownApp {
                 }
             }
         }
-        if let Some(open) = backlink_open {
-            self.open_backlink(open);
+        match backlink_open {
+            Some(backlinks::BacklinkAction::Open(open)) => self.open_backlink(open),
+            Some(backlinks::BacklinkAction::Link(path, link)) => {
+                self.backlinks.link_mention(path, link);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            None => {}
         }
     }
 
@@ -9027,6 +9034,12 @@ impl MarkdownApp {
             });
         if key.as_ref().is_some_and(|key| !self.backlinks.has(key)) {
             self.file_explorer.request_folder_notes();
+        }
+        if let Some(Err(error)) = self.backlinks.take_link_result() {
+            self.error_message = Some(error);
+        }
+        if self.backlinks.linking() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let walking = self.file_explorer.pending_note_walk.is_some();
         let explorer = &self.file_explorer;

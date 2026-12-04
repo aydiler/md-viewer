@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use crate::export_html::{CodeColours, ThemeSource};
 use egui_commonmark_extended::{
     bundled_syntax_themes, parse_syntax_theme, CommonMarkCache, SyntaxTheme,
 };
@@ -209,6 +210,20 @@ impl CodeThemes {
         (dark, light)
     }
 
+    /// The chosen themes for an exported or printed page (devlog 201): a
+    /// custom theme as already read, a bundled one by name, resolved on the
+    /// export's thread.
+    pub(crate) fn export_colours(&self) -> CodeColours {
+        let source = |name: &str| match self.custom.get(name) {
+            Some(theme) => ThemeSource::Custom(Box::new(theme.clone())),
+            None => ThemeSource::Bundled(name.to_owned()),
+        };
+        CodeColours {
+            light: source(&self.light),
+            dark: source(&self.dark),
+        }
+    }
+
     /// The choice to persist: `None` for the default.
     pub(crate) fn persisted(&self) -> (Option<String>, Option<String>) {
         let keep = |name: &str, default: &str| (name != default).then(|| name.to_owned());
@@ -294,6 +309,62 @@ mod tests {
 
         themes.light = "InspiredGitHub".into();
         assert_eq!(themes.prepare(&mut cache).1, "InspiredGitHub");
+    }
+
+    /// An exported page's stylesheet with the given chosen themes.
+    fn exported_css(themes: &CodeThemes) -> String {
+        let input = crate::export_html::ExportInput {
+            markdown: "```rust\nfn main() {}\n```\n".to_owned(),
+            document_path: std::env::temp_dir().join("doc.md"),
+            title: "Doc".to_owned(),
+            wikilinks: HashMap::new(),
+            code_colours: Some(themes.export_colours()),
+        };
+        let page = crate::export_html::export_page(&input, crate::export_html::PageTarget::Pdf);
+        let css = &page[page.find("<style>").unwrap()..page.find("</style>").unwrap()];
+        css.to_ascii_lowercase()
+    }
+
+    #[test]
+    fn the_export_writes_the_chosen_code_themes() {
+        let mut themes = CodeThemes::new(None, Some("Mine".into()));
+        themes.apply(ThemeScan {
+            bundled: bundled_syntax_themes(),
+            custom: vec![("Mine".into(), parse_syntax_theme(THEME.as_bytes()).unwrap())],
+            skipped: Vec::new(),
+        });
+        let css = exported_css(&themes);
+        // The page's own dark rules come first; the code's are the last ones.
+        let dark_at = css
+            .rfind("@media screen and (prefers-color-scheme: dark)")
+            .unwrap();
+        let code_at = css.find(".hl-code").unwrap();
+        let light_rules = &css[code_at..dark_at];
+        assert!(
+            light_rules.contains("#101010") && light_rules.contains("#e0e0e0"),
+            "the custom light theme's colours come before the dark rules"
+        );
+
+        // The defaults write what an export without a choice writes.
+        let default = CodeThemes::new(None, None);
+        let input = crate::export_html::ExportInput {
+            markdown: "```rust\nfn main() {}\n```\n".to_owned(),
+            document_path: std::env::temp_dir().join("doc.md"),
+            title: "Doc".to_owned(),
+            wikilinks: HashMap::new(),
+            code_colours: None,
+        };
+        let page = crate::export_html::export_page(&input, crate::export_html::PageTarget::Pdf);
+        let none_css = page[page.find("<style>").unwrap()..page.find("</style>").unwrap()]
+            .to_ascii_lowercase();
+        assert_eq!(exported_css(&default), none_css);
+
+        // A bundled choice changes the dark rules; a name that is gone falls
+        // back to the default.
+        let dark = CodeThemes::new(Some("Solarized (dark)".into()), None);
+        assert_ne!(exported_css(&dark), none_css);
+        let gone = CodeThemes::new(Some("Gone".into()), Some("Gone too".into()));
+        assert_eq!(exported_css(&gone), none_css);
     }
 
     #[test]

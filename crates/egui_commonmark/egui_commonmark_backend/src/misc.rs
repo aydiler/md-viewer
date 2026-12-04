@@ -1919,25 +1919,38 @@ pub fn highlight_code_html(code: &str, lang: &str) -> Option<String> {
     Some(html.finalize())
 }
 
-/// The stylesheet for [`highlight_code_html`]'s classes: the viewer's light
-/// theme, and its dark theme under `prefers-color-scheme: dark`.
+/// The stylesheet for [`highlight_code_html`]'s classes: the viewer's default
+/// light theme, and its default dark theme under `prefers-color-scheme: dark`.
 #[cfg(feature = "better_syntax_highlighting")]
 pub fn highlight_css() -> String {
     let themes = ThemeSet::load_defaults();
-    let css = |name: &str| {
-        themes
-            .themes
-            .get(name)
-            .and_then(|theme| {
-                syntect::html::css_for_theme_with_class_style(theme, EXPORT_CLASS_STYLE).ok()
-            })
-            .unwrap_or_default()
+    match (
+        themes.themes.get(DEFAULT_THEME_LIGHT),
+        themes.themes.get(DEFAULT_THEME_DARK),
+    ) {
+        (Some(light), Some(dark)) => highlight_css_for(light, dark),
+        _ => String::new(),
+    }
+}
+
+/// The stylesheet for [`highlight_code_html`]'s classes in the given themes:
+/// `light`, and `dark` under `prefers-color-scheme: dark`.
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn highlight_css_for(light: &SyntaxTheme, dark: &SyntaxTheme) -> String {
+    let css = |theme: &SyntaxTheme| {
+        syntect::html::css_for_theme_with_class_style(theme, EXPORT_CLASS_STYLE).unwrap_or_default()
     };
     format!(
         "{}\n@media (prefers-color-scheme: dark) {{\n{}\n}}\n",
-        css(DEFAULT_THEME_LIGHT),
-        css(DEFAULT_THEME_DARK)
+        css(light),
+        css(dark)
     )
+}
+
+/// A bundled code theme by name (one of [`bundled_syntax_themes`]).
+#[cfg(feature = "better_syntax_highlighting")]
+pub fn bundled_syntax_theme(name: &str) -> Option<SyntaxTheme> {
+    ThemeSet::load_defaults().themes.remove(name)
 }
 
 /// The mermaid renderer every diagram uses, in the viewer and the HTML export.

@@ -8,8 +8,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use crate::code_theme::{DEFAULT_CODE_THEME_DARK, DEFAULT_CODE_THEME_LIGHT};
 use crate::heading_slug::{heading_slug, HeadingAnchors};
 use base64::Engine as _;
+use egui_commonmark_extended::SyntaxTheme;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 /// The size formulas are set at, in points: the body text's 16 px.
@@ -31,6 +33,48 @@ pub struct ExportInput {
     /// The file each `[[wikilink]]` resolved to, keyed by its destination
     /// (`Tab::wikilink_paths`).
     pub wikilinks: HashMap<String, PathBuf>,
+    /// The code themes chosen under View → Code Theme (devlog 201); `None`
+    /// writes the default ones.
+    pub code_colours: Option<CodeColours>,
+}
+
+/// Where a code theme for the page comes from: a bundled theme by name, or
+/// a `.tmTheme` file already read.
+#[derive(Clone)]
+pub enum ThemeSource {
+    Bundled(String),
+    Custom(Box<SyntaxTheme>),
+}
+
+/// The code themes a page is written with: `light` for light screens and
+/// paper, `dark` for screens in dark mode.
+#[derive(Clone)]
+pub struct CodeColours {
+    pub light: ThemeSource,
+    pub dark: ThemeSource,
+}
+
+impl CodeColours {
+    /// The stylesheet for the page's highlighted code. A bundled name that
+    /// does not exist (a theme file since deleted) gives the default theme.
+    fn css(&self) -> String {
+        let resolve = |source: &ThemeSource, default: &str| match source {
+            ThemeSource::Custom(theme) => Some((**theme).clone()),
+            ThemeSource::Bundled(name) => {
+                egui_commonmark_extended::export::bundled_syntax_theme(name)
+                    .or_else(|| egui_commonmark_extended::export::bundled_syntax_theme(default))
+            }
+        };
+        match (
+            resolve(&self.light, DEFAULT_CODE_THEME_LIGHT),
+            resolve(&self.dark, DEFAULT_CODE_THEME_DARK),
+        ) {
+            (Some(light), Some(dark)) => {
+                egui_commonmark_extended::export::highlight_css_for(&light, &dark)
+            }
+            _ => highlight_css(),
+        }
+    }
 }
 
 /// Where a page goes, which decides how it links to other files.
@@ -84,7 +128,11 @@ pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
     page.push_str("</title>\n<style>\n");
     page.push_str(PAGE_CSS);
     // The dark colours are for screens only: printed, the page is light.
-    page.push_str(&highlight_css().replacen(
+    let code_css = input
+        .code_colours
+        .as_ref()
+        .map_or_else(highlight_css, CodeColours::css);
+    page.push_str(&code_css.replacen(
         "@media (prefers-color-scheme: dark)",
         "@media screen and (prefers-color-scheme: dark)",
         1,
@@ -647,6 +695,7 @@ mod tests {
             document_path: dir.join("doc.md"),
             title: "Doc".to_owned(),
             wikilinks: HashMap::new(),
+            code_colours: None,
         }
     }
 
@@ -919,6 +968,7 @@ mod tests {
                         document_path: path.clone(),
                         title: "x".to_owned(),
                         wikilinks: HashMap::new(),
+                        code_colours: None,
                     },
                     &out,
                 );
