@@ -3871,6 +3871,13 @@ pub struct CommonMarkCache {
     /// every pass of a frame sees one open or closed state: the egui temp
     /// data id that holds a region's state, and its new state.
     details_toggles: Vec<(egui::Id, bool)>,
+    /// Fold choices to apply when the next pass starts (devlog 200): region
+    /// keys and their open state, from [`CommonMarkCache::restore_fold_states`].
+    fold_seed: Option<Vec<(u64, bool)>>,
+    /// The reader's fold choices as of the last pass, only those that differ
+    /// from the region's default, and the state digest they were taken at.
+    fold_states: Vec<(u64, bool)>,
+    fold_states_digest: Option<u64>,
     /// Tables parsed from the cached events, by table id, with the content
     /// hash they were parsed from. Emptied whenever the cached events change
     /// to another text, so it holds the current document's tables only.
@@ -4047,6 +4054,9 @@ impl Default for CommonMarkCache {
             hovered_link: None,
             link_preview: None,
             details_toggles: Vec::new(),
+            fold_seed: None,
+            fold_states: Vec::new(),
+            fold_states_digest: None,
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
         }
@@ -4754,6 +4764,53 @@ impl CommonMarkCache {
     /// The state changes asked for since they were last taken.
     pub fn take_details_toggles(&mut self) -> Vec<(egui::Id, bool)> {
         std::mem::take(&mut self.details_toggles)
+    }
+
+    /// The reader's fold choices for the document last shown (devlog 200):
+    /// each folded heading section or `<details>` region whose state differs
+    /// from its default, by [`DetailsRegion::key`](crate::details::DetailsRegion::key)
+    /// (its summary or heading text and occurrence, stable across edits
+    /// elsewhere), with its open state. Kept up to date by the renderer when
+    /// a state changes, so reading it costs nothing. Before the first pass
+    /// after [`restore_fold_states`](Self::restore_fold_states) it returns
+    /// the states given there.
+    pub fn fold_states(&self) -> &[(u64, bool)] {
+        &self.fold_states
+    }
+
+    /// Give a freshly loaded document the fold choices [`fold_states`]
+    /// returned for it before, such as in an earlier run. They are applied
+    /// when the next pass starts, before anything is laid out; keys of
+    /// regions the document no longer has are ignored. Clicks queued
+    /// meanwhile still apply after them.
+    ///
+    /// [`fold_states`]: Self::fold_states
+    pub fn restore_fold_states(&mut self, states: Vec<(u64, bool)>) {
+        self.fold_states = states.clone();
+        self.fold_states_digest = None;
+        self.fold_seed = Some(states);
+    }
+
+    /// The fold choices [`restore_fold_states`](Self::restore_fold_states)
+    /// left to apply. Taken by the renderer.
+    pub fn take_fold_seed(&mut self) -> Option<Vec<(u64, bool)>> {
+        self.fold_seed.take()
+    }
+
+    /// Put fold choices back to apply on a later pass, when the regions are
+    /// not known yet. Used by the renderer.
+    pub fn defer_fold_seed(&mut self, states: Vec<(u64, bool)>) {
+        self.fold_seed = Some(states);
+    }
+
+    /// Record the reader's fold choices, taken at the state digest `digest`,
+    /// unless they were taken there already. `states` is called only then.
+    /// Used by the renderer.
+    pub fn record_fold_states(&mut self, digest: u64, states: impl FnOnce() -> Vec<(u64, bool)>) {
+        if self.fold_states_digest != Some(digest) {
+            self.fold_states = states();
+            self.fold_states_digest = Some(digest);
+        }
     }
 }
 

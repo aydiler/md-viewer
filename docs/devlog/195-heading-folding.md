@@ -46,7 +46,8 @@ second one: a section is a `DetailsRegion` with `heading: Some(level)`.
   option.
 - **State:** egui temp data under the viewer id, the document's `fold_scope`
   (md-viewer: its path) and the section's key (heading text and occurrence),
-  so a live reload, or an edit elsewhere, keeps it. An app restart does not.
+  so a live reload, or an edit elsewhere, keeps it. An app restart keeps it
+  since devlog 200.
 - **Jumps:** anything that passes a `measure_to_source` target (find bar,
   outline click, `#fragment`, Ctrl+↑/↓, F7 change jumps, footnote jumps) or a
   new `ScrollAnchor::Source` (Back/Forward, devlog 192) inside a folded
@@ -159,6 +160,6 @@ struct FoldSpot { rtl, lead_x, top, trail, height }
 
 - Fold All / Unfold All, and a keyboard shortcut for the section at the
   reading line.
-- Keep folds across restarts.
+- ~~Keep folds across restarts.~~ Done in devlog 200.
 - Show a hint (line count) after a folded heading.
 - Folding from the outline (its own − / + fold only the outline's tree).

@@ -28,6 +28,8 @@ struct View {
     measure_to: Option<usize>,
     anchor: Option<ScrollAnchor>,
     scope: Option<&'static str>,
+    /// `<details>` blocks fold too.
+    details: bool,
 }
 
 const VIEW: View = View {
@@ -39,6 +41,7 @@ const VIEW: View = View {
     measure_to: None,
     anchor: None,
     scope: None,
+    details: false,
 };
 
 /// A wide window: the column is centred with a margin on each side.
@@ -136,6 +139,7 @@ fn render_with(
                 viewer
                     .default_width(Some(WIDTH as usize))
                     .heading_folding(view.folding)
+                    .details(view.details)
                     .progressive_measure(view.progressive)
                     .progressive_measure_blocks(view.progressive.then_some(2))
                     .pending_scroll_offset(view.offset)
@@ -587,4 +591,82 @@ fn a_fold_scope_keeps_each_documents_folds_apart() {
     fold(&ctx, &mut cache, DOC, WIDE, &["Install"]);
     let mut cache = CommonMarkCache::default();
     assert!(!settle(&ctx, &mut cache, other, WIDE).has("Other install text"));
+}
+
+#[test]
+fn fold_states_restored_into_a_new_context_keep_the_fold() {
+    // An app restart (devlog 200): the egui context and the cache are new,
+    // and the app hands the states it saved back before the first pass.
+    let view = View {
+        scope: Some("a.md"),
+        ..WIDE
+    };
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    assert!(settle(&ctx, &mut cache, DOC, view).has("Install text"));
+    assert!(cache.fold_states().is_empty(), "nothing chosen yet");
+    fold(&ctx, &mut cache, DOC, view, &["Install"]);
+    let states = cache.fold_states().to_vec();
+    assert_eq!(states.len(), 1, "one section folded: {states:?}");
+    assert!(!states[0].1, "recorded as folded");
+
+    let restarted = Context::default();
+    let mut fresh = CommonMarkCache::default();
+    fresh.restore_fold_states(states.clone());
+    assert_eq!(
+        fresh.fold_states(),
+        states,
+        "readable before the first pass"
+    );
+    let first = render(&restarted, &mut fresh, DOC, view);
+    assert!(
+        first.has("Install") && !first.has("Install text"),
+        "the first pass painted the folded section"
+    );
+    let frame = settle(&restarted, &mut fresh, DOC, view);
+    assert!(!frame.has("Install text") && frame.has("Usage text"));
+    assert_eq!(fresh.fold_states(), states);
+
+    // Unfolded again, the choice is the default and nothing is kept.
+    let at = frame.toggle("Install");
+    click(&restarted, &mut fresh, DOC, view, at);
+    assert!(fresh.fold_states().is_empty());
+}
+
+#[test]
+fn restored_fold_states_of_regions_the_document_lacks_are_ignored() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    cache.restore_fold_states(vec![(0x1234_5678, false)]);
+    let frame = settle(&ctx, &mut cache, DOC, WIDE);
+    assert!(frame.has("Install text") && frame.has("Next text"));
+    assert!(cache.fold_states().is_empty(), "{:?}", cache.fold_states());
+}
+
+#[test]
+fn an_opened_details_block_is_restored_open() {
+    let md = "# Doc\n\n<details>\n<summary>More info</summary>\n\nHidden body text.\n\n</details>\n\nAfter.\n";
+    let view = View {
+        scope: Some("d.md"),
+        details: true,
+        ..WIDE
+    };
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let closed = settle(&ctx, &mut cache, md, view);
+    assert!(!closed.has("Hidden body text"), "closed by default");
+    let at = closed.find("More info").rect.center();
+    let opened = click(&ctx, &mut cache, md, view, at);
+    assert!(
+        opened.has("Hidden body text"),
+        "the summary click opened it"
+    );
+    let states = cache.fold_states().to_vec();
+    assert_eq!(states.len(), 1);
+    assert!(states[0].1, "recorded as open");
+
+    let restarted = Context::default();
+    let mut fresh = CommonMarkCache::default();
+    fresh.restore_fold_states(states);
+    assert!(settle(&restarted, &mut fresh, md, view).has("Hidden body text"));
 }
