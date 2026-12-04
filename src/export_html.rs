@@ -430,7 +430,9 @@ fn code_block_html(lang: &str, text: &str) -> String {
         .then(|| highlight_code_html(text, lang))
         .flatten()
         .unwrap_or_else(|| escape_text(text));
-    format!("<pre class=\"code\"><code{class}>{inner}</code></pre>\n")
+    // `hl-code` is the class of the code theme's own rule (`highlight_css_for`):
+    // its text colour and background, as the viewer draws every code block.
+    format!("<pre class=\"code hl-code\"><code{class}>{inner}</code></pre>\n")
 }
 
 /// A formula as inline SVG in the text's colour, an inline one lowered so its
@@ -633,6 +635,7 @@ code { font-family: ui-monospace, "SFMono-Regular", "DejaVu Sans Mono", Menlo, C
   background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 4px; }
 pre { background: var(--code-bg); padding: 0.9em 1em; border-radius: 6px; overflow-x: auto; line-height: 1.45; }
 pre code { background: none; padding: 0; font-size: 0.875em; }
+pre.hl-code { box-shadow: inset 0 0 0 1px var(--border); }
 blockquote { margin: 1em 0; padding: 0 1em; color: var(--muted); border-left: 0.25em solid var(--quote); }
 .markdown-alert { color: var(--text); padding: 0.5em 1em; }
 .markdown-alert > :last-child { margin-bottom: 0; }
@@ -811,6 +814,43 @@ mod tests {
         assert!(html.contains("<span class=\"hl-"), "{html}");
         assert!(html.contains("&lt;a&gt;"), "{html}");
         assert!(html.contains(".hl-"), "the stylesheet styles the classes");
+    }
+
+    #[test]
+    fn code_blocks_take_the_code_themes_background() {
+        let dir = std::env::temp_dir();
+        let mut page = input("```rust\nfn main() {}\n```\n\n```\nplain\n```\n", &dir);
+        page.code_colours = Some(CodeColours {
+            light: ThemeSource::Bundled("Solarized (dark)".into()),
+            dark: ThemeSource::Bundled("InspiredGitHub".into()),
+        });
+        let html = export_html(&page, &dir);
+        // Every code block, with a language or without, as in the viewer.
+        assert_eq!(
+            html.matches("<pre class=\"code hl-code\">").count(),
+            2,
+            "{html}"
+        );
+        // The theme's own rule gives that class its background: Solarized
+        // (dark) on paper and light screens, InspiredGitHub's white in dark.
+        let style = &html[..html.find("</style>").unwrap()];
+        let light_rule = &style[style.find(".hl-code {\n").unwrap()..];
+        let light_rule = &light_rule[..light_rule.find('}').unwrap()];
+        assert!(
+            light_rule.contains("background-color: #002b36"),
+            "{light_rule}"
+        );
+        let dark = &style[style
+            .rfind("@media screen and (prefers-color-scheme: dark)")
+            .unwrap()..];
+        let dark_rule = &dark[dark.find(".hl-code {\n").unwrap()..];
+        let dark_rule = &dark_rule[..dark_rule.find('}').unwrap()];
+        assert!(
+            dark_rule.contains("background-color: #ffffff"),
+            "{dark_rule}"
+        );
+        // A block on the page's own colour keeps its edge.
+        assert!(style.contains("pre.hl-code { box-shadow"), "{style}");
     }
 
     #[test]
