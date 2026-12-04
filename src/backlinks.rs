@@ -54,6 +54,9 @@ pub(crate) struct Backlink {
     /// 199): the name as written and the target that leads back to the
     /// document from this note.
     pub(crate) link: Option<MentionLink>,
+    /// The note's later mentions, which "Link all" turns into wikilinks
+    /// with `link` (devlog 203); at most `MENTION_LINKS_MAX` in all.
+    pub(crate) others: Vec<MentionLink>,
 }
 
 /// What turns a mention into a `[[wikilink]]`: the name's bytes in the
@@ -184,11 +187,15 @@ fn mention_pattern(stem: &str, title: Option<&str>) -> Option<regex::Regex> {
         .ok()
 }
 
-/// The first mention of `pattern` in the prose of `content`: in its text,
-/// not in code, HTML, front matter, a link's or an image's text, or a
-/// heading's anchor. Each text event is searched on its own, so a name the
-/// parser splits (around `[`, an emphasis) is not found.
-fn first_mention(content: &str, pattern: &regex::Regex) -> Option<Range<usize>> {
+/// The most mentions of one note that "Link all" turns into wikilinks.
+const MENTION_LINKS_MAX: usize = 100;
+
+/// The first `limit` mentions of `pattern` in the prose of `content`, in
+/// order: in its text, not in code, HTML, front matter, a link's or an
+/// image's text, or a heading's anchor. Each text event is searched on its
+/// own, so a name the parser splits (around `[`, an emphasis) is not found.
+fn mentions_in(content: &str, pattern: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
     let mut hidden = 0usize;
     for (event, range) in
         pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
@@ -214,14 +221,17 @@ fn first_mention(content: &str, pattern: &regex::Regex) -> Option<Range<usize>> 
                 if content.get(range.clone()) != Some(text.as_ref()) {
                     continue;
                 }
-                if let Some(found) = pattern.find(&text) {
-                    return Some(range.start + found.start()..range.start + found.end());
+                for hit in pattern.find_iter(&text) {
+                    if found.len() == limit {
+                        return found;
+                    }
+                    found.push(range.start + hit.start()..range.start + hit.end());
                 }
             }
             _ => {}
         }
     }
-    None
+    found
 }
 
 /// The links in `paths` (notes under `root`, read from disk) to `document`,
@@ -286,22 +296,32 @@ pub(crate) fn find_backlinks(
             Vec::new()
         };
         if links.is_empty() && results.mentions.len() < BACKLINKS_MAX {
-            if let Some(range) = mentions
+            let found = mentions
                 .as_ref()
                 .filter(|pattern| pattern.is_match(&content))
-                .and_then(|pattern| first_mention(&content, pattern))
-            {
-                let mut row = row_at(&content, range.clone(), path, &canonical, root);
-                row.link = mention_target(&document, root, note_dir, &index).and_then(|target| {
-                    let text = content[range.clone()].to_owned();
-                    // A name holding brackets or a pipe cannot be a
-                    // wikilink's text.
-                    (!text.contains(['[', ']', '|'])).then_some(MentionLink {
-                        range,
-                        text,
-                        target,
-                    })
-                });
+                .map(|pattern| mentions_in(&content, pattern, MENTION_LINKS_MAX))
+                .unwrap_or_default();
+            if let Some(first) = found.first() {
+                let mut row = row_at(&content, first.clone(), path, &canonical, root);
+                if let Some(target) = mention_target(&document, root, note_dir, &index) {
+                    let mut linkable = found.into_iter().filter_map(|range| {
+                        let text = content[range.clone()].to_owned();
+                        // A name holding brackets or a pipe cannot be a
+                        // wikilink's text.
+                        (!text.contains(['[', ']', '|'])).then(|| MentionLink {
+                            range,
+                            text,
+                            target: target.clone(),
+                        })
+                    });
+                    // The row's own mention first: without it, no button.
+                    row.link = linkable
+                        .next()
+                        .filter(|link| link.range.start == row.offset);
+                    if row.link.is_some() {
+                        row.others = linkable.collect();
+                    }
+                }
                 results.mentions.push(row);
             }
         }
@@ -347,29 +367,48 @@ fn mention_target(
 /// `[[target]]` when the name is the target as written, else
 /// `[[target|name]]`, so the text reads as before. `None` when `content`
 /// no longer has the name at that place.
+#[cfg(test)]
 pub(crate) fn link_mention(content: &str, link: &MentionLink) -> Option<String> {
-    if content.get(link.range.clone()) != Some(link.text.as_str()) {
+    link_mentions(content, std::slice::from_ref(link))
+}
+
+/// `content` with every mention of `links` turned into a wikilink, as
+/// `link_mention` does one. `None`, changing nothing, when `content` no
+/// longer has one of the names at its place, or two of them overlap.
+pub(crate) fn link_mentions(content: &str, links: &[MentionLink]) -> Option<String> {
+    let mut order: Vec<&MentionLink> = links.iter().collect();
+    order.sort_by_key(|link| link.range.start);
+    if order
+        .windows(2)
+        .any(|pair| pair[0].range.end > pair[1].range.start)
+    {
         return None;
     }
-    let wikilink = if link.text == link.target {
-        format!("[[{}]]", link.target)
-    } else {
-        format!("[[{}|{}]]", link.target, link.text)
-    };
-    let mut linked = String::with_capacity(content.len() + wikilink.len());
-    linked.push_str(&content[..link.range.start]);
-    linked.push_str(&wikilink);
-    linked.push_str(&content[link.range.end..]);
+    let mut linked = String::with_capacity(content.len() + links.len() * 8);
+    let mut copied = 0;
+    for link in order {
+        if content.get(link.range.clone()) != Some(link.text.as_str()) {
+            return None;
+        }
+        linked.push_str(&content[copied..link.range.start]);
+        if link.text == link.target {
+            linked.push_str(&format!("[[{}]]", link.target));
+        } else {
+            linked.push_str(&format!("[[{}|{}]]", link.target, link.text));
+        }
+        copied = link.range.end;
+    }
+    linked.push_str(&content[copied..]);
     Some(linked)
 }
 
-/// Turn the mention into a wikilink in the note at `path`, on disk: read,
+/// Turn the mentions into wikilinks in the note at `path`, on disk: read,
 /// check, write a temporary file beside it and rename it over the note.
-pub(crate) fn write_mention_link(path: &Path, link: &MentionLink) -> Result<(), String> {
+pub(crate) fn write_mention_link(path: &Path, links: &[MentionLink]) -> Result<(), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let content =
         std::fs::read_to_string(path).map_err(|error| format!("Unable to read {name}: {error}"))?;
-    let linked = link_mention(&content, link).ok_or_else(|| {
+    let linked = link_mentions(&content, links).ok_or_else(|| {
         format!("{name} changed since it was searched; its mentions are searched again")
     })?;
     let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
@@ -409,6 +448,7 @@ fn row_at(
         excerpt,
         mark,
         link: None,
+        others: Vec::new(),
     }
 }
 
@@ -462,8 +502,9 @@ pub(crate) struct BacklinksState {
 /// What a click in the section asks for.
 pub(crate) enum BacklinkAction {
     Open(BacklinkOpen),
-    /// The "Link" button of a mention in the note at `path`.
-    Link(PathBuf, MentionLink),
+    /// The "Link" button of a mention in the note at `path`, or "All" for
+    /// every one of the note's mentions.
+    Link(PathBuf, Vec<MentionLink>),
 }
 
 /// A backlink clicked: open `path` and land on `offset`.
@@ -563,12 +604,12 @@ impl BacklinksState {
 
     /// Write the wikilink for a mention's "Link" button on a `mention-link`
     /// thread; `take_link_result` reports how it went.
-    pub(crate) fn link_mention(&mut self, path: PathBuf, link: MentionLink) {
+    pub(crate) fn link_mention(&mut self, path: PathBuf, links: Vec<MentionLink>) {
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("mention-link".to_owned())
             .spawn(move || {
-                let _ = tx.send(write_mention_link(&path, &link));
+                let _ = tx.send(write_mention_link(&path, &links));
             });
         match spawned {
             Ok(_) => self.linking = Some(rx),
@@ -719,7 +760,44 @@ fn rows_list(
                         .inner
                         .on_hover_text(format!("Link to the note here: [[{}]]", mention.target));
                     if linked.clicked() {
-                        clicked = Some(BacklinkAction::Link(link.path.clone(), mention.clone()));
+                        clicked = Some(BacklinkAction::Link(
+                            link.path.clone(),
+                            vec![mention.clone()],
+                        ));
+                    }
+                    // Every mention of the note at once (devlog 203), left
+                    // of "Link".
+                    if !link.others.is_empty() {
+                        let count = link.others.len() + 1;
+                        let label = format!("All {count}");
+                        let width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    label.clone(),
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    egui::Color32::PLACEHOLDER,
+                                )
+                                .size()
+                                .x
+                        }) + 2.0 * ui.spacing().button_padding.x;
+                        let all_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() - width - 4.0, rect.top()),
+                            egui::vec2(width, size.y),
+                        );
+                        let all = ui
+                            .add_enabled_ui(can_link, |ui| {
+                                ui.put(all_rect, egui::Button::new(label).small())
+                            })
+                            .inner
+                            .on_hover_text(format!(
+                                "Link all {count} mentions in this note: [[{}]]",
+                                mention.target
+                            ));
+                        if all.clicked() {
+                            let mut links = vec![mention.clone()];
+                            links.extend(link.others.iter().cloned());
+                            clicked = Some(BacklinkAction::Link(link.path.clone(), links));
+                        }
                     }
                 }
             }
@@ -920,7 +998,11 @@ mod tests {
             "from other/, [[plan]] would lead to other/plan.md"
         );
         for mention in &results.mentions {
-            write_mention_link(&mention.path, mention.link.as_ref().unwrap()).unwrap();
+            write_mention_link(
+                &mention.path,
+                std::slice::from_ref(mention.link.as_ref().unwrap()),
+            )
+            .unwrap();
         }
         assert_eq!(
             std::fs::read_to_string(root.join("other/log.md")).unwrap(),
@@ -934,13 +1016,84 @@ mod tests {
         assert!(after.mentions.is_empty());
         let stale = &results.mentions[0];
         assert!(
-            write_mention_link(&stale.path, stale.link.as_ref().unwrap()).is_err(),
+            write_mention_link(
+                &stale.path,
+                std::slice::from_ref(stale.link.as_ref().unwrap())
+            )
+            .is_err(),
             "the note changed: nothing is written twice"
         );
         assert_eq!(
             std::fs::read_to_string(root.join("journal.md")).unwrap(),
             "Following the [[plan]] today.\n"
         );
+    }
+
+    #[test]
+    fn every_mention_becomes_a_wikilink_at_once() {
+        let link = |range: Range<usize>, text: &str| MentionLink {
+            range,
+            text: text.to_owned(),
+            target: "roadmap".to_owned(),
+        };
+        let content = "The roadmap, the Roadmap and the roadmap.";
+        let all = [
+            link(4..11, "roadmap"),
+            link(17..24, "Roadmap"),
+            link(33..40, "roadmap"),
+        ];
+        let linked = "The [[roadmap]], the [[roadmap|Roadmap]] and the [[roadmap]].";
+        assert_eq!(link_mentions(content, &all).as_deref(), Some(linked));
+        // In any order: they are written from the start.
+        let reversed = [all[2].clone(), all[0].clone(), all[1].clone()];
+        assert_eq!(link_mentions(content, &reversed).as_deref(), Some(linked));
+        // One name no longer there refuses them all.
+        let stale = [all[0].clone(), link(17..24, "roadmap")];
+        assert_eq!(link_mentions(content, &stale), None);
+        // Overlapping places are refused, not written twice.
+        let overlapping = [all[0].clone(), link(8..15, "map, th")];
+        assert_eq!(link_mentions(content, &overlapping), None);
+    }
+
+    #[test]
+    fn link_all_links_every_mention_in_a_note() {
+        let (root, paths) = folder(
+            "link-all",
+            &[
+                ("plan.md", "# Plan\n"),
+                (
+                    "log.md",
+                    "The plan starts.\n\n`plan` in code stays.\n\nLater the Plan changed, and the plan held.\n",
+                ),
+            ],
+        );
+        let results = scan(&root, &paths, "plan.md");
+        let row = &results.mentions[0];
+        let first = row.link.clone().unwrap();
+        assert_eq!(first.range.start, row.offset, "the row's own mention");
+        let others: Vec<&str> = row.others.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(others, vec!["Plan", "plan"], "code is no mention");
+        let mut all = vec![first];
+        all.extend(row.others.iter().cloned());
+        write_mention_link(&row.path, &all).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("log.md")).unwrap(),
+            "The [[plan]] starts.\n\n`plan` in code stays.\n\nLater the [[plan|Plan]] changed, and the [[plan]] held.\n"
+        );
+        let after = scan(&root, &paths, "plan.md");
+        assert_eq!(rows(&after).len(), 3, "three links from log.md");
+        assert!(after.mentions.is_empty());
+    }
+
+    #[test]
+    fn mentions_are_capped() {
+        let pattern = mention_pattern("plan", None).unwrap();
+        let content = "plan ".repeat(MENTION_LINKS_MAX + 5);
+        assert_eq!(
+            mentions_in(&content, &pattern, MENTION_LINKS_MAX).len(),
+            MENTION_LINKS_MAX
+        );
+        assert_eq!(mentions_in("plan and plan", &pattern, 1), vec![0..4]);
     }
 
     #[test]
@@ -1124,7 +1277,7 @@ mod tests {
             text: "x".to_owned(),
             target: "target".to_owned(),
         };
-        state.link_mention(root.join("gone.md"), missing);
+        state.link_mention(root.join("gone.md"), vec![missing]);
         assert!(state.linking());
         let mut result = None;
         for _ in 0..200 {
