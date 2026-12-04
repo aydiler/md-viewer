@@ -118,7 +118,9 @@ pub mod export {
     #[cfg(feature = "mermaid")]
     pub use egui_commonmark_backend_extended::misc::mermaid_svg;
     #[cfg(feature = "better_syntax_highlighting")]
-    pub use egui_commonmark_backend_extended::misc::{highlight_code_html, highlight_css};
+    pub use egui_commonmark_backend_extended::misc::{
+        bundled_syntax_theme, highlight_code_html, highlight_css, highlight_css_for,
+    };
 }
 pub use egui_commonmark_backend_extended::RenderHtmlFn;
 pub use egui_commonmark_backend_extended::RenderMathFn;

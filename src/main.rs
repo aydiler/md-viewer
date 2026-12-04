@@ -7050,6 +7050,7 @@ impl MarkdownApp {
             document_path: tab.path.clone(),
             title,
             wikilinks: tab.wikilink_paths.clone(),
+            code_colours: Some(self.code_themes.export_colours()),
         })
     }
 
