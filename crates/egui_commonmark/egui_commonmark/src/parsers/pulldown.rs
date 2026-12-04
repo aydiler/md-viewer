@@ -587,6 +587,21 @@ type RtlPiece = (Range<usize>, Option<Range<usize>>);
 /// A drawn right-to-left galley, where it was placed and its text pieces.
 type RtlPlaced = (std::sync::Arc<egui::Galley>, egui::Rect, Vec<RtlPiece>);
 
+/// Where a heading's fold toggle may go (devlog 195).
+#[derive(Clone, Copy, Debug)]
+struct FoldSpot {
+    /// The heading is right to left: the toggle goes on its right.
+    rtl: bool,
+    /// The column edge the heading starts at.
+    lead_x: f32,
+    /// Top of the heading's first row.
+    top: f32,
+    /// Where the heading's last row ends (x, row top).
+    trail: (f32, f32),
+    /// Height of a row of the heading's font.
+    height: f32,
+}
+
 /// The source byte of byte `byte` of a right-to-left galley whose text
 /// pieces are `pieces`: exact inside a piece as long as its source, in
 /// proportion inside another, and the end of the last piece before it for
@@ -3739,6 +3754,14 @@ pub struct CommonMarkViewerInternal {
     /// Where `<details>` regions keep their open state in egui temp data
     /// when there is no `source_id`: the ui `show()` started in.
     details_base: Option<Id>,
+    /// The foldable heading being laid out (devlog 195): its section's
+    /// region and whether it is open, from its `Start(Heading)` to its
+    /// `End(Heading)`.
+    fold_heading: Option<(usize, bool)>,
+    /// Left and right screen x of the pane a painted pass shows, the
+    /// scrollbar gutter left out: where a heading's fold toggle fits in the
+    /// margin beside the column (devlog 195).
+    pane_x: Option<(f32, f32)>,
     /// List-item and definition flows being laid out; a quote inside one is
     /// laid out in one piece.
     nested_flows: usize,
@@ -3830,6 +3853,8 @@ impl CommonMarkViewerInternal {
             item_just_closed: false,
             details_unit_end: None,
             details_base: None,
+            fold_heading: None,
+            pane_x: None,
             nested_flows: 0,
             checkbox_events: Vec::new(),
             frontmatter: None,
@@ -4485,9 +4510,11 @@ impl CommonMarkViewerInternal {
             );
         cache.set_rtl_block_starts(rtl_block_starts(&owned_events));
         cache.set_alert_quote_starts(alert_quote_starts(&owned_events));
-        cache.set_details(egui_commonmark_backend_extended::details::details_map(
+        cache.set_details(egui_commonmark_backend_extended::details::folding_map(
             &owned_events,
             text,
+            options.details,
+            options.heading_folding,
         ));
         cache.set_footnotes(egui_commonmark_backend_extended::misc::footnote_index(
             &owned_events,
@@ -4814,13 +4841,13 @@ impl CommonMarkViewerInternal {
         text: &str,
         split_points_id: Option<Id>,
     ) -> (egui::InnerResponse<()>, Vec<CheckboxClickEvent>) {
-        if options.details {
+        if options.folding() {
             // `<details>` state lives under the ui this frame starts in, and
             // last frame's summary clicks apply before anything reads it.
             if self.source_id.is_none() {
                 self.details_base = Some(ui.scope_id());
             }
-            let _ = self.apply_details_changes(ui, cache, None);
+            let _ = self.apply_details_changes(ui, options, cache, &[]);
         }
         self.show_measuring(
             ui,
@@ -4860,6 +4887,10 @@ impl CommonMarkViewerInternal {
         // left edge is recorded relative to this so a viewport slice can be
         // placed at the same column (see `ContentGeometry`).
         let scroll_area_left = ui.max_rect().left();
+        self.pane_x = Some((
+            scroll_area_left,
+            ui.max_rect().right() - self.scrollbar_gutter,
+        ));
         // Nothing may lay out past what is actually visible. `ui.clip_rect()`
         // cannot be the bound here: the CentralPanel clips its content to the
         // whole window (only side panels clip to their own rect), and the
@@ -5201,8 +5232,24 @@ impl CommonMarkViewerInternal {
         // `<details>` (devlog 152): last frame's summary clicks, and a jump
         // target inside a closed region, change the open state now, before
         // any pass of this frame reads it.
-        let (details_digest, details_closed, details_toggled) = if options.details {
-            self.apply_details_changes(ui, cache, measure_to_source)
+        // A new scroll anchor (a Back/Forward place, devlog 192) is a jump
+        // too: a folded section holding it unfolds (devlog 195).
+        let new_anchor_source = match scroll_anchor {
+            Some(anchor @ ScrollAnchor::Source { source, .. })
+                if scroll_cache(cache, &source_id)
+                    .anchor
+                    .is_none_or(|state| state.anchor != anchor) =>
+            {
+                Some(source)
+            }
+            _ => None,
+        };
+        let (details_digest, details_closed, details_toggled) = if options.folding() {
+            let reveal: Vec<usize> = [measure_to_source, new_anchor_source]
+                .into_iter()
+                .flatten()
+                .collect();
+            self.apply_details_changes(ui, options, cache, &reveal)
         } else {
             (0, Vec::new(), false)
         };
@@ -5504,6 +5551,10 @@ impl CommonMarkViewerInternal {
                 .unwrap_or_else(|| options.max_width(ui));
             let content_left =
                 ui.max_rect().left() + recorded_geometry.map_or(0.0, |g| g.left_offset);
+            self.pane_x = Some((
+                ui.max_rect().left(),
+                ui.max_rect().right() - self.scrollbar_gutter,
+            ));
             // Same visible-edge cap as the bootstrap pass (see there for why
             // this is `max_rect`, not `clip_rect`): the recorded width is
             // relative to the content column, and re-anchoring it at
@@ -5969,6 +6020,37 @@ impl CommonMarkViewerInternal {
                 return;
             }
         }
+        // A foldable heading (devlog 195): `end_tag` draws its toggle, and a
+        // folded section's events are skipped once the heading ends, as a
+        // closed `<details>` body is.
+        if options.heading_folding
+            && matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. })
+            )
+        {
+            let details = cache.details();
+            self.fold_heading = details.heading_region(src_span.start).map(|index| {
+                (
+                    index,
+                    self.details_open(ui, options, &details.regions[index]),
+                )
+            });
+        }
+        let heading_end = matches!(
+            &event,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Heading(_))
+        );
+        let mut folded_end = None;
+        if let (true, Some((index, false))) = (heading_end, self.fold_heading) {
+            let body_events = cache.details().regions[index].body_events;
+            if let Some((_, (_, span))) = events.nth(body_events.saturating_sub(1)) {
+                folded_end = Some(span.end.max(src_span.end));
+            }
+            if events.peek().is_none() {
+                self.line.should_end_newline_forced = false;
+            }
+        }
         let table_source_start = matches!(
             &event,
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
@@ -5980,6 +6062,14 @@ impl CommonMarkViewerInternal {
         )
         .then_some(src_span.start);
         self.event(ui, event, src_span, cache, options, max_width);
+        if heading_end {
+            self.fold_heading = None;
+            // The boundary after a folded section is a block end whose split
+            // index is the next event's, as after a closed `<details>`.
+            if folded_end.is_some() && !self.list.is_inside_a_list() && !self.is_blockquote {
+                self.details_unit_end = folded_end;
+            }
+        }
 
         self.def_list_def_wrapping(events, max_width, cache, options, ui);
         self.item_list_wrapping(events, max_width, cache, options, ui);
@@ -7595,6 +7685,14 @@ impl CommonMarkViewerInternal {
                 }
             }
             pulldown_cmark::TagEnd::Heading { .. } => {
+                // The fold toggle's row (devlog 195): the heading font's
+                // height, at the top of the heading's first row.
+                let fold_row = self.fold_heading.is_some().then(|| {
+                    let probe = self.text_style.to_richtext_with_options(ui, "x", options);
+                    let height = ui.fonts_mut(|fonts| probe.font_height(fonts, ui.style()));
+                    (ui.available_rect_before_wrap().top(), height)
+                });
+                let mut fold_spot: Option<FoldSpot> = None;
                 // Render all accumulated heading fragments at once, positioned at left edge
                 if std::mem::take(&mut self.current_heading_rtl) {
                     let block = RtlBlock {
@@ -7603,7 +7701,22 @@ impl CommonMarkViewerInternal {
                         math: std::mem::take(&mut self.current_heading_math),
                         ..RtlBlock::default()
                     };
-                    render_rtl_block(ui, cache, block, self.column_right, max_width, options);
+                    let placed =
+                        render_rtl_block(ui, cache, block, self.column_right, max_width, options);
+                    if let (Some((galley, rect, _)), Some((_, height))) = (&placed, fold_row) {
+                        // The galley's origin is its right edge.
+                        let origin = rect.right_top();
+                        let last = galley.rows.last().map(|row| row.rect());
+                        fold_spot = Some(FoldSpot {
+                            rtl: true,
+                            lead_x: rect.right(),
+                            top: rect.top(),
+                            trail: last.map_or((rect.left(), rect.top()), |row| {
+                                (origin.x + row.left(), origin.y + row.top())
+                            }),
+                            height,
+                        });
+                    }
                 } else if !self.current_heading_rich_texts.is_empty()
                     || !self.current_heading_links.is_empty()
                 {
@@ -7620,27 +7733,42 @@ impl CommonMarkViewerInternal {
                     let mut links = std::mem::take(&mut self.current_heading_links)
                         .into_iter()
                         .peekable();
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(heading_rect), |ui| {
-                        for (index, rt) in rich_texts.into_iter().enumerate() {
-                            while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
+                    let end =
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(heading_rect), |ui| {
+                            for (index, rt) in rich_texts.into_iter().enumerate() {
+                                while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
+                                    link.end(ui, cache);
+                                }
+                                // Headings wrap at the reading column too, not
+                                // the pane width (same pin as prose).
+                                let mut job = egui::text::LayoutJob::default();
+                                rt.append_to(
+                                    &mut job,
+                                    ui.style(),
+                                    egui::FontSelection::Default,
+                                    ui.text_valign(),
+                                );
+                                job.wrap.max_width = max_width.min(ui.available_width());
+                                ui.add(egui::Label::new(job));
+                            }
+                            for (_, link) in links {
                                 link.end(ui, cache);
                             }
-                            // Headings wrap at the reading column too, not
-                            // the pane width (same pin as prose).
-                            let mut job = egui::text::LayoutJob::default();
-                            rt.append_to(
-                                &mut job,
-                                ui.style(),
-                                egui::FontSelection::Default,
-                                ui.text_valign(),
-                            );
-                            job.wrap.max_width = max_width.min(ui.available_width());
-                            ui.add(egui::Label::new(job));
-                        }
-                        for (_, link) in links {
-                            link.end(ui, cache);
-                        }
-                    });
+                            // The end of the heading's last row.
+                            (ui.cursor().left(), ui.cursor().top())
+                        });
+                    if let Some((top, height)) = fold_row {
+                        fold_spot = Some(FoldSpot {
+                            rtl: false,
+                            lead_x: left_edge,
+                            top,
+                            trail: end.inner,
+                            height,
+                        });
+                    }
+                }
+                if let (Some((index, open)), Some(spot)) = (self.fold_heading, fold_spot) {
+                    self.heading_fold_toggle(ui, cache, options, index, open, spot);
                 }
                 // Record under a source-stable key shared with the Outline parser.
                 if let Some(y) = self.current_heading_y.take() {
@@ -7989,7 +8117,7 @@ impl CommonMarkViewerInternal {
         }
         if let Some(index) = unit.opens {
             let region = &details.regions[index];
-            let open = self.details_open(ui, region);
+            let open = self.details_open(ui, options, region);
             self.line.try_insert_start(ui);
             // In a tight list item the block follows the item's text with no
             // paragraph end between, on the same row (devlog 164): the
@@ -8118,12 +8246,18 @@ impl CommonMarkViewerInternal {
     /// The egui temp data id that holds a region's open state: under the
     /// document's source id, which every pass of `show_scrollable` carries,
     /// or under the ui `show()` started in.
-    fn details_id(&self, ui: &Ui, key: u64) -> Id {
-        self.source_id
+    fn details_id(&self, ui: &Ui, options: &CommonMarkOptions, key: u64) -> Id {
+        let base = self
+            .source_id
             .or(self.details_base)
             .unwrap_or_else(|| ui.scope_id())
-            .with("_details")
-            .with(key)
+            .with("_details");
+        // A caller that shows several documents under one id keeps each
+        // one's choices apart (devlog 195).
+        match options.fold_scope {
+            Some(scope) => base.with(scope).with(key),
+            None => base.with(key),
+        }
     }
 
     /// Whether a region is open: the reader's choice, else the tag's `open`.
@@ -8132,9 +8266,10 @@ impl CommonMarkViewerInternal {
     fn details_open(
         &self,
         ui: &Ui,
+        options: &CommonMarkOptions,
         region: &egui_commonmark_backend_extended::details::DetailsRegion,
     ) -> bool {
-        let id = self.details_id(ui, region.key);
+        let id = self.details_id(ui, options, region.key);
         ui.ctx()
             .data(|data| data.get_temp::<bool>(id))
             .unwrap_or(region.default_open)
@@ -8148,8 +8283,9 @@ impl CommonMarkViewerInternal {
     fn apply_details_changes(
         &self,
         ui: &Ui,
+        options: &CommonMarkOptions,
         cache: &mut CommonMarkCache,
-        reveal: Option<usize>,
+        reveal: &[usize],
     ) -> (u64, Vec<Range<usize>>, bool) {
         let details = cache.details();
         let toggles = cache.take_details_toggles();
@@ -8164,11 +8300,11 @@ impl CommonMarkViewerInternal {
         if details.regions.is_empty() {
             return (0, Vec::new(), toggled);
         }
-        if let Some(offset) = reveal {
+        for &offset in reveal {
             for index in details.regions_holding(offset) {
                 let region = &details.regions[index];
-                if !self.details_open(ui, region) {
-                    let id = self.details_id(ui, region.key);
+                if !self.details_open(ui, options, region) {
+                    let id = self.details_id(ui, options, region.key);
                     ui.ctx().data_mut(|data| data.insert_temp(id, true));
                 }
             }
@@ -8176,7 +8312,7 @@ impl CommonMarkViewerInternal {
         let open: Vec<bool> = details
             .regions
             .iter()
-            .map(|region| self.details_open(ui, region))
+            .map(|region| self.details_open(ui, options, region))
             .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for (region, open) in details.regions.iter().zip(&open) {
@@ -8195,6 +8331,106 @@ impl CommonMarkViewerInternal {
             .map(|index| details.regions[index].body.clone())
             .collect();
         (hasher.finish(), closed, toggled)
+    }
+
+    /// A heading's fold toggle (devlog 195): a disclosure triangle in the
+    /// margin before the heading, or after its text when the pane has no
+    /// margin there. Painted and hit-tested only; it takes no layout room,
+    /// so folding changes nothing above the section.
+    fn heading_fold_toggle(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        index: usize,
+        open: bool,
+        spot: FoldSpot,
+    ) {
+        // Measuring passes are invisible but still hit-tested.
+        if !ui.is_visible() {
+            return;
+        }
+        let details = cache.details();
+        let Some(region) = details.regions.get(index) else {
+            return;
+        };
+        let font_size = TextStyle::Body.resolve(ui.style()).size;
+        let width = (font_size * 0.6).round();
+        let gap = (font_size * 0.4).round();
+        let (pane_left, pane_right) = self
+            .pane_x
+            .unwrap_or((ui.clip_rect().left(), ui.clip_rect().right()));
+        let (x, top) = if spot.rtl {
+            let x = spot.lead_x + gap;
+            if x + width <= pane_right {
+                (x, spot.top)
+            } else {
+                (spot.trail.0 - gap - width, spot.trail.1)
+            }
+        } else {
+            let x = spot.lead_x - gap - width;
+            if x >= pane_left {
+                (x, spot.top)
+            } else {
+                (spot.trail.0 + gap, spot.trail.1)
+            }
+        };
+        let icon = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(width, spot.height));
+        let id = self.details_id(ui, options, region.key);
+        let response = ui.interact(
+            icon.expand2(egui::vec2(gap * 0.5, 0.0)),
+            id,
+            egui::Sense::click(),
+        );
+        let label = region.summary_text();
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), &label)
+        });
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+        let hovered = response.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            cache.queue_details_toggle(id, !open);
+            ui.ctx().request_repaint();
+        }
+        if ui.is_rect_visible(icon) {
+            let color = if hovered {
+                ui.visuals().strong_text_color()
+            } else if open {
+                ui.visuals().weak_text_color()
+            } else {
+                ui.visuals().text_color()
+            };
+            let center = icon.center();
+            let half = width * 0.35;
+            let points = if open {
+                vec![
+                    center + egui::vec2(-half, -half * 0.6),
+                    center + egui::vec2(half, -half * 0.6),
+                    center + egui::vec2(0.0, half * 0.8),
+                ]
+            } else if spot.rtl {
+                vec![
+                    center + egui::vec2(half * 0.6, -half),
+                    center + egui::vec2(-half * 0.8, 0.0),
+                    center + egui::vec2(half * 0.6, half),
+                ]
+            } else {
+                vec![
+                    center + egui::vec2(-half * 0.6, -half),
+                    center + egui::vec2(half * 0.8, 0.0),
+                    center + egui::vec2(-half * 0.6, half),
+                ]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
     }
 
     /// The summary row of a `<details>` region: a disclosure triangle and the
@@ -8261,7 +8497,7 @@ impl CommonMarkViewerInternal {
         if ui.is_visible() {
             // Measuring passes are invisible but still hit-tested: only the
             // painted pass may take the click.
-            let id = self.details_id(ui, region.key);
+            let id = self.details_id(ui, options, region.key);
             let response = ui.interact(rect, id, egui::Sense::click());
             let label = region.summary_text();
             response.widget_info(|| {

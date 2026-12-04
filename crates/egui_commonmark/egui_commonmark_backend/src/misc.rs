@@ -91,6 +91,14 @@ pub struct CommonMarkOptions<'f> {
     /// (devlog 152). Off by default: other consumers keep seeing the HTML
     /// blocks as before.
     pub details: bool,
+    /// Give each top-level heading a fold toggle that hides its section, up
+    /// to the next heading of the same or a higher level (devlog 195). Off by
+    /// default.
+    pub heading_folding: bool,
+    /// Keeps the open state of `<details>` regions and heading sections per
+    /// document when one viewer id shows several documents in turn (devlog
+    /// 195). `None` keys them by the viewer id alone.
+    pub fold_scope: Option<u64>,
     /// Size of rendered formulas, as a multiple of the resolved Body font size.
     ///
     /// `1.0` renders math at the same point size as body text. Math glyphs and
@@ -141,6 +149,8 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("render_frontmatter", &self.render_frontmatter)
             .field("wikilinks", &self.wikilinks)
             .field("details", &self.details)
+            .field("heading_folding", &self.heading_folding)
+            .field("fold_scope", &self.fold_scope)
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
@@ -173,6 +183,8 @@ impl Default for CommonMarkOptions<'_> {
             render_frontmatter: false,
             wikilinks: false,
             details: false,
+            heading_folding: false,
+            fold_scope: None,
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
@@ -188,6 +200,12 @@ impl CommonMarkOptions<'_> {
         } else {
             &self.theme_light
         }
+    }
+
+    /// `<details>` regions or heading sections open and close (devlogs 152,
+    /// 195).
+    pub fn folding(&self) -> bool {
+        self.details || self.heading_folding
     }
 
     pub fn max_width(&self, ui: &Ui) -> f32 {

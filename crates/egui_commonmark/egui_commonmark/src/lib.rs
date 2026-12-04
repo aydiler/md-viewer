@@ -415,6 +415,38 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Give each top-level heading a ▸/▾ toggle that hides its section: the
+    /// blocks up to the next heading of the same or a higher level, the end
+    /// of a `<details>` body holding the heading, or the end of the document.
+    /// The heading row stays. Headings inside lists, quotes and footnotes get
+    /// no toggle, nor does a heading with nothing under it.
+    ///
+    /// The toggle sits in the margin before the heading (after its text when
+    /// the column has no margin), on the right for a right-to-left heading.
+    /// It is an AccessKit disclosure triangle. The state is kept like a
+    /// `<details>` block's (see [`Self::details`]): by the heading's text and
+    /// its occurrence, so it survives a reload of the same text, and a
+    /// [`Self::measure_to_source`] target or a new [`Self::scroll_anchor`]
+    /// inside a folded section unfolds it.
+    ///
+    /// Off by default.
+    pub fn heading_folding(mut self, enabled: bool) -> Self {
+        self.options.heading_folding = enabled;
+        self
+    }
+
+    /// Keep the open state of `<details>` regions and heading sections apart
+    /// per `scope`, such as the document's path, when one viewer id (a tab)
+    /// shows several documents in turn. Without it, a section folded in one
+    /// document is folded in the next one with a heading of the same text.
+    pub fn fold_scope(mut self, scope: impl std::hash::Hash) -> Self {
+        use std::hash::Hasher as _;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        scope.hash(&mut hasher);
+        self.options.fold_scope = Some(hasher.finish());
+        self
+    }
+
     /// Size of rendered formulas as a multiple of the resolved Body font size.
     ///
     /// `1.0` (the default) renders math at the same point size as body text.

@@ -19,6 +19,13 @@
 //! at the top level are paired (the blocks of a body are top level too, so
 //! regions nest); a `<details>` inside a list, quote, footnote or table, and
 //! anything unbalanced, stays plain HTML.
+//!
+//! The same map holds heading sections when heading folding is on (devlog
+//! 195): a top-level heading's region is its section, from the end of the
+//! heading to the next heading of the same or a higher level in the same
+//! container (the document or a `<details>` body), the end of that body, or
+//! the end of the document. The open state, reveal, digest and split points
+//! are the `<details>` ones.
 
 use pulldown_cmark::{Event, Tag, TagEnd};
 use std::collections::HashMap;
@@ -65,7 +72,14 @@ pub struct DetailsRegion {
     pub closer: Option<usize>,
     /// Source bytes of the body, from the end of the opening unit to the
     /// closing block (for a one-block region, its text after the summary).
+    /// For a heading's section, from the end of the heading to the start of
+    /// what ends the section.
     pub body: Range<usize>,
+    /// `Some(level)` (1 to 6) for a heading's section (devlog 195), `None`
+    /// for a `<details>` region. A section's `summary` is the heading's
+    /// text, it is open by default, and its `body_events` follow the
+    /// heading's `End(Heading)`.
+    pub heading: Option<u8>,
 }
 
 impl DetailsRegion {
@@ -112,9 +126,18 @@ pub struct DetailsMap {
     /// `<details>`, `<summary>` and `</details>` tags, and tags inside a raw
     /// body. A find bar should not count matches there.
     pub hidden: Vec<Range<usize>>,
+    /// Heading sections (devlog 195): the region of each top-level heading
+    /// whose section holds anything, by the heading's source start.
+    pub headings: HashMap<usize, usize>,
 }
 
 impl DetailsMap {
+    /// The section region of the top-level heading starting at
+    /// `source_start` (devlog 195).
+    pub fn heading_region(&self, source_start: usize) -> Option<usize> {
+        self.headings.get(&source_start).copied()
+    }
+
     /// The unit whose first `Start(HtmlBlock)` starts at `source_start`.
     pub fn unit(&self, source_start: usize) -> Option<&DetailsUnit> {
         self.units.get(&source_start)
@@ -149,7 +172,20 @@ impl DetailsMap {
 
 /// [`DetailsCollector`] over a whole parsed stream.
 pub fn details_map(events: &[(Event<'_>, Range<usize>)], source: &str) -> DetailsMap {
-    let mut collector = DetailsCollector::new(source);
+    folding_map(events, source, true, false)
+}
+
+/// The foldable regions of a whole parsed stream: `<details>` regions when
+/// `details` is set, heading sections when `headings` is (devlog 195).
+pub fn folding_map(
+    events: &[(Event<'_>, Range<usize>)],
+    source: &str,
+    details: bool,
+    headings: bool,
+) -> DetailsMap {
+    let mut collector = DetailsCollector::new(source)
+        .pair_details(details)
+        .fold_headings(headings);
     for (event, span) in events {
         collector.event(event, span);
     }
@@ -173,6 +209,29 @@ pub struct DetailsCollector<'s> {
     /// The HTML block being collected.
     pending: Option<HtmlBlock>,
     blocks: Vec<HtmlBlock>,
+    /// Pair HTML blocks into `<details>` regions (on by default).
+    details: bool,
+    /// Collect heading sections (devlog 195; off by default).
+    headings: bool,
+    /// Event index and source start of every top-level block, in order, when
+    /// collecting headings: a section ends at one of them.
+    top_starts: Vec<(usize, usize)>,
+    /// The top-level heading being collected.
+    heading: Option<HeadingBlock>,
+    /// The top-level headings, in order.
+    heading_blocks: Vec<HeadingBlock>,
+}
+
+/// A top-level heading: where its events are and what it says.
+#[derive(Clone, Debug)]
+struct HeadingBlock {
+    level: u8,
+    /// Event index of its `Start(Heading)`.
+    start_index: usize,
+    /// Event index of its `End(Heading)`.
+    end_index: usize,
+    source: Range<usize>,
+    text: String,
 }
 
 /// An HTML block that is a child block of the document, a list item or a
@@ -235,6 +294,66 @@ impl<'s> DetailsCollector<'s> {
             container_count: 1,
             pending: None,
             blocks: Vec::new(),
+            details: true,
+            headings: false,
+            top_starts: Vec::new(),
+            heading: None,
+            heading_blocks: Vec::new(),
+        }
+    }
+
+    /// Pair HTML blocks into `<details>` regions (the default).
+    pub fn pair_details(mut self, enabled: bool) -> Self {
+        self.details = enabled;
+        self
+    }
+
+    /// Also give every top-level heading whose section holds anything a
+    /// region (devlog 195).
+    pub fn fold_headings(mut self, enabled: bool) -> Self {
+        self.headings = enabled;
+        self
+    }
+
+    /// Heading bookkeeping for one event, before the depth changes.
+    fn heading_event(&mut self, index: usize, event: &Event<'_>, span: &Range<usize>) {
+        if self.depth == 0
+            && self.pending.is_none()
+            && matches!(event, Event::Start(_) | Event::Rule)
+        {
+            self.top_starts.push((index, span.start));
+        }
+        match event {
+            Event::Start(Tag::Heading { level, .. }) if self.depth == 0 => {
+                self.heading = Some(HeadingBlock {
+                    level: *level as u8,
+                    start_index: index,
+                    end_index: index,
+                    source: span.clone(),
+                    text: String::new(),
+                });
+            }
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => {
+                if let Some(heading) = self.heading.as_mut() {
+                    heading.text.push_str(text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(heading) = self.heading.as_mut() {
+                    heading.text.push(' ');
+                }
+            }
+            Event::End(TagEnd::Heading(_)) if self.depth == 1 => {
+                if let Some(mut heading) = self.heading.take() {
+                    heading.end_index = index;
+                    heading.source.end = heading.source.end.max(span.end);
+                    self.heading_blocks.push(heading);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -275,9 +394,12 @@ impl<'s> DetailsCollector<'s> {
     pub fn event(&mut self, event: &Event<'_>, span: &Range<usize>) {
         let index = self.index;
         self.index += 1;
+        if self.headings {
+            self.heading_event(index, event, span);
+        }
         match event {
             Event::Start(Tag::HtmlBlock)
-                if self.depth == self.container().1 && self.pending.is_none() =>
+                if self.details && self.depth == self.container().1 && self.pending.is_none() =>
             {
                 self.pending = Some(HtmlBlock {
                     container: self.container().0,
@@ -315,7 +437,183 @@ impl<'s> DetailsCollector<'s> {
         for blocks in by_container.iter().filter(|blocks| !blocks.is_empty()) {
             pair_blocks(blocks, &mut pairing);
         }
-        pairing.finish()
+        let mut map = pairing.finish();
+        if self.headings {
+            add_heading_sections(
+                &mut map,
+                &self.heading_blocks,
+                &self.top_starts,
+                self.index,
+                self.source.len(),
+            );
+        }
+        map
+    }
+}
+
+fn heading_key(text: &str, occurrence: usize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "heading section".hash(&mut hasher);
+    text.hash(&mut hasher);
+    occurrence.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Give each top-level heading whose section holds an event a region
+/// (devlog 195), and the regions their parents.
+///
+/// A heading's container is the innermost `<details>` region whose Markdown
+/// body holds it, or the document. Its section ends at the next heading of
+/// the same or a higher level in the same container, at the end of that
+/// container's body, or at the end of the document, so sections and
+/// `<details>` regions nest: a closed one is skipped as whole top-level
+/// blocks.
+fn add_heading_sections(
+    map: &mut DetailsMap,
+    headings: &[HeadingBlock],
+    top_starts: &[(usize, usize)],
+    event_count: usize,
+    source_len: usize,
+) {
+    if headings.is_empty() {
+        return;
+    }
+    let details_count = map.regions.len();
+    let container_of = |offset: usize| -> Option<usize> {
+        map.regions
+            .iter()
+            .enumerate()
+            .filter(|(_, region)| {
+                region.closer.is_some() && region.body.start <= offset && offset < region.body.end
+            })
+            .min_by_key(|(_, region)| region.body.end - region.body.start)
+            .map(|(index, _)| index)
+    };
+    // Where each container's body ends: its closer's event index and start.
+    let container_end = |container: Option<usize>| -> (usize, usize) {
+        container
+            .and_then(|index| map.regions[index].closer)
+            .and_then(|closer| {
+                top_starts
+                    .binary_search_by_key(&closer, |&(_, start)| start)
+                    .ok()
+                    .map(|found| top_starts[found])
+            })
+            .unwrap_or((event_count, source_len))
+    };
+    let containers: Vec<Option<usize>> = headings
+        .iter()
+        .map(|heading| container_of(heading.source.start))
+        .collect();
+    // The end of each section: (event index, source start) of what ends it.
+    let mut ends: Vec<Option<(usize, usize)>> = vec![None; headings.len()];
+    let mut open: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (index, heading) in headings.iter().enumerate() {
+        let stack = open.entry(containers[index]).or_default();
+        while let Some(&top) = stack.last() {
+            if headings[top].level < heading.level {
+                break;
+            }
+            ends[top] = Some((heading.start_index, heading.source.start));
+            stack.pop();
+        }
+        stack.push(index);
+    }
+    let ends: Vec<(usize, usize)> = ends
+        .into_iter()
+        .zip(&containers)
+        .map(|(end, &container)| end.unwrap_or_else(|| container_end(container)))
+        .collect();
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    for (index, heading) in headings.iter().enumerate() {
+        let occurrence = occurrences.entry(heading.text.as_str()).or_default();
+        let key = heading_key(&heading.text, *occurrence);
+        *occurrence += 1;
+        let (end_index, end_source) = ends[index];
+        let body_events = end_index.saturating_sub(heading.end_index + 1);
+        if body_events == 0 {
+            continue;
+        }
+        map.headings.insert(heading.source.start, map.regions.len());
+        map.regions.push(DetailsRegion {
+            key,
+            parent: None,
+            default_open: true,
+            summary: vec![SummaryPiece {
+                text: heading.text.trim().to_owned(),
+                source: None,
+                verbatim: false,
+            }],
+            raw_body: None,
+            body_events,
+            closer: None,
+            body: heading.source.end.min(end_source)..end_source,
+            heading: Some(heading.level),
+        });
+    }
+    if map.regions.len() == details_count {
+        return;
+    }
+    // Parents: the innermost region whose body holds the region's head. A
+    // `<details>` region keeps the parent pairing gave it unless a section
+    // inside that parent holds it.
+    let mut heads: Vec<Option<usize>> = vec![None; map.regions.len()];
+    for (&start, unit) in &map.units {
+        if let Some(index) = unit.opens {
+            heads[index] = Some(start);
+        }
+    }
+    for (&start, &index) in &map.headings {
+        heads[index] = Some(start);
+    }
+    // One sweep in source order: sections and regions nest, so the open
+    // bodies form a stack and its top holds a head innermost.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Item {
+        /// A body starts; longer first, so an outer body is below an inner.
+        Open(std::cmp::Reverse<usize>, usize),
+        Head(usize),
+    }
+    let mut items: Vec<(usize, Item)> = Vec::new();
+    for (index, region) in map.regions.iter().enumerate() {
+        if !region.body.is_empty() {
+            items.push((
+                region.body.start,
+                Item::Open(std::cmp::Reverse(region.body.len()), index),
+            ));
+        }
+        if let Some(head) = heads[index] {
+            items.push((head, Item::Head(index)));
+        }
+    }
+    items.sort();
+    let mut open: Vec<usize> = Vec::new();
+    for (pos, item) in items {
+        while open
+            .last()
+            .is_some_and(|&top| map.regions[top].body.end <= pos)
+        {
+            open.pop();
+        }
+        match item {
+            Item::Open(_, index) => open.push(index),
+            Item::Head(index) => {
+                let innermost = open.last().copied();
+                if index >= details_count {
+                    map.regions[index].parent = innermost;
+                } else if let Some(section) =
+                    innermost.filter(|&holder| map.regions[holder].heading.is_some())
+                {
+                    // A region pairing gave an unclosed parent keeps it.
+                    let keep = map.regions[index]
+                        .parent
+                        .is_some_and(|parent| map.regions[parent].body.is_empty());
+                    if !keep {
+                        map.regions[index].parent = Some(section);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -857,6 +1155,7 @@ fn pair_blocks(blocks: &[HtmlBlock], pairing: &mut Pairing) {
                         body_events: 0,
                         closer: None,
                         body,
+                        heading: None,
                     });
                     head_unit.push(block.source.start);
                     unit.opens = Some(index);
@@ -897,6 +1196,10 @@ fn pair_blocks(blocks: &[HtmlBlock], pairing: &mut Pairing) {
 mod tests {
     use super::*;
     use pulldown_cmark::{Options, Parser};
+
+    fn map_of(source: &str) -> (DetailsMap, Vec<(Event<'_>, Range<usize>)>) {
+        map(source)
+    }
 
     fn map(source: &str) -> (DetailsMap, Vec<(Event<'_>, Range<usize>)>) {
         let events: Vec<_> = Parser::new_ext(source, Options::empty())
@@ -1276,5 +1579,158 @@ mod tests {
         let unit = map.unit(map.regions[0].closer.unwrap()).unwrap();
         assert_eq!(unit.trailing_html.as_deref(), Some("<p>after</p>"));
         assert!(!unit.is_bare_closer());
+    }
+
+    // Heading sections (devlog 195).
+
+    fn sections(source: &str, details: bool) -> (DetailsMap, Vec<(Event<'_>, Range<usize>)>) {
+        let events: Vec<_> = Parser::new_ext(source, Options::empty())
+            .into_offset_iter()
+            .collect();
+        (folding_map(&events, source, details, true), events)
+    }
+
+    /// The region of the heading whose line starts with `prefix`.
+    fn section(map: &DetailsMap, source: &str, prefix: &str) -> usize {
+        let start = source.find(prefix).unwrap();
+        map.heading_region(start)
+            .unwrap_or_else(|| panic!("{prefix:?} has no section"))
+    }
+
+    /// The events a folded section skips: those after its `End(Heading)`.
+    fn section_events<'a>(
+        map: &DetailsMap,
+        events: &'a [(Event<'a>, Range<usize>)],
+        source: &str,
+        prefix: &str,
+    ) -> &'a [(Event<'a>, Range<usize>)] {
+        let start = source.find(prefix).unwrap();
+        let region = section(map, source, prefix);
+        let end = events
+            .iter()
+            .position(|(event, span)| {
+                matches!(event, Event::End(TagEnd::Heading(_))) && span.start == start
+            })
+            .unwrap();
+        &events[end + 1..end + 1 + map.regions[region].body_events]
+    }
+
+    const NESTED: &str = "# A\n\nIntro.\n\n## B\n\nB text.\n\n### C\n\nC text.\n\n## D\n\nD text.\n\n# E\n\nE text.\n";
+
+    #[test]
+    fn sections_run_to_the_next_heading_of_the_same_or_a_higher_level() {
+        let (map, events) = sections(NESTED, false);
+        assert_eq!(map.regions.len(), 5);
+        let body = |prefix: &str| &NESTED[map.regions[section(&map, NESTED, prefix)].body.clone()];
+        assert_eq!(
+            body("# A"),
+            "\nIntro.\n\n## B\n\nB text.\n\n### C\n\nC text.\n\n## D\n\nD text.\n\n"
+        );
+        assert_eq!(body("## B"), "\nB text.\n\n### C\n\nC text.\n\n");
+        assert_eq!(body("### C"), "\nC text.\n\n");
+        assert_eq!(body("## D"), "\nD text.\n\n");
+        // The last section runs to the end of the document.
+        assert_eq!(body("# E"), "\nE text.\n");
+        let e = section_events(&map, &events, NESTED, "# E");
+        assert!(matches!(e.first(), Some((Event::Start(Tag::Paragraph), _))));
+        assert!(matches!(e.last(), Some((Event::End(TagEnd::Paragraph), _))));
+        assert_eq!(e.len(), 3);
+        // B's events stop right before D's heading.
+        let b = section_events(&map, &events, NESTED, "## B");
+        assert!(
+            matches!(b.last(), Some((Event::End(TagEnd::Paragraph), span)) if &NESTED[span.clone()] == "C text.\n")
+        );
+
+        let parent = |prefix: &str| map.regions[section(&map, NESTED, prefix)].parent;
+        let a = section(&map, NESTED, "# A");
+        let b = section(&map, NESTED, "## B");
+        assert_eq!(parent("# A"), None);
+        assert_eq!(parent("## B"), Some(a));
+        assert_eq!(parent("### C"), Some(b));
+        assert_eq!(parent("## D"), Some(a));
+        assert_eq!(parent("# E"), None);
+        for index in &map.regions {
+            assert_eq!(index.heading.is_some(), true);
+            assert!(index.default_open);
+        }
+        // A target in C's text is in C, B and A, innermost first.
+        let target = NESTED.find("C text").unwrap();
+        assert_eq!(
+            map.regions_holding(target),
+            vec![section(&map, NESTED, "### C"), b, a]
+        );
+        // The heading itself is in its parents' bodies, not its own.
+        assert_eq!(
+            map.regions_holding(NESTED.find("### C").unwrap()),
+            vec![b, a]
+        );
+    }
+
+    #[test]
+    fn headings_in_lists_quotes_and_empty_sections_get_no_region() {
+        let source = "- # Listed\n\n  Listed text.\n\n> ## Quoted\n>\n> Quoted text.\n\n## Empty\n## Top\n\nTop text.\n";
+        let (map, _) = sections(source, false);
+        assert_eq!(map.headings.len(), 1, "{:?}", map.headings);
+        let top = section(&map, source, "## Top");
+        assert_eq!(&source[map.regions[top].body.clone()], "\nTop text.\n");
+        assert!(map
+            .heading_region(source.find("## Empty").unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn a_section_in_a_details_body_ends_with_the_body() {
+        let source = "## Outer\n\nOuter text.\n\n<details>\n<summary>More</summary>\n\n## Inside\n\nInside text.\n\n</details>\n\nAfter the region.\n\n## Next\n\nNext text.\n";
+        let (map, events) = sections(source, true);
+        let outer = section(&map, source, "## Outer");
+        let inside = section(&map, source, "## Inside");
+        let details = map
+            .regions
+            .iter()
+            .position(|r| r.heading.is_none())
+            .unwrap();
+        // Inside's section ends at `</details>`, not at `## Next`.
+        assert_eq!(
+            &source[map.regions[inside].body.clone()],
+            "\nInside text.\n\n"
+        );
+        // The level-2 heading inside the region does not end Outer's.
+        assert_eq!(
+            &source[map.regions[outer].body.clone()],
+            "\nOuter text.\n\n<details>\n<summary>More</summary>\n\n## Inside\n\nInside text.\n\n</details>\n\nAfter the region.\n\n"
+        );
+        let skipped = section_events(&map, &events, source, "## Outer");
+        assert!(
+            matches!(skipped.last(), Some((Event::End(TagEnd::Paragraph), span)) if &source[span.clone()] == "After the region.\n")
+        );
+        // They nest: Outer holds the region, which holds Inside.
+        assert_eq!(map.regions[details].parent, Some(outer));
+        assert_eq!(map.regions[inside].parent, Some(details));
+        let target = source.find("Inside text").unwrap();
+        assert_eq!(map.regions_holding(target), vec![inside, details, outer]);
+    }
+
+    #[test]
+    fn without_details_only_sections_are_collected() {
+        let source = "## Outer\n\n<details>\n<summary>More</summary>\n\nBody.\n\n</details>\n";
+        let (map, _) = sections(source, false);
+        assert!(map.units.is_empty());
+        assert_eq!(map.regions.len(), 1);
+        assert!(map.regions[0].heading.is_some());
+        // And the default map has no sections.
+        let (plain, _) = map_of(source);
+        assert!(plain.headings.is_empty());
+        assert!(plain.regions.iter().all(|r| r.heading.is_none()));
+    }
+
+    #[test]
+    fn section_keys_follow_the_heading_text_and_occurrence() {
+        let source = "## Notes\n\nOne.\n\n## Notes\n\nTwo.\n";
+        let (map, _) = sections(source, false);
+        let edited = format!("Added above.\n\n{source}");
+        let (edited_map, _) = sections(&edited, false);
+        let keys = |map: &DetailsMap| map.regions.iter().map(|r| r.key).collect::<Vec<_>>();
+        assert_eq!(keys(&map), keys(&edited_map));
+        assert_ne!(map.regions[0].key, map.regions[1].key);
     }
 }
