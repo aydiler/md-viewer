@@ -13,6 +13,7 @@
 //! link to the document but name it in their prose, by its title or its
 //! file name (`mention_pattern`), the first place in each.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -730,9 +731,34 @@ fn rows_list(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for link in rows {
+                // "All N" beside "Link" when the note has more mentions.
+                let all_label = (link.link.is_some() && !link.others.is_empty())
+                    .then(|| format!("All {}", link.others.len() + 1));
+                let all_width = all_label.as_ref().map_or(0.0, |label| {
+                    ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap(
+                                label.clone(),
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                egui::Color32::PLACEHOLDER,
+                            )
+                            .size()
+                            .x
+                    }) + 2.0 * ui.spacing().button_padding.x
+                });
+                // The room the buttons take at the end of the row's first
+                // line, which the note's name stops short of (devlog 204).
+                let reserved = if link.link.is_some() {
+                    ui.spacing().interact_size.x
+                        + LINK_BUTTON_INSET
+                        + BUTTON_GAP
+                        + all_label.as_ref().map_or(0.0, |_| all_width + BUTTON_GAP)
+                } else {
+                    0.0
+                };
                 let response = ui
                     .add(
-                        egui::Button::selectable(false, row_job(ui, link))
+                        egui::Button::selectable(false, row_job(ui, link, reserved))
                             .wrap_mode(egui::TextWrapMode::Wrap),
                     )
                     .on_hover_text(format!("{}:{}", link.shown, link.line_number));
@@ -752,7 +778,10 @@ fn rows_list(
                         ui.text_style_height(&egui::TextStyle::Button) + 2.0,
                     );
                     let rect = egui::Rect::from_min_size(
-                        egui::pos2(ui.max_rect().right() - size.x - 6.0, response.rect.top()),
+                        egui::pos2(
+                            ui.max_rect().right() - size.x - LINK_BUTTON_INSET,
+                            response.rect.top(),
+                        ),
                         size,
                     );
                     let linked = ui
@@ -767,22 +796,11 @@ fn rows_list(
                     }
                     // Every mention of the note at once (devlog 203), left
                     // of "Link".
-                    if !link.others.is_empty() {
+                    if let Some(label) = all_label {
                         let count = link.others.len() + 1;
-                        let label = format!("All {count}");
-                        let width = ui.fonts_mut(|fonts| {
-                            fonts
-                                .layout_no_wrap(
-                                    label.clone(),
-                                    egui::TextStyle::Button.resolve(ui.style()),
-                                    egui::Color32::PLACEHOLDER,
-                                )
-                                .size()
-                                .x
-                        }) + 2.0 * ui.spacing().button_padding.x;
                         let all_rect = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() - width - 4.0, rect.top()),
-                            egui::vec2(width, size.y),
+                            egui::pos2(rect.left() - all_width - BUTTON_GAP, rect.top()),
+                            egui::vec2(all_width, size.y),
                         );
                         let all = ui
                             .add_enabled_ui(can_link, |ui| {
@@ -805,9 +823,36 @@ fn rows_list(
     clicked
 }
 
+/// How far "Link" sits from the list's right edge.
+const LINK_BUTTON_INSET: f32 = 6.0;
+/// The space between the row's buttons, and before the first of them.
+const BUTTON_GAP: f32 = 4.0;
+
+/// `name` cut to at most `max_width` as `width_of` measures it, ending in
+/// "…" when cut; whole when it fits. Cuts between characters.
+fn fit_name<'a>(name: &'a str, max_width: f32, width_of: impl Fn(&str) -> f32) -> Cow<'a, str> {
+    if width_of(name) <= max_width {
+        return Cow::Borrowed(name);
+    }
+    let ends: Vec<usize> = name.char_indices().map(|(i, _)| i).skip(1).collect();
+    // The longest prefix whose "prefix…" fits: widths grow with the prefix.
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width_of(&format!("{}…", &name[..ends[mid - 1]])) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let kept = if lo == 0 { "" } else { &name[..ends[lo - 1]] };
+    Cow::Owned(format!("{kept}…"))
+}
+
 /// A row's text: the note's name and the line, then the excerpt, smaller and
-/// weak, the link in the normal text colour.
-fn row_job(ui: &egui::Ui, link: &Backlink) -> egui::text::LayoutJob {
+/// weak, the link in the normal text colour. With `reserved` room for
+/// buttons at the end of the first line, the name is cut to stop before it.
+fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJob {
     let style = ui.style();
     let visuals = ui.visuals();
     let body = egui::TextStyle::Body.resolve(style);
@@ -817,10 +862,26 @@ fn row_job(ui: &egui::Ui, link: &Backlink) -> egui::text::LayoutJob {
         color,
         ..Default::default()
     };
+    let line = format!("  {}", link.line_number);
+    let name = if reserved > 0.0 {
+        let width_of = |text: &str| {
+            ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(text.to_owned(), body.clone(), egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+        };
+        let room =
+            ui.available_width() - 2.0 * ui.spacing().button_padding.x - reserved - width_of(&line);
+        fit_name(&link.name, room, width_of)
+    } else {
+        Cow::Borrowed(link.name.as_str())
+    };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&link.name, 0.0, format(&body, visuals.text_color()));
+    job.append(&name, 0.0, format(&body, visuals.text_color()));
     job.append(
-        &format!("  {}\n", link.line_number),
+        &format!("{line}\n"),
         0.0,
         format(&body, visuals.weak_text_color()),
     );
@@ -1094,6 +1155,22 @@ mod tests {
             MENTION_LINKS_MAX
         );
         assert_eq!(mentions_in("plan and plan", &pattern, 1), vec![0..4]);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_to_fit() {
+        // One unit per character, "…" included.
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(fit_name("plan.md", 7.0, width), "plan.md");
+        assert!(matches!(fit_name("plan.md", 20.0, width), Cow::Borrowed(_)));
+        assert_eq!(fit_name("meeting-notes.md", 8.0, width), "meeting…");
+        assert!(width(&fit_name("meeting-notes.md", 8.0, width)) <= 8.0);
+        // Cut between characters, never inside one.
+        assert_eq!(fit_name("überblick-plan.md", 4.0, width), "übe…");
+        assert_eq!(fit_name("日本語のメモ.md", 3.0, width), "日本…");
+        // No room for any of it: only the ellipsis.
+        assert_eq!(fit_name("plan.md", 1.0, width), "…");
+        assert_eq!(fit_name("plan.md", 0.0, width), "…");
     }
 
     #[test]
