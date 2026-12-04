@@ -680,7 +680,7 @@ impl BacklinksState {
             None => "Linked from".to_owned(),
         };
         let mut clicked = None;
-        egui::CollapsingHeader::new(title)
+        egui::CollapsingHeader::new(header_text(ui, title))
             .id_salt("backlinks")
             .default_open(true)
             .show(ui, |ui| {
@@ -697,19 +697,36 @@ impl BacklinksState {
         // Notes that name the document without a link (devlog 197), closed
         // at first: they are leads, not links.
         if let Some(results) = results.filter(|results| !results.mentions.is_empty()) {
-            egui::CollapsingHeader::new(format!("Unlinked mentions ({})", results.mentions.len()))
-                .id_salt("unlinked_mentions")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let linking = self.linking.is_some();
-                    if let Some(open) = rows_list(ui, "mentions_list", &results.mentions, !linking)
-                    {
-                        clicked = Some(open);
-                    }
-                });
+            egui::CollapsingHeader::new(header_text(
+                ui,
+                format!("Unlinked mentions ({})", results.mentions.len()),
+            ))
+            .id_salt("unlinked_mentions")
+            .default_open(false)
+            .show(ui, |ui| {
+                let linking = self.linking.is_some();
+                if let Some(open) = rows_list(ui, "mentions_list", &results.mentions, !linking) {
+                    clicked = Some(open);
+                }
+            });
         }
         clicked
     }
+}
+
+/// A section header's text, cut with "…" to the width the header has.
+/// `CollapsingHeader` lays its text out on one line however long it is
+/// (`TextWrapMode::Extend`), and in a narrow outline that widened the whole
+/// section past the panel (devlog 205); a laid-out galley is drawn as is.
+fn header_text(ui: &egui::Ui, text: String) -> egui::WidgetText {
+    let width = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text,
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    egui::WidgetText::Galley(ui.fonts_mut(|fonts| fonts.layout_job(job)))
 }
 
 /// A scrolled list of rows, one per link or mention, a mention's with a
@@ -746,9 +763,30 @@ fn rows_list(
                             .x
                     }) + 2.0 * ui.spacing().button_padding.x
                 });
+                // Only the buttons the row has room for, "All N" given up
+                // first (devlog 205); a row without them still opens the note.
+                // The row's first line also holds the button's padding and
+                // the line number, which the name's room leaves out.
+                let line_width = ui.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap(
+                            format!("  {}", link.line_number),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                });
+                let (show_link, show_all) = row_buttons(
+                    ui.available_width() - 2.0 * ui.spacing().button_padding.x - line_width,
+                    ui.spacing().interact_size.x,
+                    all_label.as_ref().map(|_| all_width),
+                );
+                let show_link = show_link && link.link.is_some();
+                let all_label = all_label.filter(|_| show_all);
                 // The room the buttons take at the end of the row's first
                 // line, which the note's name stops short of (devlog 204).
-                let reserved = if link.link.is_some() {
+                let reserved = if show_link {
                     ui.spacing().interact_size.x
                         + LINK_BUTTON_INSET
                         + BUTTON_GAP
@@ -769,7 +807,7 @@ fn rows_list(
                         new_tab: ui.input(|i| i.modifiers.command),
                     }));
                 }
-                if let Some(mention) = &link.link {
+                if let Some(mention) = link.link.as_ref().filter(|_| show_link) {
                     // At the list's right edge on the row's first line, put
                     // after the row so it takes the click there.
                     let button = egui::Button::new("Link").small();
@@ -827,6 +865,21 @@ fn rows_list(
 const LINK_BUTTON_INSET: f32 = 6.0;
 /// The space between the row's buttons, and before the first of them.
 const BUTTON_GAP: f32 = 4.0;
+
+/// Names keep at least this much of a row beside its buttons.
+const MIN_NAME_ROOM: f32 = 32.0;
+
+/// Which of a mention row's buttons fit beside a name with `row_width` for
+/// it and them (the row less its padding and line number): "Link"
+/// (`link_width`) and, when the note has more mentions, "All N"
+/// (`all_width`), each with room for some of the name. "All N" goes first.
+fn row_buttons(row_width: f32, link_width: f32, all_width: Option<f32>) -> (bool, bool) {
+    let link_room = link_width + LINK_BUTTON_INSET + BUTTON_GAP + MIN_NAME_ROOM;
+    let show_link = row_width >= link_room;
+    let show_all =
+        show_link && all_width.is_some_and(|all| row_width >= link_room + all + BUTTON_GAP);
+    (show_link, show_all)
+}
 
 /// `name` cut to at most `max_width` as `width_of` measures it, ending in
 /// "…" when cut; whole when it fits. Cuts between characters.
@@ -1155,6 +1208,128 @@ mod tests {
             MENTION_LINKS_MAX
         );
         assert_eq!(mentions_in("plan and plan", &pattern, 1), vec![0..4]);
+    }
+
+    /// A mention row with a long name, a long word and more mentions.
+    fn wide_row(name: &str) -> Backlink {
+        let excerpt =
+            "See the roadmap, then /srv/data/archive_of_all_the_planning_notes here".to_owned();
+        let link = MentionLink {
+            range: 8..15,
+            text: "roadmap".to_owned(),
+            target: "roadmap".to_owned(),
+        };
+        Backlink {
+            path: PathBuf::from(format!("/notes/{name}")),
+            shown: name.to_owned(),
+            name: name.to_owned(),
+            line_number: 12,
+            offset: 8,
+            mark: 8..15,
+            excerpt,
+            link: Some(link.clone()),
+            others: vec![MentionLink {
+                range: 40..47,
+                ..link
+            }],
+        }
+    }
+
+    /// As in the app: a right panel `width` wide holding a bottom panel
+    /// with the list under an open collapsing header, then an outline row.
+    /// Returns the right edge of everything drawn (clipped or not), the
+    /// panel's, and the texts drawn.
+    fn drawn_in_outline(rows: &[Backlink], width: f32) -> (f32, f32, Vec<String>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut shapes = Vec::new();
+        let mut panel_right = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let response = egui::Panel::right("outline")
+                    .resizable(true)
+                    .default_size(width)
+                    .size_range(70.0..=width)
+                    // The outline's frame (`render_outline`).
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(
+                            egui::Margin {
+                                left: 8,
+                                right: 0,
+                                top: 8,
+                                bottom: 0,
+                            },
+                        ),
+                    )
+                    .show(ui, |ui| {
+                        egui::Panel::bottom("backlinks")
+                            .resizable(false)
+                            .exact_size(300.0)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+                            .show(ui, |ui| {
+                                egui::CollapsingHeader::new(header_text(
+                                    ui,
+                                    "Unlinked mentions (12)".to_owned(),
+                                ))
+                                .default_open(true)
+                                .show(ui, |ui| rows_list(ui, "probe", rows, true));
+                            });
+                        let _ = ui.selectable_label(false, "Roadmap and goals");
+                    });
+                panel_right = response.response.rect.right();
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        let right = shapes
+            .iter()
+            .map(|clipped| clipped.shape.visual_bounding_rect())
+            .filter(|rect| rect.is_finite())
+            .map(|rect| rect.right())
+            .fold(f32::MIN, f32::max);
+        let texts = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        (right, panel_right, texts)
+    }
+
+    #[test]
+    fn a_narrow_outline_keeps_the_list_inside() {
+        let rows = vec![wide_row(
+            "a-very-long-meeting-notes-name-from-the-planning-week.md",
+        )];
+        for width in [70.0, 120.0, 200.0, 300.0] {
+            let (right, edge, texts) = drawn_in_outline(&rows, width);
+            assert!(
+                right <= edge + 0.5,
+                "at {width} pt the list is drawn to {right}, past the panel's {edge}"
+            );
+            if width >= 300.0 {
+                assert!(texts.iter().any(|t| t == "Link"), "{texts:?}");
+                assert!(texts.iter().any(|t| t == "All 2"), "{texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_buttons_that_fit_a_row() {
+        // Link 40 + inset 6 + gap 4 + name 32 = 82; All 30 + gap 4 more.
+        assert_eq!(row_buttons(300.0, 40.0, Some(30.0)), (true, true));
+        assert_eq!(row_buttons(116.0, 40.0, Some(30.0)), (true, true));
+        assert_eq!(row_buttons(115.0, 40.0, Some(30.0)), (true, false));
+        assert_eq!(row_buttons(82.0, 40.0, Some(30.0)), (true, false));
+        assert_eq!(row_buttons(81.0, 40.0, Some(30.0)), (false, false));
+        assert_eq!(row_buttons(300.0, 40.0, None), (true, false));
     }
 
     #[test]
