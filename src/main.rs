@@ -8652,16 +8652,17 @@ impl MarkdownApp {
             .tabs
             .get(self.active_tab)
             .filter(|tab| !tab.is_stdin())
-            .map(|tab| tab.path.clone());
+            .map(|tab| (tab.path.clone(), tab.document_title.clone()));
         let key = self
             .file_explorer
             .root
             .clone()
             .zip(document)
-            .map(|(root, document)| backlinks::BacklinksKey {
+            .map(|(root, (document, title))| backlinks::BacklinksKey {
                 root,
                 tree_version: self.file_explorer.tree_version,
                 document,
+                title,
             });
         if key.as_ref().is_some_and(|key| !self.backlinks.has(key)) {
             self.file_explorer.request_folder_notes();
