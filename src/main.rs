@@ -32,6 +32,7 @@ mod export_html;
 mod folder_search;
 mod heading_slug;
 mod link_preview;
+mod print_pdf;
 mod reload_diff;
 mod system_fonts;
 use system_fonts::{
@@ -543,6 +544,7 @@ fn pick_folder(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
 fn save_file_with_tkinter(
     initial_dir: Option<&Path>,
     file_name: &str,
+    kind: SaveKind,
 ) -> Result<Option<PathBuf>, String> {
     const SCRIPT: &str = r#"
 import os
@@ -554,14 +556,14 @@ root = tk.Tk()
 root.withdraw()
 try:
     options = {
-        "title": "Export as HTML",
+        "title": sys.argv[2],
         "parent": root,
         "initialfile": sys.argv[1],
-        "defaultextension": ".html",
-        "filetypes": [("HTML", ("*.html", "*.htm")), ("All Files", "*")],
+        "defaultextension": "." + sys.argv[4].split()[0],
+        "filetypes": [(sys.argv[3], tuple("*." + ext for ext in sys.argv[4].split())), ("All Files", "*")],
     }
-    if len(sys.argv) > 2 and os.path.isdir(sys.argv[2]):
-        options["initialdir"] = sys.argv[2]
+    if len(sys.argv) > 5 and os.path.isdir(sys.argv[5]):
+        options["initialdir"] = sys.argv[5]
     selected = filedialog.asksaveasfilename(**options)
     if selected:
         sys.stdout.buffer.write(os.fsencode(selected))
@@ -574,6 +576,9 @@ finally:
         .arg("-c")
         .arg(SCRIPT)
         .arg(file_name)
+        .arg(kind.title())
+        .arg(kind.filter_name())
+        .arg(kind.extensions().join(" "))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
@@ -594,12 +599,48 @@ finally:
     Ok(path_from_picker_output(output.stdout))
 }
 
-/// Ask where to save a file, starting in `initial_dir` with `file_name`.
-fn pick_save_file(initial_dir: Option<&Path>, file_name: &str) -> Result<Option<PathBuf>, String> {
+/// What a save dialog asks for: an HTML page or a PDF (devlog 196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKind {
+    Html,
+    Pdf,
+}
+
+impl SaveKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Html => "Export as HTML",
+            Self::Pdf => "Export as PDF",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::Pdf => "PDF",
+        }
+    }
+
+    /// The extensions offered, the default first.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Html => &["html", "htm"],
+            Self::Pdf => &["pdf"],
+        }
+    }
+}
+
+/// Ask where to save a file of `kind`, starting in `initial_dir` with
+/// `file_name`.
+fn pick_save_file(
+    initial_dir: Option<&Path>,
+    file_name: &str,
+    kind: SaveKind,
+) -> Result<Option<PathBuf>, String> {
     let mut dialog = rfd::FileDialog::new()
-        .set_title("Export as HTML")
+        .set_title(kind.title())
         .set_file_name(file_name)
-        .add_filter("HTML", &["html", "htm"]);
+        .add_filter(kind.filter_name(), kind.extensions());
     if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
         dialog = dialog.set_directory(directory);
     }
@@ -611,7 +652,7 @@ fn pick_save_file(initial_dir: Option<&Path>, file_name: &str) -> Result<Option<
         }
 
         log::info!("XDG Desktop Portal FileChooser is unavailable; using the Tkinter save dialog");
-        save_file_with_tkinter(initial_dir, file_name)
+        save_file_with_tkinter(initial_dir, file_name, kind)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1439,8 +1480,52 @@ enum TabPathAction {
     RevealInFolder,
 }
 
-/// How long the top bar says where an HTML export went.
+/// How long the top bar says where an export went.
 const EXPORT_NOTICE: Duration = Duration::from_secs(8);
+
+/// What File → Export as HTML…, Export as PDF… and Print… make (devlog 196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportKind {
+    Html,
+    Pdf,
+    Print,
+}
+
+impl ExportKind {
+    /// The top bar's label while the export runs.
+    fn running_label(self) -> &'static str {
+        match self {
+            Self::Html | Self::Pdf => "Exporting…",
+            Self::Print => "Preparing to print…",
+        }
+    }
+
+    /// The top bar's label once it is done, for the file `name`.
+    fn done_label(self, name: &str) -> String {
+        match self {
+            Self::Html | Self::Pdf => format!("Exported to {name}"),
+            Self::Print => "Opened in the browser to print".to_owned(),
+        }
+    }
+
+    /// The thread's name.
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Html => "export-html",
+            Self::Pdf => "export-pdf",
+            Self::Print => "print-page",
+        }
+    }
+
+    /// What the error bar says when the thread ends without an answer.
+    fn stopped_message(self) -> &'static str {
+        match self {
+            Self::Html => "The HTML export stopped unexpectedly",
+            Self::Pdf => "The PDF export stopped unexpectedly",
+            Self::Print => "Preparing the page to print stopped unexpectedly",
+        }
+    }
+}
 
 /// The label of the count beside LIVE: "3 changes", or "2 of 3" while the
 /// reader is on the second (devlog 171).
@@ -6362,10 +6447,11 @@ struct MarkdownApp {
     /// Why an Open in Editor or Reveal in Folder failed, sent by its
     /// `desktop-launch` thread and shown in the error bar (devlog 180).
     launch_errors: (mpsc::Sender<String>, Receiver<String>),
-    /// An HTML export in flight: the `export-html` thread's answer (devlog 181).
-    export_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// An export in flight (HTML, PDF or the Print page): its kind and the
+    /// export thread's answer (devlogs 181, 196).
+    export_rx: Option<(ExportKind, mpsc::Receiver<Result<PathBuf, String>>)>,
     /// The last export that finished, shown in the top bar for a while.
-    export_done: Option<(PathBuf, Instant)>,
+    export_done: Option<(ExportKind, PathBuf, Instant)>,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
     /// lightbox backdrop and the drop overlay cover exactly this area; egui
@@ -6914,9 +7000,9 @@ impl MarkdownApp {
         }
     }
 
-    /// Whether File → Export as HTML… has a document to export: a tab with
-    /// text that is not being exported already.
-    fn can_export_html(&self) -> bool {
+    /// Whether File → Export as HTML…, Export as PDF… and Print… have a
+    /// document to export: a tab with text, and no export running already.
+    fn can_export(&self) -> bool {
         self.export_rx.is_none()
             && self
                 .tabs
@@ -6924,34 +7010,9 @@ impl MarkdownApp {
                 .is_some_and(|tab| !tab.content.is_empty())
     }
 
-    /// File → Export as HTML… (devlog 181): ask where to save the active
-    /// tab's text (next to its file, named after it) and write the page on an
-    /// `export-html` thread, since formulas and diagrams take a while.
-    fn export_active_tab_html(&mut self) {
-        if !self.can_export_html() {
-            return;
-        }
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let initial_dir = tab.path.parent().map(Path::to_path_buf);
-        let file_name = if tab.is_stdin() {
-            "stdin.html".to_owned()
-        } else {
-            export_html::default_export_name(&tab.path)
-        };
-        let out = match pick_save_file(initial_dir.as_deref(), &file_name) {
-            Ok(Some(out)) => out,
-            Ok(None) => return,
-            Err(error) => {
-                log::error!("Unable to open save dialog: {error}");
-                self.error_message = Some(format!("Unable to open save dialog: {error}"));
-                return;
-            }
-        };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
+    /// What the export of the active tab needs from it, off the UI thread.
+    fn active_export_input(&self) -> Option<export_html::ExportInput> {
+        let tab = self.tabs.get(self.active_tab)?;
         let title = if tab.is_stdin() {
             tab.document_title
                 .clone()
@@ -6959,32 +7020,120 @@ impl MarkdownApp {
         } else {
             export_html::page_title(tab.document_title.as_deref(), &tab.path)
         };
-        let input = export_html::ExportInput {
+        Some(export_html::ExportInput {
             markdown: tab.content.clone(),
             document_path: tab.path.clone(),
             title,
             wikilinks: tab.wikilink_paths.clone(),
+        })
+    }
+
+    /// Ask where to save the active tab's export of `kind`: next to its
+    /// file, named after it. `None` when the user cancels or the dialog
+    /// fails (the error bar says why).
+    fn ask_export_path(&mut self, kind: SaveKind) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let initial_dir = tab.path.parent().map(Path::to_path_buf);
+        let file_name = match (kind, tab.is_stdin()) {
+            (SaveKind::Html, true) => "stdin.html".to_owned(),
+            (SaveKind::Pdf, true) => "stdin.pdf".to_owned(),
+            (SaveKind::Html, false) => export_html::default_export_name(&tab.path),
+            (SaveKind::Pdf, false) => print_pdf::default_pdf_name(&tab.path),
         };
+        match pick_save_file(initial_dir.as_deref(), &file_name, kind) {
+            Ok(out) => out,
+            Err(error) => {
+                log::error!("Unable to open save dialog: {error}");
+                self.error_message = Some(format!("Unable to open save dialog: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Run `job` on a thread of its own and show its progress and answer in
+    /// the top bar (devlogs 181, 196).
+    fn start_export(
+        &mut self,
+        kind: ExportKind,
+        job: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) {
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
-            .name("export-html".to_owned())
+            .name(kind.thread_name().to_owned())
             .spawn(move || {
-                let out_dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
-                let html = export_html::export_html(&input, &out_dir);
-                let result = fs::write(&out, html)
-                    .map(|()| out.clone())
-                    .map_err(|error| format!("Could not write {}: {error}", out.display()));
-                let _ = tx.send(result);
+                let _ = tx.send(job());
             });
         match spawned {
             Ok(_) => {
                 self.export_done = None;
-                self.export_rx = Some(rx);
+                self.export_rx = Some((kind, rx));
             }
             Err(error) => {
-                self.error_message = Some(format!("Could not start the HTML export: {error}"));
+                self.error_message = Some(format!("Could not start the export: {error}"));
             }
         }
+    }
+
+    /// File → Export as HTML… (devlog 181): ask where to save the active
+    /// tab's text (next to its file, named after it) and write the page on an
+    /// `export-html` thread, since formulas and diagrams take a while.
+    fn export_active_tab_html(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(out) = self.ask_export_path(SaveKind::Html) else {
+            return;
+        };
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Html, move || {
+            let out_dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+            let html = export_html::export_html(&input, &out_dir);
+            fs::write(&out, html)
+                .map(|()| out.clone())
+                .map_err(|error| format!("Could not write {}: {error}", out.display()))
+        });
+    }
+
+    /// File → Export as PDF… (devlog 196): ask where to save the PDF, then
+    /// on an `export-pdf` thread write the HTML export to the temp folder and
+    /// have a headless Chromium-family browser print it there.
+    fn export_active_tab_pdf(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(out) = self.ask_export_path(SaveKind::Pdf) else {
+            return;
+        };
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Pdf, move || {
+            let browser = print_pdf::system_browser();
+            print_pdf::export_pdf(&input, &out, browser.as_deref(), print_pdf::PDF_TIMEOUT)
+        });
+    }
+
+    /// File → Print… (devlog 196): write the HTML export, with a script that
+    /// opens the print dialog, to the temp folder on a `print-page` thread
+    /// and open it in the default browser.
+    fn print_active_tab(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(input) = self.active_export_input() else {
+            return;
+        };
+        self.start_export(ExportKind::Print, move || {
+            let page = print_pdf::write_print_page(&input)?;
+            let platform = desktop_launch::DesktopPlatform::current();
+            desktop_launch::launch(vec![desktop_launch::default_app_launch(&page, platform)])
+                .map_err(|error| {
+                    format!("Unable to open the page to print in a browser: {error}")
+                })?;
+            Ok(page)
+        });
     }
 
     fn open_folder(&mut self, path: PathBuf) {
@@ -11298,12 +11447,13 @@ impl eframe::App for MarkdownApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        // Poll for an HTML export (devlog 181).
-        if let Some(rx) = &self.export_rx {
+        // Poll for an export (devlogs 181, 196).
+        if let Some((kind, rx)) = &self.export_rx {
+            let kind = *kind;
             match rx.try_recv() {
                 Ok(Ok(path)) => {
                     self.export_rx = None;
-                    self.export_done = Some((path, Instant::now()));
+                    self.export_done = Some((kind, path, Instant::now()));
                 }
                 Ok(Err(error)) => {
                     self.export_rx = None;
@@ -11311,14 +11461,14 @@ impl eframe::App for MarkdownApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.export_rx = None;
-                    self.error_message = Some("The HTML export stopped unexpectedly".to_owned());
+                    self.error_message = Some(kind.stopped_message().to_owned());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
             }
         }
-        if let Some((_, at)) = self.export_done {
+        if let Some((_, _, at)) = self.export_done {
             let left = EXPORT_NOTICE.saturating_sub(at.elapsed());
             if left.is_zero() {
                 self.export_done = None;
@@ -11488,6 +11638,7 @@ impl eframe::App for MarkdownApp {
         let typing = ctx.text_edit_focused();
         let mut save_request = false;
         let mut open_quick_open = false;
+        let mut print_request = false;
         let mut quick_open_move: i32 = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
@@ -11598,6 +11749,10 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
+                }
+                // Ctrl+Shift+P: print (devlog 196)
+                if chord(egui::Key::P, |m| m.ctrl && m.shift) {
+                    print_request = true;
                 }
                 // Ctrl+Shift+F: search in folder
                 if chord(egui::Key::F, |m| m.ctrl && m.shift) {
@@ -11773,6 +11928,9 @@ impl eframe::App for MarkdownApp {
             self.set_zoom(zoomed(self.zoom_level, factor));
         }
 
+        if print_request {
+            self.print_active_tab();
+        }
         if open_quick_open {
             self.open_quick_open();
         }
@@ -12008,13 +12166,29 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add_enabled(
-                            self.can_export_html(),
-                            egui::Button::new("Export as HTML..."),
-                        )
+                        .add_enabled(self.can_export(), egui::Button::new("Export as HTML..."))
                         .clicked()
                     {
                         self.export_active_tab_html();
+                        ui.close();
+                    }
+
+                    if ui
+                        .add_enabled(self.can_export(), egui::Button::new("Export as PDF..."))
+                        .clicked()
+                    {
+                        self.export_active_tab_pdf();
+                        ui.close();
+                    }
+
+                    if ui
+                        .add_enabled(
+                            self.can_export(),
+                            egui::Button::new("Print...").shortcut_text("Ctrl+Shift+P"),
+                        )
+                        .clicked()
+                    {
+                        self.print_active_tab();
                         ui.close();
                     }
 
@@ -12511,21 +12685,21 @@ impl eframe::App for MarkdownApp {
                         ui.separator();
                     }
 
-                    // An HTML export in flight, or the one just finished.
-                    if self.export_rx.is_some() {
+                    // An export in flight, or the one just finished.
+                    if let Some((kind, _)) = &self.export_rx {
                         ui.label(
-                            egui::RichText::new("Exporting…")
+                            egui::RichText::new(kind.running_label())
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         );
                         ui.separator();
-                    } else if let Some((path, _)) = &self.export_done {
+                    } else if let Some((kind, path, _)) = &self.export_done {
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         ui.label(
-                            egui::RichText::new(format!("Exported to {name}"))
+                            egui::RichText::new(kind.done_label(&name))
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         )

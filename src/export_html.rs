@@ -3,7 +3,7 @@
 //! provide it. Code blocks are highlighted with the viewer's syntaxes and
 //! themes, mermaid diagrams and formulas become SVG, and local images are
 //! embedded as `data:` URIs, so the page needs no other file. It holds no
-//! script of its own.
+//! script of its own, except the page File → Print… opens (devlog 196).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -33,17 +33,45 @@ pub struct ExportInput {
     pub wikilinks: HashMap<String, PathBuf>,
 }
 
+/// Where a page goes, which decides how it links to other files.
+#[derive(Clone, Copy, Debug)]
+pub enum PageTarget<'a> {
+    /// An HTML file the user keeps, in this folder: wikilinks are made
+    /// relative to it.
+    File(&'a Path),
+    /// A page in the system's temp folder for a headless browser to print to
+    /// PDF (devlog 196): links to other files become `file://` URLs of the
+    /// document's folder, so they lead where the document's links lead.
+    Pdf,
+    /// As `Pdf`, and the page opens the browser's print dialog once it has
+    /// loaded (File → Print…).
+    Print,
+}
+
+/// The script the Print page ends with.
+pub const PRINT_SCRIPT: &str =
+    "<script>window.addEventListener(\"load\", function () { window.print(); });</script>\n";
+
 /// The page for `input`, to be written into `out_dir`: links to other files
 /// are made relative to it.
 pub fn export_html(input: &ExportInput, out_dir: &Path) -> String {
+    export_page(input, PageTarget::File(out_dir))
+}
+
+/// The page for `input`, written for `target`.
+pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
     let document_dir = input
         .document_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
+    let links = match target {
+        PageTarget::File(out_dir) => Links::RelativeTo(out_dir),
+        PageTarget::Pdf | PageTarget::Print => Links::Absolute,
+    };
     let events: Vec<Event> = Parser::new_ext(&input.markdown, Options::all()).collect();
     let ids = heading_ids(&events);
-    let events = rewrite_events(events, &ids, &document_dir, out_dir, &input.wikilinks);
+    let events = rewrite_events(events, &ids, &document_dir, links, &input.wikilinks);
 
     let mut body = String::with_capacity(input.markdown.len() * 2);
     pulldown_cmark::html::push_html(&mut body, events.into_iter());
@@ -55,11 +83,64 @@ pub fn export_html(input: &ExportInput, out_dir: &Path) -> String {
     page.push_str(&escape_text(&input.title));
     page.push_str("</title>\n<style>\n");
     page.push_str(PAGE_CSS);
-    page.push_str(&highlight_css());
+    // The dark colours are for screens only: printed, the page is light.
+    page.push_str(&highlight_css().replacen(
+        "@media (prefers-color-scheme: dark)",
+        "@media screen and (prefers-color-scheme: dark)",
+        1,
+    ));
     page.push_str("</style>\n</head>\n<body>\n<main>\n");
     page.push_str(&body);
-    page.push_str("</main>\n</body>\n</html>\n");
+    page.push_str("</main>\n");
+    if matches!(target, PageTarget::Print) {
+        page.push_str(PRINT_SCRIPT);
+    }
+    page.push_str("</body>\n</html>\n");
     page
+}
+
+/// How a page links to other local files.
+#[derive(Clone, Copy)]
+enum Links<'a> {
+    /// Wikilinks relative to the page's folder; Markdown links as written.
+    RelativeTo(&'a Path),
+    /// Every local link as a `file://` URL.
+    Absolute,
+}
+
+/// Whether `dest` names a local file by a relative or absolute path: no
+/// scheme (a one-letter one is a Windows drive), not `#fragment` only, not
+/// `//host`.
+fn is_local_path_link(dest: &str) -> bool {
+    if dest.is_empty() || dest.starts_with('#') || dest.starts_with("//") {
+        return false;
+    }
+    let scheme = dest
+        .split_once(':')
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            scheme.len() > 1
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    scheme.is_none()
+}
+
+/// A local link `dest` as a `file://` URL, resolved against `document_dir`,
+/// with its `?query` and `#fragment` kept.
+fn absolute_file_link(dest: &str, document_dir: &Path) -> String {
+    let split = dest.find(['?', '#']).unwrap_or(dest.len());
+    let (path, rest) = dest.split_at(split);
+    let decoded = percent_decode(path);
+    let path = Path::new(&decoded);
+    let path = if path.is_absolute() || decoded.starts_with('/') {
+        path.to_path_buf()
+    } else {
+        document_dir.join(path)
+    };
+    format!("{}{rest}", crate::desktop_launch::file_uri(&path))
 }
 
 /// Each heading's `id`, as GitHub makes them (`HeadingAnchors`, shared with
@@ -99,7 +180,7 @@ fn rewrite_events<'a>(
     events: Vec<Event<'a>>,
     ids: &[Option<String>],
     document_dir: &Path,
-    out_dir: &Path,
+    links: Links,
     wikilinks: &HashMap<String, PathBuf>,
 ) -> Vec<Event<'a>> {
     // Footnotes are written here, not by `push_html`, to give each reference
@@ -223,10 +304,14 @@ fn rewrite_events<'a>(
             }) => {
                 let key = egui_commonmark_extended::wikilink_destination(&dest_url);
                 let (note, heading) = dest_url.split_once('#').unwrap_or((&dest_url, ""));
-                let mut href = match wikilinks.get(&key) {
-                    Some(path) => relative_url(out_dir, path),
-                    None if note.is_empty() => String::new(),
-                    None => format!("{}.md", percent_encode_path(note)),
+                let mut href = match (wikilinks.get(&key), links) {
+                    (Some(path), Links::RelativeTo(out_dir)) => relative_url(out_dir, path),
+                    (Some(path), Links::Absolute) => crate::desktop_launch::file_uri(path),
+                    (None, _) if note.is_empty() => String::new(),
+                    (None, Links::RelativeTo(_)) => format!("{}.md", percent_encode_path(note)),
+                    (None, Links::Absolute) => {
+                        crate::desktop_launch::file_uri(&document_dir.join(format!("{note}.md")))
+                    }
                 };
                 if !heading.is_empty() {
                     href.push('#');
@@ -235,6 +320,19 @@ fn rewrite_events<'a>(
                 out.push(Event::Start(Tag::Link {
                     link_type: LinkType::WikiLink { has_pothole },
                     dest_url: href.into(),
+                    title,
+                    id,
+                }));
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) if matches!(links, Links::Absolute) && is_local_path_link(&dest_url) => {
+                out.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: absolute_file_link(&dest_url, document_dir).into(),
                     title,
                     id,
                 }));
@@ -465,7 +563,7 @@ const PAGE_CSS: &str = r#":root {
   --border: #d1d9e0; --link: #0969da; --quote: #d1d9e0;
   --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #d1242f;
 }
-@media (prefers-color-scheme: dark) {
+@media screen and (prefers-color-scheme: dark) {
   :root {
     --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --code-bg: #151b23;
     --border: #3d444d; --link: #4493f8; --quote: #3d444d;
@@ -518,6 +616,16 @@ figure.mermaid img { background: #ffffff; border-radius: 6px; padding: 0.5em; }
 .footnote-backref { margin-left: 0.3em; }
 details { margin: 1em 0; }
 summary { cursor: pointer; }
+@media print {
+  :root { color-scheme: light; }
+  html { background: #ffffff; color: #1f2328; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  main { max-width: none; margin: 0; padding: 0; }
+  pre { white-space: pre-wrap; overflow: visible; }
+  table, .math-display { overflow: visible; }
+  pre, table, img, figure, .math-display, .markdown-alert { break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  a:hover { text-decoration: none; }
+}
 "#;
 
 #[cfg(test)]
@@ -561,6 +669,87 @@ mod tests {
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("<title>Doc</title>"));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn only_the_print_page_has_the_print_script() {
+        let dir = std::env::temp_dir();
+        let doc = input("# T\n\ntext\n", &dir);
+        let html = export_html(&doc, &dir);
+        let pdf = export_page(&doc, PageTarget::Pdf);
+        let print = export_page(&doc, PageTarget::Print);
+        assert!(!html.contains("window.print()"), "{html}");
+        assert!(!pdf.contains("window.print()"), "{pdf}");
+        assert!(!pdf.contains("<script"), "{pdf}");
+        assert!(print.contains(PRINT_SCRIPT), "{print}");
+        assert!(print.contains("window.print()"));
+        // Inside the body, after the document.
+        let script = print.find(PRINT_SCRIPT).unwrap();
+        assert!(print.find("</main>").unwrap() < script);
+        assert!(script < print.find("</body>").unwrap());
+    }
+
+    #[test]
+    fn the_stylesheet_prints_light_on_the_whole_page() {
+        let dir = std::env::temp_dir();
+        let html = export_html(&input("```rust\nfn main() {}\n```\n", &dir), &dir);
+        let print = &PAGE_CSS[PAGE_CSS.find("@media print").expect("no print block")..];
+        assert!(print.contains("color-scheme: light"), "{print}");
+        assert!(print.contains("main { max-width: none;"), "{print}");
+        assert!(print.contains("print-color-adjust: exact"), "{print}");
+        assert!(
+            print.contains(
+                "pre, table, img, figure, .math-display, .markdown-alert { break-inside: avoid; }"
+            ),
+            "{print}"
+        );
+        assert!(
+            print.contains("h1, h2, h3, h4, h5, h6 { break-after: avoid; }"),
+            "{print}"
+        );
+        // The dark colours, the page's and the code's, are for screens only.
+        assert!(
+            html.contains("@media screen and (prefers-color-scheme: dark)"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("@media (prefers-color-scheme: dark)"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_page_for_the_temp_folder_links_to_the_documents_folder() {
+        let root = test_dir("absolute");
+        let note = root.join("notes").join("Alpha.md");
+        let mut doc = input(
+            "[guide](guide.md#setup) [up](../x%20y.md) [web](https://example.com) [here](#top) [mail](mailto:a@b.c) [[Alpha]] [[Missing]]",
+            &root,
+        );
+        doc.wikilinks.insert("[[Alpha]]".to_owned(), note.clone());
+        let uri = crate::desktop_launch::file_uri;
+        for target in [PageTarget::Pdf, PageTarget::Print] {
+            let html = export_page(&doc, target);
+            assert!(
+                html.contains(&format!("href=\"{}#setup\"", uri(&root.join("guide.md")))),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!("href=\"{}\"", uri(&root.join("../x y.md")))),
+                "{html}"
+            );
+            assert!(html.contains("href=\"https://example.com\""), "{html}");
+            assert!(html.contains("href=\"#top\""), "{html}");
+            assert!(html.contains("href=\"mailto:a@b.c\""), "{html}");
+            assert!(html.contains(&format!("href=\"{}\"", uri(&note))), "{html}");
+            assert!(
+                html.contains(&format!("href=\"{}\"", uri(&root.join("Missing.md")))),
+                "{html}"
+            );
+        }
+        // The HTML export keeps them as written.
+        let html = export_html(&doc, &root);
+        assert!(html.contains("href=\"guide.md#setup\""), "{html}");
     }
 
     #[test]
