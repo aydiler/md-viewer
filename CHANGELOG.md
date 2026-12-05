@@ -4,6 +4,8 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-05
+
 ### Fixed
 - **A section between two `---` lines shows as Markdown (#400, from #390).** After front matter, a `---` rule followed by text and a later `---` was taken as a second front matter block: its heading and paragraphs showed as one raw grey box and its heading was missing from the outline. Only a block at the very start of a document is front matter now; anything later reads as GitHub shows it, a rule followed by ordinary Markdown, in the viewer, the outline, search, the word count and exported pages.
 - **Notes without headings show what links to them (#399).** "Linked from" and "Unlinked mentions" sit in the outline, which only appeared for a document with headings, so a scratch list or a log never showed the notes pointing at it. Such a note now gets the panel with that list alone when other notes link to it or name it.

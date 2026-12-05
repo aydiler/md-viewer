@@ -86,6 +86,20 @@
   </provides>
 
   <releases>
+    <release version="0.3.22" date="2026-12-05">
+      <description>
+        <p>Linked notes, folding, code themes, printing, and fixes for front matter and zoom.</p>
+        <ul>
+          <li>A section between two --- lines after front matter shows as Markdown, not a raw box</li>
+          <li>Inline code can take your own background and text colour, or no background at all</li>
+          <li>Fold a section under its heading, or every section at once; folds are remembered</li>
+          <li>The outline lists the notes that link to or mention the document, with a button to link a mention</li>
+          <li>Pointing at a link previews the note it leads to</li>
+          <li>Choose code themes, print, or export a PDF; zooming keeps your place</li>
+          <li>Search every note of a folder, number code lines, copy links to headings; Back returns to where you were</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.21" date="2026-12-03">
       <description>
         <p>Export as HTML, links to source files, find options, footnotes you can follow, and a fix for text after line breaks.</p>
