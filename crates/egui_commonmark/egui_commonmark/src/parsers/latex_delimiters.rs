@@ -20,7 +20,7 @@
 //! 4. remaps every event range parsed from the rewritten copy back to
 //!    original coordinates before caching.
 
-use egui_commonmark_backend_extended::pulldown::parser_options;
+use egui_commonmark_backend_extended::pulldown::{parse_with_front_matter, parser_options};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 
@@ -102,9 +102,9 @@ fn parse_owned(
     if wikilinks_enabled {
         options |= Options::ENABLE_WIKILINKS;
     }
-    let events = Parser::new_ext(text, options)
-        .into_offset_iter()
-        .map(|(event, range)| (event.into_static(), range));
+    // A metadata block counts only as the first block (#390).
+    let events =
+        parse_with_front_matter(text, options).map(|(event, range)| (event.into_static(), range));
     if wikilinks_enabled {
         // Before coalescing, so a `[[…]]` that stays text joins its prose.
         coalesce_adjacent_text(super::wikilinks::settle_wikilinks(events))

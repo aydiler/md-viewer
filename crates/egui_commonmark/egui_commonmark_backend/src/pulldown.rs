@@ -827,6 +827,50 @@ pub fn parser_options() -> Options {
         | Options::ENABLE_DEFINITION_LIST
 }
 
+/// The metadata-block flags: `---` (YAML) and `+++` front matter.
+const METADATA_FLAGS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+    .union(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
+
+/// Where the document's front matter ends: the end of a metadata block that
+/// is the text's very first block, or `None`. `options` must hold a metadata
+/// flag for there to be any.
+pub fn front_matter_end(text: &str, options: Options) -> Option<usize> {
+    if !options.intersects(METADATA_FLAGS) {
+        return None;
+    }
+    match pulldown_cmark::Parser::new_ext(text, options)
+        .into_offset_iter()
+        .next()
+    {
+        Some((pulldown_cmark::Event::Start(pulldown_cmark::Tag::MetadataBlock(_)), range))
+            if range.start == 0 =>
+        {
+            Some(range.end)
+        }
+        _ => None,
+    }
+}
+
+/// Parse `text` with `options`, but take a metadata block only as the
+/// document's first block (#390). pulldown-cmark accepts one at any block
+/// start, so a `---` rule followed by text and a later `---` became a raw
+/// metadata box in the middle of a document. The front matter, if any, is
+/// parsed on its own with the metadata flags; the rest without them, its
+/// ranges shifted so every range still refers to `text`. A later `---` block
+/// then reads as GitHub shows it: a rule and ordinary Markdown.
+pub fn parse_with_front_matter(
+    text: &str,
+    options: Options,
+) -> impl Iterator<Item = (pulldown_cmark::Event<'_>, Range<usize>)> {
+    let end = front_matter_end(text, options).unwrap_or(0);
+    let head = (end > 0)
+        .then(|| pulldown_cmark::Parser::new_ext(&text[..end], options).into_offset_iter());
+    let body = pulldown_cmark::Parser::new_ext(&text[end..], options - METADATA_FLAGS)
+        .into_offset_iter()
+        .map(move |(event, range)| (event, range.start + end..range.end + end));
+    head.into_iter().flatten().chain(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1047,90 @@ mod tests {
                 "cell boundary leaked into visible cell events: {cell:?}"
             );
         }
+    }
+
+    /// The block kinds `parse_with_front_matter` gives, with each range's
+    /// source text, for the #390 tests.
+    fn front_matter_blocks(md: &str) -> Vec<(String, String)> {
+        parse_with_front_matter(md, Options::all())
+            .filter_map(|(event, range)| match event {
+                Event::Start(tag) => Some((format!("{tag:?}"), md[range].to_string())),
+                Event::Rule => Some(("Rule".into(), md[range].to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_first_block_is_front_matter() {
+        // The reporter's first case (#390): front matter, then a body
+        // section between two `---` lines.
+        let md = "---\ntitle: repro\n---\n\n---\n## B heading\nBody B\n---\n\nAfter.\n";
+        let blocks = front_matter_blocks(md);
+        let metadata: Vec<_> = blocks
+            .iter()
+            .filter(|(kind, _)| kind.starts_with("MetadataBlock"))
+            .collect();
+        assert_eq!(metadata.len(), 1, "{blocks:?}");
+        // The block ends before the closing line's newline.
+        assert_eq!(metadata[0].1, "---\ntitle: repro\n---");
+        // The body section is a rule, an h2 and (setext, as GitHub shows
+        // it) a second h2, with ranges into the original text.
+        assert!(
+            blocks.contains(&("Rule".into(), "---\n".into())),
+            "{blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(kind, text)| kind.contains("H2") && text == "## B heading\n"),
+            "{blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(kind, text)| kind.contains("H2") && text == "Body B\n---\n"),
+            "{blocks:?}"
+        );
+        assert!(
+            blocks.iter().any(|(_, text)| text == "After.\n"),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn a_dash_block_without_front_matter_is_markdown() {
+        let md = "Intro.\n\n---\n## Section\ntext\n---\n";
+        let blocks = front_matter_blocks(md);
+        assert!(
+            !blocks
+                .iter()
+                .any(|(kind, _)| kind.starts_with("MetadataBlock")),
+            "{blocks:?}"
+        );
+        assert!(blocks
+            .iter()
+            .any(|(kind, text)| kind.contains("H2") && text == "## Section\n"));
+        // Also when the document itself starts with such a block that has
+        // a blank line first: not front matter either.
+        let md = "\n---\na: b\n---\n";
+        assert_eq!(front_matter_end(md, Options::all()), None);
+    }
+
+    #[test]
+    fn front_matter_end_needs_the_flag_and_the_first_block() {
+        let md = "---\ntitle: x\n---\nBody\n";
+        assert_eq!(front_matter_end(md, Options::all()), md.find("\nBody"));
+        assert_eq!(front_matter_end(md, parser_options()), None);
+        assert_eq!(
+            front_matter_end("+++\na = 1\n+++\n", Options::all()),
+            Some(13)
+        );
+        // Without the flags nothing changes: the whole text parses as before.
+        let plain: Vec<_> = parse_with_front_matter(md, parser_options()).collect();
+        let before: Vec<_> = Parser::new_ext(md, parser_options())
+            .into_offset_iter()
+            .collect();
+        assert_eq!(plain, before);
     }
 }
