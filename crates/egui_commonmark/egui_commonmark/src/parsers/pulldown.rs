@@ -8300,6 +8300,7 @@ impl CommonMarkViewerInternal {
         let seed = cache.take_fold_seed();
         let toggles = cache.take_details_toggles();
         let toggled = !toggles.is_empty();
+        let fold_all = cache.take_fold_all();
         if let Some(seed) = seed {
             if details.regions.is_empty() {
                 if !regions_known {
@@ -8321,6 +8322,15 @@ impl CommonMarkViewerInternal {
             ui.ctx().data_mut(|data| {
                 for (id, open) in toggles {
                     data.insert_temp(id, open);
+                }
+            });
+        }
+        // Fold All / Unfold All: every heading section, before the reveal
+        // below, so a jump target still opens what holds it.
+        if let Some(open) = fold_all {
+            ui.ctx().data_mut(|data| {
+                for region in details.regions.iter().filter(|r| r.heading.is_some()) {
+                    data.insert_temp(self.details_id(ui, options, region.key), open);
                 }
             });
         }

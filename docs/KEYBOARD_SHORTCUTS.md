@@ -50,6 +50,8 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
 
+Navigate → Fold All Sections folds every heading's section (the top headings stay, the one you were reading under near the top); Navigate → Unfold All Sections opens them again.
+
 Outline clicks, `#heading` links, Quick Open headings and footnote jumps are Back steps. A document you open again (or a tab restored at start) opens where you left it.
 
 After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a change you went to is on screen) goes to the next change on a click, and a dot marks the outline headings whose text changed.
