@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **A section between two `---` lines shows as Markdown (#390).** After front matter, a `---` rule followed by text and a later `---` was taken as a second front matter block: its heading and paragraphs showed as one raw grey box and its heading was missing from the outline. Only a block at the very start of a document is front matter now; anything later reads as GitHub shows it, a rule followed by ordinary Markdown, in the viewer, the outline, search, the word count and exported pages.
 - **Notes without headings show what links to them (#399).** "Linked from" and "Unlinked mentions" sit in the outline, which only appeared for a document with headings, so a scratch list or a log never showed the notes pointing at it. Such a note now gets the panel with that list alone when other notes link to it or name it.
 - **A deleted document's folds are forgotten (#398).** The viewer kept the folds of a deleted file in its settings until 200 newer documents pushed them out. It now drops them the next time it starts.
 - **"Linked from" stays inside a narrow outline (#397).** With the outline dragged narrow, the "Linked from" and "Unlinked mentions" lists ran past the panel and their Link buttons ended up out of sight. The headers now end in "…", and a row shows only the buttons it has room for, "All N" first to go.

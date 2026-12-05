@@ -5053,7 +5053,9 @@ fn resolve_wikilink(
 #[cfg(test)]
 fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
     let mut links = LinkCollector::new(document_path);
-    for event in pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()) {
+    for (event, _) in
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
+    {
         links.event(&event);
     }
     links.add_wikilinks(content);
@@ -5088,7 +5090,7 @@ fn parse_document_with_stats(
     let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
     let mut words = WordCounter::default();
     for (event, range) in
-        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
     {
         headers.event(&event, &range);
         links.event(&event);
@@ -5207,7 +5209,9 @@ fn is_ideographic_word(c: char) -> bool {
 /// parse.
 fn count_words(content: &str) -> usize {
     let mut words = WordCounter::default();
-    for event in pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()) {
+    for (event, _) in
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
+    {
         words.event(&event);
     }
     words.finish()
@@ -5593,7 +5597,7 @@ fn resolve_local_link_path(destination: &str, document_dir: &Path) -> io::Result
 fn parse_headers(content: &str) -> ParsedHeaders {
     let mut headers = HeaderCollector::new(content);
     for (event, range) in
-        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
     {
         headers.event(&event, &range);
     }
@@ -16719,6 +16723,26 @@ mod tests {
     fn unknown_shortcode_heading_stays_raw() {
         let parsed = parse_headers("# Doc\n\n## Pin :not_a_gemoji:\n");
         assert_eq!(parsed.outline_headers[1].title, "Pin :not_a_gemoji:");
+    }
+
+    #[test]
+    fn a_body_dash_block_lists_its_headings() {
+        // #390: the block between the second pair of `---` lines is body
+        // Markdown, so its heading is in the outline and the words count.
+        let markdown = "---\ntitle: repro\n---\n\n---\n## B heading\nBody B\n---\n";
+        let parsed = parse_headers(markdown);
+        let titles: Vec<_> = parsed
+            .outline_headers
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect();
+        assert_eq!(titles, ["B heading", "Body B"]);
+        assert_eq!(
+            parsed.outline_headers[0].source_start,
+            markdown.find("## B").unwrap()
+        );
+        // Front matter is not counted; the body's four words are.
+        assert_eq!(count_words(markdown), 4);
     }
 
     #[test]

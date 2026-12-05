@@ -12,7 +12,7 @@ use crate::code_theme::{DEFAULT_CODE_THEME_DARK, DEFAULT_CODE_THEME_LIGHT};
 use crate::heading_slug::{heading_slug, HeadingAnchors};
 use base64::Engine as _;
 use egui_commonmark_extended::SyntaxTheme;
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Tag, TagEnd};
 
 /// The size formulas are set at, in points: the body text's 16 px.
 const MATH_SIZE_PT: f32 = 12.0;
@@ -113,7 +113,11 @@ pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
         PageTarget::File(out_dir) => Links::RelativeTo(out_dir),
         PageTarget::Pdf | PageTarget::Print => Links::Absolute,
     };
-    let events: Vec<Event> = Parser::new_ext(&input.markdown, Options::all()).collect();
+    // Only the first block can be front matter (#390).
+    let events: Vec<Event> =
+        egui_commonmark_extended::parse_with_front_matter(&input.markdown, Options::all())
+            .map(|(event, _)| event)
+            .collect();
     let ids = heading_ids(&events);
     let events = rewrite_events(events, &ids, &document_dir, links, &input.wikilinks);
 
@@ -712,6 +716,22 @@ mod tests {
         assert!(html.contains("<h1 id=\"hello-world\">"), "{html}");
         assert!(html.contains("<h2 id=\"hello-world-1\">"), "{html}");
         assert!(html.contains("<h2 id=\"a-b-c\">"), "{html}");
+    }
+
+    #[test]
+    fn a_dash_block_in_the_body_is_not_front_matter() {
+        // #390: only the first block can be front matter. A later block
+        // between two `---` lines is a rule and ordinary Markdown.
+        let dir = std::env::temp_dir();
+        let md = "---\ntitle: repro\n---\n\n---\n## B heading\nBody B\n---\n";
+        let html = export_html(&input(md, &dir), &dir);
+        assert!(!html.contains("title: repro"), "{html}");
+        assert!(html.contains("<hr"), "{html}");
+        assert!(
+            html.contains("<h2 id=\"b-heading\">B heading</h2>"),
+            "{html}"
+        );
+        assert!(!html.contains("## B heading"), "{html}");
     }
 
     #[test]
