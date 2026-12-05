@@ -374,6 +374,14 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// The text colour of inline code. `None` (the default) keeps the
+    /// surrounding text's colour. The background is egui's
+    /// `Visuals::code_bg_color`.
+    pub fn inline_code_color(mut self, color: Option<egui::Color32>) -> Self {
+        self.options.inline_code_color = color;
+        self
+    }
+
     /// Parse a leading `---` block as YAML frontmatter and render it as a
     /// key/value table instead of as document content.
     ///

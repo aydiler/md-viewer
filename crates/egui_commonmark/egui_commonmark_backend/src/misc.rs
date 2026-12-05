@@ -116,6 +116,9 @@ pub struct CommonMarkOptions<'f> {
     /// 189). Off by default. The numbers are painted, not text: selecting the
     /// code or its copy button never includes them.
     pub code_line_numbers: bool,
+    /// The text colour of inline code (#389). `None` keeps the text's own
+    /// colour. Its background is egui's `Visuals::code_bg_color`.
+    pub inline_code_color: Option<egui::Color32>,
 }
 
 impl std::fmt::Debug for CommonMarkOptions<'_> {
@@ -154,6 +157,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
+            .field("inline_code_color", &self.inline_code_color)
             .finish()
     }
 }
@@ -188,6 +192,7 @@ impl Default for CommonMarkOptions<'_> {
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
+            inline_code_color: None,
         }
     }
 }
@@ -268,12 +273,21 @@ impl Style {
     ) -> RichText {
         // Keep renderer formatting decisions in one path so caller-level
         // opt-in options apply consistently to markdown text fragments.
-        self.to_richtext_internal(
+        let rich_text = self.to_richtext_internal(
             ui,
             text,
             Some(&options.typography),
             options.use_strong_font_family,
-        )
+        );
+        self.with_code_color(rich_text, options)
+    }
+
+    /// Inline code in the chosen text colour, if one is set (#389).
+    pub fn with_code_color(&self, rich_text: RichText, options: &CommonMarkOptions) -> RichText {
+        match options.inline_code_color {
+            Some(color) if self.code => rich_text.color(color),
+            _ => rich_text,
+        }
     }
 
     pub fn to_richtext_with_typography(
@@ -586,6 +600,29 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn inline_code_takes_the_chosen_text_colour() {
+        // #389: inline code, and only inline code, takes the colour.
+        egui::__run_test_ui(|ui| {
+            let red = egui::Color32::from_rgb(200, 30, 30);
+            let mut options = CommonMarkOptions::default();
+            let code = Style {
+                code: true,
+                ..Default::default()
+            };
+            let unset = first_text_format(ui, code.to_richtext_with_options(ui, "x", &options));
+            assert_ne!(unset.color, red);
+            options.inline_code_color = Some(red);
+            let set = first_text_format(ui, code.to_richtext_with_options(ui, "x", &options));
+            assert_eq!(set.color, red);
+            let prose = first_text_format(
+                ui,
+                Style::default().to_richtext_with_options(ui, "x", &options),
+            );
+            assert_ne!(prose.color, red);
         });
     }
 
