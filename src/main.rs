@@ -13330,10 +13330,13 @@ impl eframe::App for MarkdownApp {
         if let Some(idx) = focus_tab {
             self.focus_tab(idx);
         }
-        if go_back {
+        // Taken, not read: the menu bar's ◀ / ▶ set the same flags, and
+        // they are acted on again after it, so a key left set here stepped
+        // twice (devlog 218).
+        if std::mem::take(&mut go_back) {
             self.navigate_active_history(true);
         }
-        if go_forward {
+        if std::mem::take(&mut go_forward) {
             self.navigate_active_history(false);
         }
 
