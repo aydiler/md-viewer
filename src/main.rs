@@ -1046,11 +1046,25 @@ fn saved_tab_index(saved: impl Iterator<Item = bool>, active: usize) -> usize {
 /// `CONTENT_OPTIMAL_WIDTH`, or 60 % of a window narrower than 1000 pt, and
 /// the open sidebars share the rest equally, each at least
 /// `SIDEBAR_MIN_WIDTH`. A window of unknown width caps nothing.
+#[cfg(test)]
 fn sidebar_cap(window: f32, shown: usize) -> f32 {
+    sidebar_cap_for(window, shown, false)
+}
+
+/// `sidebar_cap` for a document area that holds the Split editor too
+/// (devlog 213): with `split`, the document keeps room for two columns of
+/// `CONTENT_OPTIMAL_WIDTH` and the gap between them, still at most 60 % of
+/// the window, so the sidebars give the two panes their room first.
+fn sidebar_cap_for(window: f32, shown: usize, split: bool) -> f32 {
     if !(window.is_finite() && window > 0.0) {
         return f32::INFINITY;
     }
-    let content_min = CONTENT_OPTIMAL_WIDTH.min(0.6 * window);
+    let content = if split {
+        2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP
+    } else {
+        CONTENT_OPTIMAL_WIDTH
+    };
+    let content_min = content.min(0.6 * window);
     let room = (window - content_min).max(0.0);
     (room / shown.max(1) as f32).max(SIDEBAR_MIN_WIDTH)
 }
@@ -3438,6 +3452,160 @@ fn is_stdin_document(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new(STDIN_DOCUMENT_NAME))
 }
 
+/// How a tab shows its document (devlog 213): the rendered preview, the
+/// raw Markdown in an editor, or both side by side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ViewMode {
+    #[default]
+    Preview,
+    Edit,
+    /// The editor on the left, the live preview on the right.
+    Split,
+}
+
+impl ViewMode {
+    /// The editor is shown: the text can change, be dirty and be saved.
+    fn is_editing(self) -> bool {
+        matches!(self, ViewMode::Edit | ViewMode::Split)
+    }
+
+    /// The rendered document is shown: its positions, the outline's active
+    /// heading, change marks and jumps mean something.
+    fn shows_preview(self) -> bool {
+        matches!(self, ViewMode::Preview | ViewMode::Split)
+    }
+}
+
+/// The mode a toggle for `mode` (Ctrl+E for Edit, Ctrl+Alt+E for Split, or
+/// their View menu entries) switches to from `current`: `mode`, or back to
+/// Preview when the tab is in it already (devlog 213).
+fn toggled_view_mode(current: ViewMode, mode: ViewMode) -> ViewMode {
+    if current == mode {
+        ViewMode::Preview
+    } else {
+        mode
+    }
+}
+
+/// The gap between Split mode's panes, with the divider in its middle.
+const SPLIT_PANE_GAP: f32 = 16.0;
+
+/// Split mode's panes in the document area `area` (devlog 213): the editor
+/// in the left half, the preview in the right, `SPLIT_PANE_GAP` between.
+fn split_pane_rects(area: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let half = ((area.width() - SPLIT_PANE_GAP) / 2.0).max(0.0);
+    let editor = egui::Rect::from_min_size(area.min, egui::vec2(half, area.height()));
+    let preview = egui::Rect::from_min_max(egui::pos2(area.right() - half, area.top()), area.max);
+    (editor, preview)
+}
+
+/// The Split pane under the pointer at `pos`, if any.
+fn split_pane_at(editor: egui::Rect, preview: egui::Rect, pos: egui::Pos2) -> Option<SplitPane> {
+    if editor.contains(pos) {
+        Some(SplitPane::Editor)
+    } else if preview.contains(pos) {
+        Some(SplitPane::Preview)
+    } else {
+        None
+    }
+}
+
+/// Whether a click on the hooked link `link` may show another document: not
+/// a `#fragment` of this one, nor a `[[#heading]]` wikilink.
+fn leaves_document(link: &str) -> bool {
+    if link.starts_with('#') {
+        return false;
+    }
+    !split_wikilink(link).is_some_and(|(note, _)| note.is_empty())
+}
+
+/// One of the two panes of Split mode (devlog 213).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SplitPane {
+    #[default]
+    Editor,
+    Preview,
+}
+
+impl SplitPane {
+    fn other(self) -> Self {
+        match self {
+            SplitPane::Editor => SplitPane::Preview,
+            SplitPane::Preview => SplitPane::Editor,
+        }
+    }
+}
+
+/// Where a pane's top was when the sync last looked (devlog 213).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Synced {
+    /// Not synced yet: the pane's first known top moves the other pane.
+    #[default]
+    Never,
+    /// The sync was moving this pane: its next known top is the sync's own
+    /// doing, not the reader's, and moves nothing.
+    Moving,
+    /// The source byte at the pane's top.
+    At(usize),
+}
+
+/// Split mode's scroll sync (devlog 213): the pane the reader last scrolled
+/// or pointed at leads, and where each pane's top was when the sync last
+/// looked at it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SplitSync {
+    leader: SplitPane,
+    editor: Synced,
+    preview: Synced,
+}
+
+/// The sync rule (devlog 213): the follower moves only when the leader's
+/// top source byte is known and differs from the one last synced (or the
+/// leader was never synced), never for a top the sync itself was moving
+/// the leader to. Returns the pane to move.
+fn split_sync(
+    leader: SplitPane,
+    top_byte: Option<usize>,
+    last_synced: Synced,
+) -> Option<SplitPane> {
+    let top = top_byte?;
+    let moved = match last_synced {
+        Synced::Never => true,
+        Synced::Moving => false,
+        Synced::At(last) => last != top,
+    };
+    moved.then_some(leader.other())
+}
+
+impl SplitSync {
+    /// One frame with the panes' top bytes (`None` while unknown, or while
+    /// a placement moves the pane). Returns the pane to move to the
+    /// leader's text. The follower's top is recorded every frame (`Moving`
+    /// while it moves), so a move the sync made never counts as the
+    /// reader's once that pane leads: the panes never feed back.
+    fn step(&mut self, editor_top: Option<usize>, preview_top: Option<usize>) -> Option<SplitPane> {
+        let (top, follower_top, last, follower) = match self.leader {
+            SplitPane::Editor => (editor_top, preview_top, &mut self.editor, &mut self.preview),
+            SplitPane::Preview => (preview_top, editor_top, &mut self.preview, &mut self.editor),
+        };
+        *follower = follower_top.map_or(Synced::Moving, Synced::At);
+        let moved = split_sync(self.leader, top, *last);
+        if let Some(top) = top {
+            *last = Synced::At(top);
+        }
+        moved
+    }
+
+    /// The leader's text must be synced again, even unmoved (an edit
+    /// changed the preview's layout).
+    fn resync(&mut self) {
+        match self.leader {
+            SplitPane::Editor => self.editor = Synced::Never,
+            SplitPane::Preview => self.preview = Synced::Never,
+        }
+    }
+}
+
 /// Per-tab state for a document
 struct Tab {
     id: egui::Id,
@@ -3552,8 +3720,15 @@ struct Tab {
     /// parsed events and split_points can survive across frames without
     /// re-hashing the entire content.
     content_version: u64,
-    /// When true, the content area shows a TextEdit instead of CommonMarkViewer.
-    is_editing: bool,
+    /// Preview, Edit (a TextEdit instead of CommonMarkViewer) or Split (both
+    /// side by side, devlog 213). Read through `is_editing` and
+    /// `shows_preview`.
+    view_mode: ViewMode,
+    /// Split mode's scroll sync between the editor and the preview.
+    split_sync: SplitSync,
+    /// When Split mode last parsed the edited text again for the outline,
+    /// the link hooks and the word count (egui's `input.time`).
+    split_parsed_at: f64,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -3628,7 +3803,7 @@ impl Tab {
     /// passes, so a tab reloaded in the background keeps the mark until the
     /// reader switches to it.
     fn has_unseen_changes(&self) -> bool {
-        !self.change_marks.is_empty() && !self.shown_since_reload && !self.is_editing
+        !self.change_marks.is_empty() && !self.shown_since_reload && self.shows_preview()
     }
 
     /// Count the words again after an edit, at most every
@@ -3704,7 +3879,9 @@ impl Tab {
             folds_wanted: true,
             search_matches: Vec::new(),
             content_version: 1,
-            is_editing: false,
+            view_mode: ViewMode::Preview,
+            split_sync: SplitSync::default(),
+            split_parsed_at: f64::NEG_INFINITY,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -3717,11 +3894,44 @@ impl Tab {
         }
     }
 
-    /// Switch between rendered view and raw-edit mode, preserving the scroll
-    /// ratio across the switch (DSH-better-sidebar-style mode toggle).
+    /// The editor is shown (Edit or Split mode, devlog 213): the text can be
+    /// changed and saved.
+    fn is_editing(&self) -> bool {
+        self.view_mode.is_editing()
+    }
+
+    /// The rendered document is shown (Preview or Split mode).
+    fn shows_preview(&self) -> bool {
+        self.view_mode.shows_preview()
+    }
+
+    /// Switch between the rendered view and the editor, as Ctrl+E does from
+    /// Preview or Edit mode.
+    #[cfg(test)]
     fn set_edit_mode(&mut self, to_edit: bool) {
-        // Standard input has no file to edit and save.
-        if self.is_editing == to_edit || (to_edit && self.is_stdin()) {
+        self.set_view_mode(if to_edit {
+            ViewMode::Edit
+        } else {
+            ViewMode::Preview
+        });
+    }
+
+    /// The unit at the top of the preview: its source byte and how far the
+    /// pane top is below its top (devlog 175).
+    fn preview_top(&self) -> Option<(usize, f32)> {
+        self.cache
+            .measured_units(self.id, self.scroll_offset..self.scroll_offset + 1.0)
+            .into_iter()
+            .next()
+            .map(|unit| (unit.source.start, self.scroll_offset - unit.top))
+    }
+
+    /// Switch to Preview, Edit or Split mode (DSH-better-sidebar-style mode
+    /// toggle), keeping the text at the top of the pane. Standard input has
+    /// no file to edit and save, so it stays in Preview.
+    fn set_view_mode(&mut self, to: ViewMode) {
+        let from = self.view_mode;
+        if from == to || (to.is_editing() && self.is_stdin()) {
             return;
         }
         self.reload_anchor = None;
@@ -3736,30 +3946,140 @@ impl Tab {
         // fallback: images, diagrams and formulas are one source line tall
         // and many rows on screen, so a ratio lands far from the text.
         let ratio = self.scroll_offset / self.last_content_height.max(1.0);
-        if to_edit {
-            self.pending_edit_target = self
-                .cache
-                .measured_units(self.id, self.scroll_offset..self.scroll_offset + 1.0)
-                .into_iter()
-                .next()
-                .map(|unit| (unit.source.start, self.scroll_offset - unit.top));
+        if !from.is_editing() {
+            // Preview -> Edit or Split: the editor opens at the preview's
+            // top unit.
+            self.pending_edit_target = self.preview_top();
             self.pending_edit_scroll = self.pending_edit_target.is_none().then_some(ratio);
             self.pre_edit_view_content_height = self.last_content_height;
             self.edit_top = None;
+        } else if to.is_editing() {
+            // Edit <-> Split: the editor moves to another pane, whose scroll
+            // state is its own, and opens at the text it showed (devlog 213).
+            self.pending_edit_target = self.edit_top;
+            self.pending_edit_scroll = None;
         } else if let Some((source, delta)) = self.edit_top.take() {
             self.pending_scroll_offset = None;
             self.reload_anchor = Some(ReloadAnchor {
                 anchor: ScrollAnchor::Source { source, delta },
                 base: None,
             });
+        } else if from == ViewMode::Split {
+            // Split -> Preview with nothing measured in the editor: the
+            // preview's own offset, at the wider width.
+            self.pending_scroll_offset = Some(self.scroll_offset);
         } else {
             // Leaving edit: first-frame estimate for the view; the
             // renderer's own correctives refine it after.
             self.pending_scroll_offset = Some(ratio * self.pre_edit_view_content_height.max(1.0));
         }
-        self.is_editing = to_edit;
+        if to == ViewMode::Split {
+            // The editor leads at first: the preview follows the text it
+            // opens at (devlog 213).
+            self.split_sync = SplitSync::default();
+            self.split_parsed_at = f64::NEG_INFINITY;
+        }
+        self.view_mode = to;
         self.cache.clear_scrollable();
         self.content_version = self.content_version.wrapping_add(1);
+    }
+
+    /// Split mode, after both panes' passes (devlog 213): move the pane
+    /// that follows to the leader's text when the leader's top changed.
+    /// `editor_settled` is false while the editor waits for a placement, so
+    /// its top is not the reader's yet. Returns whether a pane was moved.
+    fn sync_split_panes(&mut self, editor_settled: bool) -> bool {
+        if self.view_mode != ViewMode::Split {
+            return false;
+        }
+        let editor = self.edit_top.filter(|_| editor_settled);
+        // A preview the sync is moving (its anchor measured toward, or a
+        // move waiting for the next pass) has no top of the reader's yet.
+        let preview_moving = self.cache.scroll_anchor_moving(self.id)
+            || self.cache.scroll_anchor_status(self.id) == Some(ScrollAnchorStatus::Measuring);
+        let preview = self.preview_top().filter(|_| !preview_moving);
+        match self.split_sync.step(
+            editor.map(|(source, _)| source),
+            preview.map(|(source, _)| source),
+        ) {
+            Some(SplitPane::Preview) => {
+                let (source, delta) = editor.expect("the editor led with a top");
+                self.pending_scroll_offset = None;
+                self.reload_anchor = Some(ReloadAnchor {
+                    anchor: ScrollAnchor::Source { source, delta },
+                    base: None,
+                });
+                true
+            }
+            Some(SplitPane::Editor) => {
+                self.pending_edit_target = preview;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Split mode: the editor changed the text (devlog 213). The preview
+    /// parses it again (`content_version`), and the editor leads: its text
+    /// is synced to the preview again, whose layout changed. The find
+    /// bar's byte ranges belong to the older text until the next parse.
+    fn split_edited(&mut self) {
+        self.content_version = self.content_version.wrapping_add(1);
+        self.search_matches.clear();
+        self.split_sync.leader = SplitPane::Editor;
+        self.split_sync.resync();
+    }
+
+    /// Whether a scroll or a jump waits for the preview: an offset (a key,
+    /// a find-bar step), or a heading, find-bar or change jump.
+    fn preview_scroll_requested(&self) -> bool {
+        self.pending_scroll_offset.is_some()
+            || self.pending_header_jump.is_some()
+            || self.pending_search_jump.is_some()
+            || self.pending_change_jump.is_some()
+    }
+
+    /// Split mode (devlog 213): parse the edited text again for the
+    /// outline, the link hooks, the hidden `<details>` spans and the word
+    /// count, at most every `WORD_RECOUNT_INTERVAL` seconds (`now` is
+    /// egui's `input.time`), so the outline and links follow the preview.
+    /// Returns `Ok(true)` when it parsed, `Err(wait)` while an edit waits.
+    fn refresh_split_parse(&mut self, now: f64) -> Result<bool, f64> {
+        if self.view_mode != ViewMode::Split || !self.outline_stale {
+            return Ok(false);
+        }
+        let since = now - self.split_parsed_at;
+        if since < WORD_RECOUNT_INTERVAL {
+            return Err(WORD_RECOUNT_INTERVAL - since);
+        }
+        self.split_parsed_at = now;
+        let (parsed, local_links, details_hidden, stats) =
+            parse_document_with_stats(&self.content, &self.path);
+        if parsed.outline_headers.len() != self.outline_headers.len() {
+            self.collapsed_headers.clear();
+        }
+        self.document_title = parsed.document_title;
+        self.outline_headers = parsed.outline_headers;
+        self.active_header = self
+            .active_header
+            .filter(|&index| index < self.outline_headers.len());
+        self.jumped_header = None;
+        self.outline_stale = false;
+        self.details_hidden = details_hidden;
+        self.word_count = stats.words;
+        self.words_dirty = false;
+        self.words_counted_at = now;
+        self.content_lines = self.content.lines().count();
+        let hooked: HashSet<&String> = self.local_links.iter().collect();
+        let added: Vec<&String> = local_links
+            .iter()
+            .filter(|link| !hooked.contains(link))
+            .collect();
+        for link in added {
+            self.cache.add_link_hook(link);
+        }
+        self.local_links = local_links;
+        Ok(true)
     }
 
     /// After an editor frame whose text laid out as `galley`, its top
@@ -3935,7 +4255,7 @@ impl Tab {
     /// while the view follows the end, and none in Edit mode, whose editor
     /// scrolls on its own.
     fn zoom_anchor(&self, zoom: f32) -> Option<ZoomAnchor> {
-        if self.is_editing {
+        if !self.shows_preview() {
             return None;
         }
         if let Some(waiting) = self.pending_zoom_anchor {
@@ -4024,7 +4344,7 @@ impl Tab {
         from_base: Option<&TextChange>,
         held: Option<ReloadAnchor>,
     ) -> Option<ReloadAnchor> {
-        if self.is_editing {
+        if !self.shows_preview() {
             return None;
         }
         if let Some(held) = held {
@@ -4218,7 +4538,7 @@ impl Tab {
             .cloned()
         {
             self.apply_loaded_content(path.to_path_buf(), markdown, true);
-            self.is_editing = false;
+            self.view_mode = ViewMode::Preview;
             return Ok(());
         }
         let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
@@ -4332,7 +4652,7 @@ impl Tab {
     /// 169), from the unit on the reading line. Returns whether there was
     /// one to go to.
     fn jump_to_change(&mut self, forward: bool) -> bool {
-        if self.is_editing || self.change_marks.is_empty() {
+        if !self.shows_preview() || self.change_marks.is_empty() {
             return false;
         }
         let targets: Vec<usize> = self
@@ -4371,7 +4691,7 @@ impl Tab {
     /// change jump does (a footnote click, devlog 177). Unlike F7 it leaves
     /// the change cursor alone.
     fn jump_to_source(&mut self, target: usize) {
-        if self.is_editing {
+        if !self.shows_preview() {
             return;
         }
         self.pending_change_jump = Some(target);
@@ -4395,7 +4715,7 @@ impl Tab {
     /// Which of the marked changes the reader is on, counted from 0: the one
     /// last jumped to, while it is on screen (devlog 171).
     fn current_change(&self) -> Option<usize> {
-        if self.is_editing {
+        if !self.shows_preview() {
             return None;
         }
         let cursor = self.change_cursor_on_screen()?;
@@ -4446,7 +4766,7 @@ impl Tab {
     /// Unfold All at the text in the middle of the pane, as a zoom step
     /// keeps it. Nothing moves at the top of the document.
     fn fold_all(&mut self, open: bool) {
-        if self.is_editing {
+        if !self.shows_preview() {
             return;
         }
         self.cache.queue_fold_all(open);
@@ -4502,7 +4822,7 @@ impl Tab {
     /// heading from the active one, as an outline click does. Returns
     /// whether it jumped.
     fn jump_to_adjacent_header(&mut self, forward: bool) -> bool {
-        if self.is_editing {
+        if !self.shows_preview() {
             return false;
         }
         let active = self
@@ -4659,7 +4979,7 @@ impl Tab {
     /// how far the pane's top is below it, as entering Edit mode takes it.
     /// `None` at the top, in Edit mode, or before anything is measured.
     fn reading_place(&self) -> Option<ReadingPlace> {
-        if self.is_editing || self.scroll_offset < 0.5 {
+        if !self.shows_preview() || self.scroll_offset < 0.5 {
             return None;
         }
         self.cache
@@ -7333,7 +7653,7 @@ impl MarkdownApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        if tab.is_stdin() || tab.is_editing {
+        if tab.is_stdin() || !tab.shows_preview() {
             return;
         }
         let source = tab.reading_place().map_or(0, |place| place.source);
@@ -8632,16 +8952,21 @@ impl MarkdownApp {
                 ui.separator();
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut switch_mode: Option<bool> = None; // Some(true) → edit
+                    let mut switch_mode: Option<ViewMode> = None;
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::same(2))
                         .show(ui, |ui| {
                             ui.set_min_height(ui.text_style_height(&egui::TextStyle::Small));
                             ui.horizontal(|ui| {
-                                // Added in Edit, Preview order so the
-                                // right-to-left layout renders [Preview|Edit].
-                                for (label, is_edit) in [("Edit", true), ("Preview", false)] {
-                                    let active = tab.is_editing == is_edit;
+                                // Added in Split, Edit, Preview order so the
+                                // right-to-left layout renders
+                                // [Preview|Edit|Split] (devlog 213).
+                                for (label, mode) in [
+                                    ("Split", ViewMode::Split),
+                                    ("Edit", ViewMode::Edit),
+                                    ("Preview", ViewMode::Preview),
+                                ] {
+                                    let active = tab.view_mode == mode;
                                     let text_color = if active {
                                         ui.visuals().text_color()
                                     } else {
@@ -8658,14 +8983,23 @@ impl MarkdownApp {
                                         })
                                         .corner_radius(egui::CornerRadius::same(4)),
                                     );
+                                    #[cfg(feature = "mcp")]
+                                    widget_data.push((
+                                        format!("View Mode: {label}"),
+                                        "button",
+                                        response.rect,
+                                        Some(
+                                            if active { "active" } else { "inactive" }.to_string(),
+                                        ),
+                                    ));
                                     if response.clicked() && !active {
-                                        switch_mode = Some(is_edit);
+                                        switch_mode = Some(mode);
                                     }
                                 }
                             });
                         });
-                    if let Some(to_edit) = switch_mode {
-                        tab.set_edit_mode(to_edit);
+                    if let Some(mode) = switch_mode {
+                        tab.set_view_mode(mode);
                     }
                     if tab.content != tab.saved_content {
                         ui.label(
@@ -8743,7 +9077,11 @@ impl MarkdownApp {
     /// window's width and the sidebars drawn in it.
     fn current_sidebar_cap(&self, ctx: &egui::Context) -> f32 {
         let shown = usize::from(self.show_explorer) + usize::from(self.outline_shown());
-        sidebar_cap(ctx.content_rect().width(), shown)
+        let split = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.view_mode == ViewMode::Split);
+        sidebar_cap_for(ctx.content_rect().width(), shown, split)
     }
 
     /// Render the outline sidebar (right panel)
@@ -8919,7 +9257,7 @@ impl MarkdownApp {
                 // Edit mode highlights nothing.
                 let active_row = tab
                     .active_header
-                    .filter(|_| !tab.is_editing)
+                    .filter(|_| tab.shows_preview())
                     .and_then(|index| outline_row_of(&visible_indices, index));
                 let active_index = active_row.map(|row| visible_indices[row]);
                 // Headings whose text the last reload changed (devlog 169),
@@ -9503,6 +9841,22 @@ impl MarkdownApp {
         // 194): the renderer shows it after egui's tooltip delay.
         tab.cache.set_link_preview(self.link_preview.shown());
 
+        // Split mode (devlog 213): the outline, link hooks and word count
+        // follow the edited text, parsed again at most every 0.3 s, and
+        // so do the find bar's matches.
+        let mut active_idx = active_idx;
+        match tab.refresh_split_parse(ui.input(|i| i.time)) {
+            Ok(true) if search_is_open => {
+                tab.rebuild_search(&self.search.query, self.search.options());
+                active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
+                self.search.active_match_index = active_idx;
+            }
+            Ok(_) => {}
+            Err(wait) => ui
+                .ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait)),
+        }
+
         // Push current search match ranges into the cache so the renderer can paint highlights
         if search_is_open && !tab.search_matches.is_empty() {
             let ranges: Vec<_> = tab
@@ -9576,11 +9930,52 @@ impl MarkdownApp {
                 // selection-preserving wheel hack below.
                 // View mode: CommonMarkViewer
                 // Edit mode: scrollable TextEdit for raw markdown
-                // (the Preview|Edit toggle lives in the tab bar)
+                // Split mode: both, the editor left (devlog 213)
+                // (the Preview|Edit|Split toggle lives in the tab bar)
 
                 let mut scroll_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
+                let mode = tab.view_mode;
+                let split = mode == ViewMode::Split;
+                let (editor_rect, preview_rect) = split_pane_rects(content_rect);
+                // Split mode: the pane the reader points at or scrolls with
+                // leads the scroll sync (devlog 213). Only input moves the
+                // lead, so a pointer resting on a pane does not take it back
+                // while the other pane is being moved.
+                if split {
+                    let (pointer, active) = ui.ctx().input(|i| {
+                        (
+                            i.pointer.hover_pos(),
+                            i.pointer.delta() != egui::Vec2::ZERO
+                                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                                || i.pointer.any_pressed(),
+                        )
+                    });
+                    if let Some(pane) = pointer
+                        .filter(|_| active)
+                        .and_then(|pos| split_pane_at(editor_rect, preview_rect, pos))
+                    {
+                        tab.split_sync.leader = pane;
+                    }
+                }
+                // Whether the editor's top is the reader's: no placement
+                // waits for a later frame.
+                let mut editor_settled = true;
 
-                if tab.is_editing {
+                if mode.is_editing() {
+                    // Split mode lays the editor out in the left pane.
+                    let mut pane = split.then(|| {
+                        ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("split-editor")
+                                .max_rect(editor_rect)
+                                .layout(*ui.layout()),
+                        )
+                    });
+                    let ui = match pane.as_mut() {
+                        Some(pane) => pane,
+                        None => &mut *ui,
+                    };
+                    let content_rect = if split { editor_rect } else { content_rect };
                     // Edit mode: scrollable TextEdit with the raw markdown.
                     // The TextEdit's own ScrollArea handles the wheel natively;
                     // scroll_output stays None so the view-mode hacks below skip.
@@ -9619,12 +10014,16 @@ impl MarkdownApp {
                         galley_top,
                         edit_out.state.unclamped_offset().y,
                     ) {
+                        editor_settled = false;
                         ui.ctx().request_repaint();
                     }
                     let edit_response = &editor.response.response;
                     if edit_response.changed() {
                         tab.outline_stale = true;
                         tab.words_dirty = true;
+                        if split {
+                            tab.split_edited();
+                        }
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
                     // text (#258). egui's TextEdit only scrolls to its cursor
@@ -9649,14 +10048,38 @@ impl MarkdownApp {
                         edit_response.id,
                         edit_out.inner_rect,
                     );
-                    tab.scroll_offset = edit_out.state.unclamped_offset().y;
-                    tab.last_viewport_height = edit_out.inner_rect.height();
-                    tab.last_content_height = edit_out.content_size.y;
+                    // In Split mode these are the preview's.
+                    if !split {
+                        tab.scroll_offset = edit_out.state.unclamped_offset().y;
+                        tab.last_viewport_height = edit_out.inner_rect.height();
+                        tab.last_content_height = edit_out.content_size.y;
+                    }
                     if let Some(ratio) = pending_edit {
                         tab.pending_edit_offset = Some(ratio * edit_out.content_size.y.max(1.0));
                         ui.ctx().request_repaint();
                     }
-                } else {
+                    editor_settled &= tab.pending_edit_offset.is_none();
+                }
+                if mode.shows_preview() {
+                    // Split mode lays the preview out in the right pane.
+                    let mut pane = split.then(|| {
+                        ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("split-preview")
+                                .max_rect(preview_rect)
+                                .layout(*ui.layout()),
+                        )
+                    });
+                    let ui = match pane.as_mut() {
+                        Some(pane) => pane,
+                        None => &mut *ui,
+                    };
+                    let content_rect = if split { preview_rect } else { content_rect };
+                    // A jump or scroll asked of the preview (an outline click,
+                    // the find bar, F7, a key) makes it lead the sync.
+                    if split && tab.preview_scroll_requested() {
+                        tab.split_sync.leader = SplitPane::Preview;
+                    }
                     // Heading and find-bar jumps never force a full layout:
                     // the renderer measures toward their target instead
                     // (devlogs 115, 130).
@@ -9731,6 +10154,20 @@ impl MarkdownApp {
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
                         }
+                    }
+                }
+                if split {
+                    // The panes were laid out in children: take their room,
+                    // and draw the divider between them.
+                    ui.allocate_rect(content_rect, egui::Sense::hover());
+                    let x = (editor_rect.right() + preview_rect.left()) / 2.0;
+                    ui.painter().vline(
+                        x,
+                        content_rect.y_range(),
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    );
+                    if tab.sync_split_panes(editor_settled) {
+                        ui.ctx().request_repaint();
                     }
                 }
 
@@ -9865,6 +10302,12 @@ impl MarkdownApp {
         }
         let mut source_file = None;
         if let Some(clicked_link) = tab.check_link_hooks() {
+            // Split mode with unsaved edits (devlog 213): a link to another
+            // document opens in a new tab, so this tab keeps the edits.
+            let ctrl_held = ctrl_held
+                || (tab.view_mode == ViewMode::Split
+                    && leaves_document(&clicked_link)
+                    && tab.content != tab.saved_content);
             if wikilink_target(&clicked_link).is_some() {
                 (open_in_new_tab, navigation_error) =
                     handle_wikilink_click(tab, &clicked_link, ctrl_held);
@@ -11748,7 +12191,7 @@ fn reload_tabs_showing(
         if tab.path != path {
             continue;
         }
-        if tab.is_editing && tab.content != tab.saved_content {
+        if tab.is_editing() && tab.content != tab.saved_content {
             log::info!("Skipping reload of dirty edit tab: {:?}", path);
             continue;
         }
@@ -12105,7 +12548,9 @@ impl eframe::App for MarkdownApp {
         let mut toggle_outline = false;
         let mut toggle_explorer = false;
         let mut toggle_full_width = false;
-        let mut toggle_edit_mode = false;
+        // Ctrl+E (Edit) or Ctrl+Alt+E (Split, devlog 213): the mode to
+        // toggle for the active tab.
+        let mut toggle_view_mode: Option<ViewMode> = None;
         let mut quit_app = false;
         let mut zoom_factor_request: Option<f32> = None;
         let mut zoom_reset = false;
@@ -12267,8 +12712,12 @@ impl eframe::App for MarkdownApp {
                 }
                 // Ctrl+E: Toggle Preview/Edit for the active tab. Reachable
                 // with the tab bar hidden, where the segmented toggle lives.
-                if chord(egui::Key::E, |m| m.ctrl && !m.shift) {
-                    toggle_edit_mode = true;
+                if chord(egui::Key::E, |m| m.ctrl && !m.shift && !m.alt) {
+                    toggle_view_mode = Some(ViewMode::Edit);
+                }
+                // Ctrl+Alt+E: Toggle the split editor (devlog 213).
+                if chord(egui::Key::E, |m| m.ctrl && !m.shift && m.alt) {
+                    toggle_view_mode = Some(ViewMode::Split);
                 }
                 // Ctrl+Shift+W: Toggle full width
                 if chord(egui::Key::W, |m| m.ctrl && m.shift) {
@@ -12490,10 +12939,9 @@ impl eframe::App for MarkdownApp {
         if toggle_full_width {
             self.full_width_content = !self.full_width_content;
         }
-        if toggle_edit_mode {
+        if let Some(mode) = toggle_view_mode {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                let to_edit = !tab.is_editing;
-                tab.set_edit_mode(to_edit);
+                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
             }
         }
         if quit_app {
@@ -12504,7 +12952,7 @@ impl eframe::App for MarkdownApp {
         // toolbar reports the outcome.
         if save_request {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                if tab.is_editing && tab.content != tab.saved_content {
+                if tab.is_editing() && tab.content != tab.saved_content {
                     match tab.save_to_disk() {
                         Ok(()) => {
                             log::info!("Saved tab edits: {:?}", tab.path);
@@ -12554,8 +13002,18 @@ impl eframe::App for MarkdownApp {
             self.close_search();
         }
         if let Some(action) = keyboard_scroll_action {
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                if matches!(action, KeyboardScrollAction::Bottom) && !tab.is_editing {
+            // In Split mode the arrow and page keys typed in the editor move
+            // its cursor, not the preview (devlog 213).
+            if let Some(tab) = self
+                .tabs
+                .get_mut(self.active_tab)
+                .filter(|tab| !(typing && tab.view_mode == ViewMode::Split))
+            {
+                if tab.view_mode == ViewMode::Split {
+                    // The preview scrolls: it leads the sync.
+                    tab.split_sync.leader = SplitPane::Preview;
+                }
+                if matches!(action, KeyboardScrollAction::Bottom) && tab.shows_preview() {
                     // End: the document's end at the bottom of the pane, as
                     // a reload at the end keeps it (devlog 178). An offset
                     // would come from `last_content_height`, which is an
@@ -12777,7 +13235,7 @@ impl eframe::App for MarkdownApp {
                     let has_changes = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.change_marks.is_empty() && !tab.is_editing);
+                        .is_some_and(|tab| !tab.change_marks.is_empty() && tab.shows_preview());
                     let next = ui.add_enabled(
                         has_changes,
                         egui::Button::new("Next Change").shortcut_text("F7"),
@@ -12814,7 +13272,7 @@ impl eframe::App for MarkdownApp {
                     let has_headings = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.outline_headers.is_empty() && !tab.is_editing);
+                        .is_some_and(|tab| !tab.outline_headers.is_empty() && tab.shows_preview());
                     let next_heading = ui.add_enabled(
                         has_headings,
                         egui::Button::new("Next Heading").shortcut_text("Ctrl+↓"),
@@ -12871,7 +13329,7 @@ impl eframe::App for MarkdownApp {
                     let (can_bookmark, labels) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| !tab.is_stdin() && !tab.is_editing)
+                        .filter(|tab| !tab.is_stdin() && tab.shows_preview())
                         .map_or((false, Vec::new()), |tab| {
                             let labels: Vec<String> = self
                                 .bookmarks
@@ -13021,33 +13479,38 @@ impl eframe::App for MarkdownApp {
                         self.render_code_theme_menu(ui);
                     });
 
-                    let editing = self
+                    // Edit Mode and Split Editor (devlog 213): each is
+                    // checked in its own mode and toggles it on or off.
+                    let current_mode = self.tabs.get(self.active_tab).map(|tab| tab.view_mode);
+                    let can_edit = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| tab.is_editing);
-                    let edit_text = if editing {
-                        "✓ Edit Mode"
-                    } else {
-                        "Edit Mode"
-                    };
-                    let edit_btn = ui.add_enabled(
-                        self.tabs
-                            .get(self.active_tab)
-                            .is_some_and(|tab| !tab.is_stdin()),
-                        egui::Button::new(edit_text).shortcut_text("Ctrl+E"),
-                    );
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Edit Mode",
-                        "button",
-                        &edit_btn,
-                        Some(if editing { "on" } else { "off" }),
-                    );
-                    if edit_btn.clicked() {
-                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            tab.set_edit_mode(!editing);
+                        .is_some_and(|tab| !tab.is_stdin());
+                    for (label, mode, shortcut) in [
+                        ("Edit Mode", ViewMode::Edit, "Ctrl+E"),
+                        ("Split Editor", ViewMode::Split, "Ctrl+Alt+E"),
+                    ] {
+                        let on = current_mode == Some(mode);
+                        let text = if on {
+                            format!("✓ {label}")
+                        } else {
+                            label.to_owned()
+                        };
+                        let button = ui
+                            .add_enabled(can_edit, egui::Button::new(text).shortcut_text(shortcut));
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            &format!("Menu: View → {label}"),
+                            "button",
+                            &button,
+                            Some(if on { "on" } else { "off" }),
+                        );
+                        if button.clicked() {
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
+                            }
+                            ui.close();
                         }
-                        ui.close();
                     }
 
                     let full_width_text = if self.full_width_content {
@@ -13290,7 +13753,7 @@ impl eframe::App for MarkdownApp {
                     let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| !tab.is_editing)
+                        .filter(|tab| tab.shows_preview())
                         .map_or((0, None), |tab| {
                             (tab.change_marks.len(), tab.current_change())
                         });
@@ -13419,7 +13882,7 @@ impl eframe::App for MarkdownApp {
             self.show_tab_bar,
             self.tabs
                 .get(self.active_tab)
-                .is_some_and(|tab| tab.is_editing),
+                .is_some_and(|tab| tab.is_editing()),
         ) {
             egui::Panel::top("tab_bar").show(ui, |ui| {
                 tab_to_close = self.render_tab_bar(ui);
@@ -14268,7 +14731,7 @@ mod tests {
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
         tab.set_edit_mode(true);
-        assert!(!tab.is_editing);
+        assert!(!tab.is_editing());
         assert!(tab.save_to_disk().is_err());
         tab.reload().unwrap();
         assert_eq!(tab.content, markdown);
@@ -14281,7 +14744,7 @@ mod tests {
         tab.set_edit_mode(true);
         assert!(tab.navigate_back().unwrap());
         assert!(tab.is_stdin());
-        assert!(!tab.is_editing, "Back from Edit mode must not edit stdin");
+        assert!(!tab.is_editing(), "Back from Edit mode must not edit stdin");
         assert_eq!(tab.content, markdown);
         assert_eq!(tab.title(), "stdin");
         assert!(tab.navigate_forward().unwrap());
@@ -18651,14 +19114,14 @@ mod tests {
         let mut tab = tab_at(&ctx, &document, 0.0);
         assert_eq!(tab.zoom_anchor(1.5), None, "the top stays the top");
         let mut tab_mid = tab_at(&ctx, &document, 1200.0);
-        tab_mid.is_editing = true;
+        tab_mid.view_mode = ViewMode::Edit;
         assert_eq!(
             tab_mid.zoom_anchor(1.5),
             None,
             "the editor scrolls on its own"
         );
         // A step while one waits keeps the first step's text.
-        tab_mid.is_editing = false;
+        tab_mid.view_mode = ViewMode::Preview;
         let first = tab_mid.zoom_anchor(1.25).unwrap();
         tab_mid.pending_zoom_anchor = Some(first);
         let second = tab_mid.zoom_anchor(1.5625).unwrap();
@@ -18666,7 +19129,7 @@ mod tests {
             (second.source, second.into, second.zoom),
             (first.source, first.into, 1.5625)
         );
-        tab.is_editing = false;
+        tab.view_mode = ViewMode::Preview;
     }
 
     #[test]
@@ -19776,6 +20239,296 @@ mod tests {
             tab.scroll_offset - unit.top
         );
         fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn view_modes_say_what_they_show_and_toggle_back_to_preview() {
+        assert!(!ViewMode::Preview.is_editing());
+        assert!(ViewMode::Preview.shows_preview());
+        assert!(ViewMode::Edit.is_editing());
+        assert!(!ViewMode::Edit.shows_preview());
+        assert!(ViewMode::Split.is_editing());
+        assert!(ViewMode::Split.shows_preview());
+        assert_eq!(ViewMode::default(), ViewMode::Preview);
+
+        // Ctrl+E toggles Edit, Ctrl+Alt+E Split; each goes back to Preview
+        // from its own mode and switches from the other two.
+        use ViewMode::{Edit, Preview, Split};
+        assert_eq!(toggled_view_mode(Preview, Edit), Edit);
+        assert_eq!(toggled_view_mode(Edit, Edit), Preview);
+        assert_eq!(toggled_view_mode(Split, Edit), Edit);
+        assert_eq!(toggled_view_mode(Preview, Split), Split);
+        assert_eq!(toggled_view_mode(Edit, Split), Split);
+        assert_eq!(toggled_view_mode(Split, Split), Preview);
+    }
+
+    #[test]
+    fn split_sync_moves_the_follower_only_for_the_leaders_own_moves() {
+        use SplitPane::{Editor, Preview};
+        // The rule.
+        assert_eq!(split_sync(Editor, None, Synced::Never), None, "no top yet");
+        assert_eq!(split_sync(Editor, Some(0), Synced::Never), Some(Preview));
+        assert_eq!(split_sync(Editor, Some(40), Synced::At(40)), None);
+        assert_eq!(split_sync(Editor, Some(41), Synced::At(40)), Some(Preview));
+        assert_eq!(split_sync(Preview, Some(41), Synced::At(40)), Some(Editor));
+        assert_eq!(
+            split_sync(Preview, Some(41), Synced::Moving),
+            None,
+            "where the sync moved it"
+        );
+
+        // Entering Split: the editor leads, and its first top moves the
+        // preview, once.
+        let mut sync = SplitSync::default();
+        assert_eq!(sync.leader, Editor);
+        assert_eq!(sync.step(None, Some(0)), None, "the editor is placed first");
+        assert_eq!(sync.step(Some(100), Some(0)), Some(Preview));
+        assert_eq!(sync.step(Some(100), None), None, "the preview moves");
+        assert_eq!(sync.step(Some(100), Some(96)), None);
+        // The reader scrolls the editor.
+        assert_eq!(sync.step(Some(180), Some(96)), Some(Preview));
+        assert_eq!(sync.step(Some(180), Some(176)), None);
+
+        // The pointer moves to the preview: what the sync did to it moves
+        // nothing back.
+        sync.leader = Preview;
+        assert_eq!(sync.step(Some(180), Some(176)), None, "no feedback");
+        // The reader scrolls the preview; the editor follows, and its
+        // placement counts as the sync's once the editor leads again.
+        assert_eq!(sync.step(Some(180), Some(300)), Some(Editor));
+        assert_eq!(sync.step(None, Some(300)), None, "the editor is placed");
+        sync.leader = Editor;
+        assert_eq!(sync.step(Some(298), Some(300)), None, "absorbed");
+        assert_eq!(sync.step(Some(298), Some(300)), None);
+
+        // An edit syncs the leader's text again, unmoved.
+        sync.resync();
+        assert_eq!(sync.step(Some(298), Some(300)), Some(Preview));
+        assert_eq!(sync.step(Some(298), Some(300)), None);
+    }
+
+    #[test]
+    fn split_panes_halve_the_area_and_find_the_pointer() {
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        let (editor, preview) = split_pane_rects(area);
+        assert_eq!(editor.width(), 400.0);
+        assert_eq!(preview.width(), 400.0);
+        assert_eq!(editor.left(), area.left());
+        assert_eq!(preview.right(), area.right());
+        assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
+        assert_eq!((editor.height(), preview.height()), (500.0, 500.0));
+        let at = |x| split_pane_at(editor, preview, egui::pos2(x, 100.0));
+        assert_eq!(at(20.0), Some(SplitPane::Editor));
+        assert_eq!(at(800.0), Some(SplitPane::Preview));
+        assert_eq!(at(editor.right() + SPLIT_PANE_GAP / 2.0), None, "the gap");
+        // A sliver of an area leaves empty panes, never negative ones.
+        let (editor, preview) = split_pane_rects(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(4.0, 10.0),
+        ));
+        assert_eq!((editor.width(), preview.width()), (0.0, 0.0));
+    }
+
+    #[test]
+    fn split_mode_keeps_the_sidebars_from_squeezing_both_panes() {
+        let window = 2400.0;
+        assert_eq!(sidebar_cap_for(window, 2, false), sidebar_cap(window, 2));
+        let split = sidebar_cap_for(window, 2, true);
+        assert_eq!(
+            window - 2.0 * split,
+            2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP,
+            "two reading columns and the gap"
+        );
+        // A smaller window still keeps 60 % for the document.
+        assert_eq!(sidebar_cap_for(1280.0, 1, true), 1280.0 - 0.6 * 1280.0);
+        assert!(sidebar_cap_for(f32::NAN, 1, true).is_infinite());
+    }
+
+    #[test]
+    fn split_mode_opens_at_the_text_being_read_and_the_preview_follows_the_editor() {
+        let document = reload_test_folder("split-position");
+        let old = format!(
+            "# Report\n\n{}## Later\n\n{}",
+            numbered_paragraphs("Paragraph", 20),
+            numbered_paragraphs("Later", 40)
+        );
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = tab_at(&ctx, &document, 0.0);
+        let reading = old.find("Paragraph 11 has").unwrap();
+        let unit = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&reading))
+            .expect("Paragraph 11 is measured");
+        tab.pending_scroll_offset = Some(unit.top + 3.0);
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        let into = tab.scroll_offset - unit.top;
+
+        // Preview -> Split: the editor opens at the unit the pane showed,
+        // as Preview -> Edit does, and the preview stays shown.
+        let version = tab.content_version;
+        tab.set_view_mode(ViewMode::Split);
+        assert_eq!(tab.view_mode, ViewMode::Split);
+        assert!(tab.is_editing() && tab.shows_preview());
+        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
+        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
+        assert_eq!(tab.split_sync, SplitSync::default(), "the editor leads");
+        assert_ne!(tab.content_version, version, "the preview lays out anew");
+
+        let job = egui::text::LayoutJob::simple(
+            tab.content.clone(),
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            300.0,
+        );
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        // The editor's first frame places it; nothing syncs meanwhile.
+        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
+        assert!(!tab.sync_split_panes(false));
+        assert_eq!(tab.reload_anchor, None);
+        let offset = tab.pending_edit_offset.take().expect("an offset");
+        assert!(!tab.editor_frame(&galley, 2.0, offset));
+        let (top, _) = tab.edit_top.expect("the editor's top");
+        assert!(tab.content[top..].starts_with("Paragraph 11 has"));
+
+        // Placed: the preview is anchored at the editor's top, once.
+        assert!(tab.sync_split_panes(true));
+        assert!(matches!(
+            tab.reload_anchor.as_ref().map(|held| held.anchor),
+            Some(ScrollAnchor::Source { source, .. }) if source == top
+        ));
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+            assert!(!tab.sync_split_panes(true), "no feedback from the preview");
+        }
+        let (source, _) = tab.preview_top().expect("a unit at the top");
+        assert!(
+            tab.content[source..].starts_with("Paragraph 11 has"),
+            "the preview shows Paragraph 11"
+        );
+
+        // The reader scrolls the editor down: the preview follows.
+        let later = old.find("Paragraph 15 has").unwrap();
+        let later_top = galley
+            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
+                &tab.content,
+                later,
+            )))
+            .top();
+        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
+        assert!(tab.sync_split_panes(true));
+        for _ in 0..4 {
+            preview_pass(&ctx, &mut tab, 400.0);
+            tab.sync_split_panes(true);
+        }
+        let (source, _) = tab.preview_top().expect("a unit at the top");
+        assert!(tab.content[source..].starts_with("Paragraph 15 has"));
+
+        // The reader scrolls the preview: the editor follows.
+        tab.split_sync.leader = SplitPane::Preview;
+        assert!(!tab.sync_split_panes(true), "the lead alone moves nothing");
+        let target = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&old.find("Paragraph 18 has").unwrap()))
+            .expect("Paragraph 18 is measured");
+        tab.pending_scroll_offset = Some(target.top);
+        tab.reload_anchor = None;
+        for _ in 0..3 {
+            preview_pass(&ctx, &mut tab, 400.0);
+        }
+        assert!(tab.sync_split_panes(true));
+        assert_eq!(
+            tab.pending_edit_target.map(|(s, _)| s),
+            Some(target.source.start)
+        );
+
+        // Split -> Edit: the editor keeps its text; Edit -> Split too.
+        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
+        tab.set_view_mode(ViewMode::Edit);
+        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
+        assert!(tab.is_editing() && !tab.shows_preview());
+        tab.set_view_mode(ViewMode::Split);
+        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
+
+        // Split -> Preview: anchored at the editor's top, as leaving Edit.
+        tab.pending_edit_target = None;
+        tab.set_view_mode(ViewMode::Preview);
+        assert!(matches!(
+            tab.reload_anchor.as_ref().map(|held| held.anchor),
+            Some(ScrollAnchor::Source { source, .. }) if source == later
+        ));
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn split_mode_parses_edits_for_the_outline_and_the_preview() {
+        let document = reload_test_folder("split-edits");
+        fs::write(&document, "# One\n\nText.\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        // Outside Split mode nothing is parsed again.
+        tab.outline_stale = true;
+        assert_eq!(tab.refresh_split_parse(10.0), Ok(false));
+        tab.outline_stale = false;
+
+        tab.set_view_mode(ViewMode::Split);
+        let version = tab.content_version;
+        tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
+        tab.outline_stale = true;
+        tab.words_dirty = true;
+        tab.split_edited();
+        assert_ne!(tab.content_version, version, "the preview parses the edit");
+        assert!(tab.search_matches.is_empty());
+        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
+
+        assert_eq!(tab.refresh_split_parse(10.0), Ok(true));
+        let titles: Vec<&str> = tab
+            .outline_headers
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect();
+        assert_eq!(titles, ["One", "Two"]);
+        assert!(!tab.outline_stale && !tab.words_dirty);
+        assert!(tab.local_links.contains(&"guide.md".to_owned()));
+        assert_eq!(tab.cache.get_link_hook("guide.md"), Some(false), "hooked");
+
+        // Another edit waits out the interval.
+        tab.content.push_str("\n## Three\n");
+        tab.outline_stale = true;
+        let wait = tab.refresh_split_parse(10.1).unwrap_err();
+        assert!((wait - (WORD_RECOUNT_INTERVAL - 0.1)).abs() < 1e-9);
+        assert_eq!(
+            tab.refresh_split_parse(10.0 + WORD_RECOUNT_INTERVAL),
+            Ok(true)
+        );
+        assert_eq!(tab.outline_headers.len(), 3);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn standard_input_has_no_split_mode() {
+        let root = std::env::temp_dir().join(format!("mdv-split-stdin-{}", std::process::id()));
+        let mut tab = Tab::from_stdin("# Piped\n", &root);
+        tab.set_view_mode(ViewMode::Split);
+        assert_eq!(tab.view_mode, ViewMode::Preview);
+        assert!(!tab.is_editing());
+        tab.set_view_mode(ViewMode::Edit);
+        assert_eq!(tab.view_mode, ViewMode::Preview);
+    }
+
+    #[test]
+    fn a_link_leaves_the_document_unless_it_names_a_place_in_it() {
+        assert!(leaves_document("guide.md"));
+        assert!(leaves_document("guide.md#setup"));
+        assert!(leaves_document("[[notes]]"));
+        assert!(leaves_document("[[notes#Setup]]"));
+        assert!(!leaves_document("#setup"));
+        assert!(!leaves_document("[[#Setup]]"));
     }
 
     #[test]
