@@ -27,6 +27,7 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod backlinks;
+mod bookmarks;
 mod code_theme;
 mod desktop_launch;
 mod export_html;
@@ -836,6 +837,18 @@ fn restored_fold_memory(saved: Vec<fold_memory::FoldEntry>) -> fold_memory::Fold
     memory
 }
 
+/// The bookmarks saved in the session state, without the documents that no
+/// longer exist (devlog 211), as `restored_fold_memory` keeps the folds.
+fn restored_bookmarks(saved: Vec<bookmarks::BookmarkEntry>) -> bookmarks::BookmarkMemory {
+    let mut memory = bookmarks::BookmarkMemory::from_saved(saved);
+    memory.forget_missing(|path| is_gvfs_path(path) || path.exists());
+    memory
+}
+
+/// How far below the pane's top a bookmark jump leaves the line: where a
+/// heading jump leaves a heading.
+const BOOKMARK_INSET: f32 = 50.0;
+
 /// Folds across documents and restarts (devlog 200): remember the folds of
 /// the documents `tabs` left, and give each newly loaded document the folds
 /// remembered for it, before its first preview pass.
@@ -1010,6 +1023,9 @@ struct PersistedState {
     /// Folded headings and opened or closed `<details>` blocks per document
     /// (devlog 200), most recently used first; `None` in older state.
     fold_states: Option<Vec<fold_memory::FoldEntry>>,
+    /// Bookmarked lines per document (devlog 211), most recently used
+    /// first; `None` in older state.
+    bookmarks: Option<Vec<bookmarks::BookmarkEntry>>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -6690,6 +6706,8 @@ struct MarkdownApp {
     link_preview: link_preview::LinkPreviewState,
     /// Fold choices per document, kept across restarts (devlog 200).
     fold_memory: fold_memory::FoldMemory,
+    /// Bookmarked lines per document (devlog 211).
+    bookmarks: bookmarks::BookmarkMemory,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -7019,6 +7037,7 @@ impl MarkdownApp {
             backlinks: backlinks::BacklinksState::default(),
             link_preview: link_preview::LinkPreviewState::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
+            bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -7307,6 +7326,55 @@ impl MarkdownApp {
     /// File → Print… (devlog 196): write the HTML export, with a script that
     /// opens the print dialog, to the temp folder on a `print-page` thread
     /// and open it in the default browser.
+    /// Navigate → Add Bookmark (Ctrl+B, devlog 211): bookmark the line at
+    /// the top of the pane, or the first line at the top of the document.
+    /// Standard input has no file to keep them for.
+    fn add_bookmark(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.is_stdin() || tab.is_editing {
+            return;
+        }
+        let source = tab.reading_place().map_or(0, |place| place.source);
+        self.bookmarks.add(&tab.path, &tab.content, source);
+    }
+
+    /// Jump to the active document's bookmark `index`, found again by its
+    /// line's text, as a Back step; folds holding it open. A line that is
+    /// gone is reported.
+    fn jump_to_bookmark(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(bookmark) = self.bookmarks.get(&tab.path).get(index).cloned() else {
+            return;
+        };
+        match bookmarks::locate(&tab.content, &bookmark) {
+            Some(source) => {
+                let here = tab.here();
+                tab.push_history_step(here);
+                tab.go_to_place(Some(ReadingPlace {
+                    source,
+                    delta: -BOOKMARK_INSET,
+                }));
+            }
+            None => {
+                self.error_message = Some(format!(
+                    "The bookmarked line \"{}\" is no longer in this document.",
+                    bookmark.label()
+                ));
+            }
+        }
+    }
+
+    /// Remove the active document's bookmark `index`.
+    fn remove_bookmark(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.bookmarks.remove(&tab.path, index);
+        }
+    }
+
     fn print_active_tab(&mut self) {
         if !self.can_export() {
             return;
@@ -8713,6 +8781,18 @@ impl MarkdownApp {
         // File" (true), devlog 188.
         let mut copy_link: Option<(usize, bool)> = None;
         let link_with_file = !tab.is_stdin();
+        // The document's bookmarks (devlog 211): a row jumps, its menu
+        // removes it (index, remove).
+        let bookmark_labels: Vec<String> = if tab.is_stdin() {
+            Vec::new()
+        } else {
+            self.bookmarks
+                .get(&tab.path)
+                .iter()
+                .map(bookmarks::Bookmark::label)
+                .collect()
+        };
+        let mut bookmark_action: Option<(usize, bool)> = None;
 
         // Collect widget data for MCP registration (name, widget_type, rect, value)
         #[cfg(feature = "mcp")]
@@ -8745,6 +8825,36 @@ impl MarkdownApp {
                         .exact_size(self.backlinks.panel_height() + 8.0)
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
                         .show(ui, |ui| backlink_open = self.backlinks.show(ui));
+                }
+                // Bookmarks (devlog 211), above the headings.
+                if !bookmark_labels.is_empty() {
+                    egui::CollapsingHeader::new(format!("Bookmarks ({})", bookmark_labels.len()))
+                        .id_salt("outline-bookmarks")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (index, label) in bookmark_labels.iter().enumerate() {
+                                let row = ui
+                                    .selectable_label(false, label)
+                                    .on_hover_text("Go to this line (right-click to remove)");
+                                #[cfg(feature = "mcp")]
+                                widget_data.push((
+                                    format!("Outline: Bookmark: {label}"),
+                                    "button",
+                                    row.rect,
+                                    None,
+                                ));
+                                if row.clicked() {
+                                    bookmark_action = Some((index, false));
+                                }
+                                row.context_menu(|ui| {
+                                    if ui.button("Remove Bookmark").clicked() {
+                                        bookmark_action = Some((index, true));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    ui.separator();
                 }
                 // Expand/Collapse All buttons (only if there are nested headers)
                 let has_nested = any_header_has_children(&tab.outline_headers);
@@ -9099,6 +9209,14 @@ impl MarkdownApp {
                     ));
                 }
             }
+        }
+        match bookmark_action {
+            Some((index, false)) => {
+                self.jump_to_bookmark(index);
+                ui.ctx().request_repaint();
+            }
+            Some((index, true)) => self.remove_bookmark(index),
+            None => {}
         }
         match backlink_open {
             Some(backlinks::BacklinkAction::Open(open)) => self.open_backlink(open),
@@ -11762,6 +11880,7 @@ impl eframe::App for MarkdownApp {
             recent_folders: Some(self.recent_folders.clone()),
             search_options: Some(self.search.options()),
             fold_states: Some(self.fold_memory.saved()),
+            bookmarks: Some(self.bookmarks.saved()),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -12010,6 +12129,7 @@ impl eframe::App for MarkdownApp {
         let mut save_request = false;
         let mut open_quick_open = false;
         let mut print_request = false;
+        let mut add_bookmark = false;
         let mut quick_open_move: i32 = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
@@ -12120,6 +12240,10 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
+                }
+                // Ctrl+B: bookmark the line at the top (devlog 211)
+                if chord(egui::Key::B, |m| m.ctrl && !m.shift) && !typing {
+                    add_bookmark = true;
                 }
                 // Ctrl+Shift+P: print (devlog 196)
                 if chord(egui::Key::P, |m| m.ctrl && m.shift) {
@@ -12301,6 +12425,9 @@ impl eframe::App for MarkdownApp {
 
         if print_request {
             self.print_active_tab();
+        }
+        if add_bookmark {
+            self.add_bookmark();
         }
         if open_quick_open {
             self.open_quick_open();
@@ -12739,6 +12866,59 @@ impl eframe::App for MarkdownApp {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    // Bookmarks (devlog 211).
+                    let (can_bookmark, labels) = self
+                        .tabs
+                        .get(self.active_tab)
+                        .filter(|tab| !tab.is_stdin() && !tab.is_editing)
+                        .map_or((false, Vec::new()), |tab| {
+                            let labels: Vec<String> = self
+                                .bookmarks
+                                .get(&tab.path)
+                                .iter()
+                                .map(bookmarks::Bookmark::label)
+                                .collect();
+                            (true, labels)
+                        });
+                    let add = ui.add_enabled(
+                        can_bookmark,
+                        egui::Button::new("Add Bookmark").shortcut_text("Ctrl+B"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Add Bookmark",
+                        "button",
+                        &add,
+                        None,
+                    );
+                    if add.clicked() {
+                        self.add_bookmark();
+                        ui.close();
+                    }
+                    ui.add_enabled_ui(!labels.is_empty(), |ui| {
+                        ui.menu_button("Bookmarks", |ui| {
+                            let mut picked = None;
+                            for (index, label) in labels.iter().enumerate() {
+                                let row = ui.button(label);
+                                #[cfg(feature = "mcp")]
+                                self.mcp_bridge.register_widget(
+                                    &format!("Menu: Bookmark: {label}"),
+                                    "button",
+                                    &row,
+                                    None,
+                                );
+                                if row.clicked() {
+                                    picked = Some(index);
+                                }
+                            }
+                            if let Some(index) = picked {
+                                self.jump_to_bookmark(index);
+                                ui.ctx().request_repaint();
+                                ui.close();
+                            }
+                        });
+                    });
                 });
 
                 #[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
@@ -18177,6 +18357,68 @@ mod tests {
             "a network path is not checked"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bookmark_jump_opens_the_fold_holding_it_and_bookmarks_persist() {
+        // Devlog 211: a bookmark in a folded section is reached, the section
+        // opening; the session state carries the bookmarks.
+        let document = reload_test_folder("bookmarks");
+        fs::write(
+            &document,
+            "# Guide\n\nIntro.\n\n## Install\n\nInstall text.\n\n## Usage\n\nUsage text.\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let mut memory = bookmarks::BookmarkMemory::default();
+        let at = tab.content.find("Install text").unwrap();
+        assert!(memory.add(&tab.path, &tab.content, at));
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tab, vec![]);
+        }
+        click_fold_toggle(&ctx, &mut tab, "Install");
+        let painted = |texts: &[(String, egui::Rect)], needle: &str| {
+            texts.iter().any(|(text, _)| text.contains(needle))
+        };
+        let (texts, _) = folding_pass(&ctx, &mut tab, vec![]);
+        assert!(!painted(&texts, "Install text"), "the section did not fold");
+
+        let bookmark = memory.get(&tab.path)[0].clone();
+        let source = bookmarks::locate(&tab.content, &bookmark).unwrap();
+        assert_eq!(source, at);
+        tab.go_to_place(Some(ReadingPlace {
+            source,
+            delta: -BOOKMARK_INSET,
+        }));
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tab, vec![]);
+        }
+        let (texts, _) = folding_pass(&ctx, &mut tab, vec![]);
+        assert!(
+            painted(&texts, "Install text"),
+            "the jump left the fold shut"
+        );
+
+        let mut storage = MemoryStorage(HashMap::new());
+        let state = PersistedState {
+            bookmarks: Some(memory.saved()),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).unwrap();
+        let restored = restored_bookmarks(restored.bookmarks.unwrap());
+        assert_eq!(restored.get(&tab.path), memory.get(&tab.path));
+        // State written before devlog 211 has none.
+        let legacy: PersistedState = eframe::get_value(
+            &MemoryStorage(HashMap::from([(APP_KEY.to_owned(), "()".to_owned())])),
+            APP_KEY,
+        )
+        .expect("legacy state decodes");
+        assert!(legacy.bookmarks.is_none());
+        // A deleted document's bookmarks are dropped at start.
+        let _ = fs::remove_file(&document);
+        assert!(restored_bookmarks(memory.saved()).get(&tab.path).is_empty());
     }
 
     #[test]
