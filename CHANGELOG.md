@@ -6,6 +6,7 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Added
 - **Edit with the preview beside you.** Edit mode replaced the rendered document with its Markdown, so checking how a change looked meant switching back and forth. A third mode, Split (the Split button beside Preview and Edit, View → Split Editor or Ctrl+Alt+E), shows the editor on the left and the live preview on the right, which follows each edit. The two scroll together: the pane you scroll or point at leads, and the other keeps the same text at its top. The outline, the word count and the find bar follow the edited text too, and with unsaved changes a link in the preview to another document opens in a new tab, so your edits stay.
+- **Bookmarks.** Navigate → Add Bookmark (Ctrl+B) marks the line at the top of the window. The document's bookmarks are listed under Navigate → Bookmarks and at the top of the outline, where a click goes back to the line, opening a folded section around it, and a right-click removes one. A bookmark finds its line by its text, so it survives edits to the file, made in md-viewer or anywhere else. Bookmarks are remembered for the 200 documents you used last; a line that is gone is reported.
 
 ## [0.3.22] - 2026-12-05
 
