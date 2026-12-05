@@ -670,3 +670,36 @@ fn an_opened_details_block_is_restored_open() {
     fresh.restore_fold_states(states);
     assert!(settle(&restarted, &mut fresh, md, view).has("Hidden body text"));
 }
+
+#[test]
+fn fold_all_closes_every_section_and_unfold_all_opens_them() {
+    let md = "# Guide\n\nIntro text.\n\n## Install\n\nInstall text.\n\n<details>\n<summary>More info</summary>\n\nHidden body text.\n\n</details>\n\n# Next\n\nNext text.\n";
+    let view = View {
+        details: true,
+        ..WIDE
+    };
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let open = settle(&ctx, &mut cache, md, view);
+    assert!(open.has("Intro text") && open.has("Next text"));
+
+    cache.queue_fold_all(false);
+    let folded = settle(&ctx, &mut cache, md, view);
+    assert!(
+        folded.has("Guide") && folded.has("Next"),
+        "top headings stay"
+    );
+    assert!(!folded.has("Intro text") && !folded.has("Next text"));
+    assert!(!folded.has("Install"), "a nested heading is folded away");
+
+    // Unfold All opens every section and leaves the <details> block shut.
+    cache.queue_fold_all(true);
+    let unfolded = settle(&ctx, &mut cache, md, view);
+    assert!(unfolded.has("Intro text") && unfolded.has("Install text"));
+    assert!(unfolded.has("Next text") && unfolded.has("More info"));
+    assert!(
+        !unfolded.has("Hidden body text"),
+        "the details block kept its state"
+    );
+    assert!(cache.fold_states().is_empty(), "back to the defaults");
+}

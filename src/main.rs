@@ -694,6 +694,20 @@ struct ZoomAnchor {
     zoom: f32,
 }
 
+/// How far below the top of the pane Fold All leaves the heading the
+/// reader was under: where a heading jump leaves one.
+const FOLD_ALL_HEADING_INSET: f32 = 50.0;
+
+/// The heading that still shows over heading `index` once every section is
+/// folded: the first whose section holds it (itself when none does).
+fn outermost_section(headers: &[Header], index: usize) -> Option<usize> {
+    let start = headers.get(index)?.source_start;
+    headers[..=index]
+        .iter()
+        .position(|header| header.section.contains(&start))
+        .or(Some(index))
+}
+
 /// The unit holding content y `mid` among `units`, and how far `mid` is into
 /// it: the first that spans it, else the first given.
 fn middle_unit(
@@ -4406,6 +4420,38 @@ impl Tab {
                 self.pending_change_jump = None;
                 false
             }
+        }
+    }
+
+    /// Fold All (`open == false`) or Unfold All (devlog 210): every heading
+    /// section of the document, through the renderer's `queue_fold_all`.
+    /// The reader stays put: after Fold All at the heading that still
+    /// shows above what they were reading (`outermost_section`), after
+    /// Unfold All at the text in the middle of the pane, as a zoom step
+    /// keeps it. Nothing moves at the top of the document.
+    fn fold_all(&mut self, open: bool) {
+        if self.is_editing {
+            return;
+        }
+        self.cache.queue_fold_all(open);
+        if self.scroll_offset < 0.5 {
+            return;
+        }
+        let anchor = if open {
+            self.zoom_anchor(0.0)
+                .map(|anchor| zoom_scroll_anchor(anchor, self.last_viewport_height))
+        } else {
+            self.active_header
+                .and_then(|active| outermost_section(&self.outline_headers, active))
+                .map(|index| ScrollAnchor::Source {
+                    source: self.outline_headers[index].source_start,
+                    delta: -FOLD_ALL_HEADING_INSET,
+                })
+        };
+        if let Some(anchor) = anchor {
+            self.pending_zoom_anchor = None;
+            self.jumped_header = None;
+            self.reload_anchor = Some(ReloadAnchor { anchor, base: None });
         }
     }
 
@@ -12672,6 +12718,27 @@ impl eframe::App for MarkdownApp {
                         self.jump_to_adjacent_header(false, ui.ctx());
                         ui.close();
                     }
+                    ui.separator();
+                    // Every heading section at once (devlog 210).
+                    for (label, open) in
+                        [("Fold All Sections", false), ("Unfold All Sections", true)]
+                    {
+                        let item = ui.add_enabled(has_headings, egui::Button::new(label));
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            &format!("Menu: Navigate → {label}"),
+                            "button",
+                            &item,
+                            None,
+                        );
+                        if item.clicked() {
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                tab.fold_all(open);
+                            }
+                            ui.ctx().request_repaint();
+                            ui.close();
+                        }
+                    }
                 });
 
                 #[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
@@ -16798,6 +16865,23 @@ mod tests {
     fn unknown_shortcode_heading_stays_raw() {
         let parsed = parse_headers("# Doc\n\n## Pin :not_a_gemoji:\n");
         assert_eq!(parsed.outline_headers[1].title, "Pin :not_a_gemoji:");
+    }
+
+    #[test]
+    fn fold_all_keeps_the_heading_that_stays_visible() {
+        let markdown =
+            "# Guide\n\nIntro.\n\n## Install\n\n### Deep\n\ntext\n\n# Next\n\n## Usage\n";
+        let headers = parse_headers(markdown).outline_headers;
+        let titles: Vec<_> = headers.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["Guide", "Install", "Deep", "Next", "Usage"]);
+        // Inside Guide's section, at any depth: Guide.
+        assert_eq!(outermost_section(&headers, 0), Some(0));
+        assert_eq!(outermost_section(&headers, 1), Some(0));
+        assert_eq!(outermost_section(&headers, 2), Some(0));
+        // The next top heading starts its own.
+        assert_eq!(outermost_section(&headers, 3), Some(3));
+        assert_eq!(outermost_section(&headers, 4), Some(3));
+        assert_eq!(outermost_section(&headers, 5), None);
     }
 
     #[test]

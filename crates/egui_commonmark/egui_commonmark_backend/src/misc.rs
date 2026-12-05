@@ -3908,6 +3908,9 @@ pub struct CommonMarkCache {
     /// every pass of a frame sees one open or closed state: the egui temp
     /// data id that holds a region's state, and its new state.
     details_toggles: Vec<(egui::Id, bool)>,
+    /// Fold All / Unfold All asked for this frame: every heading section
+    /// closed (`false`) or opened (`true`) when the next pass starts.
+    fold_all: Option<bool>,
     /// Fold choices to apply when the next pass starts (devlog 200): region
     /// keys and their open state, from [`CommonMarkCache::restore_fold_states`].
     fold_seed: Option<Vec<(u64, bool)>>,
@@ -4091,6 +4094,7 @@ impl Default for CommonMarkCache {
             hovered_link: None,
             link_preview: None,
             details_toggles: Vec::new(),
+            fold_all: None,
             fold_seed: None,
             fold_states: Vec::new(),
             fold_states_digest: None,
@@ -4801,6 +4805,19 @@ impl CommonMarkCache {
     /// The state changes asked for since they were last taken.
     pub fn take_details_toggles(&mut self) -> Vec<(egui::Id, bool)> {
         std::mem::take(&mut self.details_toggles)
+    }
+
+    /// Fold (`open == false`) or unfold every heading section of the
+    /// document when the next pass starts. `<details>` blocks keep their
+    /// state. Unlike a click, it does not release a scroll anchor given
+    /// for the same pass, so the app can keep the reader's place.
+    pub fn queue_fold_all(&mut self, open: bool) {
+        self.fold_all = Some(open);
+    }
+
+    /// The Fold All / Unfold All asked for, if any. Taken by the renderer.
+    pub fn take_fold_all(&mut self) -> Option<bool> {
+        self.fold_all.take()
     }
 
     /// The reader's fold choices for the document last shown (devlog 200):
