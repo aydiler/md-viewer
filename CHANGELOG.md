@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Open a web address as a document.** A README on GitHub, a gist or any Markdown file on a web server had to be downloaded first. File → Open URL… now takes an address, `md-viewer https://…` opens one from the command line, and Ctrl+Click on a link to a web `.md` or `.markdown` file opens it in a new tab instead of the browser (a plain click still goes to the browser). GitHub file pages and gists are read from their raw text, and the document's relative images and links resolve against its address. The tab is read-only, like a document piped in with `-`, and is not kept in the session or the recent files; opening the same address again reads it again. A failure (an HTTP error, a timeout, a document that is not UTF-8 text or is larger than 10 MB) shows in the error bar.
+
 ## [0.3.22] - 2026-12-05
 
 ### Fixed

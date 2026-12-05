@@ -46,7 +46,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+↓ | Go to the next heading |
 | Ctrl+↑ | Go to the previous heading (inside a section: its own heading first) |
 | Click link | Navigate in current tab |
-| Ctrl+Click link | Open link in new tab |
+| Ctrl+Click link | Open link in new tab (a link to a web `.md` / `.markdown` file too, read from the web) |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
 

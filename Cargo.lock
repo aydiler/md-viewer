@@ -3477,6 +3477,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_commonmark_extended",
+ "ehttp",
  "env_logger",
  "epaint",
  "fontique",
