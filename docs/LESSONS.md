@@ -2196,3 +2196,7 @@ An empty first list is the assertion worth making. It also explains rises in the
 **Root cause:** the crop, sized for an earlier layout, lay inside a code block's background, left of nothing but fill. `main`, which moved the code by 20 lines, and the fix both scored 0 differing pixels.
 
 **Fix:** look at the cropped image once, or assert it holds text (enough non-background pixels), before reading a zero as "nothing moved".
+
+### pulldown-cmark takes a metadata block anywhere, not only at the top
+
+With `ENABLE_YAML_STYLE_METADATA_BLOCKS` (part of `Options::all()`), pulldown-cmark 0.13 checks for a `---` metadata block at every unindented block start (`firstpass.rs`, `scan_metadata_block`), so a `---` rule directly followed by text and later closed by `---` becomes a `MetadataBlock` mid-document (#390). There is no option for "first block only". Parse through `parse_with_front_matter` (backend `pulldown.rs`), which parses only the leading block with the flags and the rest without them; never pass `Options::all()` to `Parser::new_ext` for a document directly.

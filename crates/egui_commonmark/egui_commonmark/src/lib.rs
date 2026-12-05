@@ -104,7 +104,7 @@ pub use egui_commonmark_backend_extended::misc::{
     ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
-    MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
+    front_matter_end, parse_with_front_matter, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
 };
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
@@ -371,6 +371,14 @@ impl<'f> CommonMarkViewer<'f> {
     /// its copy button never includes them.
     pub fn code_line_numbers(mut self, enabled: bool) -> Self {
         self.options.code_line_numbers = enabled;
+        self
+    }
+
+    /// The text colour of inline code. `None` (the default) keeps the
+    /// surrounding text's colour. The background is egui's
+    /// `Visuals::code_bg_color`.
+    pub fn inline_code_color(mut self, color: Option<egui::Color32>) -> Self {
+        self.options.inline_code_color = color;
         self
     }
 

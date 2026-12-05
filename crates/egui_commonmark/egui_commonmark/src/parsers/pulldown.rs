@@ -7195,7 +7195,7 @@ impl CommonMarkViewerInternal {
             if self.text_style.quote {
                 t = t.weak();
             }
-            t
+            self.text_style.with_code_color(t, options)
         } else {
             self.text_style.to_richtext_with_options(ui, &text, options)
         };
