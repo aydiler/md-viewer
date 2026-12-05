@@ -960,6 +960,10 @@ struct PersistedState {
     /// Hyperlink text color override, same premultiplied-RGBA encoding as
     /// `highlight_color`. `None` = current theme default.
     link_color: Option<[u8; 4]>,
+    /// Inline code background and text colour overrides (#389), same
+    /// encoding. `None` = the theme's (a transparent background is allowed).
+    code_bg_color: Option<[u8; 4]>,
+    code_text_color: Option<[u8; 4]>,
     /// Preferred document body/heading font family name. `None` means use the
     /// auto-detected system sans-serif (see `system_fonts::setup_fonts`).
     selected_font_family: Option<String>,
@@ -6525,6 +6529,11 @@ struct MarkdownApp {
     // Hyperlink text color override. `None` = theme default.
     link_color: Option<egui::Color32>,
     last_applied_link_color: Option<egui::Color32>,
+    // Inline code background override (#389). `None` = theme default.
+    code_bg_color: Option<egui::Color32>,
+    last_applied_code_bg_color: Option<egui::Color32>,
+    // Inline code text colour override (#389). `None` = the text's colour.
+    code_text_color: Option<egui::Color32>,
     show_color_settings_dialog: bool,
     // Document body/heading font. `None` = auto-detected system sans-serif.
     selected_font_family: Option<String>,
@@ -6756,6 +6765,12 @@ impl MarkdownApp {
         let link_color = persisted
             .link_color
             .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a));
+        let code_bg_color = persisted
+            .code_bg_color
+            .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a));
+        let code_text_color = persisted
+            .code_text_color
+            .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a));
         let smooth_text_rendering = persisted.smooth_text_rendering.unwrap_or(false);
         let remote_images = persisted.remote_images.unwrap_or_default();
         // A folder on the command line shows the Explorer, as Open Folder does.
@@ -6886,6 +6901,9 @@ impl MarkdownApp {
             last_applied_highlight_color: highlight_color,
             link_color,
             last_applied_link_color: link_color,
+            code_bg_color,
+            last_applied_code_bg_color: code_bg_color,
+            code_text_color,
             show_color_settings_dialog: false,
             // Already applied in `new` (base set, then the full set now or
             // from `pending_full_fonts`); last_applied starts in sync so
@@ -9516,6 +9534,7 @@ impl MarkdownApp {
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
+                            .inline_code_color(self.code_text_color)
                             .show_alt_text_on_hover(true)
                             .syntax_theme_dark(code_theme_dark)
                             .syntax_theme_light(code_theme_light)
@@ -10204,73 +10223,49 @@ impl MarkdownApp {
         // each gets its own flag.
         let mut new_highlight_color: Option<Option<egui::Color32>> = None;
         let mut new_link_color: Option<Option<egui::Color32>> = None;
+        let mut new_code_bg_color: Option<Option<egui::Color32>> = None;
+        let mut new_code_text_color: Option<Option<egui::Color32>> = None;
 
         egui::Window::new("Colors")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Highlight Color:");
-                    // Read the currently *effective* color (override or
-                    // theme default — update() already applied Visuals for
-                    // this frame) rather than re-deriving egui's own
-                    // dark/light selection defaults by hand.
-                    let mut color = ui.visuals().selection.bg_fill;
-                    let color_btn = ui.color_edit_button_srgba(&mut color);
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Colors Dialog: Highlight Color",
-                        "color",
-                        &color_btn,
-                        None,
-                    );
-                    if color_btn.changed() {
-                        new_highlight_color = Some(Some(color));
-                    }
+                // Read the currently *effective* colours (override or theme
+                // default — update() already applied Visuals for this frame)
+                // rather than re-deriving egui's own defaults by hand.
+                let highlight = ui.visuals().selection.bg_fill;
+                if let Some(change) = self.color_row(
+                    ui,
+                    "Highlight Color",
+                    highlight,
+                    self.highlight_color.is_some(),
+                ) {
+                    new_highlight_color = Some(change);
+                }
+                let link = ui.visuals().hyperlink_color;
+                if let Some(change) =
+                    self.color_row(ui, "Link Color", link, self.link_color.is_some())
+                {
+                    new_link_color = Some(change);
+                }
 
-                    let reset_btn =
-                        ui.add_enabled(self.highlight_color.is_some(), egui::Button::new("Reset"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Colors Dialog: Highlight Color Reset",
-                        "button",
-                        &reset_btn,
-                        None,
-                    );
-                    if reset_btn.clicked() {
-                        new_highlight_color = Some(None);
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Link Color:");
-                    let mut color = ui.visuals().hyperlink_color;
-                    let color_btn = ui.color_edit_button_srgba(&mut color);
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Colors Dialog: Link Color",
-                        "color",
-                        &color_btn,
-                        None,
-                    );
-                    if color_btn.changed() {
-                        new_link_color = Some(Some(color));
-                    }
-
-                    let reset_btn =
-                        ui.add_enabled(self.link_color.is_some(), egui::Button::new("Reset"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Colors Dialog: Link Color Reset",
-                        "button",
-                        &reset_btn,
-                        None,
-                    );
-                    if reset_btn.clicked() {
-                        new_link_color = Some(None);
-                    }
-                });
+                // Inline code (#389). The background may be made fully
+                // transparent with the picker's alpha.
+                let code_bg = ui.visuals().code_bg_color;
+                if let Some(change) =
+                    self.color_row(ui, "Code Background", code_bg, self.code_bg_color.is_some())
+                {
+                    new_code_bg_color = Some(change);
+                }
+                let code_text = self
+                    .code_text_color
+                    .unwrap_or_else(|| ui.visuals().text_color());
+                if let Some(change) =
+                    self.color_row(ui, "Code Text", code_text, self.code_text_color.is_some())
+                {
+                    new_code_text_color = Some(change);
+                }
             });
 
         self.show_color_settings_dialog = open;
@@ -10280,6 +10275,52 @@ impl MarkdownApp {
         if let Some(color) = new_link_color {
             self.link_color = color;
         }
+        if let Some(color) = new_code_bg_color {
+            self.code_bg_color = color;
+        }
+        if let Some(color) = new_code_text_color {
+            self.code_text_color = color;
+        }
+    }
+
+    /// One row of the Colors dialog: `label`, a colour button showing
+    /// `current` and a Reset button enabled while an override is set.
+    /// Returns `Some(Some(colour))` for a pick, `Some(None)` for Reset.
+    fn color_row(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        current: egui::Color32,
+        overridden: bool,
+    ) -> Option<Option<egui::Color32>> {
+        let mut change = None;
+        ui.horizontal(|ui| {
+            ui.label(format!("{label}:"));
+            let mut color = current;
+            let color_btn = ui.color_edit_button_srgba(&mut color);
+            #[cfg(feature = "mcp")]
+            self.mcp_bridge.register_widget(
+                &format!("Colors Dialog: {label}"),
+                "color",
+                &color_btn,
+                None,
+            );
+            if color_btn.changed() {
+                change = Some(Some(color));
+            }
+            let reset_btn = ui.add_enabled(overridden, egui::Button::new("Reset"));
+            #[cfg(feature = "mcp")]
+            self.mcp_bridge.register_widget(
+                &format!("Colors Dialog: {label} Reset"),
+                "button",
+                &reset_btn,
+                None,
+            );
+            if reset_btn.clicked() {
+                change = Some(None);
+            }
+        });
+        change
     }
 
     /// Open the quick-open palette with an empty query. The folder's notes
@@ -11646,6 +11687,8 @@ impl eframe::App for MarkdownApp {
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
             link_color: self.link_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
+            code_bg_color: self.code_bg_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
+            code_text_color: self.code_text_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
             selected_font_family: self.selected_font_family.clone(),
             smooth_text_rendering: Some(self.smooth_text_rendering),
             remote_images: Some(self.remote_images),
@@ -11773,10 +11816,12 @@ impl eframe::App for MarkdownApp {
         if self.last_applied_dark_mode != Some(self.dark_mode)
             || self.last_applied_highlight_color != self.highlight_color
             || self.last_applied_link_color != self.link_color
+            || self.last_applied_code_bg_color != self.code_bg_color
         {
             self.last_applied_dark_mode = Some(self.dark_mode);
             self.last_applied_highlight_color = self.highlight_color;
             self.last_applied_link_color = self.link_color;
+            self.last_applied_code_bg_color = self.code_bg_color;
             let mut visuals = if self.dark_mode {
                 let mut v = egui::Visuals::dark();
                 v.panel_fill = egui::Color32::from_rgb(0x12, 0x12, 0x12);
@@ -11797,6 +11842,9 @@ impl eframe::App for MarkdownApp {
             }
             if let Some(color) = self.link_color {
                 visuals.hyperlink_color = color;
+            }
+            if let Some(color) = self.code_bg_color {
+                visuals.code_bg_color = color;
             }
             ctx.set_visuals(visuals);
         }
@@ -13424,6 +13472,33 @@ mod tests {
         )
         .expect("legacy state decodes");
         assert_eq!(legacy.remote_images.unwrap_or_default(), RemoteImages::Load);
+    }
+
+    #[test]
+    fn inline_code_colours_survive_a_persistence_roundtrip() {
+        // #389: a transparent background and a red text, as written.
+        let mut storage = MemoryStorage(HashMap::new());
+        let app_state = PersistedState {
+            code_bg_color: Some([0, 0, 0, 0]),
+            code_text_color: Some([200, 30, 30, 255]),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &app_state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        assert_eq!(restored.code_bg_color, Some([0, 0, 0, 0]));
+        assert_eq!(restored.code_text_color, Some([200, 30, 30, 255]));
+
+        // State written before #389 keeps the theme's colours.
+        let legacy: PersistedState = eframe::get_value(
+            &MemoryStorage(HashMap::from([(
+                APP_KEY.to_owned(),
+                "(dark_mode: Some(true))".to_owned(),
+            )])),
+            APP_KEY,
+        )
+        .expect("legacy state decodes");
+        assert_eq!(legacy.code_bg_color, None);
+        assert_eq!(legacy.code_text_color, None);
     }
 
     #[test]
