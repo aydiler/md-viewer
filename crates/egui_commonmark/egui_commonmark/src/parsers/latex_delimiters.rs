@@ -103,8 +103,8 @@ fn parse_owned(
         options |= Options::ENABLE_WIKILINKS;
     }
     // A metadata block counts only as the first block (#390).
-    let events = parse_with_front_matter(text, options)
-        .map(|(event, range)| (event.into_static(), range));
+    let events =
+        parse_with_front_matter(text, options).map(|(event, range)| (event.into_static(), range));
     if wikilinks_enabled {
         // Before coalescing, so a `[[…]]` that stays text joins its prose.
         coalesce_adjacent_text(super::wikilinks::settle_wikilinks(events))

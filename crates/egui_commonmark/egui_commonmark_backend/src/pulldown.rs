@@ -863,9 +863,8 @@ pub fn parse_with_front_matter(
     options: Options,
 ) -> impl Iterator<Item = (pulldown_cmark::Event<'_>, Range<usize>)> {
     let end = front_matter_end(text, options).unwrap_or(0);
-    let head = (end > 0).then(|| {
-        pulldown_cmark::Parser::new_ext(&text[..end], options).into_offset_iter()
-    });
+    let head = (end > 0)
+        .then(|| pulldown_cmark::Parser::new_ext(&text[..end], options).into_offset_iter());
     let body = pulldown_cmark::Parser::new_ext(&text[end..], options - METADATA_FLAGS)
         .into_offset_iter()
         .map(move |(event, range)| (event, range.start + end..range.end + end));
@@ -1077,7 +1076,10 @@ mod tests {
         assert_eq!(metadata[0].1, "---\ntitle: repro\n---");
         // The body section is a rule, an h2 and (setext, as GitHub shows
         // it) a second h2, with ranges into the original text.
-        assert!(blocks.contains(&("Rule".into(), "---\n".into())), "{blocks:?}");
+        assert!(
+            blocks.contains(&("Rule".into(), "---\n".into())),
+            "{blocks:?}"
+        );
         assert!(
             blocks
                 .iter()
@@ -1090,7 +1092,10 @@ mod tests {
                 .any(|(kind, text)| kind.contains("H2") && text == "Body B\n---\n"),
             "{blocks:?}"
         );
-        assert!(blocks.iter().any(|(_, text)| text == "After.\n"), "{blocks:?}");
+        assert!(
+            blocks.iter().any(|(_, text)| text == "After.\n"),
+            "{blocks:?}"
+        );
     }
 
     #[test]
@@ -1098,10 +1103,14 @@ mod tests {
         let md = "Intro.\n\n---\n## Section\ntext\n---\n";
         let blocks = front_matter_blocks(md);
         assert!(
-            !blocks.iter().any(|(kind, _)| kind.starts_with("MetadataBlock")),
+            !blocks
+                .iter()
+                .any(|(kind, _)| kind.starts_with("MetadataBlock")),
             "{blocks:?}"
         );
-        assert!(blocks.iter().any(|(kind, text)| kind.contains("H2") && text == "## Section\n"));
+        assert!(blocks
+            .iter()
+            .any(|(kind, text)| kind.contains("H2") && text == "## Section\n"));
         // Also when the document itself starts with such a block that has
         // a blank line first: not front matter either.
         let md = "\n---\na: b\n---\n";
@@ -1113,10 +1122,15 @@ mod tests {
         let md = "---\ntitle: x\n---\nBody\n";
         assert_eq!(front_matter_end(md, Options::all()), md.find("\nBody"));
         assert_eq!(front_matter_end(md, parser_options()), None);
-        assert_eq!(front_matter_end("+++\na = 1\n+++\n", Options::all()), Some(13));
+        assert_eq!(
+            front_matter_end("+++\na = 1\n+++\n", Options::all()),
+            Some(13)
+        );
         // Without the flags nothing changes: the whole text parses as before.
         let plain: Vec<_> = parse_with_front_matter(md, parser_options()).collect();
-        let before: Vec<_> = Parser::new_ext(md, parser_options()).into_offset_iter().collect();
+        let before: Vec<_> = Parser::new_ext(md, parser_options())
+            .into_offset_iter()
+            .collect();
         assert_eq!(plain, before);
     }
 }
