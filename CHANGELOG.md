@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Edit with the preview beside you.** Edit mode replaced the rendered document with its Markdown, so checking how a change looked meant switching back and forth. A third mode, Split (the Split button beside Preview and Edit, View → Split Editor or Ctrl+Alt+E), shows the editor on the left and the live preview on the right, which follows each edit. The two scroll together: the pane you scroll or point at leads, and the other keeps the same text at its top. The outline, the word count and the find bar follow the edited text too, and with unsaved changes a link in the preview to another document opens in a new tab, so your edits stay.
+
 ## [0.3.22] - 2026-12-05
 
 ### Fixed

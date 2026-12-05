@@ -17,11 +17,14 @@
 | Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
-| Ctrl+S | Save the active tab (Edit mode) |
+| Ctrl+Alt+E | Toggle Split: the editor beside the live preview |
+| Ctrl+S | Save the active tab (Edit or Split mode) |
 | Ctrl+Shift+Enter | Open the active file in a text editor (`$VISUAL`, else the system's) |
 | Ctrl+Shift+P | Print: open the document in the browser with its print dialog |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
+
+In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor.
 
 ## Quick Open
 
