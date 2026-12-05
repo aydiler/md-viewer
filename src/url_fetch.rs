@@ -7,7 +7,10 @@
 //! tab: in memory, read-only, never watched or saved in the session. GitHub
 //! `blob` pages and gists are read from their raw form ([`raw_url`]), and the
 //! document's relative links and images resolve against its folder
-//! ([`url_base`]).
+//! ([`url_base`]). Inside a web document (devlog 217) a plain click on a link
+//! to another web Markdown file, or on a `[[wikilink]]`, reads it into the
+//! same tab as a step Back returns from ([`web_link_action`],
+//! [`wikilink_action`], [`FetchTarget::Tab`]).
 
 use std::fmt;
 use std::io::{self, Read};
@@ -177,6 +180,144 @@ pub(crate) fn resolve_link(document_url: &str, destination: &str) -> Option<Stri
         .map(String::from)
 }
 
+/// What a click on a link in a web document does (devlog 217).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebLinkAction {
+    /// Read the web Markdown file at `url` (no fragment) into md-viewer:
+    /// into the tab clicked in, or with Ctrl a tab of its own; then land on
+    /// the heading `fragment` names.
+    Fetch {
+        url: String,
+        new_tab: bool,
+        fragment: Option<String>,
+    },
+    /// Anything but a web Markdown file: the browser opens this address.
+    Browser(String),
+    /// The document itself: jump to the heading its `#fragment` names, or
+    /// stay where the reader is without one.
+    InDocument(Option<String>),
+}
+
+/// What a click on the link `destination` in the web document at
+/// `document_url` does (devlog 217): a `#fragment`, or a link to the
+/// document's own address, jumps within it; a relative or absolute link to
+/// an `http(s)` `.md` / `.markdown` file is fetched, into the same tab or,
+/// with `ctrl`, a new one; anything else goes to the browser, a relative
+/// destination resolved against the document ([`resolve_link`]).
+pub(crate) fn web_link_action(destination: &str, document_url: &str, ctrl: bool) -> WebLinkAction {
+    let destination = destination.trim();
+    if let Some(fragment) = destination.strip_prefix('#') {
+        return WebLinkAction::InDocument(Some(fragment.to_owned()).filter(|f| !f.is_empty()));
+    }
+    let address = resolve_link(document_url, destination).unwrap_or_else(|| destination.to_owned());
+    if !is_markdown_url(&address) {
+        return WebLinkAction::Browser(address);
+    }
+    let (address, fragment) = split_fragment(&address);
+    markdown_link_action(document_url, address, fragment, ctrl)
+}
+
+/// A click on a link to the web Markdown file at `address`, from the web
+/// document at `document_url`.
+fn markdown_link_action(
+    document_url: &str,
+    address: &str,
+    fragment: Option<&str>,
+    ctrl: bool,
+) -> WebLinkAction {
+    let fragment = fragment.map(str::to_owned);
+    if is_same_document(document_url, address) {
+        return WebLinkAction::InDocument(fragment);
+    }
+    WebLinkAction::Fetch {
+        url: address.to_owned(),
+        new_tab: ctrl,
+        fragment,
+    }
+}
+
+/// Whether `address` names the web document at `document_url`, as given or
+/// as its raw text (a GitHub page's links resolve against the raw address).
+fn is_same_document(document_url: &str, address: &str) -> bool {
+    let parse = |text: &str| {
+        url::Url::parse(text).ok().map(|mut url| {
+            url.set_fragment(None);
+            url
+        })
+    };
+    let Some(address) = parse(address) else {
+        return false;
+    };
+    [document_url.to_owned(), raw_url(document_url)]
+        .iter()
+        .any(|document| parse(document).as_ref() == Some(&address))
+}
+
+/// What a note name in a wikilink's address must not hold as it is: the
+/// characters a URL path cannot (space, quotes, angle and curly brackets),
+/// those that would start a query or a fragment, `%`, which would read as an
+/// escape, and `\`, which the URL parser takes for `/`.
+const WIKILINK_NAME: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+/// The address of the note a `[[note]]` wikilink in the web document at
+/// `document_url` names (devlog 217): `note.md` next to the document (a
+/// name that ends in `.md`, `.markdown` or `.txt` as it is), with spaces
+/// and the other characters a URL path cannot hold percent-encoded
+/// (`My Note` → `My%20Note.md`). `/` keeps separating folders. `None` for an
+/// empty name or an address that does not parse.
+pub(crate) fn wikilink_url(document_url: &str, note: &str) -> Option<String> {
+    let note = note.trim();
+    if note.is_empty() {
+        return None;
+    }
+    let lower = note.to_ascii_lowercase();
+    let file = if [".md", ".markdown", ".txt"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        note.to_owned()
+    } else {
+        format!("{note}.md")
+    };
+    let encoded = percent_encoding::utf8_percent_encode(&file, WIKILINK_NAME).to_string();
+    // `./` keeps a name with a colon (`Re: plans`) from reading as a scheme.
+    let relative = if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("./{encoded}")
+    };
+    resolve_link(document_url, &relative)
+}
+
+/// What a click on a `[[note#heading]]` wikilink in the web document at
+/// `document_url` does (devlog 217): the note's address ([`wikilink_url`])
+/// is fetched as [`web_link_action`] fetches a link, landing on `heading`;
+/// an empty note (`[[#heading]]`) or the document's own name jumps within
+/// it. `None` when the note has no address.
+pub(crate) fn wikilink_action(
+    document_url: &str,
+    note: &str,
+    heading: Option<&str>,
+    ctrl: bool,
+) -> Option<WebLinkAction> {
+    if note.trim().is_empty() {
+        return Some(WebLinkAction::InDocument(heading.map(str::to_owned)));
+    }
+    let address = wikilink_url(document_url, note)?;
+    Some(markdown_link_action(document_url, &address, heading, ctrl))
+}
+
 /// Read `reader` to its end, unless it holds more than `cap` bytes.
 pub(crate) fn read_capped(
     reader: impl Read,
@@ -234,19 +375,55 @@ pub(crate) fn fetch_markdown(url: &str) -> Result<String, FetchError> {
     decode_body(bytes)
 }
 
+/// Where a fetched document opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchTarget {
+    /// A tab of its own, or the tab already showing the address.
+    NewTab,
+    /// The tab that showed the document with this id (`Tab::id`) when the
+    /// link was clicked (devlog 217): the new document replaces it there,
+    /// as a step Back returns from. If no tab shows it any more (closed, or
+    /// gone on to another document), a new tab.
+    Tab(egui::Id),
+}
+
+/// A web document to read, and where it opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FetchRequest {
+    /// The address as the reader gave it, without its fragment.
+    pub(crate) url: String,
+    /// The `#fragment` to land on once the document is open.
+    pub(crate) fragment: Option<String>,
+    pub(crate) target: FetchTarget,
+}
+
+impl FetchRequest {
+    /// A request for `url` as the reader gave it, fragment and all.
+    pub(crate) fn new(url: &str, target: FetchTarget) -> Self {
+        let (address, fragment) = split_fragment(url.trim());
+        Self {
+            url: address.to_owned(),
+            fragment: fragment.map(str::to_owned),
+            target,
+        }
+    }
+}
+
 /// A finished fetch.
 pub(crate) struct FetchDone {
     /// The address as the reader gave it, without its fragment.
     pub(crate) url: String,
     /// The `#fragment` to land on once the document is open.
     pub(crate) fragment: Option<String>,
+    /// Where the document opens.
+    pub(crate) target: FetchTarget,
     pub(crate) result: Result<String, FetchError>,
 }
 
 /// A fetch in flight.
 struct Pending {
     id: u64,
-    url: String,
+    request: FetchRequest,
     started: Instant,
 }
 
@@ -271,24 +448,34 @@ impl Default for UrlFetches {
 }
 
 impl UrlFetches {
-    /// Fetch `url` (fragment and all, as the reader gave it) in the
-    /// background; `ctx` is asked to repaint when it is done.
-    pub(crate) fn start(&mut self, url: &str, ctx: &egui::Context) -> io::Result<()> {
-        let (address, fragment) = split_fragment(url.trim());
-        let address = address.to_owned();
-        let fragment = fragment.map(str::to_owned);
+    /// Fetch the document `request` names in the background; `ctx` is
+    /// asked to repaint when it is done. The same request while one is in
+    /// flight (a double click on a link) starts nothing.
+    pub(crate) fn start(&mut self, request: FetchRequest, ctx: &egui::Context) -> io::Result<()> {
+        if self
+            .pending
+            .iter()
+            .any(|pending| pending.request == request)
+        {
+            return Ok(());
+        }
         let id = self.next_id;
         self.next_id += 1;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let shown = address.clone();
+        let FetchRequest {
+            url,
+            fragment,
+            target,
+        } = request.clone();
         std::thread::Builder::new()
             .name("url-fetch".into())
             .spawn(move || {
-                let result = fetch_markdown(&raw_url(&address));
+                let result = fetch_markdown(&raw_url(&url));
                 let done = FetchDone {
-                    url: address,
+                    url,
                     fragment,
+                    target,
                     result,
                 };
                 let _ = tx.send((id, done));
@@ -296,7 +483,7 @@ impl UrlFetches {
             })?;
         self.pending.push(Pending {
             id,
-            url: shown,
+            request,
             started: Instant::now(),
         });
         Ok(())
@@ -312,7 +499,7 @@ impl UrlFetches {
     pub(crate) fn busy_name(&self) -> Option<String> {
         self.pending
             .first()
-            .map(|pending| url_file_name(&pending.url))
+            .map(|pending| url_file_name(&pending.request.url))
     }
 
     /// The fetches finished since the last call, and those given up on
@@ -331,8 +518,9 @@ impl UrlFetches {
             let expired = now.duration_since(pending.started) > FETCH_DEADLINE;
             if expired {
                 done.push(FetchDone {
-                    url: pending.url.clone(),
+                    url: pending.request.url.clone(),
                     fragment: None,
+                    target: pending.request.target,
                     result: Err(FetchError::Timeout),
                 });
             }
@@ -340,6 +528,61 @@ impl UrlFetches {
         });
         done
     }
+}
+
+/// Serve `pages` (path, Markdown) over HTTP on a local port until the test
+/// process ends, one connection per request; any other path is a 404.
+/// Returns the base address, `http://127.0.0.1:<port>`.
+#[cfg(test)]
+pub(crate) fn serve_pages(pages: &[(&str, &str)]) -> String {
+    use std::io::Write;
+    let pages: Vec<(String, String)> = pages
+        .iter()
+        .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+        .collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // The request head, up to its blank line.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head.split_whitespace().nth(1).unwrap_or_default();
+            let (status, body) = pages
+                .iter()
+                .find(|(page, _)| page == path)
+                .map_or(("404 Not Found", "nope"), |(_, body)| ("200 OK", body));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/markdown; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Poll `fetches` until `count` fetches are done, for at most ten seconds.
+#[cfg(test)]
+pub(crate) fn wait_for_fetches(fetches: &mut UrlFetches, count: usize) -> Vec<FetchDone> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut done = Vec::new();
+    while done.len() < count && Instant::now() < deadline {
+        done.extend(fetches.poll());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(done.len(), count, "fetches still pending");
+    done
 }
 
 #[cfg(test)]
@@ -463,6 +706,162 @@ mod tests {
     }
 
     #[test]
+    fn web_links_to_markdown_are_fetched_and_the_rest_go_to_the_browser() {
+        use WebLinkAction::{Browser, Fetch, InDocument};
+        let document = "https://example.com/docs/README.md";
+        let fetch = |url: &str, new_tab: bool, fragment: Option<&str>| Fetch {
+            url: url.to_owned(),
+            new_tab,
+            fragment: fragment.map(str::to_owned),
+        };
+
+        for ctrl in [false, true] {
+            // Relative and absolute Markdown files: fetched, into this tab
+            // on a plain click and a new one with Ctrl.
+            assert_eq!(
+                web_link_action("guide.md", document, ctrl),
+                fetch("https://example.com/docs/guide.md", ctrl, None)
+            );
+            assert_eq!(
+                web_link_action("../api/Setup.MARKDOWN#install", document, ctrl),
+                fetch(
+                    "https://example.com/api/Setup.MARKDOWN",
+                    ctrl,
+                    Some("install")
+                )
+            );
+            assert_eq!(
+                web_link_action("https://other.org/b.md?x=1#top", document, ctrl),
+                fetch("https://other.org/b.md?x=1", ctrl, Some("top"))
+            );
+            // Anything else goes to the browser, relative ones resolved.
+            assert_eq!(
+                web_link_action("page.html", document, ctrl),
+                Browser("https://example.com/docs/page.html".into())
+            );
+            assert_eq!(
+                web_link_action("img/logo.png", document, ctrl),
+                Browser("https://example.com/docs/img/logo.png".into())
+            );
+            assert_eq!(
+                web_link_action("https://other.org/x.html", document, ctrl),
+                Browser("https://other.org/x.html".into())
+            );
+            assert_eq!(
+                web_link_action("mailto:a@b.c", document, ctrl),
+                Browser("mailto:a@b.c".into())
+            );
+            // A fragment, or the document's own address, stays here.
+            assert_eq!(
+                web_link_action("#setup", document, ctrl),
+                InDocument(Some("setup".into()))
+            );
+            assert_eq!(web_link_action("#", document, ctrl), InDocument(None));
+            assert_eq!(
+                web_link_action("README.md#usage", document, ctrl),
+                InDocument(Some("usage".into()))
+            );
+            assert_eq!(
+                web_link_action("https://EXAMPLE.com/docs/README.md", document, ctrl),
+                InDocument(None)
+            );
+        }
+
+        // A GitHub page's links resolve against its raw text, and a link to
+        // the page itself, written either way, stays in it.
+        let github = "https://github.com/o/r/blob/main/README.md";
+        assert_eq!(
+            web_link_action("docs/intro.md", github, false),
+            fetch(
+                "https://raw.githubusercontent.com/o/r/main/docs/intro.md",
+                false,
+                None
+            )
+        );
+        assert_eq!(
+            web_link_action("README.md#build", github, false),
+            InDocument(Some("build".into()))
+        );
+        assert_eq!(
+            web_link_action("https://github.com/o/r/blob/main/README.md#x", github, true),
+            InDocument(Some("x".into()))
+        );
+    }
+
+    #[test]
+    fn wikilinks_name_a_markdown_file_next_to_the_web_document() {
+        let document = "https://example.com/docs/README.md";
+        assert_eq!(
+            wikilink_url(document, "guide").as_deref(),
+            Some("https://example.com/docs/guide.md")
+        );
+        assert_eq!(
+            wikilink_url(document, "My Notes").as_deref(),
+            Some("https://example.com/docs/My%20Notes.md")
+        );
+        assert_eq!(
+            wikilink_url(document, " sub/Deep Dive ").as_deref(),
+            Some("https://example.com/docs/sub/Deep%20Dive.md")
+        );
+        // A name with its extension keeps it; others get `.md`.
+        assert_eq!(
+            wikilink_url(document, "notes.markdown").as_deref(),
+            Some("https://example.com/docs/notes.markdown")
+        );
+        assert_eq!(
+            wikilink_url(document, "v1.2").as_deref(),
+            Some("https://example.com/docs/v1.2.md")
+        );
+        // Characters that would end the path, or start a scheme, are
+        // encoded or kept from it.
+        assert_eq!(
+            wikilink_url(document, "Re: 100% done?").as_deref(),
+            Some("https://example.com/docs/Re:%20100%25%20done%3F.md")
+        );
+        assert_eq!(
+            wikilink_url(document, "Über").as_deref(),
+            Some("https://example.com/docs/%C3%9Cber.md")
+        );
+        assert_eq!(wikilink_url(document, "  "), None);
+        assert_eq!(
+            wikilink_url(
+                "https://github.com/o/r/blob/main/docs/README.md",
+                "Setup Guide"
+            )
+            .as_deref(),
+            Some("https://raw.githubusercontent.com/o/r/main/docs/Setup%20Guide.md")
+        );
+
+        use WebLinkAction::{Fetch, InDocument};
+        assert_eq!(
+            wikilink_action(document, "My Notes", Some("Install steps"), false),
+            Some(Fetch {
+                url: "https://example.com/docs/My%20Notes.md".into(),
+                new_tab: false,
+                fragment: Some("Install steps".into()),
+            })
+        );
+        assert_eq!(
+            wikilink_action(document, "guide", None, true),
+            Some(Fetch {
+                url: "https://example.com/docs/guide.md".into(),
+                new_tab: true,
+                fragment: None,
+            })
+        );
+        // `[[#Heading]]` and the document's own name stay in it.
+        assert_eq!(
+            wikilink_action(document, "", Some("Setup"), false),
+            Some(InDocument(Some("Setup".into())))
+        );
+        assert_eq!(
+            wikilink_action(document, "README", Some("Usage"), true),
+            Some(InDocument(Some("Usage".into())))
+        );
+        assert_eq!(wikilink_action("not a url", "guide", None, false), None);
+    }
+
+    #[test]
     fn fragments_split_off_the_address() {
         assert_eq!(
             split_fragment("https://h/a.md#setup"),
@@ -560,5 +959,65 @@ mod tests {
             fetch_markdown(&format!("{base}/latin1.md")),
             Err(FetchError::NotUtf8)
         );
+    }
+
+    #[test]
+    fn fetches_two_pages_of_one_server_for_their_targets() {
+        let base = serve_pages(&[
+            ("/docs/a.md", "# A\n\nSee [B](b.md).\n"),
+            ("/docs/My%20Notes.md", "# B\n\n## Setup\n"),
+        ]);
+        let ctx = egui::Context::default();
+        let mut fetches = UrlFetches::default();
+        let a = format!("{base}/docs/a.md");
+        fetches
+            .start(FetchRequest::new(&a, FetchTarget::NewTab), &ctx)
+            .unwrap();
+        let done = wait_for_fetches(&mut fetches, 1);
+        assert_eq!(done[0].url, a);
+        assert_eq!(done[0].target, FetchTarget::NewTab);
+        let Ok(markdown) = &done[0].result else {
+            panic!("a.md was not read: {:?}", done[0].result.as_ref().err());
+        };
+        assert_eq!(markdown, "# A\n\nSee [B](b.md).\n");
+
+        // The second page, from a wikilink in the first, for the tab the
+        // click came from; started twice (a double click), read once.
+        let Some(WebLinkAction::Fetch { url, fragment, .. }) =
+            wikilink_action(&a, "My Notes", Some("Setup"), false)
+        else {
+            panic!("the wikilink is not fetched");
+        };
+        let tab = egui::Id::unique("tab showing a.md");
+        let request = FetchRequest {
+            url,
+            fragment,
+            target: FetchTarget::Tab(tab),
+        };
+        fetches.start(request.clone(), &ctx).unwrap();
+        fetches.start(request, &ctx).unwrap();
+        assert_eq!(fetches.busy_name().as_deref(), Some("My Notes.md"));
+        let done = wait_for_fetches(&mut fetches, 1);
+        assert_eq!(done[0].url, format!("{base}/docs/My%20Notes.md"));
+        assert_eq!(done[0].fragment.as_deref(), Some("Setup"));
+        assert_eq!(done[0].target, FetchTarget::Tab(tab));
+        assert_eq!(done[0].result, Ok("# B\n\n## Setup\n".to_owned()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(fetches.poll().is_empty(), "the double click read it twice");
+        assert!(!fetches.is_busy());
+
+        // A missing page is an error for its target.
+        fetches
+            .start(
+                FetchRequest::new(&format!("{base}/docs/c.md"), FetchTarget::Tab(tab)),
+                &ctx,
+            )
+            .unwrap();
+        let done = wait_for_fetches(&mut fetches, 1);
+        assert_eq!(done[0].target, FetchTarget::Tab(tab));
+        assert!(matches!(
+            done[0].result,
+            Err(FetchError::Status { code: 404, .. })
+        ));
     }
 }
