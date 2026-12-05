@@ -17,11 +17,14 @@
 | Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
-| Ctrl+S | Save the active tab (Edit mode) |
+| Ctrl+Alt+E | Toggle Split: the editor beside the live preview |
+| Ctrl+S | Save the active tab (Edit or Split mode) |
 | Ctrl+Shift+Enter | Open the active file in a text editor (`$VISUAL`, else the system's) |
 | Ctrl+Shift+P | Print: open the document in the browser with its print dialog |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
+
+In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor.
 
 ## Quick Open
 
@@ -49,6 +52,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+Click link | Open link in new tab (a link to a web `.md` / `.markdown` file too, read from the web) |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
+| Ctrl+B | Bookmark the line at the top of the window (Navigate → Bookmarks and the outline list them) |
 
 Navigate → Fold All Sections folds every heading's section (the top headings stay, the one you were reading under near the top); Navigate → Unfold All Sections opens them again.
 
