@@ -37,6 +37,13 @@ impl FoldMemory {
         Self { entries }
     }
 
+    /// Forget the documents `exists` says are gone (devlog 206): a deleted
+    /// file's folds would otherwise stay until the cap dropped them. The
+    /// order of the rest is kept.
+    pub fn forget_missing(&mut self, exists: impl Fn(&Path) -> bool) {
+        self.entries.retain(|entry| exists(&entry.path));
+    }
+
     /// The entries to save, most recently used first.
     pub fn saved(&self) -> Vec<FoldEntry> {
         self.entries.clone()
@@ -101,6 +108,17 @@ mod tests {
         memory.record(Path::new("/a.md"), &[]);
         assert_eq!(memory.get(Path::new("/a.md")), None);
         assert_eq!(memory.len(), 1);
+    }
+
+    #[test]
+    fn missing_documents_are_forgotten_in_order() {
+        let mut memory = FoldMemory::default();
+        for name in ["/a.md", "/gone.md", "/b.md", "/also-gone.md"] {
+            memory.record(Path::new(name), &[(1, false)]);
+        }
+        memory.forget_missing(|path| !path.to_string_lossy().contains("gone"));
+        let kept: Vec<PathBuf> = memory.saved().into_iter().map(|e| e.path).collect();
+        assert_eq!(kept, vec![PathBuf::from("/b.md"), PathBuf::from("/a.md")]);
     }
 
     #[test]

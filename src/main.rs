@@ -811,6 +811,13 @@ fn outline_panel_shown(
     backlink_rows: bool,
 ) -> bool {
     show_outline && has_headings.is_some_and(|headings| headings || backlink_rows)
+/// The fold memory saved in the session state, without the documents that
+/// no longer exist (devlog 206). A GVFS path is kept unchecked, as the note
+/// walk leaves those alone: a network mount can be slow to answer.
+fn restored_fold_memory(saved: Vec<fold_memory::FoldEntry>) -> fold_memory::FoldMemory {
+    let mut memory = fold_memory::FoldMemory::from_saved(saved);
+    memory.forget_missing(|path| is_gvfs_path(path) || path.exists());
+    memory
 }
 
 /// Folds across documents and restarts (devlog 200): remember the folds of
@@ -6941,9 +6948,7 @@ impl MarkdownApp {
             folder_search: folder_search::FolderSearchState::default(),
             backlinks: backlinks::BacklinksState::default(),
             link_preview: link_preview::LinkPreviewState::default(),
-            fold_memory: fold_memory::FoldMemory::from_saved(
-                persisted.fold_states.unwrap_or_default(),
-            ),
+            fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -17954,6 +17959,36 @@ mod tests {
             "the outline is off"
         );
         assert!(!outline_panel_shown(true, None, true), "no tab");
+    fn a_deleted_documents_folds_are_forgotten_at_start() {
+        let dir = std::env::temp_dir().join(format!("mdv-fold-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("kept.md");
+        let gone = dir.join("gone.md");
+        fs::write(&kept, "# Kept\n").unwrap();
+        fs::write(&gone, "# Gone\n").unwrap();
+        let mut memory = fold_memory::FoldMemory::default();
+        memory.record(&kept, &[(1, false)]);
+        memory.record(&gone, &[(2, true)]);
+        // A GVFS path is never checked, so it stays.
+        let remote = PathBuf::from("/run/user/1000/gvfs/sftp:host=x/notes.md");
+        memory.record(&remote, &[(3, false)]);
+        fs::remove_file(&gone).unwrap();
+
+        let restored = restored_fold_memory(memory.saved());
+        assert!(
+            restored.get(&kept).is_some(),
+            "an existing document keeps its folds"
+        );
+        assert!(
+            restored.get(&gone).is_none(),
+            "a deleted document's folds are forgotten"
+        );
+        assert!(
+            restored.get(&remote).is_some(),
+            "a network path is not checked"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
