@@ -18367,7 +18367,7 @@ mod tests {
         assert!(unsaved_tabs_for(&tabs, forward).is_empty());
 
         // A closed tab's id names nothing.
-        let gone = egui::Id::new("gone");
+        let gone = egui::Id::unique("gone");
         assert!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(gone)).is_empty());
 
         // Standard input has nothing to save, so nothing to ask about.
@@ -18409,7 +18409,7 @@ mod tests {
     #[test]
     fn the_unsaved_question_names_the_document_and_what_happens_next() {
         let one = ["notes.md".to_owned()];
-        let id = egui::Id::new("t");
+        let id = egui::Id::unique("t");
         assert_eq!(
             unsaved_prompt_text(&one, AfterPrompt::CloseTab(id)),
             "Save changes to notes.md before closing?"
