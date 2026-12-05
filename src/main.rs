@@ -16790,7 +16790,8 @@ mod tests {
 
     #[test]
     fn fold_all_keeps_the_heading_that_stays_visible() {
-        let markdown = "# Guide\n\nIntro.\n\n## Install\n\n### Deep\n\ntext\n\n# Next\n\n## Usage\n";
+        let markdown =
+            "# Guide\n\nIntro.\n\n## Install\n\n### Deep\n\ntext\n\n# Next\n\n## Usage\n";
         let headers = parse_headers(markdown).outline_headers;
         let titles: Vec<_> = headers.iter().map(|h| h.title.as_str()).collect();
         assert_eq!(titles, ["Guide", "Install", "Deep", "Next", "Usage"]);

@@ -685,7 +685,10 @@ fn fold_all_closes_every_section_and_unfold_all_opens_them() {
 
     cache.queue_fold_all(false);
     let folded = settle(&ctx, &mut cache, md, view);
-    assert!(folded.has("Guide") && folded.has("Next"), "top headings stay");
+    assert!(
+        folded.has("Guide") && folded.has("Next"),
+        "top headings stay"
+    );
     assert!(!folded.has("Intro text") && !folded.has("Next text"));
     assert!(!folded.has("Install"), "a nested heading is folded away");
 
@@ -694,6 +697,9 @@ fn fold_all_closes_every_section_and_unfold_all_opens_them() {
     let unfolded = settle(&ctx, &mut cache, md, view);
     assert!(unfolded.has("Intro text") && unfolded.has("Install text"));
     assert!(unfolded.has("Next text") && unfolded.has("More info"));
-    assert!(!unfolded.has("Hidden body text"), "the details block kept its state");
+    assert!(
+        !unfolded.has("Hidden body text"),
+        "the details block kept its state"
+    );
     assert!(cache.fold_states().is_empty(), "back to the defaults");
 }
