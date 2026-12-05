@@ -5,7 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **A deleted document's folds are forgotten (#PR).** The viewer kept the folds of a deleted file in its settings until 200 newer documents pushed them out. It now drops them the next time it starts.
+- **A deleted document's folds are forgotten (#398).** The viewer kept the folds of a deleted file in its settings until 200 newer documents pushed them out. It now drops them the next time it starts.
 - **"Linked from" stays inside a narrow outline (#397).** With the outline dragged narrow, the "Linked from" and "Unlinked mentions" lists ran past the panel and their Link buttons ended up out of sight. The headers now end in "…", and a row shows only the buttons it has room for, "All N" first to go.
 - **Long note names no longer run under the Link buttons (#396).** Under "Unlinked mentions", a note with a long file name ran under its "Link" and "All N" buttons. The name now ends in "…" before them; the full path shows on hover.
 - **Code blocks tagged with a language's full name are highlighted properly (#385).** A block fenced as ```` ```rust ````, ```` ```python ```` or ```` ```javascript ```` got only a rough highlighting, while ```` ```rs ```` or ```` ```py ```` got the full one. Both now get the full one, in the chosen code theme.
