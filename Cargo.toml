@@ -78,6 +78,9 @@ url = "2.5"
 percent-encoding = "2.3"
 # Line diff of a reloaded document: keeps the reader in place, marks changes (devlog 157).
 similar = "3.2"
+# Open a web address as a document (devlog 212). Already in the graph through
+# egui_extras' http loader; the version is the locked one.
+ehttp = "0.7.3"
 
 # In-process XDG portal probe for the file picker (#206). zbus is already in the
 # graph via accesskit_unix; this only adds the blocking API on top.

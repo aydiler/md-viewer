@@ -38,6 +38,7 @@ mod link_preview;
 mod print_pdf;
 mod reload_diff;
 mod system_fonts;
+mod url_fetch;
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
     FontScope, TextSizeClass,
@@ -930,7 +931,7 @@ fn startup_explorer_root(
     let (cli_folder, cli_file, first_tab) = match target {
         StartupTarget::Folder(folder) => (Some(folder.as_path()), None, first_tab),
         StartupTarget::File(path) => (None, Some(path.as_path()), first_tab),
-        StartupTarget::Stdin(_) => (None, None, None),
+        StartupTarget::Stdin(_) | StartupTarget::Url(_) => (None, None, None),
         StartupTarget::Session => (None, None, first_tab),
     };
     initial_explorer_root(closed, cli_folder, cli_file, saved_root, first_tab)
@@ -3452,6 +3453,46 @@ fn is_stdin_document(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new(STDIN_DOCUMENT_NAME))
 }
 
+/// Start and end of the file name of a web document's pseudo path
+/// (devlog 212): `<url-…>`, with a hash of the address between them, so two
+/// web documents get two paths (tabs, egui ids and history steps go by
+/// path). Like `<stdin>`, no file of that name is read or written.
+const URL_DOCUMENT_PREFIX: &str = "<url-";
+const URL_DOCUMENT_SUFFIX: &str = ">";
+
+/// The pseudo file name of the web document at `url`: FNV-1a of the
+/// address, stable across runs.
+fn url_document_name(url: &str) -> String {
+    let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{URL_DOCUMENT_PREFIX}{hash:016x}{URL_DOCUMENT_SUFFIX}")
+}
+
+fn is_url_document(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            name.starts_with(URL_DOCUMENT_PREFIX) && name.ends_with(URL_DOCUMENT_SUFFIX)
+        })
+}
+
+/// Whether `path` is the pseudo path of a document with no file on disk:
+/// standard input or a web address.
+fn is_virtual_document(path: &Path) -> bool {
+    is_stdin_document(path) || is_url_document(path)
+}
+
+/// A document kept in memory because no file holds it (devlog 212): the
+/// Markdown read from standard input, or fetched from `url`.
+#[derive(Clone, Debug)]
+struct VirtualDocument {
+    markdown: String,
+    /// The web address it was read from, as the reader gave it; `None` for
+    /// standard input.
+    url: Option<String>,
+}
+
 /// How a tab shows its document (devlog 213): the rendered preview, the
 /// raw Markdown in an editor, or both side by side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3757,10 +3798,11 @@ struct Tab {
     /// source byte that opens the top row and how far the pane top is below
     /// that row. Leaving Edit mode anchors the preview there.
     edit_top: Option<(usize, f32)>,
-    /// The Markdown of a tab opened from standard input (`md-viewer -`),
-    /// kept so Back can return to it after a link was followed: it exists
-    /// nowhere else. `None` for tabs opened from a file.
-    stdin_markdown: Option<String>,
+    /// The document of a tab opened from standard input (`md-viewer -`) or
+    /// a web address (devlog 212), kept so Back can return to it after a
+    /// link was followed: it exists nowhere else. `None` for tabs opened
+    /// from a file. A tab holds at most one, at its own pseudo path.
+    virtual_doc: Option<VirtualDocument>,
 }
 
 impl Tab {
@@ -3783,19 +3825,76 @@ impl Tab {
     /// and it is not watched, saved in the session or added to Recent Files.
     fn from_stdin(markdown: &str, base_dir: &Path) -> Self {
         let mut tab = Self::with_content(base_dir.join(STDIN_DOCUMENT_NAME), markdown.to_owned());
-        tab.stdin_markdown = Some(markdown.to_owned());
+        tab.virtual_doc = Some(VirtualDocument {
+            markdown: markdown.to_owned(),
+            url: None,
+        });
+        tab
+    }
+
+    /// A tab for Markdown read from the web address `url` (devlog 212),
+    /// backed like the standard-input tab: its pseudo path
+    /// `<base_dir>/<url-…>` is never read or written, and it is not watched,
+    /// saved in the session or added to Recent Files. Relative links and
+    /// images resolve against the address's folder (`base_uri`); its links
+    /// are left to the renderer except `#fragment`s, so a relative link opens
+    /// the web address it resolves to (`url_fetch::resolve_link`).
+    fn from_url(url: &str, markdown: &str, base_dir: &Path) -> Self {
+        let path = base_dir.join(url_document_name(url));
+        let mut tab = Self::with_content(path, markdown.to_owned());
+        tab.virtual_doc = Some(VirtualDocument {
+            markdown: markdown.to_owned(),
+            url: Some(url.to_owned()),
+        });
+        // `with_content` could not know the address.
+        tab.base_uri = tab.document_base_uri();
         tab
     }
 
     /// Whether the document shown is the one read from standard input.
     fn is_stdin(&self) -> bool {
-        self.stdin_markdown.is_some() && is_stdin_document(&self.path)
+        self.virtual_doc
+            .as_ref()
+            .is_some_and(|doc| doc.url.is_none())
+            && is_stdin_document(&self.path)
+    }
+
+    /// The web address of the document shown, if it was read from one.
+    fn source_url(&self) -> Option<&str> {
+        self.virtual_doc
+            .as_ref()
+            .and_then(|doc| doc.url.as_deref())
+            .filter(|_| is_url_document(&self.path))
+    }
+
+    /// Whether the document shown has no file on disk (standard input or a
+    /// web address): no Edit mode, reload, watch or save, and it is not
+    /// saved in the session or the recent files.
+    fn is_virtual(&self) -> bool {
+        self.is_stdin() || self.source_url().is_some()
+    }
+
+    /// Where the document shown lives, for the top bar and the tab's hover
+    /// text: its web address, or its path.
+    fn location(&self) -> String {
+        self.source_url()
+            .map_or_else(|| self.path.display().to_string(), str::to_owned)
+    }
+
+    /// What relative links and images resolve against: the web document's
+    /// folder, else the file's.
+    fn document_base_uri(&self) -> String {
+        match self.source_url() {
+            Some(url) => url_fetch::url_base(&url_fetch::raw_url(url)),
+            None => Self::compute_base_uri(&self.path),
+        }
     }
 
     /// Whether the document shown is a file that exists: those are watched
-    /// and saved in the session. Standard input and deleted files are not.
+    /// and saved in the session. Standard input, web documents and deleted
+    /// files are not.
     fn has_file(&self) -> bool {
-        !self.is_stdin() && self.path.exists()
+        !self.is_virtual() && self.path.exists()
     }
 
     /// Whether a reload changed the document since the tab was last shown:
@@ -3829,6 +3928,7 @@ impl Tab {
             parse_document_with_stats(&content, &path);
         let content_lines = content.lines().count();
         let base_uri = Self::compute_base_uri(&path);
+        let local_links = document_link_hooks(&path, local_links);
 
         let mut cache = CommonMarkCache::default();
         for link in &local_links {
@@ -3890,7 +3990,7 @@ impl Tab {
             pre_edit_view_content_height: 0.0,
             pending_edit_target: None,
             edit_top: None,
-            stdin_markdown: None,
+            virtual_doc: None,
         }
     }
 
@@ -3927,11 +4027,11 @@ impl Tab {
     }
 
     /// Switch to Preview, Edit or Split mode (DSH-better-sidebar-style mode
-    /// toggle), keeping the text at the top of the pane. Standard input has
-    /// no file to edit and save, so it stays in Preview.
+    /// toggle), keeping the text at the top of the pane. Standard input and
+    /// web documents have no file to edit and save, so they stay in Preview.
     fn set_view_mode(&mut self, to: ViewMode) {
         let from = self.view_mode;
-        if from == to || (to.is_editing() && self.is_stdin()) {
+        if from == to || (to.is_editing() && self.is_virtual()) {
             return;
         }
         self.reload_anchor = None;
@@ -4118,6 +4218,9 @@ impl Tab {
         if self.is_stdin() {
             return STDIN_TAB_TITLE.to_string();
         }
+        if let Some(url) = self.source_url() {
+            return url_fetch::url_file_name(url);
+        }
         self.path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -4130,8 +4233,8 @@ impl Tab {
     /// the scroll position (devlog 157). Returns the change when the text
     /// changed.
     fn reload(&mut self) -> io::Result<Option<TextChange>> {
-        // Nothing on disk to reload standard input from.
-        if self.is_stdin() {
+        // Nothing on disk to reload standard input or a web document from.
+        if self.is_virtual() {
             return Ok(None);
         }
         let content = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
@@ -4398,11 +4501,17 @@ impl Tab {
     /// On success `saved_content` is refreshed so the buffer is no longer
     /// dirty.
     fn save_to_disk(&mut self) -> io::Result<()> {
-        // Never create a `<stdin>` file next to the user's documents.
-        if self.is_stdin() {
+        // Never create a `<stdin>` or `<url-…>` file next to the user's
+        // documents.
+        if self.is_virtual() {
+            let what = if self.is_stdin() {
+                "standard input"
+            } else {
+                "a web document"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "standard input has no file to save to",
+                format!("{what} has no file to save to"),
             ));
         }
         let tmp = PathBuf::from(format!(
@@ -4529,13 +4638,14 @@ impl Tab {
     }
 
     fn load_file(&mut self, path: &Path) -> io::Result<()> {
-        // Back to the document read from standard input: it is kept in
-        // memory, and it is read-only even if Back came from Edit mode.
+        // Back to the document read from standard input or the web: it is
+        // kept in memory, and it is read-only even if Back came from Edit
+        // mode.
         if let Some(markdown) = self
-            .stdin_markdown
+            .virtual_doc
             .as_ref()
-            .filter(|_| is_stdin_document(path))
-            .cloned()
+            .filter(|_| is_virtual_document(path))
+            .map(|doc| doc.markdown.clone())
         {
             self.apply_loaded_content(path.to_path_buf(), markdown, true);
             self.view_mode = ViewMode::Preview;
@@ -4552,7 +4662,7 @@ impl Tab {
         // carries the folds over the new cache, so they are still there to
         // save even when the tab is not shown before then.
         let kept_folds = if reset_scroll {
-            if !self.folds_wanted && !self.is_stdin() {
+            if !self.folds_wanted && !self.is_virtual() {
                 self.left_folds
                     .push((self.path.clone(), self.cache.fold_states().to_vec()));
             }
@@ -4584,10 +4694,11 @@ impl Tab {
             // Another document; a reload keeps its heading until measured.
             self.active_header = None;
         }
-        self.base_uri = Self::compute_base_uri(&self.path);
+        self.base_uri = self.document_base_uri();
 
         let (parsed, local_links, details_hidden, stats) =
             parse_document_with_stats(&self.content, &self.path);
+        let local_links = document_link_hooks(&self.path, local_links);
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
         self.words_dirty = false;
@@ -5446,6 +5557,49 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
     }
     links.add_wikilinks(content);
     links.finish()
+}
+
+/// Rewrite this frame's `OpenUrl` commands for links clicked in a document
+/// (devlog 212). In a web document (`document_url`), a relative destination
+/// becomes the address it names there (`url_fetch::resolve_link`): the
+/// renderer hands an unhooked link's destination to the browser as written.
+/// With Ctrl held, a command for an `http(s)` Markdown file is taken out and
+/// its address returned, to open in a tab of its own; the browser gets the
+/// rest.
+fn redirect_link_opens(
+    commands: &mut Vec<egui::OutputCommand>,
+    document_url: Option<&str>,
+    ctrl_held: bool,
+) -> Vec<String> {
+    let mut opened = Vec::new();
+    commands.retain_mut(|command| {
+        let egui::OutputCommand::OpenUrl(open) = command else {
+            return true;
+        };
+        if let Some(resolved) =
+            document_url.and_then(|document| url_fetch::resolve_link(document, &open.url))
+        {
+            open.url = resolved;
+        }
+        if ctrl_held && url_fetch::is_markdown_url(&open.url) {
+            opened.push(open.url.clone());
+            return false;
+        }
+        true
+    });
+    opened
+}
+
+/// The link hooks of the document at `path`: all of `links`, but for a web
+/// document (devlog 212) only its `#fragment`s. Its other links name web
+/// addresses, not files next to the pseudo path: they are left to the
+/// renderer, and a click resolves them against the address
+/// (`redirect_link_opens`).
+fn document_link_hooks(path: &Path, mut links: Vec<String>) -> Vec<String> {
+    if is_url_document(path) {
+        links.retain(|link| link.starts_with('#'));
+    }
+    links
 }
 
 /// The outline and the link hooks of a document from one parse. Loading a
@@ -6384,11 +6538,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(version)]
 #[command(about = "A lightweight markdown viewer", long_about = None)]
 struct Args {
-    /// Markdown file or folder to open, or `-` to read Markdown from standard input
+    /// Markdown file or folder to open, `-` to read Markdown from standard input,
+    /// or an http(s):// address to read it from the web
     ///
     /// A folder becomes the Explorer root and opens its README, if it has one.
     /// Relative links and images in Markdown read from standard input resolve
-    /// against the current directory.
+    /// against the current directory; in a web document, against its address.
+    /// GitHub file pages and gists are read from their raw text.
     #[arg(value_name = "PATH")]
     file: Option<PathBuf>,
 
@@ -6405,6 +6561,23 @@ struct Args {
     no_detach: bool,
 }
 
+/// File → Open URL…'s dialog (devlog 212).
+#[derive(Default)]
+struct OpenUrlDialog {
+    open: bool,
+    /// The address typed so far; kept when the dialog is cancelled.
+    text: String,
+    /// Give the field the keyboard on the next frame.
+    focus: bool,
+}
+
+impl OpenUrlDialog {
+    fn show(&mut self) {
+        self.open = true;
+        self.focus = true;
+    }
+}
+
 /// What the command line asks md-viewer to open.
 #[derive(Debug, PartialEq)]
 enum StartupTarget {
@@ -6417,6 +6590,9 @@ enum StartupTarget {
     Folder(PathBuf),
     /// `-`: the Markdown read from standard input.
     Stdin(String),
+    /// An `http://` or `https://` address: read in the background and
+    /// shown in a tab like standard input (devlog 212).
+    Url(String),
 }
 
 fn is_stdin_arg(path: &Path) -> bool {
@@ -6429,6 +6605,9 @@ fn startup_target(path: Option<&Path>, stdin_markdown: Option<String>) -> Startu
         None => StartupTarget::Session,
         Some(path) if is_stdin_arg(path) => {
             StartupTarget::Stdin(stdin_markdown.unwrap_or_default())
+        }
+        Some(path) if path.to_str().is_some_and(url_fetch::is_web_url) => {
+            StartupTarget::Url(path.to_string_lossy().trim().to_owned())
         }
         Some(path) if path.is_dir() => {
             StartupTarget::Folder(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
@@ -6957,6 +7136,10 @@ struct MarkdownApp {
     export_rx: Option<(ExportKind, mpsc::Receiver<Result<PathBuf, String>>)>,
     /// The last export that finished, shown in the top bar for a while.
     export_done: Option<(ExportKind, PathBuf, Instant)>,
+    /// Web documents being read on `url-fetch` threads (devlog 212).
+    url_fetches: url_fetch::UrlFetches,
+    /// File → Open URL…'s dialog.
+    open_url_dialog: OpenUrlDialog,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
     /// lightbox backdrop and the drop overlay cover exactly this area; egui
@@ -7194,6 +7377,9 @@ impl MarkdownApp {
             tabs
         } else if let StartupTarget::Stdin(markdown) = &target {
             vec![Tab::from_stdin(markdown, &stdin_base_dir())]
+        } else if let StartupTarget::Url(_) = &target {
+            // The tab opens once the document is read (`poll_url_fetches`).
+            Vec::new()
         } else if let Some(paths) = persisted.open_tabs {
             // Restore previous session tabs, each where it was read (devlog
             // 192).
@@ -7314,6 +7500,8 @@ impl MarkdownApp {
             error_message: startup_error,
             launch_errors: mpsc::channel(),
             export_rx: None,
+            url_fetches: url_fetch::UrlFetches::default(),
+            open_url_dialog: OpenUrlDialog::default(),
             export_done: None,
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
@@ -7383,6 +7571,8 @@ impl MarkdownApp {
             }
             // Standard input cannot be opened again, so it is not recent.
             StartupTarget::Stdin(_) | StartupTarget::Session => {}
+            // Nor is a web document a file to list there.
+            StartupTarget::Url(url) => app.start_url_fetch(url, &cc.egui_ctx),
         }
 
         if watch {
@@ -7540,10 +7730,8 @@ impl MarkdownApp {
     /// What the export of the active tab needs from it, off the UI thread.
     fn active_export_input(&self) -> Option<export_html::ExportInput> {
         let tab = self.tabs.get(self.active_tab)?;
-        let title = if tab.is_stdin() {
-            tab.document_title
-                .clone()
-                .unwrap_or_else(|| "stdin".to_owned())
+        let title = if tab.is_virtual() {
+            tab.document_title.clone().unwrap_or_else(|| tab.title())
         } else {
             export_html::page_title(tab.document_title.as_deref(), &tab.path)
         };
@@ -7562,11 +7750,16 @@ impl MarkdownApp {
     fn ask_export_path(&mut self, kind: SaveKind) -> Option<PathBuf> {
         let tab = self.tabs.get(self.active_tab)?;
         let initial_dir = tab.path.parent().map(Path::to_path_buf);
-        let file_name = match (kind, tab.is_stdin()) {
-            (SaveKind::Html, true) => "stdin.html".to_owned(),
-            (SaveKind::Pdf, true) => "stdin.pdf".to_owned(),
-            (SaveKind::Html, false) => export_html::default_export_name(&tab.path),
-            (SaveKind::Pdf, false) => print_pdf::default_pdf_name(&tab.path),
+        // Standard input and a web document are named by their title:
+        // `stdin.html`, `README.html`.
+        let named = if tab.is_virtual() {
+            PathBuf::from(tab.title())
+        } else {
+            tab.path.clone()
+        };
+        let file_name = match kind {
+            SaveKind::Html => export_html::default_export_name(&named),
+            SaveKind::Pdf => print_pdf::default_pdf_name(&named),
         };
         match pick_save_file(initial_dir.as_deref(), &file_name, kind) {
             Ok(out) => out,
@@ -7653,7 +7846,7 @@ impl MarkdownApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        if tab.is_stdin() || !tab.shows_preview() {
+        if tab.is_virtual() || !tab.shows_preview() {
             return;
         }
         let source = tab.reading_place().map_or(0, |place| place.source);
@@ -7735,6 +7928,64 @@ impl MarkdownApp {
 
     fn open_in_new_tab(&mut self, path: PathBuf) {
         self.open_in_new_tab_with_fragment(path, None);
+    }
+
+    /// Read the web document at `url` in the background (devlog 212); it
+    /// opens in a tab when it arrives (`poll_url_fetches`).
+    fn start_url_fetch(&mut self, url: &str, ctx: &egui::Context) {
+        if let Err(error) = self.url_fetches.start(url, ctx) {
+            self.error_message = Some(format!("Unable to open {url}: {error}"));
+        }
+    }
+
+    /// Open the web documents read since the last frame, and report those
+    /// that could not be.
+    fn poll_url_fetches(&mut self, ctx: &egui::Context) {
+        for done in self.url_fetches.poll() {
+            match done.result {
+                Ok(markdown) => self.open_url_tab(&done.url, markdown, done.fragment.as_deref()),
+                Err(error) => {
+                    self.error_message = Some(format!("Unable to open {}: {error}", done.url));
+                }
+            }
+        }
+        if self.url_fetches.is_busy() {
+            // The deadline is checked here, even without a repaint from the
+            // worker.
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// Show the Markdown read from `url` in a tab: the tab already showing
+    /// that address takes the new text (opening it again reads it again),
+    /// else a new tab. A `fragment` lands on its heading.
+    fn open_url_tab(&mut self, url: &str, markdown: String, fragment: Option<&str>) {
+        let index = if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.source_url() == Some(url))
+        {
+            let tab = &mut self.tabs[index];
+            if let Some(doc) = tab.virtual_doc.as_mut() {
+                doc.markdown = markdown;
+            }
+            let path = tab.path.clone();
+            if let Err(error) = tab.load_file(&path) {
+                self.error_message = Some(format!("Unable to open {url}: {error}"));
+                return;
+            }
+            index
+        } else {
+            self.tabs
+                .push(Tab::from_url(url, &markdown, &stdin_base_dir()));
+            self.tabs.len() - 1
+        };
+        if let Some(fragment) = fragment {
+            apply_fragment_navigation(&mut self.tabs[index], fragment);
+        }
+        self.active_tab = index;
+        self.title_dirty = true;
+        self.refresh_open_tab_paths();
     }
 
     /// Open a document in its own tab, optionally landing on the heading a
@@ -8220,9 +8471,10 @@ impl MarkdownApp {
         let Some(rx) = &self.watcher_rx else {
             // Attempt recovery if watching is enabled and there's something to watch
             // Check actual tabs and explorer root, not watched_paths (which may be empty after failure)
-            // A stdin tab has no file: alone, it would only exhaust the retries.
+            // A stdin or web tab has no file: alone, it would only exhaust
+            // the retries.
             let has_watchable =
-                self.tabs.iter().any(|tab| !tab.is_stdin()) || self.file_explorer.root.is_some();
+                self.tabs.iter().any(|tab| !tab.is_virtual()) || self.file_explorer.root.is_some();
             if self.watch_enabled && has_watchable {
                 if let Some(attempt) = next_watcher_retry(self.watcher_retry_count) {
                     self.watcher_retry_count = attempt;
@@ -8762,19 +9014,21 @@ impl MarkdownApp {
             &self
                 .tabs
                 .iter()
-                .map(|tab| (tab.title(), (!tab.is_stdin()).then_some(tab.path.as_path())))
+                .map(|tab| {
+                    (
+                        tab.title(),
+                        (!tab.is_virtual()).then_some(tab.path.as_path()),
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
-        let paths: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|tab| tab.path.display().to_string())
-            .collect();
-        // The file behind each tab; standard input has none.
+        let paths: Vec<String> = self.tabs.iter().map(Tab::location).collect();
+        // The file behind each tab; standard input and web documents have
+        // none.
         let files: Vec<Option<PathBuf>> = self
             .tabs
             .iter()
-            .map(|tab| (!tab.is_stdin()).then(|| tab.path.clone()))
+            .map(|tab| (!tab.is_virtual()).then(|| tab.path.clone()))
             .collect();
 
         let tab_count = tab_info.len();
@@ -8942,11 +9196,12 @@ impl MarkdownApp {
             // in the tab bar (DSH-better-sidebar editor-header placement).
             // Borderless on purpose: the tab bar strip already carries a
             // border, so only the filled active segment provides the frame.
-            // Standard input is read-only, so it has no toggle.
+            // Standard input and web documents are read-only, so they have
+            // no toggle.
             if let Some(tab) = self
                 .tabs
                 .get_mut(self.active_tab)
-                .filter(|tab| !tab.is_stdin())
+                .filter(|tab| !tab.is_virtual())
             {
                 ui.add_space(8.0);
                 ui.separator();
@@ -9118,10 +9373,10 @@ impl MarkdownApp {
         // An outline row's "Copy Link to Heading" (false) or "Copy Link with
         // File" (true), devlog 188.
         let mut copy_link: Option<(usize, bool)> = None;
-        let link_with_file = !tab.is_stdin();
+        let link_with_file = !tab.is_virtual();
         // The document's bookmarks (devlog 211): a row jumps, its menu
         // removes it (index, remove).
-        let bookmark_labels: Vec<String> = if tab.is_stdin() {
+        let bookmark_labels: Vec<String> = if tab.is_virtual() {
             Vec::new()
         } else {
             self.bookmarks
@@ -9574,7 +9829,7 @@ impl MarkdownApp {
         let document = self
             .tabs
             .get(self.active_tab)
-            .filter(|tab| !tab.is_stdin())
+            .filter(|tab| !tab.is_virtual())
             .map(|tab| (tab.path.clone(), tab.document_title.clone()));
         let key = self
             .file_explorer
@@ -10300,6 +10555,7 @@ impl MarkdownApp {
         if tab.resolve_wikilinks(&self.file_explorer) && self.file_explorer.request_folder_notes() {
             ui.ctx().request_repaint();
         }
+        let document_url = tab.source_url().map(str::to_owned);
         let mut source_file = None;
         if let Some(clicked_link) = tab.check_link_hooks() {
             // Split mode with unsaved edits (devlog 213): a link to another
@@ -10345,6 +10601,15 @@ impl MarkdownApp {
         }
         if let Some((path, line)) = source_file {
             self.open_source_file(path, line, ui.ctx());
+        }
+        // Links the renderer handed to the browser this frame (devlog 212):
+        // a relative one in a web document gets its absolute address, and
+        // Ctrl+Click on a web Markdown file opens it here instead.
+        let web_documents = ui.ctx().output_mut(|output| {
+            redirect_link_opens(&mut output.commands, document_url.as_deref(), ctrl_held)
+        });
+        for url in web_documents {
+            self.start_url_fetch(&url, ui.ctx());
         }
 
         if let Some(error) = navigation_error {
@@ -10820,6 +11085,88 @@ impl MarkdownApp {
         }
 
         action
+    }
+
+    /// File → Open URL…'s dialog (devlog 212): an address field with Open
+    /// and Cancel; Enter opens, Esc cancels. Returns the address to open,
+    /// which the caller fetches after the UI pass.
+    fn render_open_url_dialog(&mut self, ctx: &egui::Context) -> Option<String> {
+        if !self.open_url_dialog.open {
+            return None;
+        }
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        let valid = url_fetch::is_web_url(&self.open_url_dialog.text);
+        egui::Window::new("Open URL")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
+            .show(ctx, |ui| {
+                ui.label("Address of a Markdown document (http:// or https://):");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.open_url_dialog.text)
+                        .hint_text("https://github.com/owner/repo/blob/main/README.md")
+                        .desired_width(420.0),
+                );
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge.register_widget(
+                    "Open URL: Address",
+                    "textbox",
+                    &field,
+                    Some(self.open_url_dialog.text.as_str()),
+                );
+                if std::mem::take(&mut self.open_url_dialog.focus) {
+                    field.request_focus();
+                }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                let typed = !self.open_url_dialog.text.trim().is_empty();
+                if typed && !valid {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Enter an address that starts with http:// or https://",
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let open_btn = ui.add_enabled(valid, egui::Button::new("Open"));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge
+                        .register_widget("Open URL: Open", "button", &open_btn, None);
+                    if open_btn.clicked() {
+                        submit = true;
+                    }
+                    let cancel_btn = ui.button("Cancel");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Open URL: Cancel",
+                        "button",
+                        &cancel_btn,
+                        None,
+                    );
+                    if cancel_btn.clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.open_url_dialog.open = false;
+            return None;
+        }
+        if submit && valid {
+            self.open_url_dialog.open = false;
+            return Some(
+                std::mem::take(&mut self.open_url_dialog.text)
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        None
     }
 
     fn render_color_settings(&mut self, ctx: &egui::Context) {
@@ -12369,6 +12716,9 @@ impl eframe::App for MarkdownApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        // Web documents read in the background (devlog 212).
+        self.poll_url_fetches(ctx);
+
         // Poll for an export (devlogs 181, 196).
         if let Some((kind, rx)) = &self.export_rx {
             let kind = *kind;
@@ -13083,6 +13433,19 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
+                    let open_url = ui.button("Open URL...");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: File → Open URL",
+                        "button",
+                        &open_url,
+                        None,
+                    );
+                    if open_url.clicked() {
+                        self.open_url_dialog.show();
+                        ui.close();
+                    }
+
                     if ui
                         .add(egui::Button::new("Close Tab").shortcut_text("Ctrl+W"))
                         .clicked()
@@ -13329,7 +13692,7 @@ impl eframe::App for MarkdownApp {
                     let (can_bookmark, labels) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| !tab.is_stdin() && tab.shows_preview())
+                        .filter(|tab| !tab.is_virtual() && tab.shows_preview())
                         .map_or((false, Vec::new()), |tab| {
                             let labels: Vec<String> = self
                                 .bookmarks
@@ -13485,7 +13848,7 @@ impl eframe::App for MarkdownApp {
                     let can_edit = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.is_stdin());
+                        .is_some_and(|tab| !tab.is_virtual());
                     for (label, mode, shortcut) in [
                         ("Edit Mode", ViewMode::Edit, "Ctrl+E"),
                         ("Split Editor", ViewMode::Split, "Ctrl+Alt+E"),
@@ -13726,6 +14089,25 @@ impl eframe::App for MarkdownApp {
                         ui.separator();
                     }
 
+                    // A web document being read (devlog 212).
+                    if let Some(name) = self.url_fetches.busy_name() {
+                        let label = ui.label(
+                            egui::RichText::new(format!("Fetching {name}…"))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            "URL Fetch Status",
+                            "label",
+                            &label,
+                            Some(name.as_str()),
+                        );
+                        #[cfg(not(feature = "mcp"))]
+                        let _ = label;
+                        ui.separator();
+                    }
+
                     // An export in flight, or the one just finished.
                     if let Some((kind, _)) = &self.export_rx {
                         ui.label(
@@ -13818,10 +14200,10 @@ impl eframe::App for MarkdownApp {
 
                     // Show current file path from active tab
                     if let Some(tab) = self.tabs.get(self.active_tab) {
-                        if tab.path.exists() {
+                        if tab.source_url().is_some() || tab.path.exists() {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(tab.path.display().to_string())
+                                    egui::RichText::new(tab.location())
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 )
@@ -13996,6 +14378,10 @@ impl eframe::App for MarkdownApp {
         // Search in Folder (Ctrl+Shift+F)
         if let Some(action) = self.render_folder_search(ctx) {
             self.apply_folder_search(action);
+        }
+        // File → Open URL… (devlog 212): the fetch starts after the dialog.
+        if let Some(url) = self.render_open_url_dialog(ctx) {
+            self.start_url_fetch(&url, ctx);
         }
 
         // Drag and drop overlay
@@ -14614,6 +15000,24 @@ mod tests {
             startup_target(Some(&missing), None),
             StartupTarget::File(missing)
         );
+        // A web address is read from the web (devlog 212).
+        assert_eq!(
+            startup_target(Some(Path::new("https://example.com/docs/README.md")), None),
+            StartupTarget::Url("https://example.com/docs/README.md".to_owned())
+        );
+        assert_eq!(
+            startup_target(Some(Path::new("http://localhost:8000/a.md#setup")), None),
+            StartupTarget::Url("http://localhost:8000/a.md#setup".to_owned())
+        );
+        // Not a web address: other schemes and host-less spellings stay files.
+        assert_eq!(
+            startup_target(Some(Path::new("ftp://example.com/a.md")), None),
+            StartupTarget::File(PathBuf::from("ftp://example.com/a.md"))
+        );
+        assert_eq!(
+            startup_target(Some(Path::new("https:notes.md")), None),
+            StartupTarget::File(PathBuf::from("https:notes.md"))
+        );
 
         fs::remove_dir_all(&root).ok();
     }
@@ -14707,6 +15111,115 @@ mod tests {
             initial_explorer_root(false, None, None, saved, None),
             Some(PathBuf::from("."))
         );
+    }
+
+    #[test]
+    fn url_tab_resolves_against_its_address_and_stays_in_memory() {
+        let root = cli_test_dir("url-tab");
+        let guide = root.join("guide.md");
+        fs::write(&guide, "# Guide").unwrap();
+        let url = "https://example.com/docs/README.md";
+        let markdown = "# Remote\n\nSee [the guide](guide.md), [setup](#setup) and \
+                        [[note]].\n\n![logo](img/logo.png)\n\n## Setup\n";
+
+        let mut tab = Tab::from_url(url, markdown, &root);
+        assert!(tab.is_virtual());
+        assert!(!tab.is_stdin());
+        assert_eq!(tab.source_url(), Some(url));
+        assert!(!tab.has_file());
+        assert_eq!(tab.title(), "README.md");
+        assert_eq!(tab.location(), url);
+        assert_eq!(tab.base_uri, "https://example.com/docs/");
+        // Only the fragment is hooked: `guide.md` names a web address, not
+        // the file next to the pseudo path, and the wikilink no local note.
+        assert_eq!(tab.local_links, vec!["#setup".to_owned()]);
+        assert!(is_url_document(&tab.path));
+        assert_eq!(tab.path.parent(), Some(root.as_path()));
+
+        // Read-only: no Edit mode, nothing saved or reloaded from disk.
+        tab.set_edit_mode(true);
+        assert!(!tab.is_editing());
+        assert!(tab.save_to_disk().is_err());
+        tab.reload().unwrap();
+        assert_eq!(tab.content, markdown);
+        assert!(
+            fs::read_dir(&root).unwrap().count() == 1,
+            "a pseudo file was written"
+        );
+
+        // Leaving for a local file and coming back restores the web text.
+        assert!(tab.navigate_to_path(&guide).unwrap());
+        assert!(!tab.is_virtual());
+        assert_eq!(tab.title(), "guide.md");
+        assert!(tab.navigate_back().unwrap());
+        assert_eq!(tab.source_url(), Some(url));
+        assert_eq!(tab.content, markdown);
+        assert_eq!(tab.base_uri, "https://example.com/docs/");
+        assert_eq!(tab.local_links, vec!["#setup".to_owned()]);
+
+        // A GitHub page's images resolve against its raw folder.
+        let github = Tab::from_url(
+            "https://github.com/o/r/blob/main/docs/README.md",
+            "# Hi",
+            &root,
+        );
+        assert_eq!(
+            github.base_uri,
+            "https://raw.githubusercontent.com/o/r/main/docs/"
+        );
+        // Two addresses, two pseudo paths.
+        assert_ne!(github.path, tab.path);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn link_opens_resolve_in_web_documents_and_ctrl_opens_markdown_here() {
+        let open = |url: &str| egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab(url));
+        let urls = |commands: &[egui::OutputCommand]| -> Vec<String> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let document = Some("https://example.com/docs/README.md");
+
+        // A plain click: relative links get their address, nothing is kept.
+        let mut commands = vec![open("guide.md"), open("https://other.org/x.html")];
+        assert!(redirect_link_opens(&mut commands, document, false).is_empty());
+        assert_eq!(
+            urls(&commands),
+            [
+                "https://example.com/docs/guide.md",
+                "https://other.org/x.html"
+            ]
+        );
+
+        // Ctrl: web Markdown files open here, other pages in the browser.
+        let mut commands = vec![
+            open("guide.md"),
+            open("https://other.org/x.html"),
+            open("https://other.org/y.markdown"),
+        ];
+        assert_eq!(
+            redirect_link_opens(&mut commands, document, true),
+            [
+                "https://example.com/docs/guide.md",
+                "https://other.org/y.markdown"
+            ]
+        );
+        assert_eq!(urls(&commands), ["https://other.org/x.html"]);
+
+        // A local document's relative destinations are left as written.
+        let mut commands = vec![open("notes.txt"), open("https://h/a.md")];
+        assert_eq!(
+            redirect_link_opens(&mut commands, None, true),
+            ["https://h/a.md"]
+        );
+        assert_eq!(urls(&commands), ["notes.txt"]);
     }
 
     #[test]
