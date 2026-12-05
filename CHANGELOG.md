@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Notes without headings show what links to them (#399).** "Linked from" and "Unlinked mentions" sit in the outline, which only appeared for a document with headings, so a scratch list or a log never showed the notes pointing at it. Such a note now gets the panel with that list alone when other notes link to it or name it.
 - **A deleted document's folds are forgotten (#398).** The viewer kept the folds of a deleted file in its settings until 200 newer documents pushed them out. It now drops them the next time it starts.
 - **"Linked from" stays inside a narrow outline (#397).** With the outline dragged narrow, the "Linked from" and "Unlinked mentions" lists ran past the panel and their Link buttons ended up out of sight. The headers now end in "…", and a row shows only the buttons it has room for, "All N" first to go.
 - **Long note names no longer run under the Link buttons (#396).** Under "Unlinked mentions", a note with a long file name ran under its "Link" and "All N" buttons. The name now ends in "…" before them; the full path shows on hover.
