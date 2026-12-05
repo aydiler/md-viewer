@@ -2200,3 +2200,7 @@ An empty first list is the assertion worth making. It also explains rises in the
 ### pulldown-cmark takes a metadata block anywhere, not only at the top
 
 With `ENABLE_YAML_STYLE_METADATA_BLOCKS` (part of `Options::all()`), pulldown-cmark 0.13 checks for a `---` metadata block at every unindented block start (`firstpass.rs`, `scan_metadata_block`), so a `---` rule directly followed by text and later closed by `---` becomes a `MetadataBlock` mid-document (#390). There is no option for "first block only". Parse through `parse_with_front_matter` (backend `pulldown.rs`), which parses only the leading block with the flags and the rest without them; never pass `Options::all()` to `Parser::new_ext` for a document directly.
+
+### A window close request on Xvfb needs WM_DELETE_WINDOW sent by hand
+
+Testing what happens when the user closes the window (devlog 214): Xvfb has no window manager, and `xdotool windowquit` sends `_NET_CLOSE_WINDOW`, which only a window manager turns into a close; nothing reaches the app. Send the client message the window manager would send instead, with python-xlib: a `ClientMessage` of type `WM_PROTOCOLS` with `WM_DELETE_WINDOW` as its first datum, to the app's window. winit reports it as `CloseRequested`, so `ctx.input(|i| i.viewport().close_requested())` is true for one frame and `ViewportCommand::CancelClose` can still keep the window. Without such a check eframe closes the app at once, which is how unsaved edits were lost on quit.
