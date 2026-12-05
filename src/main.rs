@@ -811,6 +811,8 @@ fn outline_panel_shown(
     backlink_rows: bool,
 ) -> bool {
     show_outline && has_headings.is_some_and(|headings| headings || backlink_rows)
+}
+
 /// The fold memory saved in the session state, without the documents that
 /// no longer exist (devlog 206). A GVFS path is kept unchecked, as the note
 /// walk leaves those alone: a network mount can be slow to answer.
@@ -17959,6 +17961,9 @@ mod tests {
             "the outline is off"
         );
         assert!(!outline_panel_shown(true, None, true), "no tab");
+    }
+
+    #[test]
     fn a_deleted_documents_folds_are_forgotten_at_start() {
         let dir = std::env::temp_dir().join(format!("mdv-fold-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
