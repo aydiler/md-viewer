@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Bookmarks.** Navigate → Add Bookmark (Ctrl+B) marks the line at the top of the window. The document's bookmarks are listed under Navigate → Bookmarks and at the top of the outline, where a click goes back to the line, opening a folded section around it, and a right-click removes one. A bookmark finds its line by its text, so it survives edits to the file, made in md-viewer or anywhere else. Bookmarks are remembered for the 200 documents you used last; a line that is gone is reported.
+
 ## [0.3.22] - 2026-12-05
 
 ### Fixed

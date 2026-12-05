@@ -49,6 +49,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+Click link | Open link in new tab |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
+| Ctrl+B | Bookmark the line at the top of the window (Navigate → Bookmarks and the outline list them) |
 
 Navigate → Fold All Sections folds every heading's section (the top headings stay, the one you were reading under near the top); Navigate → Unfold All Sections opens them again.
 
