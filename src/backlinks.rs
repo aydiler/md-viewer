@@ -647,6 +647,14 @@ impl BacklinksState {
             .map(|_| &self.results)
     }
 
+    /// Whether the current document's results list any note, linking or
+    /// mentioning: a document without headings shows the outline panel for
+    /// them alone (devlog 207).
+    pub(crate) fn has_rows(&self) -> bool {
+        self.shown()
+            .is_some_and(|results| !results.links.is_empty() || !results.mentions.is_empty())
+    }
+
     /// Whether the section is shown: a folder is open and the document is a
     /// file.
     pub(crate) fn visible(&self) -> bool {
@@ -1498,6 +1506,47 @@ mod tests {
             find_backlinks(&root.join("target.md"), None, &paths, &root, &cancel),
             None
         );
+    }
+
+    #[test]
+    fn rows_are_the_current_documents_links_or_mentions() {
+        let (root, paths) = folder(
+            "has-rows",
+            &[
+                ("linked.md", "No heading here.\n"),
+                ("mentioned.md", "No heading either.\n"),
+                ("lonely.md", "Nobody names this one.\n"),
+                ("a.md", "See [[linked]].\n"),
+                ("b.md", "The mentioned note is old.\n"),
+            ],
+        );
+        let key = |name: &str| BacklinksKey {
+            root: root.clone(),
+            tree_version: 1,
+            document: root.join(name),
+            title: None,
+        };
+        let scanned = |state: &mut BacklinksState, name: &str| {
+            for _ in 0..400 {
+                state.update(Some(key(name)), false, || paths.clone());
+                if state.shown().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no results for {name}");
+        };
+        let mut state = BacklinksState::default();
+        assert!(!state.has_rows(), "nothing scanned");
+        scanned(&mut state, "linked.md");
+        assert!(state.has_rows(), "a link");
+        // Another document: the old results are not its rows.
+        state.update(Some(key("lonely.md")), false, || paths.clone());
+        assert!(!state.has_rows());
+        scanned(&mut state, "lonely.md");
+        assert!(!state.has_rows(), "no link and no mention");
+        scanned(&mut state, "mentioned.md");
+        assert!(state.has_rows(), "a mention alone");
     }
 
     #[test]

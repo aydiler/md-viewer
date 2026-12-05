@@ -801,6 +801,18 @@ fn push_recent(list: &mut Vec<RecentEntry>, path: &Path, now: u64) {
     list.truncate(RECENT_FILES_CAP);
 }
 
+/// Whether the outline panel is drawn: the outline is on and the active tab
+/// (`has_headings`, `None` without one) has headings, or, without them, notes
+/// link to it or mention it (`backlink_rows`), for "Linked from" alone
+/// (devlog 207).
+fn outline_panel_shown(
+    show_outline: bool,
+    has_headings: Option<bool>,
+    backlink_rows: bool,
+) -> bool {
+    show_outline && has_headings.is_some_and(|headings| headings || backlink_rows)
+}
+
 /// Folds across documents and restarts (devlog 200): remember the folds of
 /// the documents `tabs` left, and give each newly loaded document the folds
 /// remembered for it, before its first preview pass.
@@ -8575,11 +8587,13 @@ impl MarkdownApp {
     /// Whether `render_outline` draws the outline this frame: it is on and
     /// the active document has headings.
     fn outline_shown(&self) -> bool {
-        self.show_outline
-            && self
-                .tabs
+        outline_panel_shown(
+            self.show_outline,
+            self.tabs
                 .get(self.active_tab)
-                .is_some_and(|tab| !tab.outline_headers.is_empty())
+                .map(|tab| !tab.outline_headers.is_empty()),
+            self.backlinks.has_rows(),
+        )
     }
 
     /// The widest a sidebar is drawn this frame: `sidebar_cap` for the
@@ -8595,10 +8609,14 @@ impl MarkdownApp {
         // egui 0.37: panels are shown in the root `Ui`, not on the `Context`.
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        // Scanned whenever the outline is on, so a document without headings
+        // finds the notes that would show it (devlog 207).
+        if self.show_outline {
+            self.refresh_backlinks(ctx);
+        }
         if !self.outline_shown() {
             return;
         }
-        self.refresh_backlinks(ctx);
         let mut backlink_open = None;
         // Panel::id in egui 0.37: parent scope id combined with the salt.
         let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("outline"));
@@ -8638,6 +8656,12 @@ impl MarkdownApp {
                 }),
             )
             .show(ui, |ui| {
+                // No headings: the panel holds "Linked from" alone, from the
+                // top (devlog 207).
+                if tab.outline_headers.is_empty() {
+                    backlink_open = self.backlinks.show(ui);
+                    return;
+                }
                 // "Linked from" (devlog 193): shown first, so it takes the
                 // panel's bottom before the headings' list fills the rest.
                 if self.backlinks.visible() {
@@ -17912,6 +17936,24 @@ mod tests {
             .measured_block_top(tab.id, source)
             .expect("measured");
         tab.scroll_offset - top
+    }
+
+    #[test]
+    fn the_outline_shows_for_headings_or_for_linking_notes() {
+        assert!(outline_panel_shown(true, Some(true), false));
+        assert!(
+            outline_panel_shown(true, Some(false), true),
+            "no headings, linked"
+        );
+        assert!(
+            !outline_panel_shown(true, Some(false), false),
+            "no headings, no links"
+        );
+        assert!(
+            !outline_panel_shown(false, Some(true), true),
+            "the outline is off"
+        );
+        assert!(!outline_panel_shown(true, None, true), "no tab");
     }
 
     #[test]
