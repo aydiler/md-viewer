@@ -99,7 +99,7 @@ fn links_in(content: &str) -> Vec<(String, Range<usize>)> {
     };
     let mut links = Vec::new();
     for (event, range) in
-        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
     {
         match event {
             Event::Start(Tag::Link {
@@ -199,7 +199,7 @@ fn mentions_in(content: &str, pattern: &regex::Regex, limit: usize) -> Vec<Range
     let mut found = Vec::new();
     let mut hidden = 0usize;
     for (event, range) in
-        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
     {
         match event {
             Event::Start(

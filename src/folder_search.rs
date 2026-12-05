@@ -88,7 +88,7 @@ fn hidden_spans(content: &str) -> Vec<Range<usize>> {
     }
     let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
     for (event, range) in
-        pulldown_cmark::Parser::new_ext(content, pulldown_cmark::Options::all()).into_offset_iter()
+        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
     {
         details.event(&event, &range);
     }
