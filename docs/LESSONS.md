@@ -2200,3 +2200,10 @@ An empty first list is the assertion worth making. It also explains rises in the
 ### pulldown-cmark takes a metadata block anywhere, not only at the top
 
 With `ENABLE_YAML_STYLE_METADATA_BLOCKS` (part of `Options::all()`), pulldown-cmark 0.13 checks for a `---` metadata block at every unindented block start (`firstpass.rs`, `scan_metadata_block`), so a `---` rule directly followed by text and later closed by `---` becomes a `MetadataBlock` mid-document (#390). There is no option for "first block only". Parse through `parse_with_front_matter` (backend `pulldown.rs`), which parses only the leading block with the flags and the rest without them; never pass `Options::all()` to `Parser::new_ext` for a document directly.
+
+### A shortcut that reads the editor's text runs after the editor
+**Context:** Devlog 219 — Ctrl+S right after typing left the last keys out of the file.
+
+**Root cause:** the shortcut block in `MarkdownApp::ui` reads the input and acts on it before any panel is drawn, and the editor's `TextEdit` applies the frame's typed text only while it is laid out, in the CentralPanel. When typing and Ctrl+S arrive in the same frame (a busy window: in a 3 MB document the editor had taken 16 of 30 keys typed 30 ms apart when the typing ended, devlog 215), the save writes the text as it was before that frame.
+
+**Fix:** save where the shortcut is read and again after the document pass (`save_tab`, `save_tab_edits`, which writes only when the text differs from the saved one; Print only after the pass). Moving the save alone is not enough: Ctrl+W and Back, handled between the two places, drop a tab's unsaved text, so Ctrl+S then Ctrl+W in one frame would lose the edits. `ctrl_s_saves_the_keys_typed_in_the_same_frame` runs whole app frames: `eframe::CreationContext::_new_kittest` and `eframe::Frame::_new_kittest` build the app and its frame for a test, and `ctx.run_ui(input, |ui| app.ui(ui, &mut frame))` runs one.

@@ -8178,6 +8178,32 @@ impl MarkdownApp {
         self.close_tab(self.active_tab);
     }
 
+    /// Ctrl+S: writes the edit buffer of the tab `id` when it is in Edit or
+    /// Split mode with unsaved changes. The flash label in the edit toolbar
+    /// reports the outcome; that toolbar is drawn before the document, so
+    /// the next frame is asked for.
+    fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if !tab.is_editing() || tab.content == tab.saved_content {
+            return;
+        }
+        match tab.save_to_disk() {
+            Ok(()) => {
+                log::info!("Saved tab edits: {:?}", tab.path);
+                tab.save_flash = Some((true, Instant::now()));
+            }
+            Err(error) => {
+                log::error!("Failed to save {:?}: {error}", tab.path);
+                self.error_message =
+                    Some(format!("Unable to save {}: {error}", tab.path.display()));
+                tab.save_flash = Some((false, Instant::now()));
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
@@ -13222,9 +13248,6 @@ impl eframe::App for MarkdownApp {
             self.set_zoom(zoomed(self.zoom_level, factor));
         }
 
-        if print_request {
-            self.print_active_tab();
-        }
         if add_bookmark {
             self.add_bookmark();
         }
@@ -13297,26 +13320,17 @@ impl eframe::App for MarkdownApp {
         if quit_app {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Ctrl+S: persist the active tab's edit buffer. Only meaningful in
-        // edit mode with unsaved changes; the flash label in the edit
-        // toolbar reports the outcome.
-        if save_request {
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                if tab.is_editing() && tab.content != tab.saved_content {
-                    match tab.save_to_disk() {
-                        Ok(()) => {
-                            log::info!("Saved tab edits: {:?}", tab.path);
-                            tab.save_flash = Some((true, Instant::now()));
-                        }
-                        Err(error) => {
-                            log::error!("Failed to save {:?}: {error}", tab.path);
-                            self.error_message =
-                                Some(format!("Unable to save {}: {error}", tab.path.display()));
-                            tab.save_flash = Some((false, Instant::now()));
-                        }
-                    }
-                }
-            }
+        // Ctrl+S saves the active tab here, before a Ctrl+W or a Back taken
+        // in the same frame can drop its text, and again after the document
+        // pass below if the editor took more keys there: the keys typed in
+        // this frame reach the text only in that pass (devlog 219).
+        let save_tab = if save_request {
+            self.tabs.get(self.active_tab).map(|tab| tab.id)
+        } else {
+            None
+        };
+        if let Some(id) = save_tab {
+            self.save_tab_edits(id, ctx);
         }
         if close_tab {
             self.close_active_tab();
@@ -14311,6 +14325,16 @@ impl eframe::App for MarkdownApp {
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
             });
         self.document_rect = central.response.rect;
+        if let Some(id) = save_tab {
+            // Nothing to write unless the editor changed the text.
+            self.save_tab_edits(id, ctx);
+        }
+        // Ctrl+Shift+P prints the text the editor holds after this frame's
+        // keys too.
+        if print_request {
+            self.print_active_tab();
+            ctx.request_repaint();
+        }
 
         // A primary-clicked document link navigates inside Tab while it is
         // rendered. Synchronize the app-level state that depends on tab paths.
@@ -21218,6 +21242,106 @@ mod tests {
             "{links:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One frame of the whole app in a 1200 × 800 window, as eframe runs it.
+    fn app_frame(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ctrl_s_saves_the_keys_typed_in_the_same_frame() {
+        let document = reload_test_folder("save-typed-keys");
+        fs::write(&document, "# Notes\n\nFirst line.\n").unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.tabs[app.active_tab].set_view_mode(ViewMode::Edit);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+
+        // A click in the editor gives it the keyboard.
+        let at = egui::pos2(app.document_rect.center().x, app.document_rect.top() + 60.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        app_frame(&ctx, &mut app, vec![button(false)]);
+        assert!(ctx.text_edit_focused(), "the editor has the keyboard");
+
+        // A busy window takes the typing and Ctrl+S in one frame.
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("typed".to_owned()), key(true), key(false)],
+        );
+        let saved = fs::read_to_string(&document).unwrap();
+        assert!(saved.contains("typed"), "{saved:?}");
+        let tab = &app.tabs[app.active_tab];
+        assert_eq!(tab.content, saved);
+        assert_eq!(tab.saved_content, saved);
+        assert!(matches!(tab.save_flash, Some((true, _))));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn ctrl_s_then_ctrl_w_in_one_frame_saves_before_closing() {
+        let document = reload_test_folder("save-then-close");
+        fs::write(&document, "# Notes\n\nFirst line.\n").unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.tabs[app.active_tab].set_view_mode(ViewMode::Edit);
+        app_frame(&ctx, &mut app, vec![]);
+        app.tabs[app.active_tab].content.push_str("Edited.\n");
+
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![
+                key(egui::Key::S, true),
+                key(egui::Key::S, false),
+                key(egui::Key::W, true),
+                key(egui::Key::W, false),
+            ],
+        );
+        assert!(app.tabs.is_empty(), "Ctrl+W closed the tab");
+        let saved = fs::read_to_string(&document).unwrap();
+        assert!(saved.ends_with("Edited.\n"), "{saved:?}");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
     #[test]
