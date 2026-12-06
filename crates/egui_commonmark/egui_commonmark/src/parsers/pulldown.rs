@@ -8888,6 +8888,104 @@ impl CommonMarkViewerInternal {
 #[cfg(test)]
 mod tests {
 
+    /// A generated document of about `bytes`, the shape of the app's
+    /// `large_document`: headings, paragraphs with inline code and links,
+    /// lists, code, a table and a quote, repeated.
+    fn large_document(bytes: usize) -> String {
+        let mut doc = String::with_capacity(bytes + 4096);
+        let mut i = 0;
+        while doc.len() < bytes {
+            i += 1;
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `code`, a [link](other.md) and enough words to wrap across the column more than once in a normal window.\n\n- item one of {i}\n- item two with *emphasis*\n  - nested item\n\n```rust\nfn section_{i}() -> u32 {{\n    {i}\n}}\n```\n\n| Name | Value |\n|------|-------|\n| a{i} | {i} |\n| b{i} | {i} |\n\n> A quote in section {i}.\n\n"
+            ));
+        }
+        doc
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p egui_commonmark_extended --features math --lib -- --ignored --nocapture parse_cost"]
+    fn parse_cost_on_a_large_document() {
+        // Devlog 222: what the renderer's parse of a new text costs, step by
+        // step, on a 3 MB document, without and with a `\(…\)` pair.
+        use super::*;
+        use egui_commonmark_backend_extended::{details, misc};
+        let best = |f: &mut dyn FnMut()| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let doc = large_document(3_000_000);
+        for (name, text) in [
+            ("plain", doc.clone()),
+            ("one \\(x\\)", format!("Math \\(x\\) here.\n\n{doc}")),
+        ] {
+            let all = parser_options()
+                | pulldown_cmark::Options::ENABLE_MATH
+                | pulldown_cmark::Options::ENABLE_WIKILINKS;
+            let pulldown = best(&mut || {
+                std::hint::black_box(
+                    pulldown_cmark::Parser::new_ext(&text, all)
+                        .into_offset_iter()
+                        .count(),
+                );
+            });
+            let front = best(&mut || {
+                std::hint::black_box(
+                    egui_commonmark_backend_extended::pulldown::front_matter_end(
+                        &text,
+                        all | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+                    ),
+                );
+            });
+            let rewrites = best(&mut || {
+                std::hint::black_box(super::super::latex_delimiters::find_rewrites(&text));
+            });
+            let mut events = Vec::new();
+            let parse = best(&mut || {
+                events = super::super::latex_delimiters::parse_events(&text, true, true, true);
+            });
+            let rtl = best(&mut || {
+                std::hint::black_box(rtl_block_starts(&events));
+            });
+            let alerts = best(&mut || {
+                std::hint::black_box(alert_quote_starts(&events));
+            });
+            let folding = best(&mut || {
+                std::hint::black_box(details::folding_map(&events, &text, true, true));
+            });
+            let footnotes = best(&mut || {
+                std::hint::black_box(misc::footnote_index(&events));
+            });
+            let options = CommonMarkOptions {
+                render_frontmatter: true,
+                wikilinks: true,
+                details: true,
+                heading_folding: true,
+                ..Default::default()
+            };
+            let whole = best(&mut || {
+                let mut cache = CommonMarkCache::default();
+                std::hint::black_box(CommonMarkViewerInternal::parsed_events(
+                    &mut cache, &options, &text,
+                ));
+            });
+            eprintln!(
+                "{name} ({} bytes, {} events): pulldown alone {pulldown:.1} ms; \
+                 front_matter_end {front:.1}, find_rewrites {rewrites:.1}, \
+                 parse_events {parse:.1}; rtl_block_starts {rtl:.1}, \
+                 alert_quote_starts {alerts:.1}, folding_map {folding:.1}, \
+                 footnote_index {footnotes:.1}; parsed_events {whole:.1} ms",
+                text.len(),
+                events.len(),
+            );
+        }
+    }
+
     #[test]
     fn a_source_stop_ends_past_its_target_or_at_its_cap() {
         let mut stop = MeasureStop::to_source(500, MeasureBudget::Blocks(10));

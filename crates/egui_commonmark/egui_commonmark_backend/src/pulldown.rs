@@ -838,6 +838,14 @@ pub fn front_matter_end(text: &str, options: Options) -> Option<usize> {
     if !options.intersects(METADATA_FLAGS) {
         return None;
     }
+    // pulldown-cmark opens a metadata block only at an unindented line of
+    // exactly three `-` or `+` (`scan_metadata_block`), and one that starts
+    // at byte 0 has its line at the very start. Any other text would build a
+    // whole parser, whose block pass reads the entire text, to find nothing
+    // (devlog 222).
+    if !(text.starts_with("---") || text.starts_with("+++")) {
+        return None;
+    }
     match pulldown_cmark::Parser::new_ext(text, options)
         .into_offset_iter()
         .next()
@@ -1132,5 +1140,66 @@ mod tests {
             .into_offset_iter()
             .collect();
         assert_eq!(plain, before);
+    }
+
+    #[test]
+    fn front_matter_end_matches_the_parser_without_building_it() {
+        // Devlog 222: the prefix test only skips texts the parser would not
+        // open a metadata block at byte 0 for.
+        let parsed = |text: &str, options: Options| match Parser::new_ext(text, options)
+            .into_offset_iter()
+            .next()
+        {
+            Some((Event::Start(Tag::MetadataBlock(_)), range)) if range.start == 0 => {
+                Some(range.end)
+            }
+            _ => None,
+        };
+        let texts = [
+            "---\ntitle: x\n---\nBody\n",
+            "+++\na = 1\n+++\n",
+            "---   \ntitle: x\n---\n",
+            "--- \t\ntitle: x\n...\nBody\n",
+            "\u{feff}---\ntitle: x\n---\n",
+            " ---\ntitle: x\n---\n",
+            "\t---\ntitle: x\n---\n",
+            "\n---\ntitle: x\n---\n",
+            "----\ntitle: x\n----\n",
+            "--\ntitle: x\n--\n",
+            "---title\nx\n---\n",
+            "---\n\ntitle: x\n---\n",
+            "---\n---\n",
+            "---",
+            "+++",
+            "> ---\n> a: 1\n> ---\n",
+            "- ---\n",
+            "Text\n\n---\ntitle: x\n---\n",
+            "-+-\n",
+            "",
+        ];
+        let flag_sets = [
+            Options::all(),
+            parser_options(),
+            parser_options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+            parser_options() | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS,
+        ];
+        for text in texts {
+            for options in flag_sets {
+                let want = if options.intersects(METADATA_FLAGS) {
+                    parsed(text, options)
+                } else {
+                    None
+                };
+                assert_eq!(front_matter_end(text, options), want, "{text:?}");
+            }
+        }
+        // Not every case is a miss.
+        assert!(
+            texts
+                .iter()
+                .filter(|text| front_matter_end(text, Options::all()).is_some())
+                .count()
+                >= 4
+        );
     }
 }

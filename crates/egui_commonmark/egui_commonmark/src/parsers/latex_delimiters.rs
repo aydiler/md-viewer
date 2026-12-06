@@ -27,7 +27,7 @@ use std::ops::Range;
 /// One delimiter replacement: the two bytes starting at `at` in the original
 /// source are replaced by `replacement` (`"$"` or `"$$"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Rewrite {
+pub(super) struct Rewrite {
     at: usize,
     original_len: usize,
     replacement: &'static str,
@@ -208,7 +208,12 @@ fn context_ranges(text: &str) -> Contexts {
 /// Returns rewrites ordered by position. An opener supersedes a pending one
 /// (mirroring how `$...$` scanning behaves); a closer only completes a
 /// pending opener of the same kind, so mismatched leftovers stay literal.
-fn find_rewrites(text: &str) -> Vec<Rewrite> {
+pub(super) fn find_rewrites(text: &str) -> Vec<Rewrite> {
+    // `scan_run` rewrites only a pair it opened with `\(` or `\[`, so a text
+    // with neither needs no second parse for its contexts (devlog 222).
+    if !has_opener(text) {
+        return Vec::new();
+    }
     let contexts = context_ranges(text);
     if contexts.block_ranges.is_empty() {
         return Vec::new();
@@ -222,14 +227,27 @@ fn find_rewrites(text: &str) -> Vec<Rewrite> {
     rewrites
 }
 
+/// Whether `text` holds a `\(` or a `\[`, escaped or not: the openers
+/// `scan_run` starts a pair at.
+fn has_opener(text: &str) -> bool {
+    text.contains("\\(") || text.contains("\\[")
+}
+
 /// Split `range` into the sub-ranges not covered by the sorted, merged
 /// `protected` ranges.
+///
+/// Merged ranges neither overlap nor touch, so their starts and their ends
+/// both increase: the ranges that end before `range` are a prefix, skipped
+/// by a binary search, and the first one starting at or past its end ends
+/// the walk. Walking the whole list for every block made a document with
+/// one `\(` cost blocks × protected ranges (devlog 222).
 fn unprotected_runs(range: Range<usize>, protected: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut runs = Vec::new();
     let mut cursor = range.start;
-    for p in protected {
-        if p.end <= cursor || p.start >= range.end {
-            continue;
+    let first = protected.partition_point(|p| p.end <= range.start);
+    for p in &protected[first..] {
+        if p.start >= range.end {
+            break;
         }
         if p.start > cursor {
             runs.push(cursor..p.start);
@@ -565,5 +583,109 @@ mod tests {
         assert!(events
             .iter()
             .all(|(e, _)| !matches!(e, Event::InlineMath(_) | Event::DisplayMath(_))));
+    }
+
+    /// `unprotected_runs` as it was before devlog 222: every protected range
+    /// looked at for every block.
+    fn unprotected_runs_reference(
+        range: Range<usize>,
+        protected: &[Range<usize>],
+    ) -> Vec<Range<usize>> {
+        let mut runs = Vec::new();
+        let mut cursor = range.start;
+        for p in protected {
+            if p.end <= cursor || p.start >= range.end {
+                continue;
+            }
+            if p.start > cursor {
+                runs.push(cursor..p.start);
+            }
+            cursor = cursor.max(p.end);
+        }
+        if cursor < range.end {
+            runs.push(cursor..range.end);
+        }
+        runs
+    }
+
+    /// `find_rewrites` as it was before devlog 222: no opener test, and the
+    /// full walk for every block.
+    fn find_rewrites_reference(text: &str) -> Vec<Rewrite> {
+        let contexts = context_ranges(text);
+        let mut rewrites = Vec::new();
+        for block in &contexts.block_ranges {
+            for run in unprotected_runs_reference(block.clone(), &contexts.protected_ranges) {
+                scan_run(text, run, &mut rewrites);
+            }
+        }
+        rewrites
+    }
+
+    #[test]
+    fn unprotected_runs_match_the_full_walk() {
+        // Merged ranges, as `context_ranges` leaves them: sorted, apart.
+        let protected = [2..4, 6..9, 12..13, 20..25];
+        for start in 0..=27 {
+            for end in start..=27 {
+                assert_eq!(
+                    unprotected_runs(start..end, &protected),
+                    unprotected_runs_reference(start..end, &protected),
+                    "block {start}..{end}"
+                );
+            }
+        }
+        assert_eq!(unprotected_runs(3..30, &[]), vec![3..30]);
+    }
+
+    #[test]
+    fn rewrites_match_the_full_walk_on_every_document() {
+        // Devlog 222: the opener test and the binary search change what a
+        // parse costs, never what it finds.
+        let mut corpus: Vec<String> = [
+            include_str!("../../examples/markdown/blockquotes.md"),
+            include_str!("../../examples/markdown/code-blocks.md"),
+            include_str!("../../examples/markdown/definition_list.md"),
+            include_str!("../../examples/markdown/embedded_image.md"),
+            include_str!("../../examples/markdown/headers.md"),
+            include_str!("../../examples/markdown/hello_world.md"),
+            include_str!("../../examples/markdown/html.md"),
+            include_str!("../../examples/markdown/lists.md"),
+            include_str!("../../examples/markdown/tables.md"),
+            "Inline `\\(code\\)` and \\(x\\) math, `\\[y\\]` then \\[z\\].\n",
+            "| a | b |\n|---|---|\n| \\[x\\] | `\\(y\\)` |\n| \\(|t|\\) | c |\n",
+            "A closer alone \\) and \\] and an escaped \\\\(not\\\\) pair.\n",
+            "```\n\\(in a fence\\)\n```\n\nafter \\(a\\) and <span>\\(b\\)</span> \\(c\\)\n",
+            "    \\(indented code\\)\n\npara \\(c\\)\n",
+            "<div>\n\\(html block\\)\n</div>\n\n\\[\nd\n\\]\n",
+            "# Heading \\(h\\)\n\n> quote \\(q\\) `\\(no\\)`\n\n- item \\(i\\)\n",
+            "Ünïcode \\(α\\) — `ß` \\(β\\) and \\[γ\\]\n",
+            "```\r\n\\(fence\\)\r\n```\r\n\r\ncrlf \\(x\\)\r\n",
+            "no delimiters at all, `code` and <b>html</b>\n",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        // Many blocks around protected ranges, the shape that was quadratic.
+        let mut many = String::new();
+        for i in 0..200 {
+            many.push_str(&format!(
+                "Para {i} `c{i}` \\(x_{i}\\) <i>h</i> `\\(not\\)` end.\n\n```\n\\(f{i}\\)\n```\n\n"
+            ));
+        }
+        corpus.push(many);
+        for text in &corpus {
+            assert_eq!(
+                find_rewrites(text),
+                find_rewrites_reference(text),
+                "rewrites of {text:?}"
+            );
+        }
+        // The corpus does reach the scanner.
+        assert!(
+            corpus
+                .iter()
+                .filter(|t| !find_rewrites(t).is_empty())
+                .count()
+                >= 8
+        );
     }
 }
