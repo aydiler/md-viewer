@@ -3637,12 +3637,15 @@ impl SplitSync {
         moved
     }
 
-    /// The leader's text must be synced again, even unmoved (an edit
-    /// changed the preview's layout).
-    fn resync(&mut self) {
+    /// The preview took a new text, so its layout moved. When the editor
+    /// leads, its text is synced again into the new layout, even unmoved;
+    /// when the preview leads (the pointer went to it while a slow preview
+    /// waited for a pause in typing, devlog 215), its new top is the
+    /// layout's move, not the reader's, and the editor stays.
+    fn preview_relaid_out(&mut self) {
         match self.leader {
             SplitPane::Editor => self.editor = Synced::Never,
-            SplitPane::Preview => self.preview = Synced::Never,
+            SplitPane::Preview => self.preview = Synced::Moving,
         }
     }
 }
@@ -3770,6 +3773,20 @@ struct Tab {
     /// When Split mode last parsed the edited text again for the outline,
     /// the link hooks and the word count (egui's `input.time`).
     split_parsed_at: f64,
+    /// How long the last preview pass on a new text took, in seconds: the
+    /// parse and first layout an edit costs the preview (devlog 215).
+    preview_change_cost: f64,
+    /// The text changed since the last preview pass, so the next one is
+    /// timed for `preview_change_cost`. A mode switch re-lays the same
+    /// text out without parsing it again, so it does not count.
+    time_next_pass: bool,
+    /// Split mode, when the preview is slow to take a new text (devlog
+    /// 215): the text it shows, as of the last pause in typing. `None`: it
+    /// shows `content`.
+    split_preview: Option<String>,
+    /// When the editor last changed the text while the preview keeps an
+    /// older one (egui's `input.time`); `None` while it shows the editor's.
+    split_edited_at: Option<f64>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -3910,7 +3927,9 @@ impl Tab {
     /// Returns how long to wait before an edit that is still uncounted can
     /// be counted, so the caller can ask for a repaint then.
     fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
-        if !self.words_dirty {
+        // Split mode counts them with its parse of the edited text
+        // (`refresh_split_parse`), which waits for the preview.
+        if !self.words_dirty || self.view_mode == ViewMode::Split {
             return None;
         }
         let since = now - self.words_counted_at;
@@ -3982,6 +4001,10 @@ impl Tab {
             view_mode: ViewMode::Preview,
             split_sync: SplitSync::default(),
             split_parsed_at: f64::NEG_INFINITY,
+            preview_change_cost: 0.0,
+            time_next_pass: true,
+            split_preview: None,
+            split_edited_at: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -4079,6 +4102,12 @@ impl Tab {
             self.split_sync = SplitSync::default();
             self.split_parsed_at = f64::NEG_INFINITY;
         }
+        // A document whose preview is slow to take a new text keeps the
+        // one it shows while the reader types (devlog 215); other modes
+        // show `content` itself.
+        self.split_edited_at = None;
+        self.split_preview =
+            (to == ViewMode::Split && self.split_preview_slow()).then(|| self.content.clone());
         self.view_mode = to;
         self.cache.clear_scrollable();
         self.content_version = self.content_version.wrapping_add(1);
@@ -4089,7 +4118,9 @@ impl Tab {
     /// `editor_settled` is false while the editor waits for a placement, so
     /// its top is not the reader's yet. Returns whether a pane was moved.
     fn sync_split_panes(&mut self, editor_settled: bool) -> bool {
-        if self.view_mode != ViewMode::Split {
+        // While the preview keeps an older text (devlog 215) its bytes are
+        // not the editor's: the panes sync again once it takes the text.
+        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
             return false;
         }
         let editor = self.edit_top.filter(|_| editor_settled);
@@ -4123,11 +4154,60 @@ impl Tab {
     /// parses it again (`content_version`), and the editor leads: its text
     /// is synced to the preview again, whose layout changed. The find
     /// bar's byte ranges belong to the older text until the next parse.
-    fn split_edited(&mut self) {
-        self.content_version = self.content_version.wrapping_add(1);
-        self.search_matches.clear();
+    /// A preview slow to take a new text keeps the one it shows until
+    /// typing pauses (devlog 215, `refresh_split_parse`); `now` is egui's
+    /// `input.time`.
+    fn split_edited(&mut self, now: f64) {
         self.split_sync.leader = SplitPane::Editor;
-        self.split_sync.resync();
+        if self.split_preview.is_some() {
+            self.split_edited_at = Some(now);
+            return;
+        }
+        self.preview_takes_content();
+    }
+
+    /// The preview parses `content` again: its version moves on, the find
+    /// bar's byte ranges belong to the older text, and the leader's text is
+    /// synced again into the new layout.
+    fn preview_takes_content(&mut self) {
+        self.content_version = self.content_version.wrapping_add(1);
+        self.time_next_pass = true;
+        self.search_matches.clear();
+        self.split_sync.preview_relaid_out();
+    }
+
+    /// Whether the last preview pass on a new text was too slow to follow
+    /// each keystroke in Split mode (devlog 215).
+    fn split_preview_slow(&self) -> bool {
+        self.preview_change_cost > SPLIT_LIVE_BUDGET
+    }
+
+    /// The text the preview shows: `content`, or in Split mode on a
+    /// document slow to lay out, the text as of the last pause in typing
+    /// (devlog 215). The find bar's byte ranges are this text's.
+    fn preview_text(&self) -> &str {
+        self.split_preview.as_deref().unwrap_or(&self.content)
+    }
+
+    /// After a preview pass that took `seconds` (devlog 215). The first
+    /// pass on a new text gives what an edit costs the preview: in Split
+    /// mode a slow one makes the preview keep its text while the reader
+    /// types, and a fast one lets it follow each keystroke again.
+    fn preview_pass_timed(&mut self, seconds: f64) {
+        if !std::mem::take(&mut self.time_next_pass) {
+            return;
+        }
+        self.preview_change_cost = seconds;
+        // An edit made while the preview keeps an older text waits for its
+        // pause; until then `split_preview` is the text the pass showed.
+        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
+            return;
+        }
+        if !self.split_preview_slow() {
+            self.split_preview = None;
+        } else if self.split_preview.is_none() {
+            self.split_preview = Some(self.content.clone());
+        }
     }
 
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
@@ -4143,14 +4223,32 @@ impl Tab {
     /// outline, the link hooks, the hidden `<details>` spans and the word
     /// count, at most every `WORD_RECOUNT_INTERVAL` seconds (`now` is
     /// egui's `input.time`), so the outline and links follow the preview.
+    /// A preview slow to take a new text (devlog 215) takes the editor's
+    /// once typing has paused for `split_pause`, and this parse with it,
+    /// so the outline's offsets and the find bar's matches stay the
+    /// preview's.
     /// Returns `Ok(true)` when it parsed, `Err(wait)` while an edit waits.
     fn refresh_split_parse(&mut self, now: f64) -> Result<bool, f64> {
-        if self.view_mode != ViewMode::Split || !self.outline_stale {
+        if self.view_mode != ViewMode::Split
+            || (!self.outline_stale && self.split_edited_at.is_none())
+        {
             return Ok(false);
         }
-        let since = now - self.split_parsed_at;
-        if since < WORD_RECOUNT_INTERVAL {
-            return Err(WORD_RECOUNT_INTERVAL - since);
+        if let Some(edited) = self.split_edited_at {
+            let wait = split_pause(self.preview_change_cost) - (now - edited);
+            if wait > 0.0 {
+                return Err(wait);
+            }
+            self.split_edited_at = None;
+            if let Some(text) = self.split_preview.as_mut() {
+                text.clone_from(&self.content);
+            }
+            self.preview_takes_content();
+        } else {
+            let since = now - self.split_parsed_at;
+            if since < WORD_RECOUNT_INTERVAL {
+                return Err(WORD_RECOUNT_INTERVAL - since);
+            }
         }
         self.split_parsed_at = now;
         let (parsed, local_links, details_hidden, stats) =
@@ -4530,8 +4628,10 @@ impl Tab {
 
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str, options: SearchOptions) {
+        // The preview's text: in Split mode it may keep an older one while
+        // the reader types (devlog 215).
         self.search_matches =
-            find_matches_with(&self.content, query, options, &self.details_hidden);
+            find_matches_with(self.preview_text(), query, options, &self.details_hidden);
     }
 
     /// The Markdown source of outline row `index`'s section, read from
@@ -4674,6 +4774,11 @@ impl Tab {
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
+        // The preview shows the new text, and its first pass tells whether
+        // Split mode can follow each keystroke on it (devlog 215).
+        self.split_preview = None;
+        self.split_edited_at = None;
+        self.time_next_pass = true;
         self.path = path;
         self.id = egui::Id::unique(&self.path);
         self.cache = CommonMarkCache::default();
@@ -5659,6 +5764,18 @@ const READING_WORDS_PER_MINUTE: usize = 230;
 
 /// How often Edit mode counts the words again while the text changes.
 const WORD_RECOUNT_INTERVAL: f64 = 0.3;
+
+/// Split mode (devlog 215): when the preview's pass on a new text takes
+/// longer than this (seconds), the preview keeps the text it shows while
+/// the reader types and takes the edited one once typing pauses.
+const SPLIT_LIVE_BUDGET: f64 = 0.032;
+
+/// How long typing must pause before a preview slow to take a new text
+/// takes it (devlog 215): twice what that costs, so a slow typist's gaps
+/// between keys do not set it off each time, within these bounds.
+fn split_pause(cost: f64) -> f64 {
+    (2.0 * cost).clamp(0.15, 1.0)
+}
 
 /// Counts the words a reader reads: the text of prose, headings, lists,
 /// tables and inline code. Code blocks, HTML, front matter, math and image
@@ -10277,7 +10394,7 @@ impl MarkdownApp {
                         tab.outline_stale = true;
                         tab.words_dirty = true;
                         if split {
-                            tab.split_edited();
+                            tab.split_edited(ui.input(|i| i.time));
                         }
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
@@ -10354,6 +10471,10 @@ impl MarkdownApp {
                     // while a custom theme is not read yet.
                     let (code_theme_dark, code_theme_light) =
                         self.code_themes.prepare(&mut tab.cache);
+                    // In Split mode on a document slow to lay out, the text
+                    // as of the last pause in typing (devlog 215).
+                    let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
+                    let pass_started = Instant::now();
                     scroll_output = Some(
                         with_folding(CommonMarkViewer::new(), &tab.path)
                             .default_implicit_uri_scheme(&tab.base_uri)
@@ -10398,8 +10519,9 @@ impl MarkdownApp {
                                 drag: egui::scroll_area::DragScroll::Never,
                                 mouse_wheel: true,
                             })
-                            .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content),
+                            .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
                     );
+                    tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
 
                     if let Some(so) = scroll_output.as_ref() {
                         let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -18060,6 +18182,70 @@ mod tests {
         assert_eq!(count_words(markdown), 4);
     }
 
+    /// A generated document of about `bytes`: headings, paragraphs, lists,
+    /// code, a table and links, repeated.
+    fn large_document(bytes: usize) -> String {
+        let mut doc = String::with_capacity(bytes + 4096);
+        let mut i = 0;
+        while doc.len() < bytes {
+            i += 1;
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `code`, a [link](other.md) and enough words to wrap across the column more than once in a normal window.\n\n- item one of {i}\n- item two with *emphasis*\n  - nested item\n\n```rust\nfn section_{i}() -> u32 {{\n    {i}\n}}\n```\n\n| Name | Value |\n|------|-------|\n| a{i} | {i} |\n| b{i} | {i} |\n\n> A quote in section {i}.\n\n"
+            ));
+        }
+        doc
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture split_mode_edit_cost"]
+    fn split_mode_edit_cost_on_a_large_document() {
+        // Devlog 215: in Split every keystroke gave the preview a new text
+        // to parse and lay out, and the outline and word count parsed it
+        // again every WORD_RECOUNT_INTERVAL.
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let path = reload_test_folder(&format!("split-large-{bytes}"));
+            fs::write(&path, large_document(bytes)).unwrap();
+            let ctx = egui::Context::default();
+            let mut tab = Tab::new(path.clone()).unwrap();
+            for _ in 0..60 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            let timed = |tab: &mut Tab| {
+                let start = Instant::now();
+                folding_pass(&ctx, tab, vec![]);
+                ms(start)
+            };
+            let steady = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
+            let start = Instant::now();
+            let _ = parse_document_with_stats(&tab.content, &tab.path);
+            let parse = ms(start);
+            let start = Instant::now();
+            let words = count_words(&tab.content);
+            let count = ms(start);
+            let start = Instant::now();
+            let events = egui_commonmark_extended::parse_with_front_matter(
+                &tab.content,
+                pulldown_cmark::Options::all(),
+            )
+            .count();
+            let pulldown = ms(start);
+            // One character typed near the top, as at the editor's place.
+            let at = tab.content.find("Paragraph 3 ").unwrap();
+            tab.content.insert(at, 'x');
+            tab.split_edited(0.0);
+            let first = timed(&mut tab);
+            let after = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
+            eprintln!(
+                "{bytes} bytes: steady pass {steady:.1} ms, first pass after a keystroke \
+                 {first:.1} ms (worst of the next 10 {after:.1} ms); outline/word re-parse \
+                 {parse:.1} ms, word count {count:.1} ms ({words} words), pulldown alone \
+                 {pulldown:.1} ms ({events} events)"
+            );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
     #[test]
     fn heading_parser_uses_commonmark_for_formatting_links_and_setext() {
         let markdown = concat!(
@@ -20815,9 +21001,18 @@ mod tests {
         assert_eq!(sync.step(Some(298), Some(300)), None);
 
         // An edit syncs the leader's text again, unmoved.
-        sync.resync();
+        sync.preview_relaid_out();
         assert_eq!(sync.step(Some(298), Some(300)), Some(Preview));
         assert_eq!(sync.step(Some(298), Some(300)), None);
+
+        // The preview leads when it takes a new text (devlog 215): its new
+        // top is the layout's, and only the reader's next scroll moves the
+        // editor.
+        sync.leader = Preview;
+        sync.preview_relaid_out();
+        assert_eq!(sync.step(Some(298), Some(240)), None, "the layout moved");
+        assert_eq!(sync.step(Some(298), Some(240)), None);
+        assert_eq!(sync.step(Some(298), Some(420)), Some(Editor));
     }
 
     #[test]
@@ -20994,7 +21189,7 @@ mod tests {
         tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
         tab.outline_stale = true;
         tab.words_dirty = true;
-        tab.split_edited();
+        tab.split_edited(10.0);
         assert_ne!(tab.content_version, version, "the preview parses the edit");
         assert!(tab.search_matches.is_empty());
         assert_eq!(tab.split_sync.leader, SplitPane::Editor);
@@ -21020,6 +21215,86 @@ mod tests {
             Ok(true)
         );
         assert_eq!(tab.outline_headers.len(), 3);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_slow_split_preview_keeps_its_text_until_typing_pauses() {
+        // Devlog 215: a preview whose pass on a new text is slower than
+        // SPLIT_LIVE_BUDGET keeps its text while the reader types.
+        assert_eq!(split_pause(0.01), 0.15);
+        assert!((split_pause(0.2) - 0.4).abs() < 1e-9);
+        assert_eq!(split_pause(3.0), 1.0);
+
+        let document = reload_test_folder("split-pause");
+        let shown = "# One\n\nText.\n";
+        fs::write(&document, shown).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        // The load's first pass took 0.2 s; later passes are not timed.
+        tab.preview_pass_timed(0.2);
+        tab.preview_pass_timed(0.001);
+        assert!(tab.split_preview_slow());
+        assert!(
+            tab.split_preview.is_none(),
+            "Preview mode shows the content"
+        );
+        tab.set_view_mode(ViewMode::Split);
+        assert_eq!(tab.split_preview.as_deref(), Some(shown));
+        // A mode switch lays the same text out again without parsing it.
+        tab.preview_pass_timed(0.001);
+        assert!(tab.split_preview.is_some());
+
+        let version = tab.content_version;
+        for (typed, now) in [("x", 10.0), ("x", 10.1), ("\n## Two\n", 10.2)] {
+            tab.content.push_str(typed);
+            tab.outline_stale = true;
+            tab.words_dirty = true;
+            tab.split_edited(now);
+            assert_eq!(tab.content_version, version, "no parse while typing");
+            assert_eq!(tab.preview_text(), shown);
+        }
+        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
+        assert!(!tab.sync_split_panes(true), "the panes' bytes differ");
+        // The find bar's matches are the preview's text's.
+        tab.rebuild_search("Two", SearchOptions::default());
+        assert!(tab.search_matches.is_empty());
+        // The outline and the word count wait for the pause as well.
+        assert_eq!(tab.refresh_word_count(10.3), None);
+        assert!(tab.words_dirty);
+        let wait = tab.refresh_split_parse(10.3).unwrap_err();
+        assert!((wait - 0.3).abs() < 1e-9, "{wait}");
+        assert_eq!(tab.outline_headers.len(), 1);
+
+        // Typing paused: the preview takes the text, and so does the outline.
+        assert_eq!(tab.refresh_split_parse(10.6), Ok(true));
+        assert_ne!(tab.content_version, version);
+        assert_eq!(tab.preview_text(), tab.content);
+        assert!(tab.split_edited_at.is_none() && tab.time_next_pass);
+        assert_eq!(tab.outline_headers.len(), 2);
+        assert!(!tab.words_dirty);
+        tab.rebuild_search("Two", SearchOptions::default());
+        assert_eq!(tab.search_matches.len(), 1);
+
+        // That pass was fast: the preview follows each keystroke again.
+        tab.preview_pass_timed(0.01);
+        assert!(tab.split_preview.is_none());
+        let version = tab.content_version;
+        tab.content.push('y');
+        tab.split_edited(11.0);
+        assert_ne!(
+            tab.content_version, version,
+            "a live preview parses the edit"
+        );
+        // A slow pass on it: the preview keeps the text it just showed.
+        tab.preview_pass_timed(0.1);
+        assert_eq!(tab.split_preview.as_deref(), Some(tab.content.as_str()));
+
+        // An edit, then Preview mode: the preview shows the content again.
+        tab.content.push('z');
+        tab.split_edited(12.0);
+        tab.set_view_mode(ViewMode::Preview);
+        assert!(tab.split_preview.is_none() && tab.split_edited_at.is_none());
+        assert_eq!(tab.preview_text(), tab.content);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
