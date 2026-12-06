@@ -1017,6 +1017,9 @@ struct PersistedState {
     explorer_sort_order: Option<SortOrder>,
     explorer_width: Option<f32>,
     outline_width: Option<f32>,
+    /// Split mode's divider: the editor's share of the panes (devlog 216);
+    /// `None` in older state.
+    split_ratio: Option<f32>,
     recent_files: Option<Vec<RecentEntry>>,
     recent_folders: Option<Vec<PathBuf>>,
     /// The find bar's options (devlog 187); `None` in older state.
@@ -3601,16 +3604,86 @@ fn toggled_view_mode(current: ViewMode, mode: ViewMode) -> ViewMode {
     }
 }
 
-/// The gap between Split mode's panes, with the divider in its middle.
+/// The gap between Split mode's panes, with the divider in its middle. The
+/// whole gap is the divider's handle (devlog 216).
 const SPLIT_PANE_GAP: f32 = 16.0;
 
+/// The editor's share of Split mode's panes until the divider is dragged,
+/// and after a double-click on it (devlog 216).
+const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+/// The narrowest share either pane keeps: the divider stops there.
+const SPLIT_RATIO_MIN: f32 = 0.2;
+const SPLIT_RATIO_MAX: f32 = 1.0 - SPLIT_RATIO_MIN;
+
+/// `ratio` as an editor share Split mode can draw: within
+/// `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`, the default for no number.
+fn clamped_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    } else {
+        SPLIT_RATIO_DEFAULT
+    }
+}
+
+/// The divider position saved in the session, sanitized (devlog 216): none
+/// (state from before it existed) is the default.
+fn restored_split_ratio(ratio: Option<f32>) -> f32 {
+    ratio.map_or(SPLIT_RATIO_DEFAULT, clamped_split_ratio)
+}
+
 /// Split mode's panes in the document area `area` (devlog 213): the editor
-/// in the left half, the preview in the right, `SPLIT_PANE_GAP` between.
-fn split_pane_rects(area: egui::Rect) -> (egui::Rect, egui::Rect) {
-    let half = ((area.width() - SPLIT_PANE_GAP) / 2.0).max(0.0);
-    let editor = egui::Rect::from_min_size(area.min, egui::vec2(half, area.height()));
-    let preview = egui::Rect::from_min_max(egui::pos2(area.right() - half, area.top()), area.max);
+/// on the left with the share `ratio` of the width the gap leaves (clamped,
+/// devlog 216), the preview on the right with the rest, `SPLIT_PANE_GAP`
+/// between.
+fn split_pane_rects(area: egui::Rect, ratio: f32) -> (egui::Rect, egui::Rect) {
+    let room = (area.width() - SPLIT_PANE_GAP).max(0.0);
+    let editor_width = room * clamped_split_ratio(ratio);
+    let editor = egui::Rect::from_min_size(area.min, egui::vec2(editor_width, area.height()));
+    let preview = egui::Rect::from_min_max(
+        egui::pos2(area.right() - (room - editor_width), area.top()),
+        area.max,
+    );
     (editor, preview)
+}
+
+/// The editor share that puts the middle of the divider at pointer x `x` in
+/// the document area `area` (devlog 216), clamped like any other.
+fn split_ratio_at(area: egui::Rect, x: f32) -> f32 {
+    let room = area.width() - SPLIT_PANE_GAP;
+    if !(room.is_finite() && room > 0.0) {
+        return SPLIT_RATIO_DEFAULT;
+    }
+    clamped_split_ratio((x - area.left() - SPLIT_PANE_GAP / 2.0) / room)
+}
+
+/// The divider between Split mode's panes, in the gap `split_pane_rects`
+/// leaves.
+fn split_divider_rect(editor: egui::Rect, preview: egui::Rect) -> egui::Rect {
+    egui::Rect::from_x_y_ranges(editor.right()..=preview.left(), editor.y_range())
+}
+
+/// What the divider's `response` this frame does to the editor's share
+/// `ratio` of the document area `area` (devlog 216): a drag (and its
+/// release) puts the divider under the pointer, a double-click puts it back
+/// in the middle. Returns whether a drag holds it (or let it go this frame).
+/// The pointer's place, not its motion, sets it, so a pass egui runs again
+/// does the same.
+fn split_divider_input(
+    response: Option<&egui::Response>,
+    area: egui::Rect,
+    ratio: &mut f32,
+) -> bool {
+    let Some(response) = response else {
+        return false;
+    };
+    if response.double_clicked() {
+        *ratio = SPLIT_RATIO_DEFAULT;
+    } else if response.dragged() || response.drag_stopped() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            *ratio = split_ratio_at(area, pointer.x);
+        }
+    }
+    response.dragged() || response.drag_stopped()
 }
 
 /// The Split pane under the pointer at `pos`, if any.
@@ -3860,6 +3933,12 @@ struct Tab {
     /// When the editor last changed the text while the preview keeps an
     /// older one (egui's `input.time`); `None` while it shows the editor's.
     split_edited_at: Option<f64>,
+
+    /// Split mode's pane widths (editor, preview) in the last frame, so a
+    /// frame that changes them (the divider, the window, a sidebar) keeps
+    /// each pane's text (`keep_split_places`, devlog 216). `None` until
+    /// Split mode draws.
+    split_widths: Option<(f32, f32)>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -3888,6 +3967,11 @@ struct Tab {
     /// source byte that opens the top row and how far the pane top is below
     /// that row. Leaving Edit mode anchors the preview there.
     edit_top: Option<(usize, f32)>,
+    /// The target the editor's last frame placed (`pending_edit_target`
+    /// taken), until a frame shows it at the top: meanwhile `edit_top` was
+    /// read at the offset before the placement, and this is the editor's
+    /// text (devlog 216).
+    edit_placing: Option<(usize, f32)>,
     /// The document of a tab opened from standard input (`md-viewer -`) or
     /// a web address (devlog 212), kept so Back can return to it after a
     /// link was followed: it exists nowhere else. `None` for tabs opened
@@ -4096,6 +4180,8 @@ impl Tab {
             time_next_pass: true,
             split_preview: None,
             split_edited_at: None,
+
+            split_widths: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -4104,6 +4190,7 @@ impl Tab {
             pre_edit_view_content_height: 0.0,
             pending_edit_target: None,
             edit_top: None,
+            edit_placing: None,
             virtual_doc: None,
         }
     }
@@ -4192,6 +4279,8 @@ impl Tab {
             // opens at (devlog 213).
             self.split_sync = SplitSync::default();
             self.split_parsed_at = f64::NEG_INFINITY;
+            // The panes' first widths are no resize (devlog 216).
+            self.split_widths = None;
         }
         // A document whose preview is slow to take a new text keeps the
         // one it shows while the reader types (devlog 215); other modes
@@ -4301,6 +4390,47 @@ impl Tab {
         }
     }
 
+    /// Split mode, before the panes' passes (devlog 216): a pane now
+    /// `editor_width` / `preview_width` wide that had another width last
+    /// frame (the divider dragged, the window or a sidebar resized) keeps
+    /// the text at its top while its text wraps anew. The editor is placed
+    /// again at its text: the target being placed, else its top. The preview
+    /// keeps its anchor, else anchors its top unit. The viewer releases an
+    /// anchor set under another width, so the preview's scroll state is
+    /// forgotten too (the new width forgets its layout anyway) and the
+    /// anchor is a fresh one under the new width. The lead stays: each pane
+    /// keeps its own text, and the sync goes on from there. Returns whether
+    /// a width changed.
+    fn keep_split_places(&mut self, editor_width: f32, preview_width: f32) -> bool {
+        let Some((last_editor, last_preview)) =
+            self.split_widths.replace((editor_width, preview_width))
+        else {
+            return false;
+        };
+        if editor_width != last_editor {
+            // `edit_top` is the reader's only once no offset waits.
+            let top = self.edit_top.filter(|_| self.pending_edit_offset.is_none());
+            if let Some(place) = self.pending_edit_target.or(self.edit_placing).or(top) {
+                self.pending_edit_target = Some(place);
+            }
+        }
+        if preview_width != last_preview {
+            let anchor = self.reload_anchor.take().or_else(|| {
+                // At the very top the top stays without one.
+                let (source, delta) = self.preview_top().filter(|_| self.scroll_offset >= 0.5)?;
+                Some(ReloadAnchor {
+                    anchor: ScrollAnchor::Source { source, delta },
+                    base: None,
+                })
+            });
+            if anchor.is_some() {
+                self.reload_anchor = anchor;
+                self.cache.clear_scrollable_with_id(self.id);
+            }
+        }
+        (editor_width, preview_width) != (last_editor, last_preview)
+    }
+
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
     /// a find-bar step), or a heading, find-bar or change jump.
     fn preview_scroll_requested(&self) -> bool {
@@ -4377,7 +4507,8 @@ impl Tab {
     /// the top of the pane, and record the text at the top for leaving Edit
     /// mode. Returns whether a placement waits for the next frame.
     fn editor_frame(&mut self, galley: &egui::Galley, galley_top: f32, offset: f32) -> bool {
-        let placed = self.pending_edit_target.take().map(|(source, delta)| {
+        self.edit_placing = self.pending_edit_target.take();
+        let placed = self.edit_placing.map(|(source, delta)| {
             let index = byte_to_char_index(&self.content, source);
             let row_top = galley
                 .pos_from_cursor(egui::text::CCursor::new(index))
@@ -7381,6 +7512,10 @@ struct MarkdownApp {
     show_explorer: bool,
     explorer_width: f32,
     outline_width: f32,
+    /// Split mode's divider (devlog 216): the editor's share of the width
+    /// the panes share, `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`; the same for
+    /// every tab.
+    split_ratio: f32,
     /// The highlighted outline row last scrolled into view, as (tab id,
     /// heading index): the outline follows the active heading only when it
     /// changes, so it can still be scrolled by hand (devlog 145).
@@ -7564,6 +7699,7 @@ impl MarkdownApp {
         let explorer_width =
             restored_sidebar_width(persisted.explorer_width, EXPLORER_DEFAULT_WIDTH);
         let outline_width = restored_sidebar_width(persisted.outline_width, OUTLINE_DEFAULT_WIDTH);
+        let split_ratio = restored_split_ratio(persisted.split_ratio);
 
         // Determine initial tabs
         let mut startup_error = None;
@@ -7732,6 +7868,7 @@ impl MarkdownApp {
             show_explorer,
             explorer_width,
             outline_width,
+            split_ratio,
             outline_revealed: None,
             outline_toggled: false,
             outline_hold: None,
@@ -10586,12 +10723,29 @@ impl MarkdownApp {
                 let mut scroll_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
                 let mode = tab.view_mode;
                 let split = mode == ViewMode::Split;
-                let (editor_rect, preview_rect) = split_pane_rects(content_rect);
+                // Split mode's divider (devlog 216). Its response to this
+                // frame's input (egui hit-tests against last frame's
+                // widgets) moves it before the panes are laid out, as egui's
+                // own panels do, so the panes follow the pointer without a
+                // frame's lag.
+                let divider_id = tab.id.with("split-divider");
+                let divider_held = split
+                    && split_divider_input(
+                        ui.ctx().read_response(divider_id).as_ref(),
+                        content_rect,
+                        &mut self.split_ratio,
+                    );
+                let (editor_rect, preview_rect) = split_pane_rects(content_rect, self.split_ratio);
+                if split {
+                    // A pane whose width changed keeps its text.
+                    tab.keep_split_places(editor_rect.width(), preview_rect.width());
+                }
                 // Split mode: the pane the reader points at or scrolls with
                 // leads the scroll sync (devlog 213). Only input moves the
                 // lead, so a pointer resting on a pane does not take it back
-                // while the other pane is being moved.
-                if split {
+                // while the other pane is being moved; nor does a pointer
+                // dragging the divider into a pane.
+                if split && !divider_held {
                     let (pointer, active) = ui.ctx().input(|i| {
                         (
                             i.pointer.hover_pos(),
@@ -10813,14 +10967,34 @@ impl MarkdownApp {
                 }
                 if split {
                     // The panes were laid out in children: take their room,
-                    // and draw the divider between them.
+                    // and draw the divider between them. Its handle is the
+                    // gap, on top of the panes (devlog 216).
                     ui.allocate_rect(content_rect, egui::Sense::hover());
-                    let x = (editor_rect.right() + preview_rect.left()) / 2.0;
-                    ui.painter().vline(
-                        x,
-                        content_rect.y_range(),
-                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    let divider = ui.interact(
+                        split_divider_rect(editor_rect, preview_rect),
+                        divider_id,
+                        egui::Sense::click_and_drag(),
                     );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Split: Divider",
+                        "splitter",
+                        &divider,
+                        Some(&format!("{:.2}", self.split_ratio)),
+                    );
+                    let visuals = &ui.visuals().widgets;
+                    let stroke = if divider.dragged() {
+                        visuals.active.fg_stroke
+                    } else if divider.hovered() {
+                        visuals.hovered.fg_stroke
+                    } else {
+                        visuals.noninteractive.bg_stroke
+                    };
+                    if divider.hovered() || divider.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    ui.painter()
+                        .vline(divider.rect.center().x, content_rect.y_range(), stroke);
                     if tab.sync_split_panes(editor_settled) {
                         ui.ctx().request_repaint();
                     }
@@ -13064,6 +13238,7 @@ impl eframe::App for MarkdownApp {
             explorer_sort_order: Some(self.file_explorer.sort_order),
             explorer_width: Some(self.explorer_width),
             outline_width: Some(self.outline_width),
+            split_ratio: Some(self.split_ratio),
             recent_files: Some(self.recent_files.clone()),
             recent_folders: Some(self.recent_folders.clone()),
             search_options: Some(self.search.options()),
@@ -19589,11 +19764,13 @@ mod tests {
     /// `render_tab_content`: its scroll requests, the reload anchor, and
     /// `record_preview_pass` after it (devlog 157).
     fn preview_pass(ctx: &egui::Context, tab: &mut Tab, height: f32) {
+        preview_pass_sized(ctx, tab, egui::vec2(640.0, height));
+    }
+
+    /// `preview_pass` in a window of `size`.
+    fn preview_pass_sized(ctx: &egui::Context, tab: &mut Tab, size: egui::Vec2) {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(640.0, height),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
             ..Default::default()
         };
@@ -21413,7 +21590,7 @@ mod tests {
     #[test]
     fn split_panes_halve_the_area_and_find_the_pointer() {
         let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
-        let (editor, preview) = split_pane_rects(area);
+        let (editor, preview) = split_pane_rects(area, SPLIT_RATIO_DEFAULT);
         assert_eq!(editor.width(), 400.0);
         assert_eq!(preview.width(), 400.0);
         assert_eq!(editor.left(), area.left());
@@ -21424,12 +21601,227 @@ mod tests {
         assert_eq!(at(20.0), Some(SplitPane::Editor));
         assert_eq!(at(800.0), Some(SplitPane::Preview));
         assert_eq!(at(editor.right() + SPLIT_PANE_GAP / 2.0), None, "the gap");
+        // The divider's handle is the gap.
+        let divider = split_divider_rect(editor, preview);
+        assert_eq!(divider.x_range(), editor.right()..=preview.left());
+        assert_eq!(divider.y_range(), area.y_range());
         // A sliver of an area leaves empty panes, never negative ones.
-        let (editor, preview) = split_pane_rects(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(4.0, 10.0),
-        ));
+        let (editor, preview) = split_pane_rects(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4.0, 10.0)),
+            SPLIT_RATIO_DEFAULT,
+        );
         assert_eq!((editor.width(), preview.width()), (0.0, 0.0));
+    }
+
+    #[test]
+    fn split_panes_share_the_area_at_the_dividers_ratio() {
+        // 816 points less the 16-point gap leave 800 to share.
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        for (ratio, editor_width) in [(0.2, 160.0), (0.5, 400.0), (0.8, 640.0)] {
+            let (editor, preview) = split_pane_rects(area, ratio);
+            assert_eq!(editor.width(), editor_width, "editor at {ratio}");
+            assert_eq!(preview.width(), 800.0 - editor_width, "preview at {ratio}");
+            assert_eq!(editor.left(), area.left());
+            assert_eq!(preview.right(), area.right());
+            assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
+        }
+        // Past the stops, and no number at all, draw what the stops allow.
+        let editor_width = |ratio| split_pane_rects(area, ratio).0.width();
+        assert_eq!(editor_width(0.05), 160.0);
+        assert_eq!(editor_width(-3.0), 160.0);
+        assert_eq!(editor_width(0.95), 640.0);
+        assert_eq!(editor_width(7.0), 640.0);
+        assert_eq!(editor_width(f32::NAN), 400.0);
+        assert_eq!(editor_width(f32::INFINITY), 400.0);
+    }
+
+    #[test]
+    fn the_divider_follows_the_pointer_between_its_stops() {
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        // The divider's middle under the pointer: the panes either side of it.
+        for ratio in [0.2, 0.35, 0.5, 0.8] {
+            let (editor, preview) = split_pane_rects(area, ratio);
+            let middle = split_divider_rect(editor, preview).center().x;
+            assert!(
+                (split_ratio_at(area, middle) - ratio).abs() < 1e-6,
+                "{ratio}"
+            );
+        }
+        assert_eq!(split_ratio_at(area, 10.0 + 8.0 + 400.0), 0.5);
+        // Past the stops, and off the area, the divider stays at a stop.
+        assert_eq!(split_ratio_at(area, 30.0), SPLIT_RATIO_MIN);
+        assert_eq!(split_ratio_at(area, -500.0), SPLIT_RATIO_MIN);
+        assert_eq!(split_ratio_at(area, 820.0), SPLIT_RATIO_MAX);
+        assert_eq!(split_ratio_at(area, 5000.0), SPLIT_RATIO_MAX);
+        assert_eq!(split_ratio_at(area, f32::NAN), SPLIT_RATIO_DEFAULT);
+        // An area too narrow to share keeps the middle.
+        let sliver = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(12.0, 10.0));
+        assert_eq!(split_ratio_at(sliver, 3.0), SPLIT_RATIO_DEFAULT);
+    }
+
+    #[test]
+    fn split_ratio_survives_a_persistence_roundtrip() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let app_state = PersistedState {
+            split_ratio: Some(0.3),
+            ..PersistedState::default()
+        };
+        eframe::set_value(&mut storage, APP_KEY, &app_state);
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        assert_eq!(restored.split_ratio, Some(0.3));
+        assert_eq!(restored_split_ratio(restored.split_ratio), 0.3);
+
+        // A state file from before devlog 216 has no field: the middle.
+        let mut old_storage = MemoryStorage(HashMap::new());
+        eframe::Storage::set_string(&mut old_storage, APP_KEY, "()".to_owned());
+        let old: PersistedState =
+            eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
+        assert_eq!(old.split_ratio, None);
+        assert_eq!(restored_split_ratio(old.split_ratio), SPLIT_RATIO_DEFAULT);
+
+        // A value no build writes is sanitized like the sidebar widths.
+        assert_eq!(restored_split_ratio(Some(f32::NAN)), SPLIT_RATIO_DEFAULT);
+        assert_eq!(
+            restored_split_ratio(Some(f32::INFINITY)),
+            SPLIT_RATIO_DEFAULT
+        );
+        assert_eq!(restored_split_ratio(Some(0.01)), SPLIT_RATIO_MIN);
+        assert_eq!(restored_split_ratio(Some(1.5)), SPLIT_RATIO_MAX);
+    }
+
+    #[test]
+    fn split_preview_keeps_its_text_while_the_divider_moves() {
+        let document = reload_test_folder("split-divider-preview");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 60));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 30 has").unwrap();
+        // A tab in a window 640 wide, a few points into Paragraph 30. An
+        // offset past the end measures the whole document at once; the time
+        // budget of a few passes reaches Paragraph 30 only on a fast machine.
+        let tab_reading = |ctx: &egui::Context| {
+            let mut tab = tab_at(ctx, &document, 1.0e6);
+            let unit = tab
+                .cache
+                .measured_units(tab.id, 0.0..f32::INFINITY)
+                .into_iter()
+                .find(|unit| unit.source.contains(&reading))
+                .expect("Paragraph 30 is measured");
+            tab.pending_scroll_offset = Some(unit.top + 3.0);
+            for _ in 0..3 {
+                preview_pass(ctx, &mut tab, 400.0);
+            }
+            tab
+        };
+        let top_text = |tab: &Tab| {
+            let (source, _) = tab.preview_top().expect("a unit at the top");
+            tab.content[source..].chars().take(16).collect::<String>()
+        };
+        let narrow = |width| egui::vec2(width, 400.0);
+
+        // Nothing kept, a narrower pane shows other text at the same offset:
+        // the paragraphs above wrap into more rows.
+        let ctx = egui::Context::default();
+        let mut drifted = tab_reading(&ctx);
+        assert_eq!(top_text(&drifted), "Paragraph 30 has");
+        for _ in 0..4 {
+            preview_pass_sized(&ctx, &mut drifted, narrow(300.0));
+        }
+        assert_ne!(top_text(&drifted), "Paragraph 30 has");
+
+        let ctx = egui::Context::default();
+        let mut tab = tab_reading(&ctx);
+        assert!(!tab.keep_split_places(300.0, 640.0), "the first widths");
+        assert_eq!(tab.reload_anchor, None);
+        // The divider moves: the preview anchors the unit at its top.
+        assert!(tab.keep_split_places(300.0, 300.0));
+        assert!(matches!(
+            tab.reload_anchor.as_ref().map(|held| held.anchor),
+            Some(ScrollAnchor::Source { source, .. }) if source == reading
+        ));
+        for _ in 0..4 {
+            preview_pass_sized(&ctx, &mut tab, narrow(300.0));
+        }
+        assert_eq!(top_text(&tab), "Paragraph 30 has");
+        // It moves on while the anchor holds: the same text at that width.
+        assert!(tab.reload_anchor.is_some(), "placed, not released");
+        assert!(tab.keep_split_places(300.0, 260.0));
+        for _ in 0..4 {
+            preview_pass_sized(&ctx, &mut tab, narrow(260.0));
+        }
+        assert_eq!(top_text(&tab), "Paragraph 30 has");
+        // A frame with the same widths leaves the preview alone.
+        let held = tab.reload_anchor.clone();
+        assert!(!tab.keep_split_places(300.0, 260.0));
+        assert_eq!(tab.reload_anchor, held);
+
+        // At the very top the top stays without an anchor.
+        let ctx = egui::Context::default();
+        let mut at_top = tab_at(&ctx, &document, 0.0);
+        at_top.keep_split_places(300.0, 640.0);
+        assert!(at_top.keep_split_places(300.0, 300.0));
+        assert_eq!(at_top.reload_anchor, None);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn split_editor_keeps_its_text_while_the_divider_moves() {
+        let document = reload_test_folder("split-divider-editor");
+        let text = numbered_paragraphs("Paragraph", 30);
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        // The fonts exist from the first pass on.
+        ctx.run_pass(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let job = egui::text::LayoutJob::simple(
+            tab.content.clone(),
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            300.0,
+        );
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        // The editor shows Paragraph 12 at its top.
+        let reading = text.find("Paragraph 12 has").unwrap();
+        let row_top = galley
+            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
+                &tab.content,
+                reading,
+            )))
+            .top();
+        assert!(!tab.editor_frame(&galley, 2.0, 2.0 + row_top));
+        let top = tab.edit_top.expect("the editor's top");
+        assert_eq!(top.0, reading);
+
+        assert!(!tab.keep_split_places(300.0, 300.0), "the first widths");
+        assert_eq!(tab.pending_edit_target, None);
+        // Only the preview's width changed: the editor stays as it is.
+        assert!(tab.keep_split_places(300.0, 280.0));
+        assert_eq!(tab.pending_edit_target, None);
+        // The divider moves: the editor is placed at its text again.
+        assert!(tab.keep_split_places(320.0, 260.0));
+        assert_eq!(tab.pending_edit_target, Some(top));
+        // The placement runs, and the divider moves on before a frame shows
+        // it: the top read meanwhile is not the editor's text, the one
+        // being placed is.
+        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
+        assert_ne!(tab.edit_top, Some(top));
+        assert!(tab.keep_split_places(340.0, 240.0));
+        assert_eq!(tab.pending_edit_target, Some(top));
+        // Placed and shown: its top is the editor's text again.
+        assert!(tab.editor_frame(&galley, 2.0, 0.0));
+        let offset = tab.pending_edit_offset.take().expect("an offset");
+        assert!(!tab.editor_frame(&galley, 2.0, offset));
+        assert_eq!(tab.edit_placing, None);
+        assert_eq!(tab.edit_top.map(|(source, _)| source), Some(reading));
+        assert!(!tab.keep_split_places(340.0, 240.0));
+        assert_eq!(tab.pending_edit_target, None);
+        // An offset still waiting with no target (a ratio, a drag past the
+        // edge): the top read before it is not the reader's.
+        tab.pending_edit_offset = Some(50.0);
+        assert!(tab.keep_split_places(360.0, 240.0));
+        assert_eq!(tab.pending_edit_target, None);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]

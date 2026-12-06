@@ -2219,6 +2219,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Fix:** a flag set where the text changes (`time_next_pass`: load, reload, an edit the preview takes), taken by the next pass.
 
+### An app test must not wait on the measuring time budget
+**Context:** Devlog 216 — `split_preview_keeps_its_text_while_the_divider_moves` passed locally and failed on both CI runners with "Paragraph 30 is measured".
+
+**Root cause:** the app's `preview_pass` helper measures with progressive measurement's time budget (8 ms on the first pass, 4 ms after), not the renderer's `progressive_measure_blocks` hook. The test scrolled to 0 and expected seven passes to have measured half of a 60-paragraph document: true on a fast machine, not on a CI runner.
+
+**Fix:** ask for what the test needs in a way that is not timed: a pending offset past the end (`tab_at(.., 1.0e6)`) measures the whole document at once. Reproduce a slow machine with a CPU quota on a short period, `systemd-run --user --scope -p CPUQuota=25% -p CPUQuotaPeriodSec=2ms <test binary> <name>`. The default 100 ms period lets a few-millisecond budget run unthrottled, so `CPUQuota=20%` alone passed.
+
 ### A shortcut that reads the editor's text runs after the editor
 **Context:** Devlog 219 — Ctrl+S right after typing left the last keys out of the file.
 
