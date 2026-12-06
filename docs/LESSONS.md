@@ -2225,3 +2225,10 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** the app's `preview_pass` helper measures with progressive measurement's time budget (8 ms on the first pass, 4 ms after), not the renderer's `progressive_measure_blocks` hook. The test scrolled to 0 and expected seven passes to have measured half of a 60-paragraph document: true on a fast machine, not on a CI runner.
 
 **Fix:** ask for what the test needs in a way that is not timed: a pending offset past the end (`tab_at(.., 1.0e6)`) measures the whole document at once. Reproduce a slow machine with a CPU quota on a short period, `systemd-run --user --scope -p CPUQuota=25% -p CPUQuotaPeriodSec=2ms <test binary> <name>`. The default 100 ms period lets a few-millisecond budget run unthrottled, so `CPUQuota=20%` alone passed.
+
+### A shortcut that reads the editor's text runs after the editor
+**Context:** Devlog 219 — Ctrl+S right after typing left the last keys out of the file.
+
+**Root cause:** the shortcut block in `MarkdownApp::ui` reads the input and acts on it before any panel is drawn, and the editor's `TextEdit` applies the frame's typed text only while it is laid out, in the CentralPanel. When typing and Ctrl+S arrive in the same frame (a busy window: in a 3 MB document the editor had taken 16 of 30 keys typed 30 ms apart when the typing ended, devlog 215), the save writes the text as it was before that frame.
+
+**Fix:** save where the shortcut is read and again after the document pass (`save_tab`, `save_tab_edits`, which writes only when the text differs from the saved one; Print only after the pass). Moving the save alone is not enough: Ctrl+W and Back, handled between the two places, drop a tab's unsaved text, so Ctrl+S then Ctrl+W in one frame would lose the edits. `ctrl_s_saves_the_keys_typed_in_the_same_frame` runs whole app frames: `eframe::CreationContext::_new_kittest` and `eframe::Frame::_new_kittest` build the app and its frame for a test, and `ctx.run_ui(input, |ui| app.ui(ui, &mut frame))` runs one.
