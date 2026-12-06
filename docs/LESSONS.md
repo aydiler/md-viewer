@@ -2232,3 +2232,31 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** the shortcut block in `MarkdownApp::ui` reads the input and acts on it before any panel is drawn, and the editor's `TextEdit` applies the frame's typed text only while it is laid out, in the CentralPanel. When typing and Ctrl+S arrive in the same frame (a busy window: in a 3 MB document the editor had taken 16 of 30 keys typed 30 ms apart when the typing ended, devlog 215), the save writes the text as it was before that frame.
 
 **Fix:** save where the shortcut is read and again after the document pass (`save_tab`, `save_tab_edits`, which writes only when the text differs from the saved one; Print only after the pass). Moving the save alone is not enough: Ctrl+W and Back, handled between the two places, drop a tab's unsaved text, so Ctrl+S then Ctrl+W in one frame would lose the edits. `ctrl_s_saves_the_keys_typed_in_the_same_frame` runs whole app frames: `eframe::CreationContext::_new_kittest` and `eframe::Frame::_new_kittest` build the app and its frame for a test, and `ctx.run_ui(input, |ui| app.ui(ui, &mut frame))` runs one.
+
+### `TextEdit` lays its whole text out once per typed key, not once per frame
+**Context:** Devlog 221 — in a 3 MB document the editor fell behind the keyboard (devlog 215: 16 of 30 keys taken when the typing ended).
+
+**Root cause:** egui 0.37's `TextEdit` re-runs its layouter after every event that changes the text, inside the event loop (`builder.rs`, `*galley = layouter(..)`). winit sends each typed character as a key press, its `Text` and a release, so the texts are never adjacent and a slow frame that receives five keys lays the document out five times, which makes the next frame slower still. epaint's per-paragraph cache does not help enough: the rebuild still splits, hashes, looks up and concatenates every paragraph.
+
+**Fix:** join the frame's typed texts before egui sees them (`coalesce_typed_text` in `raw_input_hook`), only across key releases, presses of an allowlist of character keys without Ctrl/Alt/Command, which a `TextEdit` ignores, and Shift going down or up (next lesson); never across Backspace, Enter, arrows, chords, paste or IME, and never with `"\n"` / `"\r"`, which `TextEdit` drops on purpose (newlines come from `Key::Enter`). Test it on whole app frames: the same burst with and without the hook must give the same text.
+
+### `Galley::cursor_from_pos` reads every glyph above the point (vendored epaint)
+**Context:** Devlog 221 — an idle Edit-mode frame cost 27 ms at the end of a 3 MB document and 6 ms at the top.
+
+**Root cause:** `cursor_from_pos` calls `Row::char_at` for each row on the way down to the point, and the bidi patch's `char_at` starts with `glyphs.iter().any(Glyph::is_rtl)`: at the end of the text, a scan of all its glyphs (15.9 ms for 182,007 rows). `Tab::editor_frame` called it every frame to find the text at the pane's top.
+
+**Fix:** never call `cursor_from_pos` per frame on a large galley. For a row's start, binary-search `galley.rows` by `max_y` and sum `char_count_including_newline` of the rows above (`galley_row_start_at`, 0.16 ms). `char_indices().nth(n)` over megabytes is 1.3 ms too; skip blocks with `chars().count()`, which is vectorised. When an end-of-document frame is slower than a top-of-document one, look for a walk from the start of the text.
+
+### A test's arrow key in the frame after a click moves the focus out of a `TextEdit`
+**Context:** Devlog 221 — a whole-app test typed a burst with ArrowLeft in it right after clicking into the editor, and the keys after it went nowhere.
+
+**Root cause:** egui (0.37) reads arrow keys as focus moves in `Focus::begin_pass` unless the focused widget's filter claims them, and a `TextEdit` sets that filter (`set_focus_lock_filter`) only when it had the focus in the previous frame too. The frame after the click that gave the focus still has the default filter.
+
+**Fix:** in tests, run one empty frame between the click and keys that include arrows (or Tab, Escape). Not an app bug: a window repaints between a click and the next key.
+
+### A capital typed with Shift reaches egui as seven events, not three
+**Context:** Devlog 221 — the typed-text joiner passed its unit tests and a whole-app test, made a 5-key frame cost what a 1-key frame does in the timing test, and changed nothing in the real window: a 3 MB document still saved 1.3 s after the last key, on main and on the branch.
+
+**Root cause:** the tests modelled a typed key as winit's press, `Text` and release. On X11 egui-winit 0.37 sends a capital typed with Shift as `Key{ShiftLeft, pressed}`, `ModifiersChanged(SHIFT)`, `Key{W, pressed, SHIFT}`, `Text("W")`, `Key{ShiftLeft, released}`, `ModifiersChanged(NONE)`, `Key{W, released}`: Shift is a key of its own in egui 0.37, and every modifier change is an event. The joiner kept texts apart across both, so it joined only runs of lower-case keys, and the burst (capitals) was not joined at all.
+
+**Fix:** let the joiner pass over Shift's own key presses (`ShiftLeft`, `ShiftRight` on the allowlist) and `ModifiersChanged` without Ctrl/Alt/Command, which egui reads only for the frame's last modifiers. Before trusting a model of the input, log what the real window receives: an env-gated `eprintln!` of the events in `raw_input_hook` on a release build, typed into with `xdotool type` on Xvfb, showed the sequence at once (texts per frame `18->18` before, `11->1` after).
