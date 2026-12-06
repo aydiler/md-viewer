@@ -3490,6 +3490,9 @@ fn is_virtual_document(path: &Path) -> bool {
 /// Markdown read from standard input, or fetched from `url`.
 #[derive(Clone, Debug)]
 struct VirtualDocument {
+    /// Its pseudo path (`<stdin>` or `<url-…>`), the tab's path while it is
+    /// shown and its history steps' path.
+    path: PathBuf,
     markdown: String,
     /// The web address it was read from, as the reader gave it; `None` for
     /// standard input.
@@ -3972,11 +3975,13 @@ struct Tab {
     /// read at the offset before the placement, and this is the editor's
     /// text (devlog 216).
     edit_placing: Option<(usize, f32)>,
-    /// The document of a tab opened from standard input (`md-viewer -`) or
-    /// a web address (devlog 212), kept so Back can return to it after a
-    /// link was followed: it exists nowhere else. `None` for tabs opened
-    /// from a file. A tab holds at most one, at its own pseudo path.
-    virtual_doc: Option<VirtualDocument>,
+    /// The documents of this tab read from standard input (`md-viewer -`)
+    /// or a web address (devlog 212), kept so Back can return to them after
+    /// a link was followed: they exist nowhere else. Empty for tabs opened
+    /// from a file. One per pseudo path: a web tab that followed links to
+    /// other web documents (devlog 217) holds each one its history still
+    /// reaches (`prune_virtual_docs`).
+    virtual_docs: Vec<VirtualDocument>,
 }
 
 impl Tab {
@@ -3998,8 +4003,10 @@ impl Tab {
     /// resolve against `base_dir`; nothing is read from or written to it,
     /// and it is not watched, saved in the session or added to Recent Files.
     fn from_stdin(markdown: &str, base_dir: &Path) -> Self {
-        let mut tab = Self::with_content(base_dir.join(STDIN_DOCUMENT_NAME), markdown.to_owned());
-        tab.virtual_doc = Some(VirtualDocument {
+        let path = base_dir.join(STDIN_DOCUMENT_NAME);
+        let mut tab = Self::with_content(path.clone(), markdown.to_owned());
+        tab.keep_virtual_doc(VirtualDocument {
+            path,
             markdown: markdown.to_owned(),
             url: None,
         });
@@ -4015,30 +4022,91 @@ impl Tab {
     /// the web address it resolves to (`url_fetch::resolve_link`).
     fn from_url(url: &str, markdown: &str, base_dir: &Path) -> Self {
         let path = base_dir.join(url_document_name(url));
-        let mut tab = Self::with_content(path, markdown.to_owned());
-        tab.virtual_doc = Some(VirtualDocument {
+        let mut tab = Self::with_content(path.clone(), markdown.to_owned());
+        tab.keep_virtual_doc(VirtualDocument {
+            path,
             markdown: markdown.to_owned(),
             url: Some(url.to_owned()),
         });
-        // `with_content` could not know the address.
+        // `with_content` could not know the address. Its link hooks did
+        // not need it: they are the document's fragments and wikilinks.
         tab.base_uri = tab.document_base_uri();
         tab
     }
 
+    /// The document this tab keeps in memory at the pseudo path `path`.
+    fn virtual_doc_at(&self, path: &Path) -> Option<&VirtualDocument> {
+        if !is_virtual_document(path) {
+            return None;
+        }
+        self.virtual_docs.iter().find(|doc| doc.path == path)
+    }
+
+    /// Keep `doc` for Back, in place of the one at its path.
+    fn keep_virtual_doc(&mut self, doc: VirtualDocument) {
+        match self
+            .virtual_docs
+            .iter_mut()
+            .find(|kept| kept.path == doc.path)
+        {
+            Some(kept) => *kept = doc,
+            None => self.virtual_docs.push(doc),
+        }
+    }
+
+    /// Forget the documents kept in memory that neither the tab nor its
+    /// history shows any more (devlog 217): each can be 10 MiB.
+    fn prune_virtual_docs(&mut self) {
+        let Self {
+            virtual_docs,
+            path,
+            history_back,
+            history_forward,
+            ..
+        } = self;
+        virtual_docs.retain(|doc| {
+            doc.path == *path
+                || history_back
+                    .iter()
+                    .chain(history_forward.iter())
+                    .any(|entry| entry.path == doc.path)
+        });
+    }
+
+    /// Show the web document `url`, read as `markdown`, in this tab
+    /// (devlog 217) as a step Back returns from: the reader's place in the
+    /// document shown is pushed, and the new one is kept in memory at its
+    /// pseudo path in `base_dir`, as `from_url` keeps it. The same address
+    /// again only takes the new text.
+    fn open_web_document(&mut self, url: &str, markdown: String, base_dir: &Path) {
+        let path = base_dir.join(url_document_name(url));
+        let here = self.here();
+        let another = path != self.path;
+        self.keep_virtual_doc(VirtualDocument {
+            path: path.clone(),
+            markdown,
+            url: Some(url.to_owned()),
+        });
+        self.load_virtual_doc(&path);
+        if another {
+            self.left_place = Some(here.clone());
+            self.push_history_step(here);
+        }
+        self.prune_virtual_docs();
+    }
+
     /// Whether the document shown is the one read from standard input.
     fn is_stdin(&self) -> bool {
-        self.virtual_doc
-            .as_ref()
-            .is_some_and(|doc| doc.url.is_none())
-            && is_stdin_document(&self.path)
+        is_stdin_document(&self.path)
+            && self
+                .virtual_doc_at(&self.path)
+                .is_some_and(|doc| doc.url.is_none())
     }
 
     /// The web address of the document shown, if it was read from one.
     fn source_url(&self) -> Option<&str> {
-        self.virtual_doc
-            .as_ref()
+        self.virtual_doc_at(&self.path)
             .and_then(|doc| doc.url.as_deref())
-            .filter(|_| is_url_document(&self.path))
     }
 
     /// Whether the document shown has no file on disk (standard input or a
@@ -4191,7 +4259,7 @@ impl Tab {
             pending_edit_target: None,
             edit_top: None,
             edit_placing: None,
-            virtual_doc: None,
+            virtual_docs: Vec::new(),
         }
     }
 
@@ -4960,22 +5028,25 @@ impl Tab {
     }
 
     fn load_file(&mut self, path: &Path) -> io::Result<()> {
-        // Back to the document read from standard input or the web: it is
-        // kept in memory, and it is read-only even if Back came from Edit
-        // mode.
-        if let Some(markdown) = self
-            .virtual_doc
-            .as_ref()
-            .filter(|_| is_virtual_document(path))
-            .map(|doc| doc.markdown.clone())
-        {
-            self.apply_loaded_content(path.to_path_buf(), markdown, true);
-            self.view_mode = ViewMode::Preview;
+        if self.load_virtual_doc(path) {
             return Ok(());
         }
         let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
         self.apply_loaded_content(path.to_path_buf(), content, true);
         Ok(())
+    }
+
+    /// Show the document read from standard input or the web that this tab
+    /// keeps at `path`, if it keeps one: Back returns to it, or a web link
+    /// opened it here (devlog 217). It is read-only even if Back came from
+    /// Edit mode.
+    fn load_virtual_doc(&mut self, path: &Path) -> bool {
+        let Some(markdown) = self.virtual_doc_at(path).map(|doc| doc.markdown.clone()) else {
+            return false;
+        };
+        self.apply_loaded_content(path.to_path_buf(), markdown, true);
+        self.view_mode = ViewMode::Preview;
+        true
     }
 
     fn apply_loaded_content(&mut self, path: PathBuf, content: String, reset_scroll: bool) {
@@ -5341,6 +5412,11 @@ impl Tab {
         }
         self.wikilinks_resolved_for = Some(stamp);
         self.wikilink_paths.clear();
+        // A web document's notes are web addresses next to it (devlog 217,
+        // `web_document_click`), not files near its pseudo path.
+        if self.source_url().is_some() {
+            return false;
+        }
         let notes: Vec<(&String, &str)> = self
             .local_links
             .iter()
@@ -5722,6 +5798,11 @@ fn link_preview_target(tab: &Tab, destination: &str) -> link_preview::LinkTarget
                 fragment,
             };
         }
+        // A web document's note is on the web (devlog 217): pointing at it
+        // reads nothing.
+        if tab.source_url().is_some() {
+            return LinkTarget::Unpreviewed;
+        }
         return match tab.wikilink_paths.get(destination) {
             Some(path) => LinkTarget::Note {
                 path: path.clone(),
@@ -5887,46 +5968,92 @@ fn parse_local_links(content: &str, document_path: &Path) -> Vec<String> {
 }
 
 /// Rewrite this frame's `OpenUrl` commands for links clicked in a document
-/// (devlog 212). In a web document (`document_url`), a relative destination
-/// becomes the address it names there (`url_fetch::resolve_link`): the
-/// renderer hands an unhooked link's destination to the browser as written.
-/// With Ctrl held, a command for an `http(s)` Markdown file is taken out and
-/// its address returned, to open in a tab of its own; the browser gets the
-/// rest.
+/// (devlogs 212, 217): the renderer hands an unhooked link's destination to
+/// the browser as written. In a web document (`document_url`) each is
+/// classified by `url_fetch::web_link_action`: a link to a web Markdown file
+/// is taken out and returned, to read into this tab, or with Ctrl a new one;
+/// one to the document itself is taken out and returned as a jump within
+/// it; the browser gets the rest, a relative destination made absolute. In
+/// any other document, with Ctrl held, a command for an `http(s)` Markdown
+/// file is taken out and returned, to open in a tab of its own.
 fn redirect_link_opens(
     commands: &mut Vec<egui::OutputCommand>,
     document_url: Option<&str>,
     ctrl_held: bool,
-) -> Vec<String> {
-    let mut opened = Vec::new();
+) -> Vec<url_fetch::WebLinkAction> {
+    use url_fetch::WebLinkAction;
+    let mut taken = Vec::new();
     commands.retain_mut(|command| {
         let egui::OutputCommand::OpenUrl(open) = command else {
             return true;
         };
-        if let Some(resolved) =
-            document_url.and_then(|document| url_fetch::resolve_link(document, &open.url))
-        {
-            open.url = resolved;
+        let action = match document_url {
+            Some(document) => url_fetch::web_link_action(&open.url, document, ctrl_held),
+            None if ctrl_held && url_fetch::is_markdown_url(&open.url) => {
+                let (url, fragment) = url_fetch::split_fragment(&open.url);
+                WebLinkAction::Fetch {
+                    url: url.to_owned(),
+                    new_tab: true,
+                    fragment: fragment.map(str::to_owned),
+                }
+            }
+            None => return true,
+        };
+        match action {
+            WebLinkAction::Browser(url) => {
+                open.url = url;
+                true
+            }
+            action => {
+                taken.push(action);
+                false
+            }
         }
-        if ctrl_held && url_fetch::is_markdown_url(&open.url) {
-            opened.push(open.url.clone());
-            return false;
-        }
-        true
     });
-    opened
+    taken
+}
+
+/// The tab a fetched web document lands in (devlog 217): for a
+/// `FetchTarget::Tab`, the one still showing the document the link was
+/// clicked in, the active tab first if two show it. `None` for a new tab:
+/// asked for, or no tab shows that document any more.
+fn landing_tab(tabs: &[Tab], active: usize, target: url_fetch::FetchTarget) -> Option<usize> {
+    let url_fetch::FetchTarget::Tab(document) = target else {
+        return None;
+    };
+    tabs.get(active)
+        .filter(|tab| tab.id == document)
+        .map(|_| active)
+        .or_else(|| tabs.iter().position(|tab| tab.id == document))
 }
 
 /// The link hooks of the document at `path`: all of `links`, but for a web
-/// document (devlog 212) only its `#fragment`s. Its other links name web
-/// addresses, not files next to the pseudo path: they are left to the
-/// renderer, and a click resolves them against the address
-/// (`redirect_link_opens`).
+/// document (devlog 212) only its `#fragment`s and `[[wikilinks]]`. Its
+/// other links name web addresses, not files next to the pseudo path: they
+/// are left to the renderer, and a click resolves them against the address
+/// (`redirect_link_opens`). A wikilink names a note next to the web
+/// document (devlog 217, `web_document_click`).
 fn document_link_hooks(path: &Path, mut links: Vec<String>) -> Vec<String> {
     if is_url_document(path) {
-        links.retain(|link| link.starts_with('#'));
+        links.retain(|link| link.starts_with('#') || wikilink_target(link).is_some());
     }
     links
+}
+
+/// What a click on the hooked link `clicked` in the web document at
+/// `document_url` does (devlog 217): a `[[note#heading]]` wikilink names
+/// `note.md` next to the document (`url_fetch::wikilink_action`), any other
+/// link is resolved as `redirect_link_opens` resolves the renderer's.
+/// `None` when it leads nowhere.
+fn web_document_click(
+    document_url: &str,
+    clicked: &str,
+    ctrl: bool,
+) -> Option<url_fetch::WebLinkAction> {
+    match split_wikilink(clicked) {
+        Some((note, heading)) => url_fetch::wikilink_action(document_url, note, heading, ctrl),
+        None => Some(url_fetch::web_link_action(clicked, document_url, ctrl)),
+    }
 }
 
 /// The outline and the link hooks of a document from one parse. Loading a
@@ -7925,7 +8052,10 @@ impl MarkdownApp {
             // Standard input cannot be opened again, so it is not recent.
             StartupTarget::Stdin(_) | StartupTarget::Session => {}
             // Nor is a web document a file to list there.
-            StartupTarget::Url(url) => app.start_url_fetch(url, &cc.egui_ctx),
+            StartupTarget::Url(url) => app.start_url_fetch(
+                url_fetch::FetchRequest::new(url, url_fetch::FetchTarget::NewTab),
+                &cc.egui_ctx,
+            ),
         }
 
         if watch {
@@ -8283,23 +8413,77 @@ impl MarkdownApp {
         self.open_in_new_tab_with_fragment(path, None);
     }
 
-    /// Read the web document at `url` in the background (devlog 212); it
-    /// opens in a tab when it arrives (`poll_url_fetches`).
-    fn start_url_fetch(&mut self, url: &str, ctx: &egui::Context) {
-        if let Err(error) = self.url_fetches.start(url, ctx) {
+    /// Read the web document `request` names in the background (devlog
+    /// 212); it opens in its tab when it arrives (`poll_url_fetches`).
+    fn start_url_fetch(&mut self, request: url_fetch::FetchRequest, ctx: &egui::Context) {
+        let url = request.url.clone();
+        if let Err(error) = self.url_fetches.start(request, ctx) {
             self.error_message = Some(format!("Unable to open {url}: {error}"));
         }
     }
 
+    /// Carry out the link clicks of a frame that read a web document or
+    /// jump within one (devlog 217; `redirect_link_opens`,
+    /// `web_document_click`), clicked in the document with id `document`.
+    fn follow_web_links(
+        &mut self,
+        actions: Vec<url_fetch::WebLinkAction>,
+        document: egui::Id,
+        ctx: &egui::Context,
+    ) {
+        use url_fetch::{FetchRequest, FetchTarget, WebLinkAction};
+        for action in actions {
+            match action {
+                WebLinkAction::Fetch {
+                    url,
+                    new_tab,
+                    fragment,
+                } => {
+                    let target = if new_tab {
+                        FetchTarget::NewTab
+                    } else {
+                        FetchTarget::Tab(document)
+                    };
+                    let request = FetchRequest {
+                        url,
+                        fragment,
+                        target,
+                    };
+                    self.start_url_fetch(request, ctx);
+                }
+                WebLinkAction::InDocument(Some(fragment)) => {
+                    let tab = self
+                        .tabs
+                        .get_mut(self.active_tab)
+                        .filter(|tab| tab.id == document);
+                    if let Some(tab) = tab {
+                        let here = tab.here();
+                        if apply_fragment_navigation(tab, &fragment) {
+                            tab.push_history_step(here);
+                        }
+                    }
+                }
+                WebLinkAction::InDocument(None) => {}
+                WebLinkAction::Browser(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            }
+        }
+    }
+
     /// Open the web documents read since the last frame, and report those
-    /// that could not be.
+    /// that could not be: the tab clicked in keeps its document then.
     fn poll_url_fetches(&mut self, ctx: &egui::Context) {
         for done in self.url_fetches.poll() {
-            match done.result {
-                Ok(markdown) => self.open_url_tab(&done.url, markdown, done.fragment.as_deref()),
+            let markdown = match done.result {
+                Ok(markdown) => markdown,
                 Err(error) => {
                     self.error_message = Some(format!("Unable to open {}: {error}", done.url));
+                    continue;
                 }
+            };
+            let fragment = done.fragment.as_deref();
+            match landing_tab(&self.tabs, self.active_tab, done.target) {
+                Some(index) => self.open_url_in_tab(index, &done.url, markdown, fragment),
+                None => self.open_url_tab(&done.url, markdown, fragment),
             }
         }
         if self.url_fetches.is_busy() {
@@ -8307,6 +8491,26 @@ impl MarkdownApp {
             // worker.
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+    }
+
+    /// Show the Markdown read from `url` in the tab at `index`, in place of
+    /// the web document it shows (devlog 217), as a step Back returns from.
+    /// A `fragment` lands on its heading. The tab stays in the background
+    /// if the reader went to another one meanwhile.
+    fn open_url_in_tab(
+        &mut self,
+        index: usize,
+        url: &str,
+        markdown: String,
+        fragment: Option<&str>,
+    ) {
+        let tab = &mut self.tabs[index];
+        tab.open_web_document(url, markdown, &stdin_base_dir());
+        if let Some(fragment) = fragment {
+            apply_fragment_navigation(tab, fragment);
+        }
+        self.title_dirty = true;
+        self.refresh_open_tab_paths();
     }
 
     /// Show the Markdown read from `url` in a tab: the tab already showing
@@ -8319,10 +8523,12 @@ impl MarkdownApp {
             .position(|tab| tab.source_url() == Some(url))
         {
             let tab = &mut self.tabs[index];
-            if let Some(doc) = tab.virtual_doc.as_mut() {
-                doc.markdown = markdown;
-            }
             let path = tab.path.clone();
+            tab.keep_virtual_doc(VirtualDocument {
+                path: path.clone(),
+                markdown,
+                url: Some(url.to_owned()),
+            });
             if let Err(error) = tab.load_file(&path) {
                 self.error_message = Some(format!("Unable to open {url}: {error}"));
                 return;
@@ -11105,12 +11311,20 @@ impl MarkdownApp {
         }
         let document_url = tab.source_url().map(str::to_owned);
         let mut source_file = None;
+        // Clicks in a web document that read another one, or jump within
+        // it (devlog 217).
+        let mut web_links = Vec::new();
         if let Some(clicked_link) = tab.check_link_hooks() {
             // With unsaved edits (devlogs 213, 214) a link to another
             // document opens in a new tab, so this tab keeps the edits.
             let ctrl_held =
                 ctrl_held || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
-            if wikilink_target(&clicked_link).is_some() {
+            let web_wikilink = document_url
+                .as_deref()
+                .filter(|_| wikilink_target(&clicked_link).is_some());
+            if let Some(document_url) = web_wikilink {
+                web_links.extend(web_document_click(document_url, &clicked_link, ctrl_held));
+            } else if wikilink_target(&clicked_link).is_some() {
                 (open_in_new_tab, navigation_error) =
                     handle_wikilink_click(tab, &clicked_link, ctrl_held);
             } else if is_local_source_link(&clicked_link) {
@@ -11130,6 +11344,7 @@ impl MarkdownApp {
         // resolved as a click would and its note read in the background.
         let hovered = tab.cache.take_hovered_link();
         let document = tab.path.clone();
+        let document_id = tab.id;
         let tab_view: &Tab = tab;
         if let Some(after) = self.link_preview.update(
             hovered,
@@ -11148,15 +11363,14 @@ impl MarkdownApp {
         if let Some((path, line)) = source_file {
             self.open_source_file(path, line, ui.ctx());
         }
-        // Links the renderer handed to the browser this frame (devlog 212):
-        // a relative one in a web document gets its absolute address, and
-        // Ctrl+Click on a web Markdown file opens it here instead.
-        let web_documents = ui.ctx().output_mut(|output| {
+        // Links the renderer handed to the browser this frame (devlogs 212,
+        // 217): in a web document a web Markdown file is read into this tab
+        // (Ctrl: a new one) and the rest get their absolute address; in any
+        // document Ctrl+Click on a web Markdown file opens it here instead.
+        web_links.extend(ui.ctx().output_mut(|output| {
             redirect_link_opens(&mut output.commands, document_url.as_deref(), ctrl_held)
-        });
-        for url in web_documents {
-            self.start_url_fetch(&url, ui.ctx());
-        }
+        }));
+        self.follow_web_links(web_links, document_id, ui.ctx());
 
         if let Some(error) = navigation_error {
             self.error_message = Some(error);
@@ -14939,7 +15153,8 @@ impl eframe::App for MarkdownApp {
         }
         // File → Open URL… (devlog 212): the fetch starts after the dialog.
         if let Some(url) = self.render_open_url_dialog(ctx) {
-            self.start_url_fetch(&url, ctx);
+            let request = url_fetch::FetchRequest::new(&url, url_fetch::FetchTarget::NewTab);
+            self.start_url_fetch(request, ctx);
         }
 
         // Drag and drop overlay
@@ -15688,9 +15903,18 @@ mod tests {
         assert_eq!(tab.title(), "README.md");
         assert_eq!(tab.location(), url);
         assert_eq!(tab.base_uri, "https://example.com/docs/");
-        // Only the fragment is hooked: `guide.md` names a web address, not
-        // the file next to the pseudo path, and the wikilink no local note.
-        assert_eq!(tab.local_links, vec!["#setup".to_owned()]);
+        // Only the fragment and the wikilink are hooked: `guide.md` names a
+        // web address, not the file next to the pseudo path, and the
+        // wikilink a note next to that address, not a local note.
+        assert_eq!(tab.local_links, ["#setup", "[[note]]"]);
+        // Not even a note of that name next to the pseudo path, in the
+        // folder open in the Explorer.
+        fs::write(root.join("note.md"), "# Local note").unwrap();
+        let mut explorer = FileExplorer::default();
+        explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
+        explorer.root = Some(root.clone());
+        assert!(!tab.resolve_wikilinks(&explorer));
+        assert!(tab.wikilink_paths.is_empty());
         assert!(is_url_document(&tab.path));
         assert_eq!(tab.path.parent(), Some(root.as_path()));
 
@@ -15701,7 +15925,7 @@ mod tests {
         tab.reload().unwrap();
         assert_eq!(tab.content, markdown);
         assert!(
-            fs::read_dir(&root).unwrap().count() == 1,
+            fs::read_dir(&root).unwrap().count() == 2,
             "a pseudo file was written"
         );
 
@@ -15713,7 +15937,7 @@ mod tests {
         assert_eq!(tab.source_url(), Some(url));
         assert_eq!(tab.content, markdown);
         assert_eq!(tab.base_uri, "https://example.com/docs/");
-        assert_eq!(tab.local_links, vec!["#setup".to_owned()]);
+        assert_eq!(tab.local_links, ["#setup", "[[note]]"]);
 
         // A GitHub page's images resolve against its raw folder.
         let github = Tab::from_url(
@@ -15732,7 +15956,8 @@ mod tests {
     }
 
     #[test]
-    fn link_opens_resolve_in_web_documents_and_ctrl_opens_markdown_here() {
+    fn link_opens_in_web_documents_read_markdown_here_and_ctrl_in_a_new_tab() {
+        use url_fetch::WebLinkAction::{Fetch, InDocument};
         let open = |url: &str| egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab(url));
         let urls = |commands: &[egui::OutputCommand]| -> Vec<String> {
             commands
@@ -15743,20 +15968,40 @@ mod tests {
                 })
                 .collect()
         };
+        let fetch = |url: &str, new_tab: bool, fragment: Option<&str>| Fetch {
+            url: url.to_owned(),
+            new_tab,
+            fragment: fragment.map(str::to_owned),
+        };
         let document = Some("https://example.com/docs/README.md");
 
-        // A plain click: relative links get their address, nothing is kept.
-        let mut commands = vec![open("guide.md"), open("https://other.org/x.html")];
-        assert!(redirect_link_opens(&mut commands, document, false).is_empty());
+        // A plain click: web Markdown files are read into this tab, a link
+        // to the document itself jumps in it, the rest go to the browser
+        // with their address.
+        let mut commands = vec![
+            open("guide.md#setup"),
+            open("https://other.org/x.html"),
+            open("img/logo.png"),
+            open("https://other.org/y.markdown"),
+            open("README.md#usage"),
+        ];
+        assert_eq!(
+            redirect_link_opens(&mut commands, document, false),
+            [
+                fetch("https://example.com/docs/guide.md", false, Some("setup")),
+                fetch("https://other.org/y.markdown", false, None),
+                InDocument(Some("usage".into())),
+            ]
+        );
         assert_eq!(
             urls(&commands),
             [
-                "https://example.com/docs/guide.md",
-                "https://other.org/x.html"
+                "https://other.org/x.html",
+                "https://example.com/docs/img/logo.png"
             ]
         );
 
-        // Ctrl: web Markdown files open here, other pages in the browser.
+        // Ctrl: the same, each in a tab of its own.
         let mut commands = vec![
             open("guide.md"),
             open("https://other.org/x.html"),
@@ -15765,19 +16010,214 @@ mod tests {
         assert_eq!(
             redirect_link_opens(&mut commands, document, true),
             [
-                "https://example.com/docs/guide.md",
-                "https://other.org/y.markdown"
+                fetch("https://example.com/docs/guide.md", true, None),
+                fetch("https://other.org/y.markdown", true, None),
             ]
         );
         assert_eq!(urls(&commands), ["https://other.org/x.html"]);
 
-        // A local document's relative destinations are left as written.
-        let mut commands = vec![open("notes.txt"), open("https://h/a.md")];
+        // A local document: relative destinations are left as written, a
+        // web Markdown file opens in a new tab with Ctrl only.
+        let mut commands = vec![open("notes.txt"), open("https://h/a.md#top")];
         assert_eq!(
             redirect_link_opens(&mut commands, None, true),
-            ["https://h/a.md"]
+            [fetch("https://h/a.md", true, Some("top"))]
         );
         assert_eq!(urls(&commands), ["notes.txt"]);
+        let mut commands = vec![open("https://h/a.md")];
+        assert!(redirect_link_opens(&mut commands, None, false).is_empty());
+        assert_eq!(urls(&commands), ["https://h/a.md"]);
+    }
+
+    #[test]
+    fn wikilinks_in_a_web_document_name_notes_next_to_it() {
+        use url_fetch::WebLinkAction::{Fetch, InDocument};
+        let root = cli_test_dir("web-wikilinks");
+        let url = "https://example.com/docs/README.md";
+        let markdown = "# Read me\n\n[[My Notes|the notes]], [[guide#Install steps]], \
+                        [[#Usage]] and [[README#Usage]].\n\n## Usage\n";
+        let tab = Tab::from_url(url, markdown, &root);
+        // The label is the link's text; the hook names the note.
+        assert_eq!(
+            tab.local_links,
+            [
+                "[[#Usage]]",
+                "[[My Notes]]",
+                "[[README#Usage]]",
+                "[[guide#Install steps]]"
+            ]
+        );
+        let click = |key: &str, ctrl: bool| web_document_click(url, key, ctrl);
+        assert_eq!(
+            click("[[My Notes]]", false),
+            Some(Fetch {
+                url: "https://example.com/docs/My%20Notes.md".into(),
+                new_tab: false,
+                fragment: None,
+            })
+        );
+        assert_eq!(
+            click("[[guide#Install steps]]", true),
+            Some(Fetch {
+                url: "https://example.com/docs/guide.md".into(),
+                new_tab: true,
+                fragment: Some("Install steps".into()),
+            })
+        );
+        assert_eq!(
+            click("[[#Usage]]", false),
+            Some(InDocument(Some("Usage".into())))
+        );
+        assert_eq!(
+            click("[[README#Usage]]", false),
+            Some(InDocument(Some("Usage".into())))
+        );
+        // A `#fragment` hook is a jump too.
+        assert_eq!(
+            click("#usage", false),
+            Some(InDocument(Some("usage".into())))
+        );
+        // No local note is looked for, and hovering reads nothing.
+        assert!(matches!(
+            link_preview_target(&tab, "[[My Notes]]"),
+            link_preview::LinkTarget::Unpreviewed
+        ));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn web_link_reads_into_the_same_tab_and_back_returns() {
+        let root = cli_test_dir("web-same-tab");
+        let a = "https://example.com/docs/a.md";
+        let b = "https://example.com/docs/b.md";
+        let text_a = "# A\n\nSee [B](b.md).\n";
+        let text_b = "# B\n\nBack to [[a]].\n\n## Setup\n";
+
+        let mut tab = Tab::from_url(a, text_a, &root);
+        let first = tab.id;
+        tab.open_web_document(b, text_b.to_owned(), &root);
+        assert_eq!(tab.source_url(), Some(b));
+        assert_eq!(tab.content, text_b);
+        assert_eq!(tab.title(), "b.md");
+        assert_eq!(tab.base_uri, "https://example.com/docs/");
+        assert_eq!(tab.local_links, ["[[a]]"]);
+        assert_ne!(tab.id, first);
+        assert!(tab.can_go_back());
+        assert_eq!(tab.virtual_docs.len(), 2);
+
+        // Back to the first web document, Forward to the second.
+        assert!(tab.navigate_back().unwrap());
+        assert_eq!(tab.source_url(), Some(a));
+        assert_eq!(tab.content, text_a);
+        assert_eq!(tab.id, first);
+        assert!(tab.navigate_forward().unwrap());
+        assert_eq!(tab.source_url(), Some(b));
+        assert_eq!(tab.content, text_b);
+
+        // A third document from the first drops the second from Forward,
+        // and its text from memory.
+        assert!(tab.navigate_back().unwrap());
+        let c = "https://example.com/docs/c.md";
+        tab.open_web_document(c, "# C\n".to_owned(), &root);
+        assert!(!tab.can_go_forward());
+        let kept: Vec<_> = tab
+            .virtual_docs
+            .iter()
+            .filter_map(|doc| doc.url.as_deref())
+            .collect();
+        assert_eq!(kept, [a, c]);
+        assert!(tab.navigate_back().unwrap());
+        assert_eq!(tab.content, text_a);
+
+        // The same address again takes the new text and adds no step.
+        let steps = tab.history_back.len();
+        tab.open_web_document(a, "# A again\n".to_owned(), &root);
+        assert_eq!(tab.content, "# A again\n");
+        assert_eq!(tab.history_back.len(), steps);
+        assert!(
+            fs::read_dir(&root).unwrap().next().is_none(),
+            "a pseudo file was written"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fetched_web_documents_land_in_the_tab_clicked_in() {
+        use url_fetch::{FetchRequest, FetchTarget, WebLinkAction};
+        let base = url_fetch::serve_pages(&[
+            (
+                "/docs/a.md",
+                "# A\n\nSee [B](b.md#setup) and [[Other Note]].\n",
+            ),
+            ("/docs/b.md", "# B\n\n## Setup\n\nText.\n"),
+            ("/docs/Other%20Note.md", "# Other\n"),
+        ]);
+        let root = cli_test_dir("web-landing");
+        let ctx = egui::Context::default();
+        let mut fetches = url_fetch::UrlFetches::default();
+        let a = format!("{base}/docs/a.md");
+        fetches
+            .start(FetchRequest::new(&a, FetchTarget::NewTab), &ctx)
+            .unwrap();
+        let done = url_fetch::wait_for_fetches(&mut fetches, 1);
+        let mut tabs = vec![
+            Tab::from_url(&a, done[0].result.as_ref().unwrap(), &root),
+            Tab::from_url("https://example.com/x.md", "# X\n", &root),
+        ];
+        assert_eq!(landing_tab(&tabs, 0, FetchTarget::NewTab), None);
+
+        // A plain click on `b.md#setup` in a.md: read into the first tab.
+        let Some(WebLinkAction::Fetch {
+            url,
+            new_tab: false,
+            fragment,
+        }) = web_document_click(&a, "b.md#setup", false)
+        else {
+            panic!("b.md is not read into this tab");
+        };
+        let target = FetchTarget::Tab(tabs[0].id);
+        fetches
+            .start(
+                FetchRequest {
+                    url,
+                    fragment,
+                    target,
+                },
+                &ctx,
+            )
+            .unwrap();
+        let done = url_fetch::wait_for_fetches(&mut fetches, 1);
+        assert_eq!(done[0].target, target);
+        // Found while another tab is active too.
+        assert_eq!(landing_tab(&tabs, 1, done[0].target), Some(0));
+        let index = landing_tab(&tabs, 0, done[0].target).unwrap();
+        let tab = &mut tabs[index];
+        tab.open_web_document(&done[0].url, done[0].result.clone().unwrap(), &root);
+        assert!(apply_fragment_navigation(
+            tab,
+            done[0].fragment.as_deref().unwrap()
+        ));
+        assert_eq!(tab.source_url(), Some(format!("{base}/docs/b.md").as_str()));
+        assert_eq!(tab.document_title.as_deref(), Some("B"));
+        assert!(tab.jumped_header.is_some(), "did not land on Setup");
+
+        // The wikilink of a.md, once Back is there again.
+        assert!(tab.navigate_back().unwrap());
+        assert_eq!(tab.source_url(), Some(a.as_str()));
+        let Some(WebLinkAction::Fetch { url, .. }) =
+            web_document_click(&a, "[[Other Note]]", false)
+        else {
+            panic!("the wikilink is not read into this tab");
+        };
+        fetches
+            .start(FetchRequest::new(&url, FetchTarget::Tab(tab.id)), &ctx)
+            .unwrap();
+        let done = url_fetch::wait_for_fetches(&mut fetches, 1);
+        assert_eq!(done[0].result, Ok("# Other\n".to_owned()));
+        // The reader went on meanwhile: no tab shows a.md, so a new tab.
+        assert!(tabs[0].navigate_forward().unwrap());
+        assert_eq!(landing_tab(&tabs, 0, done[0].target), None);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
