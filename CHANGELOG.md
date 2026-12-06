@@ -6,6 +6,7 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Fixed
 - **Unsaved edits are no longer thrown away without asking.** Closing a tab with changes you had not saved (Ctrl+W, its ×, a middle-click, Close Others), going Back or Forward to another document in it, or quitting md-viewer (Ctrl+Q, File → Quit or the window's close button) dropped the changes silently. md-viewer now asks first: Save, Don't Save or Cancel. Opening another note in such a tab, from the Explorer, Quick Open, a search result, a backlink or a link, opens it in a new tab instead, so the edits stay where they are.
+- **Alt+← and Alt+→ go one step.** The keys went back or forward two steps at once, so after following two links Alt+← skipped the page in between; the ◀ and ▶ buttons were right. Each key press is now one step.
 - **Ctrl+S saves everything you typed.** Pressing Ctrl+S right after typing could leave the last few characters out of the file, most often in a large document, where the editor falls behind the keyboard: the save ran before the editor had taken the keys that arrived with it. The dot for unsaved changes stayed lit, but nothing else said the file lacked them. The save now runs after the editor, so the file holds what the editor shows. Print (Ctrl+Shift+P) likewise prints the last keys typed.
 
 ### Added
