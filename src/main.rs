@@ -3493,6 +3493,79 @@ struct VirtualDocument {
     url: Option<String>,
 }
 
+/// An action that would lose unsaved edits, held while the reader answers
+/// the Save / Don't Save / Cancel question (devlog 214). Tabs are named by
+/// id: the list may change before the answer comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterPrompt {
+    CloseTab(egui::Id),
+    /// Close every tab but this one.
+    CloseOthers(egui::Id),
+    /// Back (`back`) or Forward to another document in this tab.
+    History {
+        tab: egui::Id,
+        back: bool,
+    },
+    Quit,
+}
+
+/// The reader's answer to the unsaved-edits question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// The tabs whose unsaved edits `action` would lose, by index: none means
+/// it can run at once.
+fn unsaved_tabs_for(tabs: &[Tab], action: AfterPrompt) -> Vec<usize> {
+    let unsaved = |index: &usize| tabs[*index].has_unsaved_edits();
+    let position = |id: egui::Id| tabs.iter().position(|tab| tab.id == id);
+    match action {
+        AfterPrompt::CloseTab(id) => position(id).filter(unsaved).into_iter().collect(),
+        AfterPrompt::History { tab, back } => position(tab)
+            .filter(unsaved)
+            .filter(|&index| tabs[index].history_leaves_document(back))
+            .into_iter()
+            .collect(),
+        AfterPrompt::CloseOthers(id) => (0..tabs.len())
+            .filter(|&index| tabs[index].id != id)
+            .filter(unsaved)
+            .collect(),
+        AfterPrompt::Quit => (0..tabs.len()).filter(unsaved).collect(),
+    }
+}
+
+/// The question for `names`, the documents `action` would lose edits in.
+fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
+    let when = match action {
+        AfterPrompt::CloseTab(_) | AfterPrompt::CloseOthers(_) => "before closing",
+        AfterPrompt::History { .. } => "before leaving it",
+        AfterPrompt::Quit => "before quitting",
+    };
+    match names {
+        [name] => format!("Save changes to {name} {when}?"),
+        _ => format!(
+            "{} documents have unsaved changes. Save them {when}?",
+            names.len()
+        ),
+    }
+}
+
+/// Save the tabs at `indices` (the Save answer). The first that fails
+/// stops it, with the message for the error bar; the action then does not
+/// run, so nothing is lost.
+fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
+    for &index in indices {
+        let tab = &mut tabs[index];
+        if let Err(error) = tab.save_to_disk() {
+            return Err(format!("Unable to save {}: {error}", tab.path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// How a tab shows its document (devlog 213): the rendered preview, the
 /// raw Markdown in an editor, or both side by side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3912,6 +3985,24 @@ impl Tab {
     /// files are not.
     fn has_file(&self) -> bool {
         !self.is_virtual() && self.path.exists()
+    }
+
+    /// The editor changed the text since it was read or saved (devlog
+    /// 214), in any view mode: leaving Edit keeps the unsaved text.
+    /// Standard input and web documents have nothing to save to.
+    fn has_unsaved_edits(&self) -> bool {
+        !self.is_virtual() && self.content != self.saved_content
+    }
+
+    /// Whether Back (`back`) or Forward would load another document, which
+    /// replaces the text; a step within this one keeps it.
+    fn history_leaves_document(&self, back: bool) -> bool {
+        let entry = if back {
+            self.history_back.last()
+        } else {
+            self.history_forward.last()
+        };
+        entry.is_some_and(|entry| entry.path != self.path)
     }
 
     /// Whether a reload changed the document since the tab was last shown:
@@ -7245,6 +7336,12 @@ struct MarkdownApp {
     text_size_class: TextSizeClass,
     watch_enabled: bool,
     error_message: Option<String>,
+    /// An action that would lose unsaved edits, waiting for the reader's
+    /// Save / Don't Save / Cancel (devlog 214).
+    unsaved_prompt: Option<AfterPrompt>,
+    /// The reader answered the quit question: the next close request goes
+    /// through.
+    quit_confirmed: bool,
     /// Why an Open in Editor or Reveal in Folder failed, sent by its
     /// `desktop-launch` thread and shown in the error bar (devlog 180).
     launch_errors: (mpsc::Sender<String>, Receiver<String>),
@@ -7615,6 +7712,8 @@ impl MarkdownApp {
             text_size_class,
             watch_enabled: watch,
             error_message: startup_error,
+            unsaved_prompt: None,
+            quit_confirmed: false,
             launch_errors: mpsc::channel(),
             export_rx: None,
             url_fetches: url_fetch::UrlFetches::default(),
@@ -8151,7 +8250,14 @@ impl MarkdownApp {
     }
 
     fn navigate_active_tab_to(&mut self, path: &Path) {
-        if self.tabs.is_empty() {
+        // A tab with unsaved edits keeps them: the document opens in a new
+        // tab instead (devlog 214).
+        if self.tabs.is_empty()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::has_unsaved_edits)
+        {
             self.open_in_new_tab(path.to_path_buf());
             return;
         }
@@ -8193,7 +8299,18 @@ impl MarkdownApp {
         }
     }
 
+    /// Back or Forward in the active tab, asking first when the step would
+    /// load another document over unsaved edits (devlog 214).
     fn navigate_active_history(&mut self, go_back: bool) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.request_unsaved_action(AfterPrompt::History {
+                tab: tab.id,
+                back: go_back,
+            });
+        }
+    }
+
+    fn navigate_active_history_now(&mut self, go_back: bool) {
         let result = self.tabs.get_mut(self.active_tab).map(|tab| {
             if go_back {
                 tab.navigate_back()
@@ -8262,7 +8379,133 @@ impl MarkdownApp {
             .and_then(|entry| entry.place)
     }
 
+    /// Run `action` now when it loses no unsaved edits, else hold it behind
+    /// the Save / Don't Save / Cancel question (devlog 214).
+    fn request_unsaved_action(&mut self, action: AfterPrompt) {
+        if unsaved_tabs_for(&self.tabs, action).is_empty() {
+            self.perform_unsaved_action(action);
+        } else {
+            self.unsaved_prompt = Some(action);
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    /// Run `action`, whatever unsaved edits it loses: the reader answered,
+    /// or there were none.
+    fn perform_unsaved_action(&mut self, action: AfterPrompt) {
+        let index_of = |tabs: &[Tab], id: egui::Id| tabs.iter().position(|tab| tab.id == id);
+        match action {
+            AfterPrompt::CloseTab(id) => {
+                if let Some(index) = index_of(&self.tabs, id) {
+                    self.close_tab_now(index);
+                }
+            }
+            AfterPrompt::CloseOthers(id) => {
+                if let Some(index) = index_of(&self.tabs, id) {
+                    self.close_others_now(index);
+                }
+            }
+            AfterPrompt::History { tab, back } => {
+                // History acts on the active tab; the question is modal, so
+                // it is still the one asked about.
+                if index_of(&self.tabs, tab) == Some(self.active_tab) {
+                    self.navigate_active_history_now(back);
+                }
+            }
+            AfterPrompt::Quit => {
+                self.quit_confirmed = true;
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Ctrl+Q, File → Quit and the window's close button (devlog 214):
+    /// quit, or ask first about unsaved edits.
+    fn request_quit(&mut self) {
+        self.request_unsaved_action(AfterPrompt::Quit);
+    }
+
+    /// The Save / Don't Save / Cancel question for a held action (devlog
+    /// 214), as a modal over the window.
+    fn render_unsaved_prompt(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.unsaved_prompt else {
+            return;
+        };
+        let indices = unsaved_tabs_for(&self.tabs, action);
+        if indices.is_empty() {
+            // Saved meanwhile (Ctrl+S): nothing to lose any more.
+            self.unsaved_prompt = None;
+            self.perform_unsaved_action(action);
+            return;
+        }
+        let names: Vec<String> = indices.iter().map(|&i| self.tabs[i].title()).collect();
+        let question = unsaved_prompt_text(&names, action);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-prompt")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(egui::RichText::new(&question).strong());
+            if names.len() > 1 {
+                ui.add_space(4.0);
+                for name in &names {
+                    ui.label(format!("• {name}"));
+                }
+            }
+            ui.add_space(6.0);
+            ui.label("Your changes are lost if you don't save them.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let save = ui.button("Save");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Save", "button", &save, None);
+                if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    choice = Some(PromptChoice::Save);
+                }
+                let discard = ui.button("Don't Save");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Don't Save", "button", &discard, None);
+                if discard.clicked() {
+                    choice = Some(PromptChoice::DontSave);
+                }
+                let cancel = ui.button("Cancel");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Cancel", "button", &cancel, None);
+                if cancel.clicked() {
+                    choice = Some(PromptChoice::Cancel);
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(PromptChoice::Cancel);
+        }
+        match choice {
+            None => {}
+            Some(PromptChoice::Cancel) => self.unsaved_prompt = None,
+            Some(PromptChoice::Save) => {
+                self.unsaved_prompt = None;
+                match save_unsaved_tabs(&mut self.tabs, &indices) {
+                    Ok(()) => self.perform_unsaved_action(action),
+                    Err(message) => self.error_message = Some(message),
+                }
+            }
+            Some(PromptChoice::DontSave) => {
+                self.unsaved_prompt = None;
+                self.perform_unsaved_action(action);
+            }
+        }
+    }
+
+    /// Close tab `idx`, asking first when it has unsaved edits (devlog 214).
     fn close_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get(idx) {
+            self.request_unsaved_action(AfterPrompt::CloseTab(tab.id));
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -9416,8 +9659,20 @@ impl MarkdownApp {
             None => {}
         }
 
-        // Handle close others
+        // Handle close others, asking first about unsaved edits (devlog 214).
         if let Some(keep_idx) = close_others {
+            if let Some(tab) = self.tabs.get(keep_idx) {
+                self.request_unsaved_action(AfterPrompt::CloseOthers(tab.id));
+            }
+            return None;
+        }
+
+        tab_to_close
+    }
+
+    /// Close every tab but `keep_idx`.
+    fn close_others_now(&mut self, keep_idx: usize) {
+        if keep_idx < self.tabs.len() {
             let kept = self.tabs.remove(keep_idx);
             self.tabs.clear();
             self.tabs.push(kept);
@@ -9427,10 +9682,7 @@ impl MarkdownApp {
             if self.watch_enabled {
                 self.update_watched_paths();
             }
-            return None; // Don't close any tab, we already handled it
         }
-
-        tab_to_close
     }
 
     /// Whether `render_outline` draws the outline this frame: it is on and
@@ -10680,12 +10932,10 @@ impl MarkdownApp {
         let document_url = tab.source_url().map(str::to_owned);
         let mut source_file = None;
         if let Some(clicked_link) = tab.check_link_hooks() {
-            // Split mode with unsaved edits (devlog 213): a link to another
+            // With unsaved edits (devlogs 213, 214) a link to another
             // document opens in a new tab, so this tab keeps the edits.
-            let ctrl_held = ctrl_held
-                || (tab.view_mode == ViewMode::Split
-                    && leaves_document(&clicked_link)
-                    && tab.content != tab.saved_content);
+            let ctrl_held =
+                ctrl_held || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
             if wikilink_target(&clicked_link).is_some() {
                 (open_in_new_tab, navigation_error) =
                     handle_wikilink_click(tab, &clicked_link, ctrl_held);
@@ -12816,6 +13066,16 @@ impl eframe::App for MarkdownApp {
             self.error_message = Some(error);
         }
 
+        // The window's close button (and any other close request): with
+        // unsaved edits it waits for the reader's answer (devlog 214).
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quit_confirmed
+            && self.tabs.iter().any(Tab::has_unsaved_edits)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.unsaved_prompt = Some(AfterPrompt::Quit);
+        }
+
         // Check for file changes and reload affected tabs
         let changed_paths = self.check_file_changes();
         if !changed_paths.is_empty() {
@@ -13417,7 +13677,7 @@ impl eframe::App for MarkdownApp {
             }
         }
         if quit_app {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.request_quit();
         }
         // Ctrl+S: persist the active tab's edit buffer. Only meaningful in
         // edit mode with unsaved changes; the flash label in the edit
@@ -13680,7 +13940,7 @@ impl eframe::App for MarkdownApp {
                         .add(egui::Button::new("Quit").shortcut_text("Ctrl+Q"))
                         .clicked()
                     {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.request_quit();
                         ui.close();
                     }
                 });
@@ -14488,6 +14748,7 @@ impl eframe::App for MarkdownApp {
 
         // Lightbox overlay for enlarged diagrams or images
         self.render_lightbox(ctx);
+        self.render_unsaved_prompt(ctx);
 
         // Highlight color picker window
         self.render_color_settings(ctx);
@@ -18244,6 +18505,116 @@ mod tests {
             );
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn unsaved_edits_are_asked_about_only_where_an_action_loses_them() {
+        // Devlog 214: closing, closing the others, a history step to another
+        // document and quitting each name the tabs whose edits they drop.
+        let folder = reload_test_folder("unsaved")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut tabs = Vec::new();
+        for name in ["a.md", "b.md", "c.md"] {
+            let path = folder.join(name);
+            fs::write(&path, format!("# {name}\n")).unwrap();
+            tabs.push(Tab::new(path).unwrap());
+        }
+        tabs[1].content.push_str("edited\n");
+        tabs[2].content.push_str("edited\n");
+        let (a, b, c) = (tabs[0].id, tabs[1].id, tabs[2].id);
+        assert!(!tabs[0].has_unsaved_edits() && tabs[1].has_unsaved_edits());
+        assert!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(a)).is_empty());
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(b)), [1]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseOthers(a)), [1, 2]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseOthers(c)), [1]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::Quit), [1, 2]);
+
+        // Back within the document keeps the text; to another one it does not.
+        let history = AfterPrompt::History { tab: b, back: true };
+        assert!(unsaved_tabs_for(&tabs, history).is_empty(), "no step back");
+        let here = tabs[1].path.clone();
+        tabs[1].history_back.push(HistoryEntry {
+            path: here,
+            place: None,
+        });
+        assert!(unsaved_tabs_for(&tabs, history).is_empty(), "same document");
+        let other = tabs[0].path.clone();
+        tabs[1].history_back.push(HistoryEntry {
+            path: other,
+            place: None,
+        });
+        assert_eq!(unsaved_tabs_for(&tabs, history), [1]);
+        let forward = AfterPrompt::History {
+            tab: b,
+            back: false,
+        };
+        assert!(unsaved_tabs_for(&tabs, forward).is_empty());
+
+        // A closed tab's id names nothing.
+        let gone = egui::Id::unique("gone");
+        assert!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(gone)).is_empty());
+
+        // Standard input has nothing to save, so nothing to ask about.
+        let mut stdin = Tab::from_stdin("# piped\n", &folder);
+        stdin.content.push_str("changed");
+        assert!(!stdin.has_unsaved_edits());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn saving_unsaved_tabs_writes_them_or_stops_at_the_first_failure() {
+        let folder = reload_test_folder("unsaved-save")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = folder.join("doc.md");
+        fs::write(&path, "# Doc\n").unwrap();
+        let mut tabs = vec![Tab::new(path.clone()).unwrap()];
+        tabs[0].content = "# Doc\n\nNew text.\n".to_owned();
+        assert_eq!(save_unsaved_tabs(&mut tabs, &[0]), Ok(()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# Doc\n\nNew text.\n");
+        assert!(!tabs[0].has_unsaved_edits());
+
+        // A file whose folder is gone cannot be written: the error names it
+        // and the edits stay unsaved, so the action that asked does not run.
+        let lost = folder.join("lost");
+        fs::create_dir_all(&lost).unwrap();
+        let lost_doc = lost.join("note.md");
+        fs::write(&lost_doc, "old\n").unwrap();
+        tabs.push(Tab::new(lost_doc.clone()).unwrap());
+        tabs[1].content = "new\n".to_owned();
+        fs::remove_dir_all(&lost).unwrap();
+        let error = save_unsaved_tabs(&mut tabs, &[1]).unwrap_err();
+        assert!(error.contains("note.md"), "{error}");
+        assert!(tabs[1].has_unsaved_edits());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_unsaved_question_names_the_document_and_what_happens_next() {
+        let one = ["notes.md".to_owned()];
+        let id = egui::Id::unique("t");
+        assert_eq!(
+            unsaved_prompt_text(&one, AfterPrompt::CloseTab(id)),
+            "Save changes to notes.md before closing?"
+        );
+        assert_eq!(
+            unsaved_prompt_text(
+                &one,
+                AfterPrompt::History {
+                    tab: id,
+                    back: true
+                }
+            ),
+            "Save changes to notes.md before leaving it?"
+        );
+        let two = ["a.md".to_owned(), "b.md".to_owned()];
+        assert_eq!(
+            unsaved_prompt_text(&two, AfterPrompt::Quit),
+            "2 documents have unsaved changes. Save them before quitting?"
+        );
     }
 
     #[test]
