@@ -3493,6 +3493,79 @@ struct VirtualDocument {
     url: Option<String>,
 }
 
+/// An action that would lose unsaved edits, held while the reader answers
+/// the Save / Don't Save / Cancel question (devlog 214). Tabs are named by
+/// id: the list may change before the answer comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterPrompt {
+    CloseTab(egui::Id),
+    /// Close every tab but this one.
+    CloseOthers(egui::Id),
+    /// Back (`back`) or Forward to another document in this tab.
+    History {
+        tab: egui::Id,
+        back: bool,
+    },
+    Quit,
+}
+
+/// The reader's answer to the unsaved-edits question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// The tabs whose unsaved edits `action` would lose, by index: none means
+/// it can run at once.
+fn unsaved_tabs_for(tabs: &[Tab], action: AfterPrompt) -> Vec<usize> {
+    let unsaved = |index: &usize| tabs[*index].has_unsaved_edits();
+    let position = |id: egui::Id| tabs.iter().position(|tab| tab.id == id);
+    match action {
+        AfterPrompt::CloseTab(id) => position(id).filter(unsaved).into_iter().collect(),
+        AfterPrompt::History { tab, back } => position(tab)
+            .filter(unsaved)
+            .filter(|&index| tabs[index].history_leaves_document(back))
+            .into_iter()
+            .collect(),
+        AfterPrompt::CloseOthers(id) => (0..tabs.len())
+            .filter(|&index| tabs[index].id != id)
+            .filter(unsaved)
+            .collect(),
+        AfterPrompt::Quit => (0..tabs.len()).filter(unsaved).collect(),
+    }
+}
+
+/// The question for `names`, the documents `action` would lose edits in.
+fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
+    let when = match action {
+        AfterPrompt::CloseTab(_) | AfterPrompt::CloseOthers(_) => "before closing",
+        AfterPrompt::History { .. } => "before leaving it",
+        AfterPrompt::Quit => "before quitting",
+    };
+    match names {
+        [name] => format!("Save changes to {name} {when}?"),
+        _ => format!(
+            "{} documents have unsaved changes. Save them {when}?",
+            names.len()
+        ),
+    }
+}
+
+/// Save the tabs at `indices` (the Save answer). The first that fails
+/// stops it, with the message for the error bar; the action then does not
+/// run, so nothing is lost.
+fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
+    for &index in indices {
+        let tab = &mut tabs[index];
+        if let Err(error) = tab.save_to_disk() {
+            return Err(format!("Unable to save {}: {error}", tab.path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// How a tab shows its document (devlog 213): the rendered preview, the
 /// raw Markdown in an editor, or both side by side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3637,12 +3710,15 @@ impl SplitSync {
         moved
     }
 
-    /// The leader's text must be synced again, even unmoved (an edit
-    /// changed the preview's layout).
-    fn resync(&mut self) {
+    /// The preview took a new text, so its layout moved. When the editor
+    /// leads, its text is synced again into the new layout, even unmoved;
+    /// when the preview leads (the pointer went to it while a slow preview
+    /// waited for a pause in typing, devlog 215), its new top is the
+    /// layout's move, not the reader's, and the editor stays.
+    fn preview_relaid_out(&mut self) {
         match self.leader {
             SplitPane::Editor => self.editor = Synced::Never,
-            SplitPane::Preview => self.preview = Synced::Never,
+            SplitPane::Preview => self.preview = Synced::Moving,
         }
     }
 }
@@ -3770,6 +3846,20 @@ struct Tab {
     /// When Split mode last parsed the edited text again for the outline,
     /// the link hooks and the word count (egui's `input.time`).
     split_parsed_at: f64,
+    /// How long the last preview pass on a new text took, in seconds: the
+    /// parse and first layout an edit costs the preview (devlog 215).
+    preview_change_cost: f64,
+    /// The text changed since the last preview pass, so the next one is
+    /// timed for `preview_change_cost`. A mode switch re-lays the same
+    /// text out without parsing it again, so it does not count.
+    time_next_pass: bool,
+    /// Split mode, when the preview is slow to take a new text (devlog
+    /// 215): the text it shows, as of the last pause in typing. `None`: it
+    /// shows `content`.
+    split_preview: Option<String>,
+    /// When the editor last changed the text while the preview keeps an
+    /// older one (egui's `input.time`); `None` while it shows the editor's.
+    split_edited_at: Option<f64>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -3897,6 +3987,24 @@ impl Tab {
         !self.is_virtual() && self.path.exists()
     }
 
+    /// The editor changed the text since it was read or saved (devlog
+    /// 214), in any view mode: leaving Edit keeps the unsaved text.
+    /// Standard input and web documents have nothing to save to.
+    fn has_unsaved_edits(&self) -> bool {
+        !self.is_virtual() && self.content != self.saved_content
+    }
+
+    /// Whether Back (`back`) or Forward would load another document, which
+    /// replaces the text; a step within this one keeps it.
+    fn history_leaves_document(&self, back: bool) -> bool {
+        let entry = if back {
+            self.history_back.last()
+        } else {
+            self.history_forward.last()
+        };
+        entry.is_some_and(|entry| entry.path != self.path)
+    }
+
     /// Whether a reload changed the document since the tab was last shown:
     /// the tab bar marks it (devlog 170). Only the active tab gets preview
     /// passes, so a tab reloaded in the background keeps the mark until the
@@ -3910,7 +4018,9 @@ impl Tab {
     /// Returns how long to wait before an edit that is still uncounted can
     /// be counted, so the caller can ask for a repaint then.
     fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
-        if !self.words_dirty {
+        // Split mode counts them with its parse of the edited text
+        // (`refresh_split_parse`), which waits for the preview.
+        if !self.words_dirty || self.view_mode == ViewMode::Split {
             return None;
         }
         let since = now - self.words_counted_at;
@@ -3982,6 +4092,10 @@ impl Tab {
             view_mode: ViewMode::Preview,
             split_sync: SplitSync::default(),
             split_parsed_at: f64::NEG_INFINITY,
+            preview_change_cost: 0.0,
+            time_next_pass: true,
+            split_preview: None,
+            split_edited_at: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -4079,6 +4193,12 @@ impl Tab {
             self.split_sync = SplitSync::default();
             self.split_parsed_at = f64::NEG_INFINITY;
         }
+        // A document whose preview is slow to take a new text keeps the
+        // one it shows while the reader types (devlog 215); other modes
+        // show `content` itself.
+        self.split_edited_at = None;
+        self.split_preview =
+            (to == ViewMode::Split && self.split_preview_slow()).then(|| self.content.clone());
         self.view_mode = to;
         self.cache.clear_scrollable();
         self.content_version = self.content_version.wrapping_add(1);
@@ -4089,7 +4209,9 @@ impl Tab {
     /// `editor_settled` is false while the editor waits for a placement, so
     /// its top is not the reader's yet. Returns whether a pane was moved.
     fn sync_split_panes(&mut self, editor_settled: bool) -> bool {
-        if self.view_mode != ViewMode::Split {
+        // While the preview keeps an older text (devlog 215) its bytes are
+        // not the editor's: the panes sync again once it takes the text.
+        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
             return false;
         }
         let editor = self.edit_top.filter(|_| editor_settled);
@@ -4123,11 +4245,60 @@ impl Tab {
     /// parses it again (`content_version`), and the editor leads: its text
     /// is synced to the preview again, whose layout changed. The find
     /// bar's byte ranges belong to the older text until the next parse.
-    fn split_edited(&mut self) {
-        self.content_version = self.content_version.wrapping_add(1);
-        self.search_matches.clear();
+    /// A preview slow to take a new text keeps the one it shows until
+    /// typing pauses (devlog 215, `refresh_split_parse`); `now` is egui's
+    /// `input.time`.
+    fn split_edited(&mut self, now: f64) {
         self.split_sync.leader = SplitPane::Editor;
-        self.split_sync.resync();
+        if self.split_preview.is_some() {
+            self.split_edited_at = Some(now);
+            return;
+        }
+        self.preview_takes_content();
+    }
+
+    /// The preview parses `content` again: its version moves on, the find
+    /// bar's byte ranges belong to the older text, and the leader's text is
+    /// synced again into the new layout.
+    fn preview_takes_content(&mut self) {
+        self.content_version = self.content_version.wrapping_add(1);
+        self.time_next_pass = true;
+        self.search_matches.clear();
+        self.split_sync.preview_relaid_out();
+    }
+
+    /// Whether the last preview pass on a new text was too slow to follow
+    /// each keystroke in Split mode (devlog 215).
+    fn split_preview_slow(&self) -> bool {
+        self.preview_change_cost > SPLIT_LIVE_BUDGET
+    }
+
+    /// The text the preview shows: `content`, or in Split mode on a
+    /// document slow to lay out, the text as of the last pause in typing
+    /// (devlog 215). The find bar's byte ranges are this text's.
+    fn preview_text(&self) -> &str {
+        self.split_preview.as_deref().unwrap_or(&self.content)
+    }
+
+    /// After a preview pass that took `seconds` (devlog 215). The first
+    /// pass on a new text gives what an edit costs the preview: in Split
+    /// mode a slow one makes the preview keep its text while the reader
+    /// types, and a fast one lets it follow each keystroke again.
+    fn preview_pass_timed(&mut self, seconds: f64) {
+        if !std::mem::take(&mut self.time_next_pass) {
+            return;
+        }
+        self.preview_change_cost = seconds;
+        // An edit made while the preview keeps an older text waits for its
+        // pause; until then `split_preview` is the text the pass showed.
+        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
+            return;
+        }
+        if !self.split_preview_slow() {
+            self.split_preview = None;
+        } else if self.split_preview.is_none() {
+            self.split_preview = Some(self.content.clone());
+        }
     }
 
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
@@ -4143,14 +4314,32 @@ impl Tab {
     /// outline, the link hooks, the hidden `<details>` spans and the word
     /// count, at most every `WORD_RECOUNT_INTERVAL` seconds (`now` is
     /// egui's `input.time`), so the outline and links follow the preview.
+    /// A preview slow to take a new text (devlog 215) takes the editor's
+    /// once typing has paused for `split_pause`, and this parse with it,
+    /// so the outline's offsets and the find bar's matches stay the
+    /// preview's.
     /// Returns `Ok(true)` when it parsed, `Err(wait)` while an edit waits.
     fn refresh_split_parse(&mut self, now: f64) -> Result<bool, f64> {
-        if self.view_mode != ViewMode::Split || !self.outline_stale {
+        if self.view_mode != ViewMode::Split
+            || (!self.outline_stale && self.split_edited_at.is_none())
+        {
             return Ok(false);
         }
-        let since = now - self.split_parsed_at;
-        if since < WORD_RECOUNT_INTERVAL {
-            return Err(WORD_RECOUNT_INTERVAL - since);
+        if let Some(edited) = self.split_edited_at {
+            let wait = split_pause(self.preview_change_cost) - (now - edited);
+            if wait > 0.0 {
+                return Err(wait);
+            }
+            self.split_edited_at = None;
+            if let Some(text) = self.split_preview.as_mut() {
+                text.clone_from(&self.content);
+            }
+            self.preview_takes_content();
+        } else {
+            let since = now - self.split_parsed_at;
+            if since < WORD_RECOUNT_INTERVAL {
+                return Err(WORD_RECOUNT_INTERVAL - since);
+            }
         }
         self.split_parsed_at = now;
         let (parsed, local_links, details_hidden, stats) =
@@ -4530,8 +4719,10 @@ impl Tab {
 
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str, options: SearchOptions) {
+        // The preview's text: in Split mode it may keep an older one while
+        // the reader types (devlog 215).
         self.search_matches =
-            find_matches_with(&self.content, query, options, &self.details_hidden);
+            find_matches_with(self.preview_text(), query, options, &self.details_hidden);
     }
 
     /// The Markdown source of outline row `index`'s section, read from
@@ -4674,6 +4865,11 @@ impl Tab {
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
+        // The preview shows the new text, and its first pass tells whether
+        // Split mode can follow each keystroke on it (devlog 215).
+        self.split_preview = None;
+        self.split_edited_at = None;
+        self.time_next_pass = true;
         self.path = path;
         self.id = egui::Id::unique(&self.path);
         self.cache = CommonMarkCache::default();
@@ -5659,6 +5855,18 @@ const READING_WORDS_PER_MINUTE: usize = 230;
 
 /// How often Edit mode counts the words again while the text changes.
 const WORD_RECOUNT_INTERVAL: f64 = 0.3;
+
+/// Split mode (devlog 215): when the preview's pass on a new text takes
+/// longer than this (seconds), the preview keeps the text it shows while
+/// the reader types and takes the edited one once typing pauses.
+const SPLIT_LIVE_BUDGET: f64 = 0.032;
+
+/// How long typing must pause before a preview slow to take a new text
+/// takes it (devlog 215): twice what that costs, so a slow typist's gaps
+/// between keys do not set it off each time, within these bounds.
+fn split_pause(cost: f64) -> f64 {
+    (2.0 * cost).clamp(0.15, 1.0)
+}
 
 /// Counts the words a reader reads: the text of prose, headings, lists,
 /// tables and inline code. Code blocks, HTML, front matter, math and image
@@ -7128,6 +7336,12 @@ struct MarkdownApp {
     text_size_class: TextSizeClass,
     watch_enabled: bool,
     error_message: Option<String>,
+    /// An action that would lose unsaved edits, waiting for the reader's
+    /// Save / Don't Save / Cancel (devlog 214).
+    unsaved_prompt: Option<AfterPrompt>,
+    /// The reader answered the quit question: the next close request goes
+    /// through.
+    quit_confirmed: bool,
     /// Why an Open in Editor or Reveal in Folder failed, sent by its
     /// `desktop-launch` thread and shown in the error bar (devlog 180).
     launch_errors: (mpsc::Sender<String>, Receiver<String>),
@@ -7498,6 +7712,8 @@ impl MarkdownApp {
             text_size_class,
             watch_enabled: watch,
             error_message: startup_error,
+            unsaved_prompt: None,
+            quit_confirmed: false,
             launch_errors: mpsc::channel(),
             export_rx: None,
             url_fetches: url_fetch::UrlFetches::default(),
@@ -8034,7 +8250,14 @@ impl MarkdownApp {
     }
 
     fn navigate_active_tab_to(&mut self, path: &Path) {
-        if self.tabs.is_empty() {
+        // A tab with unsaved edits keeps them: the document opens in a new
+        // tab instead (devlog 214).
+        if self.tabs.is_empty()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::has_unsaved_edits)
+        {
             self.open_in_new_tab(path.to_path_buf());
             return;
         }
@@ -8076,7 +8299,18 @@ impl MarkdownApp {
         }
     }
 
+    /// Back or Forward in the active tab, asking first when the step would
+    /// load another document over unsaved edits (devlog 214).
     fn navigate_active_history(&mut self, go_back: bool) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.request_unsaved_action(AfterPrompt::History {
+                tab: tab.id,
+                back: go_back,
+            });
+        }
+    }
+
+    fn navigate_active_history_now(&mut self, go_back: bool) {
         let result = self.tabs.get_mut(self.active_tab).map(|tab| {
             if go_back {
                 tab.navigate_back()
@@ -8145,7 +8379,133 @@ impl MarkdownApp {
             .and_then(|entry| entry.place)
     }
 
+    /// Run `action` now when it loses no unsaved edits, else hold it behind
+    /// the Save / Don't Save / Cancel question (devlog 214).
+    fn request_unsaved_action(&mut self, action: AfterPrompt) {
+        if unsaved_tabs_for(&self.tabs, action).is_empty() {
+            self.perform_unsaved_action(action);
+        } else {
+            self.unsaved_prompt = Some(action);
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    /// Run `action`, whatever unsaved edits it loses: the reader answered,
+    /// or there were none.
+    fn perform_unsaved_action(&mut self, action: AfterPrompt) {
+        let index_of = |tabs: &[Tab], id: egui::Id| tabs.iter().position(|tab| tab.id == id);
+        match action {
+            AfterPrompt::CloseTab(id) => {
+                if let Some(index) = index_of(&self.tabs, id) {
+                    self.close_tab_now(index);
+                }
+            }
+            AfterPrompt::CloseOthers(id) => {
+                if let Some(index) = index_of(&self.tabs, id) {
+                    self.close_others_now(index);
+                }
+            }
+            AfterPrompt::History { tab, back } => {
+                // History acts on the active tab; the question is modal, so
+                // it is still the one asked about.
+                if index_of(&self.tabs, tab) == Some(self.active_tab) {
+                    self.navigate_active_history_now(back);
+                }
+            }
+            AfterPrompt::Quit => {
+                self.quit_confirmed = true;
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Ctrl+Q, File → Quit and the window's close button (devlog 214):
+    /// quit, or ask first about unsaved edits.
+    fn request_quit(&mut self) {
+        self.request_unsaved_action(AfterPrompt::Quit);
+    }
+
+    /// The Save / Don't Save / Cancel question for a held action (devlog
+    /// 214), as a modal over the window.
+    fn render_unsaved_prompt(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.unsaved_prompt else {
+            return;
+        };
+        let indices = unsaved_tabs_for(&self.tabs, action);
+        if indices.is_empty() {
+            // Saved meanwhile (Ctrl+S): nothing to lose any more.
+            self.unsaved_prompt = None;
+            self.perform_unsaved_action(action);
+            return;
+        }
+        let names: Vec<String> = indices.iter().map(|&i| self.tabs[i].title()).collect();
+        let question = unsaved_prompt_text(&names, action);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-prompt")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(egui::RichText::new(&question).strong());
+            if names.len() > 1 {
+                ui.add_space(4.0);
+                for name in &names {
+                    ui.label(format!("• {name}"));
+                }
+            }
+            ui.add_space(6.0);
+            ui.label("Your changes are lost if you don't save them.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let save = ui.button("Save");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Save", "button", &save, None);
+                if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    choice = Some(PromptChoice::Save);
+                }
+                let discard = ui.button("Don't Save");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Don't Save", "button", &discard, None);
+                if discard.clicked() {
+                    choice = Some(PromptChoice::DontSave);
+                }
+                let cancel = ui.button("Cancel");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Cancel", "button", &cancel, None);
+                if cancel.clicked() {
+                    choice = Some(PromptChoice::Cancel);
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(PromptChoice::Cancel);
+        }
+        match choice {
+            None => {}
+            Some(PromptChoice::Cancel) => self.unsaved_prompt = None,
+            Some(PromptChoice::Save) => {
+                self.unsaved_prompt = None;
+                match save_unsaved_tabs(&mut self.tabs, &indices) {
+                    Ok(()) => self.perform_unsaved_action(action),
+                    Err(message) => self.error_message = Some(message),
+                }
+            }
+            Some(PromptChoice::DontSave) => {
+                self.unsaved_prompt = None;
+                self.perform_unsaved_action(action);
+            }
+        }
+    }
+
+    /// Close tab `idx`, asking first when it has unsaved edits (devlog 214).
     fn close_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get(idx) {
+            self.request_unsaved_action(AfterPrompt::CloseTab(tab.id));
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -9325,8 +9685,20 @@ impl MarkdownApp {
             None => {}
         }
 
-        // Handle close others
+        // Handle close others, asking first about unsaved edits (devlog 214).
         if let Some(keep_idx) = close_others {
+            if let Some(tab) = self.tabs.get(keep_idx) {
+                self.request_unsaved_action(AfterPrompt::CloseOthers(tab.id));
+            }
+            return None;
+        }
+
+        tab_to_close
+    }
+
+    /// Close every tab but `keep_idx`.
+    fn close_others_now(&mut self, keep_idx: usize) {
+        if keep_idx < self.tabs.len() {
             let kept = self.tabs.remove(keep_idx);
             self.tabs.clear();
             self.tabs.push(kept);
@@ -9336,10 +9708,7 @@ impl MarkdownApp {
             if self.watch_enabled {
                 self.update_watched_paths();
             }
-            return None; // Don't close any tab, we already handled it
         }
-
-        tab_to_close
     }
 
     /// Whether `render_outline` draws the outline this frame: it is on and
@@ -10303,7 +10672,7 @@ impl MarkdownApp {
                         tab.outline_stale = true;
                         tab.words_dirty = true;
                         if split {
-                            tab.split_edited();
+                            tab.split_edited(ui.input(|i| i.time));
                         }
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
@@ -10380,6 +10749,10 @@ impl MarkdownApp {
                     // while a custom theme is not read yet.
                     let (code_theme_dark, code_theme_light) =
                         self.code_themes.prepare(&mut tab.cache);
+                    // In Split mode on a document slow to lay out, the text
+                    // as of the last pause in typing (devlog 215).
+                    let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
+                    let pass_started = Instant::now();
                     scroll_output = Some(
                         with_folding(CommonMarkViewer::new(), &tab.path)
                             .default_implicit_uri_scheme(&tab.base_uri)
@@ -10424,8 +10797,9 @@ impl MarkdownApp {
                                 drag: egui::scroll_area::DragScroll::Never,
                                 mouse_wheel: true,
                             })
-                            .show_scrollable(tab.id, ui, &mut tab.cache, &tab.content),
+                            .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
                     );
+                    tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
 
                     if let Some(so) = scroll_output.as_ref() {
                         let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -10584,12 +10958,10 @@ impl MarkdownApp {
         let document_url = tab.source_url().map(str::to_owned);
         let mut source_file = None;
         if let Some(clicked_link) = tab.check_link_hooks() {
-            // Split mode with unsaved edits (devlog 213): a link to another
+            // With unsaved edits (devlogs 213, 214) a link to another
             // document opens in a new tab, so this tab keeps the edits.
-            let ctrl_held = ctrl_held
-                || (tab.view_mode == ViewMode::Split
-                    && leaves_document(&clicked_link)
-                    && tab.content != tab.saved_content);
+            let ctrl_held =
+                ctrl_held || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
             if wikilink_target(&clicked_link).is_some() {
                 (open_in_new_tab, navigation_error) =
                     handle_wikilink_click(tab, &clicked_link, ctrl_held);
@@ -12720,6 +13092,16 @@ impl eframe::App for MarkdownApp {
             self.error_message = Some(error);
         }
 
+        // The window's close button (and any other close request): with
+        // unsaved edits it waits for the reader's answer (devlog 214).
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quit_confirmed
+            && self.tabs.iter().any(Tab::has_unsaved_edits)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.unsaved_prompt = Some(AfterPrompt::Quit);
+        }
+
         // Check for file changes and reload affected tabs
         let changed_paths = self.check_file_changes();
         if !changed_paths.is_empty() {
@@ -13318,7 +13700,7 @@ impl eframe::App for MarkdownApp {
             }
         }
         if quit_app {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.request_quit();
         }
         // Ctrl+S saves the active tab here, before a Ctrl+W or a Back taken
         // in the same frame can drop its text, and again after the document
@@ -13572,7 +13954,7 @@ impl eframe::App for MarkdownApp {
                         .add(egui::Button::new("Quit").shortcut_text("Ctrl+Q"))
                         .clicked()
                     {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.request_quit();
                         ui.close();
                     }
                 });
@@ -14390,6 +14772,7 @@ impl eframe::App for MarkdownApp {
 
         // Lightbox overlay for enlarged diagrams or images
         self.render_lightbox(ctx);
+        self.render_unsaved_prompt(ctx);
 
         // Highlight color picker window
         self.render_color_settings(ctx);
@@ -18084,6 +18467,180 @@ mod tests {
         assert_eq!(count_words(markdown), 4);
     }
 
+    /// A generated document of about `bytes`: headings, paragraphs, lists,
+    /// code, a table and links, repeated.
+    fn large_document(bytes: usize) -> String {
+        let mut doc = String::with_capacity(bytes + 4096);
+        let mut i = 0;
+        while doc.len() < bytes {
+            i += 1;
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, `code`, a [link](other.md) and enough words to wrap across the column more than once in a normal window.\n\n- item one of {i}\n- item two with *emphasis*\n  - nested item\n\n```rust\nfn section_{i}() -> u32 {{\n    {i}\n}}\n```\n\n| Name | Value |\n|------|-------|\n| a{i} | {i} |\n| b{i} | {i} |\n\n> A quote in section {i}.\n\n"
+            ));
+        }
+        doc
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture split_mode_edit_cost"]
+    fn split_mode_edit_cost_on_a_large_document() {
+        // Devlog 215: in Split every keystroke gave the preview a new text
+        // to parse and lay out, and the outline and word count parsed it
+        // again every WORD_RECOUNT_INTERVAL.
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let path = reload_test_folder(&format!("split-large-{bytes}"));
+            fs::write(&path, large_document(bytes)).unwrap();
+            let ctx = egui::Context::default();
+            let mut tab = Tab::new(path.clone()).unwrap();
+            for _ in 0..60 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            let timed = |tab: &mut Tab| {
+                let start = Instant::now();
+                folding_pass(&ctx, tab, vec![]);
+                ms(start)
+            };
+            let steady = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
+            let start = Instant::now();
+            let _ = parse_document_with_stats(&tab.content, &tab.path);
+            let parse = ms(start);
+            let start = Instant::now();
+            let words = count_words(&tab.content);
+            let count = ms(start);
+            let start = Instant::now();
+            let events = egui_commonmark_extended::parse_with_front_matter(
+                &tab.content,
+                pulldown_cmark::Options::all(),
+            )
+            .count();
+            let pulldown = ms(start);
+            // One character typed near the top, as at the editor's place.
+            let at = tab.content.find("Paragraph 3 ").unwrap();
+            tab.content.insert(at, 'x');
+            tab.split_edited(0.0);
+            let first = timed(&mut tab);
+            let after = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
+            eprintln!(
+                "{bytes} bytes: steady pass {steady:.1} ms, first pass after a keystroke \
+                 {first:.1} ms (worst of the next 10 {after:.1} ms); outline/word re-parse \
+                 {parse:.1} ms, word count {count:.1} ms ({words} words), pulldown alone \
+                 {pulldown:.1} ms ({events} events)"
+            );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn unsaved_edits_are_asked_about_only_where_an_action_loses_them() {
+        // Devlog 214: closing, closing the others, a history step to another
+        // document and quitting each name the tabs whose edits they drop.
+        let folder = reload_test_folder("unsaved")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut tabs = Vec::new();
+        for name in ["a.md", "b.md", "c.md"] {
+            let path = folder.join(name);
+            fs::write(&path, format!("# {name}\n")).unwrap();
+            tabs.push(Tab::new(path).unwrap());
+        }
+        tabs[1].content.push_str("edited\n");
+        tabs[2].content.push_str("edited\n");
+        let (a, b, c) = (tabs[0].id, tabs[1].id, tabs[2].id);
+        assert!(!tabs[0].has_unsaved_edits() && tabs[1].has_unsaved_edits());
+        assert!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(a)).is_empty());
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(b)), [1]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseOthers(a)), [1, 2]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::CloseOthers(c)), [1]);
+        assert_eq!(unsaved_tabs_for(&tabs, AfterPrompt::Quit), [1, 2]);
+
+        // Back within the document keeps the text; to another one it does not.
+        let history = AfterPrompt::History { tab: b, back: true };
+        assert!(unsaved_tabs_for(&tabs, history).is_empty(), "no step back");
+        let here = tabs[1].path.clone();
+        tabs[1].history_back.push(HistoryEntry {
+            path: here,
+            place: None,
+        });
+        assert!(unsaved_tabs_for(&tabs, history).is_empty(), "same document");
+        let other = tabs[0].path.clone();
+        tabs[1].history_back.push(HistoryEntry {
+            path: other,
+            place: None,
+        });
+        assert_eq!(unsaved_tabs_for(&tabs, history), [1]);
+        let forward = AfterPrompt::History {
+            tab: b,
+            back: false,
+        };
+        assert!(unsaved_tabs_for(&tabs, forward).is_empty());
+
+        // A closed tab's id names nothing.
+        let gone = egui::Id::unique("gone");
+        assert!(unsaved_tabs_for(&tabs, AfterPrompt::CloseTab(gone)).is_empty());
+
+        // Standard input has nothing to save, so nothing to ask about.
+        let mut stdin = Tab::from_stdin("# piped\n", &folder);
+        stdin.content.push_str("changed");
+        assert!(!stdin.has_unsaved_edits());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn saving_unsaved_tabs_writes_them_or_stops_at_the_first_failure() {
+        let folder = reload_test_folder("unsaved-save")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = folder.join("doc.md");
+        fs::write(&path, "# Doc\n").unwrap();
+        let mut tabs = vec![Tab::new(path.clone()).unwrap()];
+        tabs[0].content = "# Doc\n\nNew text.\n".to_owned();
+        assert_eq!(save_unsaved_tabs(&mut tabs, &[0]), Ok(()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# Doc\n\nNew text.\n");
+        assert!(!tabs[0].has_unsaved_edits());
+
+        // A file whose folder is gone cannot be written: the error names it
+        // and the edits stay unsaved, so the action that asked does not run.
+        let lost = folder.join("lost");
+        fs::create_dir_all(&lost).unwrap();
+        let lost_doc = lost.join("note.md");
+        fs::write(&lost_doc, "old\n").unwrap();
+        tabs.push(Tab::new(lost_doc.clone()).unwrap());
+        tabs[1].content = "new\n".to_owned();
+        fs::remove_dir_all(&lost).unwrap();
+        let error = save_unsaved_tabs(&mut tabs, &[1]).unwrap_err();
+        assert!(error.contains("note.md"), "{error}");
+        assert!(tabs[1].has_unsaved_edits());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_unsaved_question_names_the_document_and_what_happens_next() {
+        let one = ["notes.md".to_owned()];
+        let id = egui::Id::unique("t");
+        assert_eq!(
+            unsaved_prompt_text(&one, AfterPrompt::CloseTab(id)),
+            "Save changes to notes.md before closing?"
+        );
+        assert_eq!(
+            unsaved_prompt_text(
+                &one,
+                AfterPrompt::History {
+                    tab: id,
+                    back: true
+                }
+            ),
+            "Save changes to notes.md before leaving it?"
+        );
+        let two = ["a.md".to_owned(), "b.md".to_owned()];
+        assert_eq!(
+            unsaved_prompt_text(&two, AfterPrompt::Quit),
+            "2 documents have unsaved changes. Save them before quitting?"
+        );
+    }
+
     #[test]
     fn heading_parser_uses_commonmark_for_formatting_links_and_setext() {
         let markdown = concat!(
@@ -20839,9 +21396,18 @@ mod tests {
         assert_eq!(sync.step(Some(298), Some(300)), None);
 
         // An edit syncs the leader's text again, unmoved.
-        sync.resync();
+        sync.preview_relaid_out();
         assert_eq!(sync.step(Some(298), Some(300)), Some(Preview));
         assert_eq!(sync.step(Some(298), Some(300)), None);
+
+        // The preview leads when it takes a new text (devlog 215): its new
+        // top is the layout's, and only the reader's next scroll moves the
+        // editor.
+        sync.leader = Preview;
+        sync.preview_relaid_out();
+        assert_eq!(sync.step(Some(298), Some(240)), None, "the layout moved");
+        assert_eq!(sync.step(Some(298), Some(240)), None);
+        assert_eq!(sync.step(Some(298), Some(420)), Some(Editor));
     }
 
     #[test]
@@ -21018,7 +21584,7 @@ mod tests {
         tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
         tab.outline_stale = true;
         tab.words_dirty = true;
-        tab.split_edited();
+        tab.split_edited(10.0);
         assert_ne!(tab.content_version, version, "the preview parses the edit");
         assert!(tab.search_matches.is_empty());
         assert_eq!(tab.split_sync.leader, SplitPane::Editor);
@@ -21044,6 +21610,86 @@ mod tests {
             Ok(true)
         );
         assert_eq!(tab.outline_headers.len(), 3);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_slow_split_preview_keeps_its_text_until_typing_pauses() {
+        // Devlog 215: a preview whose pass on a new text is slower than
+        // SPLIT_LIVE_BUDGET keeps its text while the reader types.
+        assert_eq!(split_pause(0.01), 0.15);
+        assert!((split_pause(0.2) - 0.4).abs() < 1e-9);
+        assert_eq!(split_pause(3.0), 1.0);
+
+        let document = reload_test_folder("split-pause");
+        let shown = "# One\n\nText.\n";
+        fs::write(&document, shown).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        // The load's first pass took 0.2 s; later passes are not timed.
+        tab.preview_pass_timed(0.2);
+        tab.preview_pass_timed(0.001);
+        assert!(tab.split_preview_slow());
+        assert!(
+            tab.split_preview.is_none(),
+            "Preview mode shows the content"
+        );
+        tab.set_view_mode(ViewMode::Split);
+        assert_eq!(tab.split_preview.as_deref(), Some(shown));
+        // A mode switch lays the same text out again without parsing it.
+        tab.preview_pass_timed(0.001);
+        assert!(tab.split_preview.is_some());
+
+        let version = tab.content_version;
+        for (typed, now) in [("x", 10.0), ("x", 10.1), ("\n## Two\n", 10.2)] {
+            tab.content.push_str(typed);
+            tab.outline_stale = true;
+            tab.words_dirty = true;
+            tab.split_edited(now);
+            assert_eq!(tab.content_version, version, "no parse while typing");
+            assert_eq!(tab.preview_text(), shown);
+        }
+        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
+        assert!(!tab.sync_split_panes(true), "the panes' bytes differ");
+        // The find bar's matches are the preview's text's.
+        tab.rebuild_search("Two", SearchOptions::default());
+        assert!(tab.search_matches.is_empty());
+        // The outline and the word count wait for the pause as well.
+        assert_eq!(tab.refresh_word_count(10.3), None);
+        assert!(tab.words_dirty);
+        let wait = tab.refresh_split_parse(10.3).unwrap_err();
+        assert!((wait - 0.3).abs() < 1e-9, "{wait}");
+        assert_eq!(tab.outline_headers.len(), 1);
+
+        // Typing paused: the preview takes the text, and so does the outline.
+        assert_eq!(tab.refresh_split_parse(10.6), Ok(true));
+        assert_ne!(tab.content_version, version);
+        assert_eq!(tab.preview_text(), tab.content);
+        assert!(tab.split_edited_at.is_none() && tab.time_next_pass);
+        assert_eq!(tab.outline_headers.len(), 2);
+        assert!(!tab.words_dirty);
+        tab.rebuild_search("Two", SearchOptions::default());
+        assert_eq!(tab.search_matches.len(), 1);
+
+        // That pass was fast: the preview follows each keystroke again.
+        tab.preview_pass_timed(0.01);
+        assert!(tab.split_preview.is_none());
+        let version = tab.content_version;
+        tab.content.push('y');
+        tab.split_edited(11.0);
+        assert_ne!(
+            tab.content_version, version,
+            "a live preview parses the edit"
+        );
+        // A slow pass on it: the preview keeps the text it just showed.
+        tab.preview_pass_timed(0.1);
+        assert_eq!(tab.split_preview.as_deref(), Some(tab.content.as_str()));
+
+        // An edit, then Preview mode: the preview shows the content again.
+        tab.content.push('z');
+        tab.split_edited(12.0);
+        tab.set_view_mode(ViewMode::Preview);
+        assert!(tab.split_preview.is_none() && tab.split_edited_at.is_none());
+        assert_eq!(tab.preview_text(), tab.content);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
