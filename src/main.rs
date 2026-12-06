@@ -1568,10 +1568,49 @@ fn byte_to_char_index(text: &str, byte: usize) -> usize {
 
 /// The byte where character `index` of `text` starts; the text's length for
 /// an index at or past its end.
+///
+/// Whole blocks are skipped by `chars().count()`, which is vectorised, and
+/// only the last one is walked a character at a time: `char_indices().nth`
+/// to the end of a 3 MB text took 1.3 ms, every editor frame (devlog 221).
 fn char_index_to_byte(text: &str, index: usize) -> usize {
-    text.char_indices()
-        .nth(index)
-        .map_or(text.len(), |(byte, _)| byte)
+    const BLOCK: usize = 4096;
+    let mut start = 0;
+    let mut remaining = index;
+    while text.len() - start > BLOCK {
+        let mut end = start + BLOCK;
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        let count = text[start..end].chars().count();
+        if count > remaining {
+            break;
+        }
+        remaining -= count;
+        start = end;
+    }
+    text[start..]
+        .char_indices()
+        .nth(remaining)
+        .map_or(text.len(), |(byte, _)| start + byte)
+}
+
+/// The index of the first character of `galley`'s row at height `y`: the
+/// first row whose bottom is at or below `y` (on a row, the one
+/// `Galley::cursor_from_pos` picks), 0 above the first row and the text's
+/// end below the last.
+///
+/// `cursor_from_pos` asks `Row::char_at` for the column on every row above
+/// `y`, and with the vendored epaint's bidi layout `char_at` first scans the
+/// row's glyphs for a right-to-left one: at the end of a 3 MB text that read
+/// every glyph, 16 ms each editor frame. A binary search and the rows' char
+/// counts take 0.2 ms (devlog 221). The row's start is also what the
+/// editor's top means for a right-to-left row, where x = 0 is its end.
+fn galley_row_start_at(galley: &egui::Galley, y: f32) -> usize {
+    let row = galley.rows.partition_point(|row| row.max_y() < y);
+    galley.rows[..row]
+        .iter()
+        .map(|row| row.char_count_including_newline().0)
+        .sum()
 }
 
 /// Each key pressed in a frame (repeats included, like `key_pressed`) with
@@ -1592,6 +1631,82 @@ fn key_presses(events: &[egui::Event]) -> Vec<(egui::Key, egui::Modifiers)> {
             _ => None,
         })
         .collect()
+}
+
+/// Joins the text of the keys typed in one frame into one `Text` event
+/// (devlog 221). winit sends a typed character as a key press, the text and
+/// a release, so the texts of a frame's keys are never next to each other,
+/// and egui's `TextEdit` lays its whole text out again after each event
+/// that changes it: k keys queued in a slow frame cost k layouts of the
+/// document. A text joins the one before it only across key releases,
+/// presses of character keys without Ctrl, Alt or Command, which change
+/// neither the text nor the cursor in a `TextEdit`, and Shift going down or
+/// up (its own key events, and `ModifiersChanged` without Ctrl, Alt or
+/// Command, which egui reads only for the frame's last modifiers); anything
+/// else between them
+/// (Backspace, Enter, Tab, arrows, a chord, paste, IME, the pointer) keeps
+/// them apart. An empty text, or one holding a line break, is never
+/// joined: `TextEdit` ignores `"\n"` and `"\r"`, and joined to a letter it
+/// would insert them. The key events stay where they were.
+fn coalesce_typed_text(events: &mut Vec<egui::Event>) {
+    fn joinable(text: &str) -> bool {
+        !text.is_empty() && !text.contains(['\n', '\r'])
+    }
+    fn plain(modifiers: egui::Modifiers) -> bool {
+        !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd)
+    }
+    // A key whose press a `TextEdit` passes over when no Ctrl, Alt or
+    // Command is held: it only sends its character as text, or is Shift,
+    // which egui 0.37 sends as a key of its own.
+    fn typing_key(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+        use egui::Key::*;
+        #[rustfmt::skip]
+        const TYPING_KEYS: &[egui::Key] = &[
+            A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+            Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Space,
+            Colon, Comma, Backslash, Slash, Pipe, Questionmark, Exclamationmark, OpenBracket,
+            CloseBracket, OpenCurlyBracket, CloseCurlyBracket, Backtick, Minus, Period, Plus,
+            Equals, Semicolon, Quote, ShiftLeft, ShiftRight,
+        ];
+        plain(modifiers) && TYPING_KEYS.contains(&key)
+    }
+    if events
+        .iter()
+        .filter(|event| matches!(event, egui::Event::Text(_)))
+        .count()
+        < 2
+    {
+        return;
+    }
+    let mut joined: Vec<egui::Event> = Vec::with_capacity(events.len());
+    // Where in `joined` the text a later one may join is.
+    let mut open: Option<usize> = None;
+    for event in events.drain(..) {
+        match event {
+            egui::Event::Text(text) if joinable(&text) => {
+                if let Some(egui::Event::Text(before)) = open.and_then(|at| joined.get_mut(at)) {
+                    before.push_str(&text);
+                } else {
+                    open = Some(joined.len());
+                    joined.push(egui::Event::Text(text));
+                }
+            }
+            egui::Event::Key { pressed: false, .. } => joined.push(event),
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if typing_key(key, modifiers) => joined.push(event),
+            // winit sends one before and after each capital typed with Shift.
+            egui::Event::ModifiersChanged(modifiers) if plain(modifiers) => joined.push(event),
+            other => {
+                open = None;
+                joined.push(other);
+            }
+        }
+    }
+    *events = joined;
 }
 
 /// What a tab's context menu asks for its file (devlog 180).
@@ -3874,12 +3989,15 @@ struct Tab {
     content_lines: usize,
     /// Words in `content`, shown in the top bar with a reading time
     /// (devlog 179): counted by the load's parse, and again in Edit mode
-    /// at most every `WORD_RECOUNT_INTERVAL` while the text changes.
+    /// once typing pauses (devlog 221).
     word_count: usize,
     /// The editor changed `content` since `word_count` was counted.
     words_dirty: bool,
-    /// When Edit mode last counted the words (egui's `input.time`).
-    words_counted_at: f64,
+    /// When the editor last changed `content` (egui's `input.time`).
+    words_edited_at: f64,
+    /// What Edit mode's last `count_words` took, in seconds: the pause it
+    /// waits for grows with it (`word_count_pause`).
+    word_count_cost: f64,
     local_links: Vec<String>,
     /// The file each `[[wikilink]]` hook in `local_links` resolved to; a
     /// wikilink that names no file found is missing (devlog 149).
@@ -4165,8 +4283,14 @@ impl Tab {
         !self.change_marks.is_empty() && !self.shown_since_reload && self.shows_preview()
     }
 
-    /// Count the words again after an edit, at most every
-    /// `WORD_RECOUNT_INTERVAL` seconds (`now` is egui's `input.time`).
+    /// The editor changed `content` at `now` (egui's `input.time`).
+    fn words_edited(&mut self, now: f64) {
+        self.words_dirty = true;
+        self.words_edited_at = now;
+    }
+
+    /// Count the words again after an edit, once typing has paused for
+    /// `word_count_pause` (devlog 221; `now` is egui's `input.time`).
     /// Returns how long to wait before an edit that is still uncounted can
     /// be counted, so the caller can ask for a repaint then.
     fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
@@ -4175,13 +4299,14 @@ impl Tab {
         if !self.words_dirty || self.view_mode == ViewMode::Split {
             return None;
         }
-        let since = now - self.words_counted_at;
-        if since < WORD_RECOUNT_INTERVAL {
-            return Some(WORD_RECOUNT_INTERVAL - since);
+        let wait = word_count_pause(self.word_count_cost) - (now - self.words_edited_at);
+        if wait > 0.0 {
+            return Some(wait);
         }
+        let start = Instant::now();
         self.word_count = count_words(&self.content);
+        self.word_count_cost = start.elapsed().as_secs_f64();
         self.words_dirty = false;
-        self.words_counted_at = now;
         None
     }
 
@@ -4228,7 +4353,8 @@ impl Tab {
             content_lines,
             word_count: stats.words,
             words_dirty: false,
-            words_counted_at: f64::NEG_INFINITY,
+            words_edited_at: f64::NEG_INFINITY,
+            word_count_cost: 0.0,
             local_links,
             wikilink_paths: HashMap::new(),
             wikilinks_resolved_for: None,
@@ -4555,7 +4681,6 @@ impl Tab {
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
         self.words_dirty = false;
-        self.words_counted_at = now;
         self.content_lines = self.content.lines().count();
         let hooked: HashSet<&String> = self.local_links.iter().collect();
         let added: Vec<&String> = local_links
@@ -4584,8 +4709,8 @@ impl Tab {
             self.pending_edit_offset = Some((galley_top + row_top + delta).max(0.0));
         });
         let pane_top = offset - galley_top;
-        let top = galley.cursor_from_pos(egui::vec2(0.0, pane_top));
-        let byte = char_index_to_byte(&self.content, top.index.0);
+        let top = galley_row_start_at(galley, pane_top);
+        let byte = char_index_to_byte(&self.content, top);
         // A blank line at the top belongs to the block above it in the
         // preview: anchor the text after it, starting below the pane top.
         let text = self.content[byte..]
@@ -6111,8 +6236,19 @@ struct DocumentStats {
 /// Words a minute the reading time assumes.
 const READING_WORDS_PER_MINUTE: usize = 230;
 
-/// How often Edit mode counts the words again while the text changes.
+/// How often Split mode parses the edited text again for the outline,
+/// the links and the word count while the reader types (devlog 213).
 const WORD_RECOUNT_INTERVAL: f64 = 0.3;
+
+/// How long typing must pause before Edit mode counts the words again
+/// (devlog 221): ten times what the last count took, within these bounds.
+/// A count costs about 16 ms a megabyte, so a long document waits for a
+/// break in the typing rather than the gap between two keys, and its
+/// count never stalls the keys typed after it; a short one is counted
+/// almost at once.
+fn word_count_pause(cost: f64) -> f64 {
+    (10.0 * cost).clamp(0.15, 1.0)
+}
 
 /// Split mode (devlog 215): when the preview's pass on a new text takes
 /// longer than this (seconds), the preview keeps the text it shows while
@@ -11029,10 +11165,11 @@ impl MarkdownApp {
                     }
                     let edit_response = &editor.response.response;
                     if edit_response.changed() {
+                        let now = ui.input(|i| i.time);
                         tab.outline_stale = true;
-                        tab.words_dirty = true;
+                        tab.words_edited(now);
                         if split {
-                            tab.split_edited(ui.input(|i| i.time));
+                            tab.split_edited(now);
                         }
                     }
                     // Drag-selecting past the top or bottom edge scrolls the
@@ -13389,6 +13526,11 @@ impl eframe::App for MarkdownApp {
                 });
             }
         }
+
+        // The keys a slow frame took together go to a text field as one
+        // text, laid out once (devlog 221). After the find bar's Alt
+        // toggles, which take out the letter their key sent.
+        coalesce_typed_text(&mut raw_input.events);
 
         // When lightbox is open, intercept scroll events before they reach InputState.
         // This prevents the document's ScrollArea from scrolling while letting us
@@ -21796,6 +21938,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn character_index_to_byte_skips_whole_blocks() {
+        // Devlog 221: seven bytes a unit, so the 4096-byte blocks end
+        // inside characters of each width.
+        let text = "aש😀".repeat(3000);
+        for (index, (byte, _)) in text.char_indices().enumerate() {
+            assert_eq!(char_index_to_byte(&text, index), byte, "index {index}");
+        }
+        assert_eq!(char_index_to_byte(&text, 9000), text.len());
+        assert_eq!(char_index_to_byte(&text, usize::MAX), text.len());
+        assert_eq!(char_index_to_byte("", 0), 0);
+    }
+
+    #[test]
+    fn the_editor_top_row_is_the_row_cursor_from_pos_finds() {
+        // Devlog 221: `galley_row_start_at` gives the index
+        // `cursor_from_pos` gives at x = 0, for every height on a row,
+        // without `char_at` on each row above.
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        let text = "# Title\n\nA paragraph long enough to wrap over several rows of a narrow column, twice over, with ünïcode 😀.\n\n\n- item\n  - nested\n\n```\ncode\n```\n".repeat(3);
+        let job = egui::text::LayoutJob::simple(
+            text.clone(),
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            160.0,
+        );
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        assert!(galley.rows.len() > 30, "{} rows", galley.rows.len());
+        let top = galley.rows[0].min_y();
+        let bottom = galley.rows.last().expect("rows").max_y();
+        let mut y = top;
+        while y <= bottom {
+            assert_eq!(
+                galley_row_start_at(&galley, y),
+                galley.cursor_from_pos(egui::vec2(0.0, y)).index.0,
+                "y = {y}"
+            );
+            y += 0.25;
+        }
+        assert_eq!(galley_row_start_at(&galley, top - 100.0), 0);
+        assert_eq!(
+            galley_row_start_at(&galley, bottom + 100.0),
+            text.chars().count()
+        );
+    }
+
     /// ← / → step through the document's images, wrapping at both ends, and
     /// a step taken while the last one still loads goes on from it (devlog
     /// 176).
@@ -22617,22 +22808,43 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_counts_again_at_most_every_interval() {
+    fn edit_mode_counts_the_words_once_typing_pauses() {
+        // Devlog 221: a count of a long document stalls a frame, so Edit
+        // mode waits for a pause in the typing, longer the more it costs.
+        assert_eq!(word_count_pause(0.0), 0.15);
+        assert!((word_count_pause(0.048) - 0.48).abs() < 1e-9);
+        assert_eq!(word_count_pause(0.5), 1.0);
+
         let mut tab = Tab::with_content(PathBuf::from("/tmp/doc.md"), "one two".to_owned());
         assert_eq!(tab.word_count, 2);
         assert_eq!(tab.refresh_word_count(10.0), None);
-        tab.content.push_str(" three");
-        tab.words_dirty = true;
-        assert_eq!(tab.refresh_word_count(10.0), None);
-        assert_eq!(tab.word_count, 3);
-        tab.content.push_str(" four");
-        tab.words_dirty = true;
-        let wait = tab.refresh_word_count(10.1).expect("too soon to count");
-        assert!((wait - 0.2).abs() < 1e-9);
-        assert_eq!(tab.word_count, 3);
-        assert_eq!(tab.refresh_word_count(10.3), None);
-        assert_eq!(tab.word_count, 4);
+        // Words typed 0.1 s apart: nothing is counted while they come.
+        for (i, word) in [" three", " four", " five"].into_iter().enumerate() {
+            let now = 10.0 + 0.1 * i as f64;
+            tab.content.push_str(word);
+            tab.words_edited(now);
+            let wait = tab.refresh_word_count(now).expect("typing");
+            assert!((wait - 0.15).abs() < 1e-9, "{wait}");
+            assert_eq!(tab.word_count, 2);
+        }
+        let wait = tab
+            .refresh_word_count(10.3)
+            .expect("not paused long enough");
+        assert!((wait - 0.05).abs() < 1e-9, "{wait}");
+        assert_eq!(tab.refresh_word_count(10.36), None);
+        assert_eq!(tab.word_count, 5);
         assert!(!tab.words_dirty);
+
+        // A count that took 48 ms waits for a pause of 0.48 s.
+        tab.word_count_cost = 0.048;
+        tab.content.push_str(" six");
+        tab.words_edited(20.0);
+        let wait = tab.refresh_word_count(20.3).expect("a short pause");
+        assert!((wait - 0.18).abs() < 1e-9, "{wait}");
+        assert_eq!(tab.word_count, 5);
+        assert_eq!(tab.refresh_word_count(20.5), None);
+        assert_eq!(tab.word_count, 6);
+        assert!(tab.word_count_cost < 0.048, "the count's own time is kept");
     }
 
     #[test]
@@ -22737,6 +22949,353 @@ mod tests {
         };
         let mut frame = eframe::Frame::_new_kittest();
         eframe::App::raw_input_hook(app, ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+    }
+
+    /// The events winit sends for `text` typed key by key: a press, the
+    /// character, a release.
+    fn typed_keys(text: &str) -> Vec<egui::Event> {
+        let key = |c: char, pressed| egui::Event::Key {
+            key: egui::Key::from_name(&c.to_ascii_uppercase().to_string()).unwrap_or(egui::Key::X),
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        text.chars()
+            .flat_map(|c| {
+                [
+                    key(c, true),
+                    egui::Event::Text(c.to_string()),
+                    key(c, false),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture editor_typing_cost"]
+    fn editor_typing_cost_on_a_large_document() {
+        // Devlog 221: what a frame costs while typing in a 3 MB document,
+        // with the cursor at the top and at the end, one key or five per
+        // frame (a busy window takes the keys that queued up together).
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        let document = reload_test_folder("editor-typing-cost");
+        let text = large_document(3_000_000);
+        let start = Instant::now();
+        let words = count_words(&text);
+        eprintln!("count_words: {:.1} ms ({words} words)", ms(start));
+        for mode in [ViewMode::Edit, ViewMode::Split] {
+            fs::write(&document, &text).unwrap();
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+            app.tabs[app.active_tab].set_view_mode(mode);
+            for _ in 0..10 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let at = egui::pos2(
+                app.document_rect.left() + 120.0,
+                app.document_rect.top() + 60.0,
+            );
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            app_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(at), button(true)],
+            );
+            app_frame(&ctx, &mut app, vec![button(false)]);
+            assert!(ctx.text_edit_focused(), "the editor has the keyboard");
+            // `joined`: through `raw_input_hook`, as eframe runs a frame;
+            // otherwise the keys reach egui as winit sent them (main).
+            let timed = |app: &mut MarkdownApp, events: Vec<egui::Event>, joined: bool| {
+                let start = Instant::now();
+                if joined {
+                    app_frame(&ctx, app, events);
+                } else {
+                    app_frame_unhooked(&ctx, app, events);
+                }
+                ms(start)
+            };
+            let median = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            for place in ["top", "end"] {
+                if place == "end" {
+                    let end = |pressed| egui::Event::Key {
+                        key: egui::Key::End,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    };
+                    timed(&mut app, vec![end(true), end(false)], true);
+                }
+                for _ in 0..90 {
+                    timed(&mut app, vec![], true);
+                }
+                let idle: Vec<f64> = (0..10).map(|_| timed(&mut app, vec![], true)).collect();
+                let worst = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+                let mut line = format!(
+                    "{mode:?}, cursor at the {place}: idle frame {:.1} ms",
+                    median(idle)
+                );
+                for joined in [false, true] {
+                    let mut one = Vec::new();
+                    let mut five = Vec::new();
+                    for _ in 0..8 {
+                        one.push(timed(&mut app, typed_keys("x"), joined));
+                        timed(&mut app, vec![], true);
+                        five.push(timed(&mut app, typed_keys("abcde"), joined));
+                        timed(&mut app, vec![], true);
+                    }
+                    line += &format!(
+                        "; {}: 1 key {:.1} ms (worst {:.1}), 5 keys {:.1} ms (worst {:.1})",
+                        if joined { "joined" } else { "as sent" },
+                        median(one.clone()),
+                        worst(&one),
+                        median(five.clone()),
+                        worst(&five),
+                    );
+                }
+                eprintln!("{line}");
+            }
+            let tab = &app.tabs[app.active_tab];
+            assert_eq!(tab.content.matches("abcde").count(), 32, "every key typed");
+        }
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A capital typed with Shift, as egui-winit 0.37 sends it on X11
+    /// (logged from the real window, devlog 221): Shift's own press and the
+    /// modifier change, the key's press and text, Shift's release and the
+    /// change back, the key's release.
+    fn shifted_key(key: egui::Key, text: &str) -> [egui::Event; 7] {
+        use egui::{Key, Modifiers};
+        [
+            key_event(Key::ShiftLeft, true, Modifiers::NONE),
+            egui::Event::ModifiersChanged(Modifiers::SHIFT),
+            key_event(key, true, Modifiers::SHIFT),
+            egui::Event::Text(text.to_owned()),
+            key_event(Key::ShiftLeft, false, Modifiers::SHIFT),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+            key_event(key, false, Modifiers::NONE),
+        ]
+    }
+
+    fn texts(events: &[egui::Event]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_text_is_joined_only_across_keys_a_text_field_passes_over() {
+        use egui::{Key, Modifiers};
+        let joined = |events: Vec<egui::Event>| {
+            let mut events = events;
+            coalesce_typed_text(&mut events);
+            events
+        };
+
+        // Keys as winit sends them: the texts join, the keys stay in order.
+        let sent = typed_keys("ab1 ");
+        let events = joined(sent.clone());
+        assert_eq!(texts(&events), ["ab1 "]);
+        let keys = |events: &[egui::Event]| -> Vec<(Key, bool)> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key { key, pressed, .. } => Some((*key, *pressed)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(keys(&events), keys(&sent));
+        assert_eq!(events[0], sent[0], "the first key press comes first");
+
+        // Shift is typing; a capital and punctuation join too, across the
+        // modifier changes winit sends as Shift goes down and up.
+        let mut shifted = typed_keys("a");
+        shifted.extend(shifted_key(Key::B, "B"));
+        shifted.extend(typed_keys("."));
+        let events = joined(shifted.clone());
+        assert_eq!(texts(&events), ["aB."]);
+        let modifier_changes = |events: &[egui::Event]| -> Vec<egui::Modifiers> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::ModifiersChanged(modifiers) => Some(*modifiers),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            modifier_changes(&events),
+            [Modifiers::SHIFT, Modifiers::NONE],
+            "the modifier changes stay, in order"
+        );
+
+        // A key that edits or moves the cursor keeps the texts apart.
+        for key in [
+            Key::Backspace,
+            Key::Delete,
+            Key::Enter,
+            Key::Tab,
+            Key::ArrowLeft,
+            Key::Home,
+            Key::Escape,
+        ] {
+            let mut events = typed_keys("a");
+            events.extend([
+                key_event(key, true, Modifiers::NONE),
+                key_event(key, false, Modifiers::NONE),
+            ]);
+            events.extend(typed_keys("b"));
+            assert_eq!(texts(&joined(events)), ["a", "b"], "{key:?}");
+        }
+        // So does a chord, a letter with Alt, Ctrl, Alt or Command going
+        // down, or anything not a key.
+        for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::COMMAND] {
+            let mut events = typed_keys("a");
+            events.push(key_event(Key::K, true, modifiers));
+            events.extend(typed_keys("b"));
+            assert_eq!(texts(&joined(events)), ["a", "b"], "{modifiers:?}");
+            let mut events = typed_keys("a");
+            events.push(egui::Event::ModifiersChanged(modifiers | Modifiers::SHIFT));
+            events.extend(typed_keys("b"));
+            assert_eq!(texts(&joined(events)), ["a", "b"], "{modifiers:?} down");
+        }
+        for between in [
+            egui::Event::Paste("p".to_owned()),
+            egui::Event::Copy,
+            egui::Event::Ime(egui::ImeEvent::Commit("i".to_owned())),
+            egui::Event::PointerMoved(egui::pos2(1.0, 2.0)),
+        ] {
+            let mut events = typed_keys("a");
+            events.push(between.clone());
+            events.extend(typed_keys("b"));
+            assert_eq!(texts(&joined(events)), ["a", "b"], "{between:?}");
+        }
+
+        // A text field ignores "\n", "\r" and "": joined, they would insert
+        // a line break or hide nothing; they stay apart and keep the next
+        // text apart too.
+        for odd in ["\n", "\r", "\r\n", ""] {
+            let mut events = typed_keys("a");
+            events.push(egui::Event::Text(odd.to_owned()));
+            events.extend(typed_keys("b"));
+            assert_eq!(texts(&joined(events)), ["a", odd, "b"], "{odd:?}");
+        }
+
+        // A single text, or none, is left as it is.
+        assert_eq!(joined(typed_keys("a")), typed_keys("a"));
+        let none = vec![key_event(Key::A, true, Modifiers::NONE)];
+        assert_eq!(joined(none.clone()), none);
+    }
+
+    #[test]
+    fn joined_keys_edit_the_text_as_the_keys_one_by_one_do() {
+        // Devlog 221: the same burst, with Backspace, Enter, an arrow and a
+        // capital in it, sent through `raw_input_hook` and past it, leaves
+        // the same text (and the cursor in the same place, as the second
+        // burst shows).
+        use egui::{Key, Modifiers};
+        let mut burst = typed_keys("ab");
+        burst.extend(shifted_key(Key::C, "C"));
+        burst.extend([
+            key_event(Key::Backspace, true, Modifiers::NONE),
+            key_event(Key::Backspace, false, Modifiers::NONE),
+        ]);
+        burst.extend(typed_keys("de"));
+        burst.extend([
+            key_event(Key::Enter, true, Modifiers::NONE),
+            egui::Event::Text("\r".to_owned()),
+            key_event(Key::Enter, false, Modifiers::NONE),
+        ]);
+        burst.extend(typed_keys("fg"));
+        burst.extend([
+            key_event(Key::ArrowLeft, true, Modifiers::NONE),
+            key_event(Key::ArrowLeft, false, Modifiers::NONE),
+        ]);
+        burst.extend(typed_keys("h"));
+
+        let mut results = Vec::new();
+        for joined in [false, true] {
+            let document = reload_test_folder(&format!("joined-keys-{joined}"));
+            fs::write(&document, "# Notes\n\nFirst line.\n").unwrap();
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+            app.tabs[app.active_tab].set_view_mode(ViewMode::Edit);
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let at = egui::pos2(app.document_rect.center().x, app.document_rect.top() + 60.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            app_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(at), button(true)],
+            );
+            app_frame(&ctx, &mut app, vec![button(false)]);
+            assert!(ctx.text_edit_focused(), "the editor has the keyboard");
+            // egui keeps a text field's arrow keys from moving the focus
+            // only from the frame after the one it took the focus in
+            // (`set_focus_lock_filter` needs `had_focus_last_frame`): an
+            // arrow in the very next frame would leave the editor.
+            app_frame(&ctx, &mut app, vec![]);
+            for events in [burst.clone(), typed_keys("ij")] {
+                if joined {
+                    app_frame(&ctx, &mut app, events);
+                } else {
+                    app_frame_unhooked(&ctx, &mut app, events);
+                }
+            }
+            results.push(app.tabs[app.active_tab].content.clone());
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+        assert!(results[0].contains("abde\nfhijg"), "{:?}", results[0]);
+        assert_eq!(results[0], results[1]);
+    }
+
+    /// `app_frame` without `raw_input_hook`: the events reach egui as given.
+    fn app_frame_unhooked(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
         let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
         out.textures_delta.clear();
     }

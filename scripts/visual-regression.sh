@@ -46,6 +46,8 @@ set -uo pipefail
 
 BIN="${1:-target/debug/md-viewer}"
 DOC="${2:-}"
+# Set only when this run generates its fixture; cleanup() removes it.
+FIXTURE_DIR=""
 TAG="visreg"
 # Override when :99 is occupied or wedged: MDV_DISPLAY=98 scripts/visual-regression.sh
 # (scroll-regression.sh honours the same variable.)
@@ -60,7 +62,12 @@ fi
 # viewport with no split point nearby, so the slice must resume from a block far
 # above it. That is the case the layout bugs showed up on.
 if [ -z "$DOC" ]; then
-    DOC="$(mktemp /tmp/mdv-visreg-XXXXXX.md)"
+    # In a folder of its own, removed on exit: the app takes the document's
+    # folder as the Explorer root, and with the fixture straight in /tmp it
+    # scanned all of /tmp (and walked its notes for backlinks) while the frames
+    # were captured, and every run left its fixture behind (devlog 220).
+    FIXTURE_DIR="$(mktemp -d /tmp/mdv-visreg-XXXXXX)"
+    DOC="$FIXTURE_DIR/fixture.md"
     {
         echo "# Visual regression fixture"
         echo
@@ -111,6 +118,10 @@ cleanup() {
     # blunt `pkill -9 Xvfb` has to clean up after us — which also kills any
     # unrelated Xvfb on the machine, and races with a concurrent guard run.
     [ -n "$XVFB_PID" ] && kill -9 "$XVFB_PID" 2>/dev/null
+    # The generated fixture's folder, never a document given as an argument.
+    case "$FIXTURE_DIR" in
+        /tmp/mdv-visreg-?*) rm -rf -- "$FIXTURE_DIR" ;;
+    esac
     true
 }
 trap cleanup EXIT
