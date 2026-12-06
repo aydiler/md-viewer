@@ -21671,9 +21671,11 @@ mod tests {
         let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 60));
         fs::write(&document, &text).unwrap();
         let reading = text.find("Paragraph 30 has").unwrap();
-        // A tab in a window 640 wide, a few points into Paragraph 30.
+        // A tab in a window 640 wide, a few points into Paragraph 30. An
+        // offset past the end measures the whole document at once; the time
+        // budget of a few passes reaches Paragraph 30 only on a fast machine.
         let tab_reading = |ctx: &egui::Context| {
-            let mut tab = tab_at(ctx, &document, 0.0);
+            let mut tab = tab_at(ctx, &document, 1.0e6);
             let unit = tab
                 .cache
                 .measured_units(tab.id, 0.0..f32::INFINITY)
