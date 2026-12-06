@@ -2204,3 +2204,17 @@ With `ENABLE_YAML_STYLE_METADATA_BLOCKS` (part of `Options::all()`), pulldown-cm
 ### A window close request on Xvfb needs WM_DELETE_WINDOW sent by hand
 
 Testing what happens when the user closes the window (devlog 214): Xvfb has no window manager, and `xdotool windowquit` sends `_NET_CLOSE_WINDOW`, which only a window manager turns into a close; nothing reaches the app. Send the client message the window manager would send instead, with python-xlib: a `ClientMessage` of type `WM_PROTOCOLS` with `WM_DELETE_WINDOW` as its first datum, to the app's window. winit reports it as `CloseRequested`, so `ctx.input(|i| i.viewport().close_requested())` is true for one frame and `ViewportCommand::CancelClose` can still keep the window. Without such a check eframe closes the app at once, which is how unsaved edits were lost on quit.
+
+### The renderer's `content_version` decides when it parses, not the text
+**Context:** Devlog 215 — Split mode's preview keeps an older text while the reader types in a large document.
+
+**Root cause:** with `CommonMarkViewer::content_version(v)` set, `show_scrollable` keeps its parsed events while `v` is unchanged and never looks at the text. Showing the editor's newer `content` under the old version would index it with the old events' byte ranges: wrong text, or a panic at a character boundary.
+
+**Fix:** a text the preview shows must travel with its own version. The lagging preview gets a copy (`Tab::split_preview`, read through `preview_text`), and the version moves only when the copy does. Anything that computes byte offsets for the preview (the find bar's matches) reads `preview_text`, not `content`.
+
+### Time a preview pass only when its text changed
+**Context:** Devlog 215 — the cost of the first preview pass on a new text decides whether Split follows each keystroke.
+
+**Root cause:** `set_view_mode` bumps `content_version` too, but the renderer finds the same text's events by hash (`cached_events_shared`) and only lays it out again, a pass ten times cheaper than a parse. Timed, it called a 3 MB document fast.
+
+**Fix:** a flag set where the text changes (`time_next_pass`: load, reload, an edit the preview takes), taken by the next pass.
