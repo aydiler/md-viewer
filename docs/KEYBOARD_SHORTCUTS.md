@@ -24,7 +24,7 @@
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
 
-In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor.
+In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor. Drag the divider between the panes to widen one (double-click it to split in the middle again).
 
 ## Quick Open
 
