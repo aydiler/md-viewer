@@ -70,6 +70,8 @@ set -uo pipefail
 
 BIN="${1:-target/debug/md-viewer}"
 DOC="${2:-}"
+# Set only when this run generates its fixture; cleanup() removes it.
+FIXTURE_DIR=""
 STEPS="${3:-150}"
 CLICKS="${4:-3}"
 TAG="scrollreg"
@@ -86,7 +88,12 @@ fi
 # event, so a split point after it has to be recorded from the Start event —
 # get that wrong and the slice after a table has no anchor and paints nothing.
 if [ -z "$DOC" ]; then
-    DOC="$(mktemp /tmp/mdv-scrollreg-XXXXXX.md)"
+    # In a folder of its own, removed on exit: the app takes the document's
+    # folder as the Explorer root, and with the fixture straight in /tmp it
+    # scanned all of /tmp (and walked its notes for backlinks) while the frames
+    # were captured, and every run left its fixture behind (devlog 220).
+    FIXTURE_DIR="$(mktemp -d /tmp/mdv-scrollreg-XXXXXX)"
+    DOC="$FIXTURE_DIR/fixture.md"
     # Shaped after the document from #121: twenty tables between 4 and 51 rows,
     # cell text of varying length so row heights differ, and a nested index list
     # at the top. Both properties are load-bearing — a fixture of five identical
@@ -164,6 +171,10 @@ cleanup() {
     # also kills any unrelated Xvfb on the machine, and races with a
     # concurrent guard run.
     [ -n "$XVFB_PID" ] && kill -9 "$XVFB_PID" 2>/dev/null
+    # The generated fixture's folder, never a document given as an argument.
+    case "$FIXTURE_DIR" in
+        /tmp/mdv-scrollreg-?*) rm -rf -- "$FIXTURE_DIR" ;;
+    esac
     true
 }
 trap cleanup EXIT
