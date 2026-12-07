@@ -135,3 +135,10 @@ Pushing the tag runs `.github/workflows/release.yml`, which publishes to
 - `scripts/scroll-regression.sh` and `scripts/visual-regression.sh`. Neither
   runs in CI — they need Xvfb, xdotool and ImageMagick — and between them they
   have caught several rendering defects that all three CI jobs passed.
+
+- `scripts/typing-regression.sh target/release/md-viewer`: types into a 3 MB
+  document in Edit and Split mode and fails when a save lands more than 0.8 s
+  after the last key, or loses a key (devlog 223). It needs an optimised build,
+  and a real window: the typing lag #414 fixed passed unit tests shaped like
+  winit's events and showed only there. Run the guards one after another, never
+  two at once.
