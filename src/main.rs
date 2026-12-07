@@ -4040,6 +4040,9 @@ struct Tab {
     /// When Split mode last parsed the edited text again for the outline,
     /// the link hooks and the word count (egui's `input.time`).
     split_parsed_at: f64,
+    /// That parse while it runs on the `split-parse` thread (devlog 227);
+    /// `refresh_split_parse` applies it when it lands.
+    pending_split_parse: Option<Receiver<SplitParse>>,
     /// How long the last preview pass on a new text took, in seconds: the
     /// parse and first layout an edit costs the preview (devlog 215).
     preview_change_cost: f64,
@@ -4370,6 +4373,7 @@ impl Tab {
             view_mode: ViewMode::Preview,
             split_sync: SplitSync::default(),
             split_parsed_at: f64::NEG_INFINITY,
+            pending_split_parse: None,
             preview_change_cost: 0.0,
             time_next_pass: true,
             split_preview: None,
@@ -4642,8 +4646,29 @@ impl Tab {
     /// once typing has paused for `split_pause`, and this parse with it,
     /// so the outline's offsets and the find bar's matches stay the
     /// preview's.
-    /// Returns `Ok(true)` when it parsed, `Err(wait)` while an edit waits.
-    fn refresh_split_parse(&mut self, now: f64) -> Result<bool, f64> {
+    /// The parse runs on a `split-parse` thread (devlog 227), which asks
+    /// `ctx` for a repaint when it is done, and applies on the call after.
+    /// Returns `Ok(true)` when a parse applied, `Err(wait)` while an edit
+    /// waits.
+    fn refresh_split_parse(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
+        // A parse that landed applies in any mode: it is the outline and
+        // the word count of the text the editor had.
+        let landed = self.poll_split_parse();
+        match self.start_split_parse_when_due(ctx, now) {
+            Ok(applied) => Ok(landed || applied),
+            Err(wait) if landed => {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                Ok(true)
+            }
+            Err(wait) => Err(wait),
+        }
+    }
+
+    /// `refresh_split_parse`'s timing: start a parse of the edited text once
+    /// typing paused (a slow preview) or the interval passed (a live one).
+    /// Returns `Ok(true)` when the parse ran here instead, as the thread
+    /// could not start.
+    fn start_split_parse_when_due(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
         if self.view_mode != ViewMode::Split
             || (!self.outline_stale && self.split_edited_at.is_none())
         {
@@ -4659,29 +4684,118 @@ impl Tab {
                 text.clone_from(&self.content);
             }
             self.preview_takes_content();
+            // The preview shows this text now, and the find bar's matches
+            // need its `<details>` spans: a parse of an older text still
+            // running gives way to this one.
+            self.pending_split_parse = None;
         } else {
+            // A live preview's next parse waits for the one running, so a
+            // text that takes longer than the interval to parse still gets
+            // its outline.
+            if self.pending_split_parse.is_some() {
+                return Ok(false);
+            }
             let since = now - self.split_parsed_at;
             if since < WORD_RECOUNT_INTERVAL {
                 return Err(WORD_RECOUNT_INTERVAL - since);
             }
         }
         self.split_parsed_at = now;
-        let (parsed, local_links, details_hidden, stats) =
-            parse_document_with_stats(&self.content, &self.path);
-        if parsed.outline_headers.len() != self.outline_headers.len() {
+        Ok(self.start_split_parse(ctx))
+    }
+
+    /// Parse a copy of the text on a `split-parse` thread, which asks `ctx`
+    /// for a repaint once it sent its result. Returns `true` when the
+    /// thread could not start and the text was parsed and applied here.
+    fn start_split_parse(&mut self, ctx: &egui::Context) -> bool {
+        let text = self.content.clone();
+        let path = self.path.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("split-parse".to_owned())
+            .spawn(move || {
+                let _ = tx.send(SplitParse::of(text, &path));
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending_split_parse = Some(rx);
+                false
+            }
+            Err(error) => {
+                log::error!("Unable to start the split parse: {error}");
+                self.pending_split_parse = None;
+                self.apply_split_parse(SplitParse::of(self.content.clone(), &self.path));
+                true
+            }
+        }
+    }
+
+    /// Apply the parse the `split-parse` thread finished, if it did.
+    /// Returns whether one applied.
+    fn poll_split_parse(&mut self) -> bool {
+        let Some(receiver) = &self.pending_split_parse else {
+            return false;
+        };
+        let parsed = match receiver.try_recv() {
+            Ok(parsed) => parsed,
+            Err(TryRecvError::Empty) => return false,
+            // The thread died: the outline stays stale, and the next
+            // refresh parses again.
+            Err(TryRecvError::Disconnected) => {
+                self.pending_split_parse = None;
+                return false;
+            }
+        };
+        self.pending_split_parse = None;
+        self.apply_split_parse(parsed);
+        true
+    }
+
+    /// Wait for the running parse and apply it: the tests' way to see the
+    /// thread's result.
+    #[cfg(test)]
+    fn wait_split_parse(&mut self) -> bool {
+        let Some(receiver) = self.pending_split_parse.take() else {
+            return false;
+        };
+        let parsed = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the split parse lands");
+        self.apply_split_parse(parsed);
+        true
+    }
+
+    /// Take a parse of the edited text: the outline, title, hidden spans,
+    /// word count and line count it gives, and a hook for each new link.
+    fn apply_split_parse(&mut self, parsed: SplitParse) {
+        let SplitParse {
+            text,
+            headers,
+            local_links,
+            details_hidden,
+            stats,
+            lines,
+        } = parsed;
+        if headers.outline_headers.len() != self.outline_headers.len() {
             self.collapsed_headers.clear();
         }
-        self.document_title = parsed.document_title;
-        self.outline_headers = parsed.outline_headers;
+        self.document_title = headers.document_title;
+        self.outline_headers = headers.outline_headers;
         self.active_header = self
             .active_header
             .filter(|&index| index < self.outline_headers.len());
         self.jumped_header = None;
-        self.outline_stale = false;
+        // Typed into while the thread parsed: the offsets are an older
+        // text's (`section_source` parses the current one itself), and the
+        // next refresh parses again.
+        let stale = text != self.content;
+        self.outline_stale = stale;
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
-        self.words_dirty = false;
-        self.content_lines = self.content.lines().count();
+        self.words_dirty = stale;
+        self.content_lines = lines;
         let hooked: HashSet<&String> = self.local_links.iter().collect();
         let added: Vec<&String> = local_links
             .iter()
@@ -4691,7 +4805,6 @@ impl Tab {
             self.cache.add_link_hook(link);
         }
         self.local_links = local_links;
-        Ok(true)
     }
 
     /// After an editor frame whose text laid out as `galley`, its top
@@ -5219,6 +5332,8 @@ impl Tab {
         }
         self.base_uri = self.document_base_uri();
 
+        // A Split parse still running read the text this one replaces.
+        self.pending_split_parse = None;
         let (parsed, local_links, details_hidden, stats) =
             parse_document_with_stats(&self.content, &self.path);
         let local_links = document_link_hooks(&self.path, local_links);
@@ -6231,6 +6346,35 @@ fn parse_document_with_stats(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DocumentStats {
     words: usize,
+}
+
+/// Split mode's parse of the edited text (devlog 227): what
+/// `parse_document_with_stats` gives for `text`, and its line count, read
+/// on the `split-parse` thread.
+struct SplitParse {
+    /// The text parsed. The outline's offsets are the current text's only
+    /// while `content` still equals it.
+    text: String,
+    headers: ParsedHeaders,
+    local_links: Vec<String>,
+    details_hidden: Vec<std::ops::Range<usize>>,
+    stats: DocumentStats,
+    lines: usize,
+}
+
+impl SplitParse {
+    fn of(text: String, path: &Path) -> Self {
+        let (headers, local_links, details_hidden, stats) = parse_document_with_stats(&text, path);
+        let lines = text.lines().count();
+        Self {
+            text,
+            headers,
+            local_links,
+            details_hidden,
+            stats,
+            lines,
+        }
+    }
 }
 
 /// Words a minute the reading time assumes.
@@ -10971,10 +11115,11 @@ impl MarkdownApp {
         tab.cache.set_link_preview(self.link_preview.shown());
 
         // Split mode (devlog 213): the outline, link hooks and word count
-        // follow the edited text, parsed again at most every 0.3 s, and
-        // so do the find bar's matches.
+        // follow the edited text, parsed again at most every 0.3 s on a
+        // `split-parse` thread (devlog 227), and so do the find bar's
+        // matches once that parse lands.
         let mut active_idx = active_idx;
-        match tab.refresh_split_parse(ui.input(|i| i.time)) {
+        match tab.refresh_split_parse(ui.ctx(), ui.input(|i| i.time)) {
             Ok(true) if search_is_open => {
                 tab.rebuild_search(&self.search.query, self.search.options());
                 active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
@@ -19295,6 +19440,34 @@ mod tests {
                  ({words} words), pulldown alone \
                  {pulldown:.1} ms ({events} events)"
             );
+            // A recount's work on the UI thread (devlog 227): before, the
+            // parse and line count themselves; now a copy of the text and a
+            // thread to start, then the result to apply. Best of three,
+            // alternating.
+            tab.set_view_mode(ViewMode::Split);
+            let (mut inline, mut started, mut applied) = (f64::MAX, f64::MAX, f64::MAX);
+            for _ in 0..3 {
+                let start = Instant::now();
+                let parsed = parse_document_with_stats(&tab.content, &tab.path);
+                let lines = tab.content.lines().count();
+                inline = inline.min(ms(start));
+                drop((parsed, lines));
+                tab.outline_stale = true;
+                tab.split_parsed_at = f64::NEG_INFINITY;
+                let start = Instant::now();
+                assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
+                started = started.min(ms(start));
+                let parse = tab.pending_split_parse.take().expect("a parse runs");
+                let parsed = parse.recv().unwrap();
+                let start = Instant::now();
+                tab.apply_split_parse(parsed);
+                applied = applied.min(ms(start));
+            }
+            eprintln!(
+                "{bytes} bytes: a recount on the UI thread: parsed there {inline:.2} ms; \
+                 on the split-parse thread {:.2} ms (start {started:.2} + apply {applied:.2})",
+                started + applied
+            );
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
     }
@@ -22608,9 +22781,11 @@ mod tests {
         let document = reload_test_folder("split-edits");
         fs::write(&document, "# One\n\nText.\n").unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
+        let ctx = egui::Context::default();
         // Outside Split mode nothing is parsed again.
         tab.outline_stale = true;
-        assert_eq!(tab.refresh_split_parse(10.0), Ok(false));
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        assert!(tab.pending_split_parse.is_none());
         tab.outline_stale = false;
 
         tab.set_view_mode(ViewMode::Split);
@@ -22623,7 +22798,10 @@ mod tests {
         assert!(tab.search_matches.is_empty());
         assert_eq!(tab.split_sync.leader, SplitPane::Editor);
 
-        assert_eq!(tab.refresh_split_parse(10.0), Ok(true));
+        // The parse runs on the `split-parse` thread (devlog 227).
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        assert_eq!(tab.outline_headers.len(), 1, "not landed yet");
+        assert!(tab.wait_split_parse());
         let titles: Vec<&str> = tab
             .outline_headers
             .iter()
@@ -22637,12 +22815,13 @@ mod tests {
         // Another edit waits out the interval.
         tab.content.push_str("\n## Three\n");
         tab.outline_stale = true;
-        let wait = tab.refresh_split_parse(10.1).unwrap_err();
+        let wait = tab.refresh_split_parse(&ctx, 10.1).unwrap_err();
         assert!((wait - (WORD_RECOUNT_INTERVAL - 0.1)).abs() < 1e-9);
         assert_eq!(
-            tab.refresh_split_parse(10.0 + WORD_RECOUNT_INTERVAL),
-            Ok(true)
+            tab.refresh_split_parse(&ctx, 10.0 + WORD_RECOUNT_INTERVAL),
+            Ok(false)
         );
+        assert!(tab.wait_split_parse());
         assert_eq!(tab.outline_headers.len(), 3);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
@@ -22690,15 +22869,19 @@ mod tests {
         // The outline and the word count wait for the pause as well.
         assert_eq!(tab.refresh_word_count(10.3), None);
         assert!(tab.words_dirty);
-        let wait = tab.refresh_split_parse(10.3).unwrap_err();
+        let ctx = egui::Context::default();
+        let wait = tab.refresh_split_parse(&ctx, 10.3).unwrap_err();
         assert!((wait - 0.3).abs() < 1e-9, "{wait}");
         assert_eq!(tab.outline_headers.len(), 1);
+        assert!(tab.pending_split_parse.is_none());
 
-        // Typing paused: the preview takes the text, and so does the outline.
-        assert_eq!(tab.refresh_split_parse(10.6), Ok(true));
+        // Typing paused: the preview takes the text, and so does the
+        // outline, once the `split-parse` thread lands (devlog 227).
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
         assert_ne!(tab.content_version, version);
         assert_eq!(tab.preview_text(), tab.content);
         assert!(tab.split_edited_at.is_none() && tab.time_next_pass);
+        assert!(tab.wait_split_parse());
         assert_eq!(tab.outline_headers.len(), 2);
         assert!(!tab.words_dirty);
         tab.rebuild_search("Two", SearchOptions::default());
@@ -22724,6 +22907,122 @@ mod tests {
         tab.set_view_mode(ViewMode::Preview);
         assert!(tab.split_preview.is_none() && tab.split_edited_at.is_none());
         assert_eq!(tab.preview_text(), tab.content);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// Devlog 227: Split's parse of the edited text runs on a `split-parse`
+    /// thread. What it gives belongs to the text it copied.
+    #[test]
+    fn a_split_parse_applies_to_the_text_it_read() {
+        let document = reload_test_folder("split-thread");
+        fs::write(&document, "# One\n\nText.\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let ctx = egui::Context::default();
+        tab.set_view_mode(ViewMode::Split);
+        let edit = |tab: &mut Tab, typed: &str, now: f64| {
+            tab.content.push_str(typed);
+            tab.outline_stale = true;
+            tab.words_edited(now);
+            tab.split_edited(now);
+        };
+        edit(&mut tab, "\n## Two\n", 10.0);
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        assert!(tab.pending_split_parse.is_some());
+        // Typed into while it runs.
+        edit(&mut tab, "\n## Three\n", 10.1);
+        // The interval passed, but a live preview's next parse waits for
+        // the running one (not polled here, so it is still pending).
+        assert_eq!(tab.start_split_parse_when_due(&ctx, 10.5), Ok(false));
+        assert_eq!(tab.split_parsed_at, 10.0, "no second parse");
+        assert!(tab.wait_split_parse());
+        assert_eq!(tab.outline_headers.len(), 2, "the text it read");
+        assert!(tab.outline_stale && tab.words_dirty, "an older text's");
+        // The next refresh parses the current text.
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
+        assert_eq!(tab.split_parsed_at, 10.6);
+        assert!(tab.wait_split_parse());
+        assert_eq!(tab.outline_headers.len(), 3);
+        assert!(!tab.outline_stale && !tab.words_dirty);
+
+        // A slow preview: the pause gives the preview a new text, and its
+        // parse replaces one still running on an older text.
+        tab.preview_pass_timed(0.2);
+        assert!(tab.split_preview_slow());
+        edit(&mut tab, "\n## Four\n", 20.0);
+        assert_eq!(tab.refresh_split_parse(&ctx, 21.0), Ok(false));
+        assert_eq!(tab.split_parsed_at, 21.0);
+        edit(&mut tab, "\n## Five\n", 21.1);
+        assert_eq!(tab.start_split_parse_when_due(&ctx, 22.0), Ok(false));
+        assert_eq!(tab.split_parsed_at, 22.0, "the pause parses at once");
+        assert_eq!(tab.preview_text(), tab.content);
+        assert!(tab.wait_split_parse());
+        assert_eq!(tab.outline_headers.len(), 5, "the preview's text");
+        assert!(!tab.outline_stale);
+        tab.rebuild_search("Five", SearchOptions::default());
+        assert_eq!(tab.search_matches.len(), 1);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_split_parse_lands_after_split_mode_and_asks_for_a_frame() {
+        let document = reload_test_folder("split-thread-mode");
+        fs::write(&document, "# One\n\nText.\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let ctx = egui::Context::default();
+        tab.set_view_mode(ViewMode::Split);
+        tab.content.push_str("\n## Two\n");
+        tab.outline_stale = true;
+        tab.split_edited(10.0);
+        // A new context asks for its first frames; run them.
+        for _ in 0..5 {
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+            ctx.run_pass(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        // Back to Preview before it lands: it still applies, being the
+        // outline of the text the preview now shows.
+        tab.set_view_mode(ViewMode::Preview);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while tab.refresh_split_parse(&ctx, 10.1) != Ok(true) {
+            assert!(Instant::now() < deadline, "the parse never landed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(tab.outline_headers.len(), 2);
+        assert!(!tab.outline_stale);
+        // The thread asked for the frame that applies it, after sending.
+        while !ctx.has_requested_repaint() {
+            assert!(Instant::now() < deadline, "no repaint was asked for");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_load_drops_a_split_parse_of_the_text_it_replaced() {
+        let document = reload_test_folder("split-thread-load");
+        let other = document.with_file_name("other.md");
+        fs::write(&document, "# One\n\nText.\n").unwrap();
+        fs::write(&other, "# Other\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let ctx = egui::Context::default();
+        tab.set_view_mode(ViewMode::Split);
+        tab.content.push_str("\n## Two\n\n## Three\n");
+        tab.outline_stale = true;
+        tab.split_edited(10.0);
+        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        tab.load_file(&other).unwrap();
+        assert!(!tab.wait_split_parse(), "nothing left to land");
+        let titles: Vec<&str> = tab
+            .outline_headers
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Other"]);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
