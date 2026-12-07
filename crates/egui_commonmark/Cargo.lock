@@ -1181,6 +1181,7 @@ dependencies = [
  "mitex-spec-gen",
  "pulldown-cmark 0.13.0",
  "resvg",
+ "self_cell",
  "syntect",
  "typst",
  "typst-as-lib",

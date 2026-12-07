@@ -6,7 +6,70 @@ use std::ops::Range;
 /// A parsed event stream, shared between [`crate::CommonMarkCache`] and a
 /// [`ScrollableCache`]: both hold the same allocation, so the document is
 /// parsed once and the two can never disagree (devlogs 027, 110).
-pub type ParsedEvents = std::sync::Arc<Vec<(pulldown_cmark::Event<'static>, Range<usize>)>>;
+pub type ParsedEvents = std::sync::Arc<EventStream>;
+
+/// The events of an [`EventStream`], borrowing their texts from its source.
+pub type StreamEvents<'a> = Vec<(pulldown_cmark::Event<'a>, Range<usize>)>;
+
+self_cell::self_cell!(
+    /// The events of one parse, kept with the text they were parsed from, so
+    /// a verbatim piece of prose borrows its bytes instead of owning a copy
+    /// (devlog 226). The source is the text the parser read: the document,
+    /// or its copy with LaTeX delimiters rewritten, while the ranges always
+    /// refer to the document.
+    pub struct EventStream {
+        owner: Box<str>,
+
+        #[covariant]
+        dependent: StreamEvents,
+    }
+
+    impl {Debug}
+);
+
+impl EventStream {
+    /// A stream of events that borrow nothing.
+    pub fn from_owned(events: Vec<(pulldown_cmark::Event<'static>, Range<usize>)>) -> Self {
+        Self::new(Box::default(), |_| events)
+    }
+
+    /// The events with their source ranges, borrowing from this stream.
+    pub fn events(&self) -> &[(pulldown_cmark::Event<'_>, Range<usize>)] {
+        self.borrow_dependent()
+    }
+
+    /// The text the events were parsed from (empty for [`Self::from_owned`]).
+    pub fn source(&self) -> &str {
+        self.borrow_owner()
+    }
+
+    pub fn len(&self) -> usize {
+        self.borrow_dependent().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.borrow_dependent().is_empty()
+    }
+
+    /// The event at `index` with its source range.
+    pub fn get(&self, index: usize) -> Option<&(pulldown_cmark::Event<'_>, Range<usize>)> {
+        self.borrow_dependent().get(index)
+    }
+
+    /// The events as owned copies, for a caller that keeps them.
+    pub fn to_owned_events(&self) -> Vec<(pulldown_cmark::Event<'static>, Range<usize>)> {
+        self.events()
+            .iter()
+            .map(|(event, range)| (event.clone().into_static(), range.clone()))
+            .collect()
+    }
+}
+
+impl Default for EventStream {
+    fn default() -> Self {
+        Self::from_owned(Vec::new())
+    }
+}
 
 #[derive(Default, Debug)]
 #[non_exhaustive]
@@ -14,10 +77,11 @@ pub struct ScrollableCache {
     pub available_size: Vec2,
     pub page_size: Option<Vec2>,
     pub split_points: Vec<(usize, Pos2, Pos2)>,
-    /// Parsed pulldown events, owned (Event<'static>) so they outlive the
-    /// borrow of the source text. Repopulated only when `content_version`
-    /// changes, replacing the per-frame `Parser::new_ext(text).collect()`
-    /// that previously ran at every paint.
+    /// Parsed pulldown events, kept with the text they borrow from
+    /// ([`EventStream`]) so they outlive the caller's borrow of it.
+    /// Repopulated only when `content_version` changes, replacing the
+    /// per-frame `Parser::new_ext(text).collect()` that previously ran at
+    /// every paint.
     pub events: ParsedEvents,
     /// Last content version this cache was populated for. The caller
     /// (typically a `Tab`) bumps a u64 on every load/reload; when the
@@ -546,21 +610,22 @@ pub struct ContentGeometry {
 pub type EventIteratorItem<'e> = (usize, (pulldown_cmark::Event<'e>, Range<usize>));
 
 /// Iterates `events[start..end]` of a shared stream, yielding each event with
-/// its absolute index and cloning one event at a time.
+/// its absolute index and cloning one event at a time. A text borrowed from
+/// the stream's source clones without allocating (devlog 226).
 ///
 /// `nth` jumps without cloning what it skips. The std adapters (`Cloned`,
 /// `Map`, `Enumerate` over them) skip by calling `next`, which clones every
 /// skipped event; a table whose parse is cached skips all of its events
 /// this way on every frame (devlog 134).
 pub struct SharedEvents<'a> {
-    events: &'a [(pulldown_cmark::Event<'static>, Range<usize>)],
+    events: &'a [(pulldown_cmark::Event<'a>, Range<usize>)],
     next: usize,
     end: usize,
 }
 
 impl<'a> SharedEvents<'a> {
     pub fn new(
-        events: &'a [(pulldown_cmark::Event<'static>, Range<usize>)],
+        events: &'a [(pulldown_cmark::Event<'a>, Range<usize>)],
         start: usize,
         end: usize,
     ) -> Self {
@@ -573,8 +638,8 @@ impl<'a> SharedEvents<'a> {
     }
 }
 
-impl Iterator for SharedEvents<'_> {
-    type Item = EventIteratorItem<'static>;
+impl<'a> Iterator for SharedEvents<'a> {
+    type Item = EventIteratorItem<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next >= self.end {
@@ -889,6 +954,43 @@ mod tests {
             .into_offset_iter()
             .map(|(e, r)| (e.into_static(), r))
             .collect()
+    }
+
+    #[test]
+    fn event_stream_texts_borrow_its_source_wherever_it_moves() {
+        let md = "# A heading\n\nsome prose with `code` and a [link](dest.md)\n";
+        let stream = EventStream::new(md.into(), |source| {
+            Parser::new_ext(source, parser_options())
+                .into_offset_iter()
+                .collect()
+        });
+        let want = owned_events(md);
+        // Moved into the shared handle the cache keeps, then read there.
+        let shared: ParsedEvents = std::sync::Arc::new(stream);
+        assert_eq!(shared.source(), md);
+        assert_eq!(shared.events(), want.as_slice());
+        assert_eq!(shared.len(), want.len());
+        let source = shared.source().as_bytes().as_ptr_range();
+        let borrowed = shared
+            .events()
+            .iter()
+            .filter(|(event, _)| {
+                matches!(event, Event::Text(pulldown_cmark::CowStr::Borrowed(text))
+                    if source.contains(&text.as_ptr()))
+            })
+            .count();
+        assert_eq!(borrowed, 4, "the texts borrow the stream's own copy");
+        // Iterated as the renderer does, and copied out as owned events.
+        let iterated: Vec<_> = SharedEvents::new(shared.events(), 0, usize::MAX)
+            .map(|(_, event)| event)
+            .collect();
+        assert_eq!(iterated, want);
+        assert_eq!(shared.to_owned_events(), want);
+        // Events that borrow nothing, and the empty stream.
+        let owned = EventStream::from_owned(want.clone());
+        assert_eq!(owned.source(), "");
+        assert_eq!(owned.events(), want.as_slice());
+        assert!(EventStream::default().is_empty());
     }
 
     #[test]

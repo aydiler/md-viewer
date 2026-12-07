@@ -151,8 +151,18 @@ fn names_an_image(target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::parsers::latex_delimiters::parse_events;
     use pulldown_cmark::{Event, Tag, TagEnd};
+
+    /// The viewer's events of `markdown`, as owned copies (devlog 226).
+    fn parse_events(
+        markdown: &str,
+        math: bool,
+        frontmatter: bool,
+        wikilinks: bool,
+    ) -> Vec<(Event<'static>, std::ops::Range<usize>)> {
+        crate::parsers::latex_delimiters::parse_events(markdown, math, frontmatter, wikilinks)
+            .to_owned_events()
+    }
 
     /// The destination of every link (`L`) and image (`I`) in `markdown`,
     /// with the text shown inside it.

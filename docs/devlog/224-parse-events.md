@@ -94,5 +94,5 @@ Mutants, each turning a test red:
 
 ## Future Improvements
 
-- [ ] The renderer's `parse_events` still costs about twice pulldown-cmark's parse, most of it the 52 MB the owned stream writes. Borrowing the events from the text instead of `'static` would leave that out, but the cache's type changes in every renderer path that reads it.
+- [x] The renderer's `parse_events` still costs about twice pulldown-cmark's parse. Borrowing the events from the text instead of `'static` is devlog 226. A correction: the 52 MB is the Vec of events, which a borrowed stream writes too; borrowing saves the boxed copy of each text, the Strings joins allocate and the frees when the stream is dropped.
 - [ ] Merging the four index walks after the parse (`rtl_block_starts`, `alert_quote_starts`, `folding_map`, `footnote_index`, 15 ms together at 3 MB) needs the two that look ahead rewritten as state machines.
