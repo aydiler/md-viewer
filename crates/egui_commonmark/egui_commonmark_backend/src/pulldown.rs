@@ -158,6 +158,21 @@ pub struct ScrollableCache {
     /// devlog 157). Unlike the layout above it survives a content change:
     /// a reload is what it is for.
     pub anchor: Option<AnchorState>,
+    /// Where measurement would resume at each split point, keyed like
+    /// `split_points` (md-viewer devlog 228): what a measuring run that
+    /// stopped there would have returned. A new text that keeps the start of
+    /// `events` keeps the layout up to one of them and resumes there. Reset
+    /// wherever `split_points` are.
+    pub split_frontiers: std::collections::BTreeMap<usize, MeasureFrontier>,
+    /// The `<details>` structure of `events`, taken with them: a new text's
+    /// regions are judged against it (md-viewer devlog 228).
+    pub details_map: std::sync::Arc<crate::details::DetailsMap>,
+    /// Destinations of link hooks registered or removed since the layout
+    /// was measured (md-viewer devlog 228): text that spells one is laid out
+    /// as a link or as prose depending on it, so the next new text keeps no
+    /// layout from the first event that mentions one. Taken by the next new
+    /// text; reset by `forget_layout`.
+    pub changed_hooks: std::collections::BTreeSet<String>,
 }
 
 /// The rows of a table, the lines of a code block, or the wrapped rows of a
@@ -274,7 +289,28 @@ impl ScrollableCache {
         self.nested_item_resumes.clear();
         self.quote_boundaries.clear();
         self.block_rows.clear();
+        self.split_frontiers.clear();
+        self.changed_hooks.clear();
         self.measure_frontier = None;
+    }
+
+    /// Keep the measured layout up to the split point at event index `cut`,
+    /// and measure from there on (md-viewer devlog 228): what `forget_layout`
+    /// does, to everything after the cut. The caller sets the extent, an
+    /// estimate from the kept part as while a document is measured
+    /// progressively. Returns the frontier at the cut, or `None` (nothing
+    /// changed) without a frontier recorded there.
+    pub fn keep_layout_before(&mut self, cut: usize) -> Option<MeasureFrontier> {
+        let frontier = *self.split_frontiers.get(&cut)?;
+        self.split_points.retain(|(index, _, _)| *index <= cut);
+        self.split_frontiers.retain(|index, _| *index <= cut);
+        self.item_resumes.retain(|index, _| *index <= cut);
+        self.nested_item_resumes.retain(|index, _| *index <= cut);
+        self.quote_boundaries.retain(|index| *index <= cut);
+        self.block_rows.retain(|start, _| *start < frontier.src_end);
+        self.measure_frontier = Some(frontier);
+        self.observed_extent_bottom = 0.0;
+        Some(frontier)
     }
 }
 
