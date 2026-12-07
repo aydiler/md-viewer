@@ -8886,12 +8886,12 @@ impl CommonMarkViewerInternal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// A generated document of about `bytes`, the shape of the app's
     /// `large_document`: headings, paragraphs with inline code and links,
     /// lists, code, a table and a quote, repeated.
-    fn large_document(bytes: usize) -> String {
+    pub(crate) fn large_document(bytes: usize) -> String {
         let mut doc = String::with_capacity(bytes + 4096);
         let mut i = 0;
         while doc.len() < bytes {

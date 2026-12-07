@@ -71,14 +71,9 @@ pub fn parse_events(
     frontmatter_enabled: bool,
     wikilinks_enabled: bool,
 ) -> Vec<(Event<'static>, Range<usize>)> {
-    if !math_enabled {
-        return parse_owned(text, false, frontmatter_enabled, wikilinks_enabled);
-    }
-    let rewrites = find_rewrites(text);
-    if rewrites.is_empty() {
-        return parse_owned(text, true, frontmatter_enabled, wikilinks_enabled);
-    }
-    let (normalized, map) = build_normalized(text, &rewrites);
+    let Some((normalized, map)) = normalized(text, math_enabled) else {
+        return parse_owned(text, math_enabled, frontmatter_enabled, wikilinks_enabled);
+    };
     let mut events = parse_owned(&normalized, true, frontmatter_enabled, wikilinks_enabled);
     for (_, range) in events.iter_mut() {
         map.map_range(range);
@@ -86,12 +81,45 @@ pub fn parse_events(
     events
 }
 
-fn parse_owned(
+/// Call `visit` with every event `parse_events` would read from `text`, in
+/// order, as pulldown-cmark gives them (wikilinks settled, adjacent text not
+/// joined, ranges not mapped back): for a reader that looks at events and
+/// keeps none, without making each one owned (devlog 224).
+pub(crate) fn visit_events(
     text: &str,
     math_enabled: bool,
     frontmatter_enabled: bool,
     wikilinks_enabled: bool,
-) -> Vec<(Event<'static>, Range<usize>)> {
+    mut visit: impl FnMut(Event<'_>),
+) {
+    let normalized = normalized(text, math_enabled);
+    let source = normalized.as_ref().map_or(text, |(copy, _)| copy.as_str());
+    let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
+    let events = parse_with_front_matter(source, options);
+    if wikilinks_enabled {
+        super::wikilinks::settle_wikilinks(events).for_each(|(event, _)| visit(event));
+    } else {
+        events.for_each(|(event, _)| visit(event));
+    }
+}
+
+/// With math on and a LaTeX-style delimiter pair in `text`'s prose, the copy
+/// of `text` the viewer parses instead, with the map back to `text`'s
+/// offsets; `None` when `text` is parsed as it is.
+fn normalized(text: &str, math_enabled: bool) -> Option<(String, OffsetMap)> {
+    if !math_enabled {
+        return None;
+    }
+    let rewrites = find_rewrites(text);
+    (!rewrites.is_empty()).then(|| build_normalized(text, &rewrites))
+}
+
+/// The pulldown-cmark options of the viewer's parse.
+fn viewer_options(
+    math_enabled: bool,
+    frontmatter_enabled: bool,
+    wikilinks_enabled: bool,
+) -> Options {
     let mut options = parser_options();
     if math_enabled {
         options |= Options::ENABLE_MATH;
@@ -102,6 +130,16 @@ fn parse_owned(
     if wikilinks_enabled {
         options |= Options::ENABLE_WIKILINKS;
     }
+    options
+}
+
+fn parse_owned(
+    text: &str,
+    math_enabled: bool,
+    frontmatter_enabled: bool,
+    wikilinks_enabled: bool,
+) -> Vec<(Event<'static>, Range<usize>)> {
+    let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
     // A metadata block counts only as the first block (#390).
     let events =
         parse_with_front_matter(text, options).map(|(event, range)| (event.into_static(), range));
@@ -357,7 +395,7 @@ fn build_normalized<'a>(text: &'a str, rewrites: &[Rewrite]) -> (String, OffsetM
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pulldown_cmark::TagEnd;
 
@@ -585,6 +623,54 @@ mod tests {
             .all(|(e, _)| !matches!(e, Event::InlineMath(_) | Event::DisplayMath(_))));
     }
 
+    /// `events` with each run of adjacent `Text` events joined into one and
+    /// the ranges dropped: what two parses agree on when they split text
+    /// differently or map ranges differently.
+    fn joined_texts<'a>(events: impl IntoIterator<Item = Event<'a>>) -> Vec<Event<'static>> {
+        let mut out: Vec<Event<'static>> = Vec::new();
+        for event in events {
+            if let (Event::Text(next), Some(Event::Text(prev))) = (&event, out.last_mut()) {
+                *prev = format!("{prev}{next}").into();
+                continue;
+            }
+            out.push(event.into_static());
+        }
+        out
+    }
+
+    #[test]
+    fn visit_events_reads_what_parse_events_keeps() {
+        // Devlog 224: the visitor skips `into_static` and the joining of
+        // adjacent text, never an event.
+        let mut corpus = equivalence_corpus();
+        corpus.extend(
+            [
+                "---\ntitle: '[[x]]'\n---\n\n[[a]] and [[b|label]] ![[pic.png]] ![[note]]\n",
+                "The matrix [[1, 2], [3, 4]] and [[a]b]] \\([[in math]]\\) `[[code]]`\n",
+                "read_config_file at https://en.wikipedia.org/wiki/Foo_(bar) & 3 < 4\n",
+            ]
+            .map(str::to_owned),
+        );
+        for text in &corpus {
+            for flags in 0..8 {
+                let (math, frontmatter, wikilinks) =
+                    (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                let mut visited = Vec::new();
+                visit_events(text, math, frontmatter, wikilinks, |event| {
+                    visited.push(event.into_static());
+                });
+                let kept = parse_events(text, math, frontmatter, wikilinks)
+                    .into_iter()
+                    .map(|(event, _)| event);
+                assert_eq!(
+                    joined_texts(visited),
+                    joined_texts(kept),
+                    "math {math}, frontmatter {frontmatter}, wikilinks {wikilinks}: {text:?}"
+                );
+            }
+        }
+    }
+
     /// `unprotected_runs` as it was before devlog 222: every protected range
     /// looked at for every block.
     fn unprotected_runs_reference(
@@ -637,10 +723,10 @@ mod tests {
         assert_eq!(unprotected_runs(3..30, &[]), vec![3..30]);
     }
 
-    #[test]
-    fn rewrites_match_the_full_walk_on_every_document() {
-        // Devlog 222: the opener test and the binary search change what a
-        // parse costs, never what it finds.
+    /// The renderer's Markdown examples and crafted texts around LaTeX
+    /// delimiters, code, HTML and line endings, for tests that compare a
+    /// faster function with the one it replaced (devlogs 222, 224).
+    pub(crate) fn equivalence_corpus() -> Vec<String> {
         let mut corpus: Vec<String> = [
             include_str!("../../examples/markdown/blockquotes.md"),
             include_str!("../../examples/markdown/code-blocks.md"),
@@ -672,6 +758,14 @@ mod tests {
             ));
         }
         corpus.push(many);
+        corpus
+    }
+
+    #[test]
+    fn rewrites_match_the_full_walk_on_every_document() {
+        // Devlog 222: the opener test and the binary search change what a
+        // parse costs, never what it finds.
+        let corpus = equivalence_corpus();
         for text in &corpus {
             assert_eq!(
                 find_rewrites(text),
@@ -686,6 +780,102 @@ mod tests {
                 .filter(|t| !find_rewrites(t).is_empty())
                 .count()
                 >= 8
+        );
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p egui_commonmark_extended --features math --lib -- --ignored --nocapture parse_events_breakdown"]
+    fn parse_events_breakdown_on_a_large_document() {
+        // Devlog 224: where `parse_events` spends the time pulldown-cmark
+        // itself does not, on a 3 MB document.
+        use pulldown_cmark::CowStr;
+        use std::time::Instant;
+        type Owned = Vec<(Event<'static>, Range<usize>)>;
+        // The fastest of three builds; the values are dropped untimed.
+        fn best<T>(mut build: impl FnMut() -> T) -> (f64, T) {
+            let mut fastest = f64::INFINITY;
+            let mut kept = None;
+            for _ in 0..3 {
+                drop(kept.take());
+                let start = Instant::now();
+                let value = build();
+                fastest = fastest.min(start.elapsed().as_secs_f64() * 1000.0);
+                kept = Some(value);
+            }
+            (fastest, kept.expect("three builds"))
+        }
+        let doc = crate::parsers::pulldown::tests::large_document(3_000_000);
+        let options = parser_options()
+            | Options::ENABLE_MATH
+            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+            | Options::ENABLE_WIKILINKS;
+        let owned = || parse_with_front_matter(&doc, options).map(|(e, r)| (e.into_static(), r));
+        let (borrowed, count) = best(|| parse_with_front_matter(&doc, options).count());
+        let (statics, _) = best(|| owned().count());
+        let (grown, _) = best(|| owned().collect::<Owned>());
+        let (reserved, _) = best(|| {
+            let mut events = Owned::with_capacity(count);
+            events.extend(owned());
+            events
+        });
+        let (settled, _) = best(|| super::super::wikilinks::settle_wikilinks(owned()).count());
+        let (coalesced, _) = best(|| coalesce_adjacent_text(owned()));
+        let (whole, events) = best(|| parse_events(&doc, true, true, true));
+        let dropped = (0..3)
+            .map(|_| {
+                let events = parse_events(&doc, true, true, true);
+                let start = Instant::now();
+                drop(events);
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(f64::INFINITY, f64::min);
+        // Prose pulldown-cmark splits into many pieces: snake_case names,
+        // bare URLs with `_(…)`, brackets that open no link, `&` and `<`.
+        let mut joiny = String::with_capacity(3_004_096);
+        let mut i = 0;
+        while joiny.len() < 3_000_000 {
+            i += 1;
+            joiny.push_str(&format!(
+                "Call read_config_file_{i} then write_out_buf_{i}, see \
+                 https://en.wikipedia.org/wiki/Foo_(bar)_{i} [not a link] and 3 < 4 & 5 > 2 \
+                 for case_{i}_a and case_{i}_b.\n\n"
+            ));
+        }
+        let joiny_owned =
+            || parse_with_front_matter(&joiny, options).map(|(e, r)| (e.into_static(), r));
+        let (joiny_grown, joiny_raw) = best(|| joiny_owned().collect::<Owned>());
+        let (joiny_coalesced, joiny_events) = best(|| coalesce_adjacent_text(joiny_owned()));
+        eprintln!(
+            "join-heavy {} bytes: {} events from pulldown, {} after coalescing; collected \
+             {joiny_grown:.1} ms, coalesced {joiny_coalesced:.1} ms",
+            joiny.len(),
+            joiny_raw.len(),
+            joiny_events.len(),
+        );
+        let with_link = format!("[[x]]\n\n{doc}");
+        let (wikilinks, _) =
+            best(|| super::super::wikilinks::wikilink_destinations(&with_link, true, true));
+        let texts = events
+            .iter()
+            .filter(|(e, _)| matches!(e, Event::Text(_)))
+            .count();
+        let boxed = events
+            .iter()
+            .filter(|(e, _)| matches!(e, Event::Text(CowStr::Boxed(_))))
+            .count();
+        eprintln!(
+            "{} bytes: {count} events from pulldown, {} after coalescing ({texts} texts, \
+             {boxed} boxed), {} bytes each",
+            doc.len(),
+            events.len(),
+            std::mem::size_of::<(Event<'static>, Range<usize>)>(),
+        );
+        eprintln!(
+            "pulldown borrowed {borrowed:.1} ms; + into_static {statics:.1}; collected into \
+             an empty Vec {grown:.1}, a reserved one {reserved:.1}; + settle_wikilinks \
+             (counted) {settled:.1}; coalesce_adjacent_text {coalesced:.1}; parse_events \
+             {whole:.1}; dropping its stream {dropped:.1}; wikilink_destinations \
+             {wikilinks:.1} ms"
         );
     }
 }

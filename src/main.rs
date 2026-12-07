@@ -19281,10 +19281,18 @@ mod tests {
             tab.split_edited(0.0);
             let first = timed(&mut tab);
             let after = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
+            // A document with a wikilink parses once more for it (devlog 224);
+            // timed last, so what it allocates and frees cannot warm the
+            // keystroke's pass.
+            let linked = format!("[[x]]\n\n{}", tab.content);
+            let start = Instant::now();
+            let _ = parse_document_with_stats(&linked, &tab.path);
+            let linked_parse = ms(start);
             eprintln!(
                 "{bytes} bytes: steady pass {steady:.1} ms, first pass after a keystroke \
                  {first:.1} ms (worst of the next 10 {after:.1} ms); outline/word re-parse \
-                 {parse:.1} ms, word count {count:.1} ms ({words} words), pulldown alone \
+                 {parse:.1} ms ({linked_parse:.1} ms with a wikilink), word count {count:.1} ms \
+                 ({words} words), pulldown alone \
                  {pulldown:.1} ms ({events} events)"
             );
             let _ = fs::remove_dir_all(path.parent().unwrap());
