@@ -31,15 +31,15 @@ enum Close {
 /// describe, one event for one, as the stream is read. Ranges keep mapping to
 /// the source, and restored text maps to it byte for byte, so
 /// `coalesce_adjacent_text` can join it to its prose.
-pub(crate) fn settle_wikilinks(
-    events: impl Iterator<Item = (Event<'static>, Range<usize>)>,
-) -> impl Iterator<Item = (Event<'static>, Range<usize>)> {
+pub(crate) fn settle_wikilinks<'a>(
+    events: impl Iterator<Item = (Event<'a>, Range<usize>)>,
+) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
     let mut open = Vec::new();
     // Where the last event handed on ends: restored closing brackets follow
     // the text inside them.
     let mut last_end = 0;
     events.map(move |(event, range)| {
-        let settled = match event {
+        let settled: (Event<'a>, Range<usize>) = match event {
             Event::Start(Tag::Link {
                 link_type: LinkType::WikiLink { has_pothole },
                 dest_url,
@@ -93,23 +93,23 @@ pub(crate) fn settle_wikilinks(
 /// viewer's: math is on with the `math` feature or a `math_fn`, frontmatter
 /// with `render_frontmatter`. The text is parsed as the viewer parses it, so
 /// bracketed prose, a wikilink inside a `\(…\)` formula and an embed that
-/// names an image give none. Text without `[[` is not parsed.
+/// names an image give none. Text without `[[` is not parsed, and the parse
+/// is read as it goes, not made into the viewer's owned stream (devlog 224).
 pub fn wikilink_destinations(text: &str, math: bool, frontmatter: bool) -> Vec<String> {
     if !text.contains("[[") {
         return Vec::new();
     }
-    let mut destinations: Vec<String> =
-        super::latex_delimiters::parse_events(text, math, frontmatter, true)
-            .into_iter()
-            .filter_map(|(event, _)| match event {
-                Event::Start(Tag::Link {
-                    link_type: LinkType::WikiLink { .. },
-                    dest_url,
-                    ..
-                }) => Some(crate::wikilink_destination(&dest_url)),
-                _ => None,
-            })
-            .collect();
+    let mut destinations = Vec::new();
+    super::latex_delimiters::visit_events(text, math, frontmatter, true, |event| {
+        if let Event::Start(Tag::Link {
+            link_type: LinkType::WikiLink { .. },
+            dest_url,
+            ..
+        }) = event
+        {
+            destinations.push(crate::wikilink_destination(&dest_url));
+        }
+    });
     destinations.sort();
     destinations.dedup();
     destinations
@@ -272,6 +272,15 @@ mod tests {
             ),
             ["[[Beta]]", "[[a#H]]", "[[note]]"]
         );
+        // Only wikilinks: other links beside them give none.
+        assert_eq!(
+            wikilink_destinations(
+                "[[note]] beside [a link](b.md), <https://e.com> and ![img](i.png)",
+                true,
+                true
+            ),
+            ["[[note]]"]
+        );
         let frontmatter = "---\ntitle: '[[x]]'\n---\n";
         for text in [
             "The matrix [[1, 2], [3, 4]] is invertible.",
@@ -291,5 +300,67 @@ mod tests {
         // escaped bracket, without frontmatter the block is a heading.
         assert_eq!(wikilink_destinations(r"\([[a]]\)", false, true), ["[[a]]"]);
         assert_eq!(wikilink_destinations(frontmatter, true, false), ["[[x]]"]);
+    }
+
+    /// `wikilink_destinations` as it was before devlog 224: the viewer's
+    /// whole owned, coalesced stream, read for its wikilinks.
+    fn wikilink_destinations_reference(text: &str, math: bool, frontmatter: bool) -> Vec<String> {
+        if !text.contains("[[") {
+            return Vec::new();
+        }
+        let mut destinations: Vec<String> = parse_events(text, math, frontmatter, true)
+            .into_iter()
+            .filter_map(|(event, _)| match event {
+                Event::Start(Tag::Link {
+                    link_type: pulldown_cmark::LinkType::WikiLink { .. },
+                    dest_url,
+                    ..
+                }) => Some(crate::wikilink_destination(&dest_url)),
+                _ => None,
+            })
+            .collect();
+        destinations.sort();
+        destinations.dedup();
+        destinations
+    }
+
+    #[test]
+    fn destinations_match_those_of_the_owned_stream() {
+        // Devlog 224: reading the parse as it goes finds the same wikilinks.
+        let mut corpus = crate::parsers::latex_delimiters::tests::equivalence_corpus();
+        corpus.extend(
+            [
+                "[[note]], [[note|label]], ![[Beta]], [[a#H]], [[#Only heading]] and [[note]]",
+                "---\ntitle: '[[x]]'\n---\n\n[[after front matter]]\n",
+                "+++\ntitle = '[[toml]]'\n+++\n\n[[after toml]]\n",
+                "The matrix [[1, 2], [3, 4]] and [[a]b]] and [[a]b|label]] and ![[a]b]]",
+                "\\([[inside inline math]]\\) and \\[[[inside display]]\\] then [[outside]]",
+                "$[[dollar math]]$ and $$[[display dollar]]$$ then [[after]]",
+                "![[pic.png]] ![[Photo.JPEG|200]] ![[note.md|Note]] ![[note]]",
+                "`[[code]]`\n\n```\n[[fence]]\n```\n\n    [[indented]]\n\n[[real]]\n",
+                "<span>[[in html]]</span>\n\n<div>\n[[html block]]\n</div>\n\n[[after html]]\n",
+                "> [[in a quote]]\n\n- [[in an item]]\n  - [[nested]]\n\n| [[cell]] | b |\n|---|---|\n",
+                "[[folder/My Note|my note]] [[Ünïcode note]] [[a & b]] [[x_y_z]]\r\n[[crlf]]\r\n",
+                "[[unclosed and [[two]] [[]] [[ ]] [[|label]]",
+                "no wikilink here, only [single] brackets and [a link](b.md)",
+                "[[note]] beside [a link](b.md), [ref][r], <https://e.com> and ![img](i.png)\n\n[r]: c.md\n",
+            ]
+            .map(str::to_owned),
+        );
+        let flag_sets = [(false, false), (false, true), (true, false), (true, true)];
+        let mut found = 0;
+        for text in &corpus {
+            for (math, frontmatter) in flag_sets {
+                let destinations = super::wikilink_destinations(text, math, frontmatter);
+                assert_eq!(
+                    destinations,
+                    wikilink_destinations_reference(text, math, frontmatter),
+                    "math {math}, frontmatter {frontmatter}: {text:?}"
+                );
+                found += destinations.len();
+            }
+        }
+        // The corpus does reach wikilinks that are drawn.
+        assert!(found >= 60, "{found}");
     }
 }
