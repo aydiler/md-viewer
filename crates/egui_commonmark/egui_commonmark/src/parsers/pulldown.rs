@@ -458,6 +458,102 @@ fn alert_quote_starts(
     starts
 }
 
+/// The indexes `parsed_events` keeps beside a new event stream: right-to-left
+/// blocks (#108), quotes that may be alerts (devlog 136), `<details>` regions
+/// and heading sections (devlogs 152, 195), and footnotes (devlog 177).
+#[derive(Debug, PartialEq)]
+struct StreamIndexes {
+    rtl: std::collections::HashSet<usize>,
+    alerts: std::collections::HashSet<usize>,
+    details: egui_commonmark_backend_extended::details::DetailsMap,
+    footnotes: egui_commonmark_backend_extended::misc::FootnoteIndex,
+}
+
+/// A stream with at least this many events walks its indexes on scoped
+/// threads (devlog 225). Three spawns cost about 0.05 ms; the walks of a
+/// 300 KB document (56,000 events) about 1 ms in a row, 0.6 ms on threads.
+#[cfg(not(target_arch = "wasm32"))]
+const THREADED_WALK_EVENTS: usize = 20_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Streams `stream_indexes` walked on threads, counted on the calling
+    /// thread.
+    static THREADED_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The indexes of `events`, parsed from `text`. The four walks only read the
+/// stream, so a large one is walked on threads: `folding_map` (the longest)
+/// here, the others beside it. At 3 MB that takes 5.7 ms instead of 14.2
+/// (devlog 225). Without threads (wasm32, a small stream, a spawn that
+/// fails) a walk runs here.
+fn stream_indexes(
+    events: &[(pulldown_cmark::Event<'_>, Range<usize>)],
+    text: &str,
+    details: bool,
+    headings: bool,
+) -> StreamIndexes {
+    #[cfg(not(target_arch = "wasm32"))]
+    if events.len() >= THREADED_WALK_EVENTS {
+        return walk_on_threads(events, text, details, headings);
+    }
+    walk_in_a_row(events, text, details, headings)
+}
+
+/// [`stream_indexes`], one walk after another.
+fn walk_in_a_row(
+    events: &[(pulldown_cmark::Event<'_>, Range<usize>)],
+    text: &str,
+    details: bool,
+    headings: bool,
+) -> StreamIndexes {
+    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    StreamIndexes {
+        rtl: rtl_block_starts(events),
+        alerts: alert_quote_starts(events),
+        details: folding_map(events, text, details, headings),
+        footnotes: footnote_index(events),
+    }
+}
+
+/// [`stream_indexes`] with three walks on scoped threads and `folding_map`
+/// here. A walk whose thread could not be spawned runs here after it.
+#[cfg(not(target_arch = "wasm32"))]
+fn walk_on_threads(
+    events: &[(pulldown_cmark::Event<'_>, Range<usize>)],
+    text: &str,
+    details: bool,
+    headings: bool,
+) -> StreamIndexes {
+    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    // A walk that panicked panics here, as it would have in a row.
+    fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+        handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    THREADED_WALKS.with(|count| count.set(count.get() + 1));
+    std::thread::scope(|scope| {
+        let spawn = |name: &str| std::thread::Builder::new().name(name.to_owned());
+        let rtl = spawn("markdown-index-rtl")
+            .spawn_scoped(scope, || rtl_block_starts(events))
+            .ok();
+        let alerts = spawn("markdown-index-alerts")
+            .spawn_scoped(scope, || alert_quote_starts(events))
+            .ok();
+        let footnotes = spawn("markdown-index-footnotes")
+            .spawn_scoped(scope, || footnote_index(events))
+            .ok();
+        let details = folding_map(events, text, details, headings);
+        StreamIndexes {
+            rtl: rtl.map_or_else(|| rtl_block_starts(events), joined),
+            alerts: alerts.map_or_else(|| alert_quote_starts(events), joined),
+            details,
+            footnotes: footnotes.map_or_else(|| footnote_index(events), joined),
+        }
+    })
+}
+
 /// Whether the block whose content starts at `events[0]` is right to left and
 /// can be merged into one galley. Stops where the block's inline content ends:
 /// its end tag, or, for a list item, the first nested block. `allow_math` lets
@@ -4509,18 +4605,16 @@ impl CommonMarkViewerInternal {
             options.render_frontmatter,
             options.wikilinks,
         );
-        let parsed = stream.events();
-        cache.set_rtl_block_starts(rtl_block_starts(parsed));
-        cache.set_alert_quote_starts(alert_quote_starts(parsed));
-        cache.set_details(egui_commonmark_backend_extended::details::folding_map(
-            parsed,
+        let indexes = stream_indexes(
+            stream.events(),
             text,
             options.details,
             options.heading_folding,
-        ));
-        cache.set_footnotes(egui_commonmark_backend_extended::misc::footnote_index(
-            parsed,
-        ));
+        );
+        cache.set_rtl_block_starts(indexes.rtl);
+        cache.set_alert_quote_starts(indexes.alerts);
+        cache.set_details(indexes.details);
+        cache.set_footnotes(indexes.footnotes);
         let events = std::sync::Arc::new(stream);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
@@ -8988,6 +9082,162 @@ pub(crate) mod tests {
                  alert_quote_starts {alerts:.1}, folding_map {folding:.1}, \
                  footnote_index {footnotes:.1}; parsed_events {whole:.1} ms",
                 text.len(),
+                events.len(),
+            );
+        }
+    }
+
+    /// A text with something for each of the four index walks: right-to-left
+    /// blocks (paragraph, heading, list item, table cell), alerts, `<details>`
+    /// regions, heading sections and footnotes, numbered by `i`.
+    fn indexed_text(i: usize) -> String {
+        format!(
+            "# Part {i}\n\n\
+             שלום עולם {i}, a right-to-left paragraph.\n\n\
+             ## مرحبا {i}\n\n\
+             - פריט {i}\n- item {i}\n\n\
+             | a | b |\n|---|---|\n| שלום {i} | x |\n\n\
+             > [!NOTE]\n> A note {i}.\n\n\
+             > A plain quote {i}.\n\n\
+             <details>\n<summary>More {i}</summary>\n\nHidden {i}.\n\n</details>\n\n\
+             Text with a note[^n{i}] and another[^m{i}].\n\n\
+             [^n{i}]: The note {i}.\n\
+             [^m{i}]: Another {i}.\n\n"
+        )
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn indexes_walked_on_threads_equal_those_walked_in_a_row() {
+        // Devlog 225: the threads change when the walks run, never what
+        // they find.
+        let mut texts = super::super::latex_delimiters::tests::equivalence_corpus();
+        texts.push(include_str!("../../examples/markdown/blockquotes.md").to_owned());
+        texts.push(indexed_text(1));
+        texts.push((0..400).map(indexed_text).collect());
+        texts.push(large_document(300_000));
+        let mut found = (0, 0, 0, 0);
+        for text in &texts {
+            let stream = super::super::latex_delimiters::parse_events(text, true, true, true);
+            let events = stream.events();
+            for (details, headings) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let row = walk_in_a_row(events, text, details, headings);
+                assert_eq!(
+                    walk_on_threads(events, text, details, headings),
+                    row,
+                    "details {details}, headings {headings}: {:?}",
+                    text.get(..80)
+                );
+                found.0 += row.rtl.len();
+                found.1 += row.alerts.len();
+                found.2 += row.details.regions.len();
+                found.3 += row.footnotes.definitions.len();
+            }
+        }
+        // Each walk found something, and the sets differ, so a result
+        // taken from the wrong walk cannot pass.
+        let (rtl, alerts, regions, footnotes) = found;
+        assert!(
+            rtl > 1000 && alerts > 400 && regions > 400 && footnotes > 800,
+            "{found:?}"
+        );
+        assert_ne!(rtl, alerts);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn only_a_large_stream_is_walked_on_threads() {
+        let text: String = (0..400).map(indexed_text).collect();
+        let stream = super::super::latex_delimiters::parse_events(&text, true, true, true);
+        let events = stream.events();
+        assert!(
+            events.len() > THREADED_WALK_EVENTS,
+            "{} events",
+            events.len()
+        );
+        let walks = || THREADED_WALKS.with(std::cell::Cell::get);
+        let before = walks();
+        let below = &events[..THREADED_WALK_EVENTS - 1];
+        assert_eq!(
+            stream_indexes(below, &text, true, true),
+            walk_in_a_row(below, &text, true, true)
+        );
+        assert_eq!(
+            walks(),
+            before,
+            "a stream below the gate is walked in a row"
+        );
+        let at = &events[..THREADED_WALK_EVENTS];
+        assert_eq!(
+            stream_indexes(at, &text, true, true),
+            walk_in_a_row(at, &text, true, true)
+        );
+        assert_eq!(
+            walks(),
+            before + 1,
+            "a stream at the gate is walked on threads"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p egui_commonmark_extended --features math --lib -- --ignored --nocapture index_walks_cost"]
+    fn index_walks_cost_on_a_large_document() {
+        // Devlog 225, step 1: the four index walks after the parse, in a row
+        // and on scoped threads, and the content hash, at 300 KB, 1 MB, 3 MB.
+        use super::*;
+        use egui_commonmark_backend_extended::{details, misc};
+        let best = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let text = large_document(bytes);
+            let stream = super::super::latex_delimiters::parse_events(&text, true, true, true);
+            let events = stream.events();
+            let in_a_row = best(&mut || {
+                std::hint::black_box((
+                    rtl_block_starts(events),
+                    alert_quote_starts(events),
+                    details::folding_map(events, &text, true, true),
+                    misc::footnote_index(events),
+                ));
+            });
+            let threaded = best(&mut || {
+                std::hint::black_box(std::thread::scope(|scope| {
+                    let rtl = scope.spawn(|| rtl_block_starts(events));
+                    let alerts = scope.spawn(|| alert_quote_starts(events));
+                    let footnotes = scope.spawn(|| misc::footnote_index(events));
+                    let folding = details::folding_map(events, &text, true, true);
+                    (
+                        rtl.join().expect("rtl walk"),
+                        alerts.join().expect("alert walk"),
+                        folding,
+                        footnotes.join().expect("footnote walk"),
+                    )
+                }));
+            });
+            let spawn_only = best(&mut || {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..3).map(|_| scope.spawn(|| ())).collect();
+                    handles.into_iter().for_each(|h| h.join().expect("empty"));
+                });
+            });
+            let siphash = best(&mut || {
+                std::hint::black_box(CommonMarkViewerInternal::hash_content(&text));
+            });
+            let ahash = best(&mut || {
+                std::hint::black_box(egui::util::hash(text.as_str()));
+            });
+            eprintln!(
+                "{bytes} bytes, {} events: walks in a row {in_a_row:.2} ms, on threads \
+                 {threaded:.2} ms (spawning three empty threads {spawn_only:.3} ms); \
+                 hash_content (SipHash) {siphash:.2} ms, egui::util::hash (ahash) {ahash:.2} ms",
                 events.len(),
             );
         }
