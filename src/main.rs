@@ -19472,6 +19472,231 @@ mod tests {
         }
     }
 
+    /// The edits an agent makes to a file being read (devlog 228), each the
+    /// whole new text: a paragraph appended, one line changed in the middle,
+    /// the section after `reading` (the reader's top byte) replaced, and the
+    /// second half rewritten.
+    fn reload_edits(base: &str, reading: usize) -> [(&'static str, String); 4] {
+        let line_start = |at: usize| base[..at].rfind('\n').map_or(0, |i| i + 1);
+        let appended = format!(
+            "{base}\n## Appended\n\nA paragraph written on at the end, with enough words to wrap across the column.\n"
+        );
+        let mid = line_start(base.len() / 2);
+        let line = mid + base[mid..].find("\nParagraph ").unwrap() + 1;
+        let line_end = line + base[line..].find('\n').unwrap();
+        let changed = base[line..line_end].replacen("**bold**", "**strong**", 1);
+        let one_line = format!("{}{changed}{}", &base[..line], &base[line_end..]);
+        // A whole section, so no code fence is cut in two.
+        let section = reading + base[reading..].find("## Section").unwrap();
+        let next = section + 2 + base[section + 2..].find("## Section").unwrap();
+        let block: String = (1..=18)
+            .map(|n| format!("Rewritten line {n} of the section near the reader.\n"))
+            .collect();
+        let near = format!(
+            "{}## Rewritten section\n\n{block}\n{}",
+            &base[..section],
+            &base[next..]
+        );
+        let cut = line_start(base.len() / 2);
+        let mut second = base[cut..].to_owned();
+        for (from, to) in [
+            ("Section", "Part"),
+            ("Paragraph", "Passage"),
+            ("item", "entry"),
+            ("section_", "part_"),
+            ("quote", "note"),
+            ("| a", "| c"),
+            ("| b", "| d"),
+        ] {
+            second = second.replace(from, to);
+        }
+        let rewritten = format!("{}{second}", &base[..cut]);
+        [
+            ("append", appended),
+            ("one line", one_line),
+            ("section near", near),
+            ("half rewritten", rewritten),
+        ]
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture reload_cost"]
+    fn reload_cost_on_a_large_document() {
+        // Devlog 228: what a live reload costs on the UI thread, step by
+        // step, for a reader in the middle of a large document, and what the
+        // preview passes after it cost until the reload anchor is released.
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        let ctx = egui::Context::default();
+        // The first pass after a reload, then the passes until the view is
+        // at the anchor and no move waits: (first, passes after it, their
+        // time). The viewer holds a placed anchor until the reader moves.
+        let settle = |tab: &mut Tab| {
+            let start = Instant::now();
+            folding_pass(&ctx, tab, vec![]);
+            let first = ms(start);
+            let (mut passes, start) = (0, Instant::now());
+            while tab.reload_anchor.is_some()
+                && (tab.cache.scroll_anchor_status(tab.id) != Some(ScrollAnchorStatus::Placed)
+                    || tab.cache.scroll_anchor_moving(tab.id))
+                && passes < 300
+            {
+                folding_pass(&ctx, tab, vec![]);
+                passes += 1;
+            }
+            (first, passes, ms(start))
+        };
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let path = reload_test_folder(&format!("reload-large-{bytes}"));
+            let base = large_document(bytes);
+            fs::write(&path, &base).unwrap();
+            let mut tab = Tab::new(path.clone()).unwrap();
+            for _ in 0..10 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            tab.pending_scroll_offset = Some(tab.last_content_height / 2.0);
+            for _ in 0..10 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            let reading = tab.reading_place().expect("a reader in the middle").source;
+            let edits = reload_edits(&base, reading);
+            // Per edit, the best of three of each step, the edits alternating.
+            let mut best = [[f64::MAX; 12]; 4];
+            let mut anchored = [false; 4];
+            for _ in 0..3 {
+                for (shape, (_, text)) in edits.iter().enumerate() {
+                    fs::write(&path, text).unwrap();
+                    // The steps of `reload`, in its order.
+                    let start = Instant::now();
+                    let content = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                    assert_ne!(content, tab.content);
+                    let read = ms(start);
+                    let start = Instant::now();
+                    let change = TextChange::new(&tab.content, &content);
+                    let diff = ms(start);
+                    let held = tab.reload_anchor.take();
+                    let start = Instant::now();
+                    let anchor = tab.reload_anchor_for(&change, None, held);
+                    let anchor_time = ms(start);
+                    anchored[shape] = anchor.is_some();
+                    // The old cache's drop, which `apply_loaded_content` pays
+                    // when it puts a new one in (no folds to carry here).
+                    let old = std::mem::take(&mut tab.cache);
+                    let start = Instant::now();
+                    drop(old);
+                    let dropped = ms(start);
+                    let start = Instant::now();
+                    tab.apply_loaded_content(path.clone(), content, false);
+                    let apply = ms(start);
+                    let start = Instant::now();
+                    let marks = merge_marks(change.marks());
+                    tab.cache.set_change_marks(marks.clone());
+                    tab.changed_headers =
+                        changed_headers(&tab.outline_headers, &marks, tab.content.len());
+                    tab.change_marks = marks;
+                    let marked = ms(start);
+                    tab.shown_since_reload = false;
+                    tab.reload_anchor = anchor;
+                    tab.pending_scroll_offset = None;
+                    let start = Instant::now();
+                    let _ = tab.rebuild_search_after_reload(
+                        "emphasis",
+                        SearchOptions::default(),
+                        Some(reading),
+                        &change,
+                    );
+                    let search = ms(start);
+                    tab.search_matches.clear();
+                    // The same parse alone, after the fact: the share of
+                    // `apply_loaded_content` that is the app's parse.
+                    let start = Instant::now();
+                    let parsed = parse_document_with_stats(&tab.content, &tab.path);
+                    let lines = tab.content.lines().count();
+                    let parse = ms(start);
+                    drop((parsed, lines));
+                    let (first, passes, after) = settle(&mut tab);
+                    // Back to the base text, then `reload` itself, as a check
+                    // on the sum of its steps.
+                    fs::write(&path, &base).unwrap();
+                    tab.reload().unwrap().expect("the base text again");
+                    settle(&mut tab);
+                    fs::write(&path, text).unwrap();
+                    let start = Instant::now();
+                    tab.reload().unwrap().expect("the edit");
+                    let whole = ms(start);
+                    settle(&mut tab);
+                    fs::write(&path, &base).unwrap();
+                    tab.reload().unwrap().expect("the base text again");
+                    settle(&mut tab);
+                    let row = [
+                        read,
+                        diff,
+                        anchor_time,
+                        dropped,
+                        apply,
+                        parse,
+                        marked,
+                        search,
+                        whole,
+                        first,
+                        passes as f64,
+                        after,
+                    ];
+                    for (kept, now) in best[shape].iter_mut().zip(row) {
+                        *kept = kept.min(now);
+                    }
+                }
+            }
+            for (shape, (name, _)) in edits.iter().enumerate() {
+                let [read, diff, anchor, dropped, apply, parse, marked, search, whole, first, passes, after] =
+                    best[shape];
+                let ui_thread = read + diff + anchor + dropped + apply + marked;
+                eprintln!(
+                    "{bytes} {name:>14}: read+compare {read:.2} | diff {diff:.2} | anchor \
+                     {anchor:.2} ({}) | old cache drop {dropped:.2} | apply {apply:.2} (its parse \
+                     {parse:.2}) | marks+headers {marked:.2} | = {ui_thread:.2} ms (reload() \
+                     {whole:.2}) | find bar {search:.2} | first pass {first:.1} | then \
+                     {passes} passes {after:.1} ms",
+                    if anchored[shape] { "anchored" } else { "none" },
+                );
+            }
+            // Where the reader is decides what the first pass lays out: at
+            // the top a line changed in the middle, and following the end
+            // (End) a paragraph appended, as an agent writing a log.
+            for (place, shape) in [("at the top", 1), ("following the end", 0)] {
+                if shape == 1 {
+                    tab.pending_scroll_offset = Some(0.0);
+                } else {
+                    tab.reload_anchor = Some(ReloadAnchor::end());
+                }
+                settle(&mut tab);
+                for _ in 0..5 {
+                    folding_pass(&ctx, &mut tab, vec![]);
+                }
+                let mut best = [f64::MAX; 4];
+                for _ in 0..3 {
+                    fs::write(&path, &edits[shape].1).unwrap();
+                    let start = Instant::now();
+                    tab.reload().unwrap().expect("the edit");
+                    let whole = ms(start);
+                    let (first, passes, after) = settle(&mut tab);
+                    for (kept, now) in best.iter_mut().zip([whole, first, passes as f64, after]) {
+                        *kept = kept.min(now);
+                    }
+                    fs::write(&path, &base).unwrap();
+                    tab.reload().unwrap().expect("the base text again");
+                    settle(&mut tab);
+                }
+                let [whole, first, passes, after] = best;
+                eprintln!(
+                    "{bytes} reader {place}, {}: reload() {whole:.2} ms | first pass {first:.1} | \
+                     then {passes} passes {after:.1} ms (offset {:.0} of {:.0})",
+                    edits[shape].0, tab.scroll_offset, tab.last_content_height,
+                );
+            }
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
     #[test]
     fn unsaved_edits_are_asked_about_only_where_an_action_loses_them() {
         // Devlog 214: closing, closing the others, a history step to another
