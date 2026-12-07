@@ -4801,6 +4801,11 @@ impl Tab {
             .iter()
             .filter(|link| !hooked.contains(link))
             .collect();
+        // The preview keeps the layout of unchanged text across edits
+        // (devlog 228): text laid out before a hook existed spells it as
+        // prose, and the next edit must not keep that.
+        self.cache
+            .link_hooks_changed(self.id, added.iter().map(|link| (*link).clone()));
         for link in added {
             self.cache.add_link_hook(link);
         }
@@ -5290,18 +5295,15 @@ impl Tab {
     fn apply_loaded_content(&mut self, path: PathBuf, content: String, reset_scroll: bool) {
         // Another document (devlog 200): the one left keeps its folds for
         // the app to remember, and the new one waits for its own. A reload
-        // carries the folds over the new cache, so they are still there to
-        // save even when the tab is not shown before then.
-        let kept_folds = if reset_scroll {
+        // keeps the cache, folds included, so they are still there to save
+        // even when the tab is not shown before then.
+        if reset_scroll {
             if !self.folds_wanted && !self.is_virtual() {
                 self.left_folds
                     .push((self.path.clone(), self.cache.fold_states().to_vec()));
             }
             self.folds_wanted = true;
-            Vec::new()
-        } else {
-            self.cache.fold_states().to_vec()
-        };
+        }
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
@@ -5312,9 +5314,15 @@ impl Tab {
         self.time_next_pass = true;
         self.path = path;
         self.id = egui::Id::unique(&self.path);
-        self.cache = CommonMarkCache::default();
-        if !kept_folds.is_empty() {
-            self.cache.restore_fold_states(kept_folds);
+        if reset_scroll {
+            self.cache = CommonMarkCache::default();
+        } else {
+            // A reload keeps the cache, as a Split edit does (devlog 228):
+            // the preview keeps the layout measured for the text before the
+            // first change, and the formulas, diagrams and highlighted code
+            // already done. What the pointer was on belongs to the old text.
+            let _ = self.cache.take_hovered_link();
+            self.cache.set_link_preview(None);
         }
         self.content_version = self.content_version.wrapping_add(1);
         // The jumped-to heading may have moved or gone.
@@ -5345,6 +5353,19 @@ impl Tab {
         self.collapsed_headers.clear();
         self.outline_stale = false;
 
+        if !reset_scroll {
+            // The kept layout laid text that spells a hook out as a link,
+            // and text that spells a hook gone as prose. The cache's own
+            // hooks: a Split parse only ever adds them.
+            let old: HashSet<&String> = self.cache.link_hooks().keys().collect();
+            let new: HashSet<&String> = local_links.iter().collect();
+            let changed: Vec<String> = old
+                .symmetric_difference(&new)
+                .map(|link| (*link).clone())
+                .collect();
+            self.cache.link_hooks_changed(self.id, changed);
+            self.cache.link_hooks_clear();
+        }
         self.local_links = local_links;
         for link in &self.local_links {
             self.cache.add_link_hook(link);
@@ -17854,7 +17875,9 @@ mod tests {
 
     /// A reload of the bytes already shown (an agent rewriting a file
     /// unchanged, our own save echoing back) keeps the layout, the folds and
-    /// the version the renderer measured (devlog 157).
+    /// the version the renderer measured (devlog 157). A new text keeps the
+    /// cache too: the renderer's next pass keeps what it measured before the
+    /// first change (devlog 228).
     #[test]
     fn a_reload_of_the_same_text_changes_nothing() {
         let root = std::env::temp_dir().join(format!(
@@ -17880,7 +17903,7 @@ mod tests {
         fs::write(&document, "# Title\n\n## One\n\ntext, edited\n").unwrap();
         assert!(tab.reload().unwrap().is_some());
         assert_ne!(tab.content_version, version);
-        assert_eq!(tab.cache.get_header_position(&key), None);
+        assert_eq!(tab.cache.get_header_position(&key), Some(120.0));
         fs::remove_dir_all(&root).ok();
     }
 
@@ -17910,8 +17933,8 @@ mod tests {
         assert_eq!(tab.active_header, Some(1));
         assert!(!tab.update_active_header(20.0), "no change, no repaint");
 
-        // A reload resets the layout; until the next pass records positions
-        // the heading stays.
+        // A reload keeps the positions until the next pass has judged them
+        // (devlog 228), and the heading stays.
         fs::write(
             &document,
             "# Title\n\ntext\n\n## One\n\ntext\n\n## Two\n\ntext, edited\n",
@@ -17920,9 +17943,11 @@ mod tests {
         assert!(tab.reload().unwrap().is_some());
         assert!(!tab.update_active_header(20.0));
         assert_eq!(tab.active_header, Some(1));
-        // Unless the reloaded document has no such heading any more.
+        // Until a pass records positions it stays, unless the reloaded
+        // document has no such heading any more.
         fs::write(&document, "# Title\n\ntext\n").unwrap();
         tab.reload().unwrap();
+        tab.cache.clear_header_positions();
         assert!(tab.update_active_header(20.0));
         assert_eq!(tab.active_header, None);
 
@@ -19372,6 +19397,14 @@ mod tests {
         assert_eq!(count_words(markdown), 4);
     }
 
+    /// The next new text measured as before devlog 228: a changed hook
+    /// that the first heading of `large_document` spells leaves the
+    /// renderer no layout to keep, so it forgets all of it (`forget_layout`),
+    /// as it did on every new text.
+    fn forget_layout_on_next_text(tab: &mut Tab) {
+        tab.cache.link_hooks_changed(tab.id, ["Section 1"]);
+    }
+
     /// A generated document of about `bytes`: headings, paragraphs, lists,
     /// code, a table and links, repeated.
     fn large_document(bytes: usize) -> String {
@@ -19440,6 +19473,35 @@ mod tests {
                  ({words} words), pulldown alone \
                  {pulldown:.1} ms ({events} events)"
             );
+            // A keystroke where a reader in the middle is, the preview's
+            // first pass after it as now (devlog 228: the layout above the
+            // edit kept) and as before (all of it forgotten). Best of three,
+            // alternating.
+            tab.pending_scroll_offset = Some(tab.last_content_height / 2.0);
+            for _ in 0..10 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            let reading = tab.reading_place().expect("a reader in the middle").source;
+            let at = reading + tab.content[reading..].find("Paragraph ").unwrap();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..3 {
+                for (forget, kept) in best.iter_mut().enumerate() {
+                    tab.content.insert(at, 'x');
+                    tab.split_edited(0.0);
+                    if forget == 1 {
+                        forget_layout_on_next_text(&mut tab);
+                    }
+                    *kept = kept.min(timed(&mut tab));
+                    for _ in 0..5 {
+                        folding_pass(&ctx, &mut tab, vec![]);
+                    }
+                }
+            }
+            let [middle, forgotten] = best;
+            eprintln!(
+                "{bytes} bytes: first pass after a keystroke at a reader in the middle: before \
+                 {forgotten:.1} ms, now {middle:.1} ms"
+            );
             // A recount's work on the UI thread (devlog 227): before, the
             // parse and line count themselves; now a copy of the text and a
             // thread to start, then the result to apply. Best of three,
@@ -19468,6 +19530,248 @@ mod tests {
                  on the split-parse thread {:.2} ms (start {started:.2} + apply {applied:.2})",
                 started + applied
             );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// The edits an agent makes to a file being read (devlog 228), each the
+    /// whole new text: a paragraph appended, one line changed in the middle,
+    /// the section after `reading` (the reader's top byte) replaced, and the
+    /// second half rewritten.
+    fn reload_edits(base: &str, reading: usize) -> [(&'static str, String); 4] {
+        let line_start = |at: usize| base[..at].rfind('\n').map_or(0, |i| i + 1);
+        let appended = format!(
+            "{base}\n## Appended\n\nA paragraph written on at the end, with enough words to wrap across the column.\n"
+        );
+        let mid = line_start(base.len() / 2);
+        let line = mid + base[mid..].find("\nParagraph ").unwrap() + 1;
+        let line_end = line + base[line..].find('\n').unwrap();
+        let changed = base[line..line_end].replacen("**bold**", "**strong**", 1);
+        let one_line = format!("{}{changed}{}", &base[..line], &base[line_end..]);
+        // A whole section, so no code fence is cut in two.
+        let section = reading + base[reading..].find("## Section").unwrap();
+        let next = section + 2 + base[section + 2..].find("## Section").unwrap();
+        let block: String = (1..=18)
+            .map(|n| format!("Rewritten line {n} of the section near the reader.\n"))
+            .collect();
+        let near = format!(
+            "{}## Rewritten section\n\n{block}\n{}",
+            &base[..section],
+            &base[next..]
+        );
+        let cut = line_start(base.len() / 2);
+        let mut second = base[cut..].to_owned();
+        for (from, to) in [
+            ("Section", "Part"),
+            ("Paragraph", "Passage"),
+            ("item", "entry"),
+            ("section_", "part_"),
+            ("quote", "note"),
+            ("| a", "| c"),
+            ("| b", "| d"),
+        ] {
+            second = second.replace(from, to);
+        }
+        let rewritten = format!("{}{second}", &base[..cut]);
+        [
+            ("append", appended),
+            ("one line", one_line),
+            ("section near", near),
+            ("half rewritten", rewritten),
+        ]
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture reload_cost"]
+    fn reload_cost_on_a_large_document() {
+        // Devlog 228: what a live reload costs on the UI thread, step by
+        // step, for a reader in the middle of a large document, and what the
+        // preview passes after it cost until the reload anchor is placed.
+        // The first pass is timed twice: as it is now, keeping the layout
+        // the new text left unchanged, and as before devlog 228, with the
+        // layout forgotten (`forget_layout_on_next_text`).
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        let ctx = egui::Context::default();
+        // The first pass after a reload, then the passes until the view is
+        // at the anchor and no move waits: (first, passes after it, their
+        // time). The viewer holds a placed anchor until the reader moves.
+        let settle = |tab: &mut Tab| {
+            let start = Instant::now();
+            folding_pass(&ctx, tab, vec![]);
+            let first = ms(start);
+            let (mut passes, start) = (0, Instant::now());
+            while tab.reload_anchor.is_some()
+                && (tab.cache.scroll_anchor_status(tab.id) != Some(ScrollAnchorStatus::Placed)
+                    || tab.cache.scroll_anchor_moving(tab.id))
+                && passes < 300
+            {
+                folding_pass(&ctx, tab, vec![]);
+                passes += 1;
+            }
+            (first, passes, ms(start))
+        };
+        // The reader reads on for a few frames before the next reload, as
+        // between two writes of a file: egui keeps a laid-out text only
+        // while each pass uses it, so the text the last reload's first pass
+        // measured is laid out again, not taken from its cache.
+        let read_on = |tab: &mut Tab| {
+            for _ in 0..3 {
+                folding_pass(&ctx, tab, vec![]);
+            }
+        };
+        // `text` written and reloaded, the layout forgotten first for
+        // `forget`, then settled; then back to `base`, settled again.
+        let reload_settled = |tab: &mut Tab, path: &Path, text: &str, base: &str, forget: bool| {
+            fs::write(path, text).unwrap();
+            let start = Instant::now();
+            tab.reload().unwrap().expect("the edit");
+            let whole = ms(start);
+            if forget {
+                forget_layout_on_next_text(tab);
+            }
+            let (first, passes, after) = settle(tab);
+            fs::write(path, base).unwrap();
+            tab.reload().unwrap().expect("the base text again");
+            settle(tab);
+            read_on(tab);
+            (whole, first, passes, after)
+        };
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let path = reload_test_folder(&format!("reload-large-{bytes}"));
+            let base = large_document(bytes);
+            fs::write(&path, &base).unwrap();
+            let mut tab = Tab::new(path.clone()).unwrap();
+            for _ in 0..10 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            tab.pending_scroll_offset = Some(tab.last_content_height / 2.0);
+            for _ in 0..10 {
+                folding_pass(&ctx, &mut tab, vec![]);
+            }
+            let reading = tab.reading_place().expect("a reader in the middle").source;
+            let edits = reload_edits(&base, reading);
+            // Per edit, the best of three of each step, the edits alternating.
+            let mut best = [[f64::MAX; 12]; 4];
+            let mut anchored = [false; 4];
+            for _ in 0..3 {
+                for (shape, (_, text)) in edits.iter().enumerate() {
+                    fs::write(&path, text).unwrap();
+                    // The steps of `reload`, in its order.
+                    let start = Instant::now();
+                    let content = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                    assert_ne!(content, tab.content);
+                    let read = ms(start);
+                    let start = Instant::now();
+                    let change = TextChange::new(&tab.content, &content);
+                    let diff = ms(start);
+                    let held = tab.reload_anchor.take();
+                    let start = Instant::now();
+                    let anchor = tab.reload_anchor_for(&change, None, held);
+                    let anchor_time = ms(start);
+                    anchored[shape] = anchor.is_some();
+                    let start = Instant::now();
+                    tab.apply_loaded_content(path.clone(), content, false);
+                    let apply = ms(start);
+                    let start = Instant::now();
+                    let marks = merge_marks(change.marks());
+                    tab.cache.set_change_marks(marks.clone());
+                    tab.changed_headers =
+                        changed_headers(&tab.outline_headers, &marks, tab.content.len());
+                    tab.change_marks = marks;
+                    let marked = ms(start);
+                    tab.shown_since_reload = false;
+                    tab.reload_anchor = anchor;
+                    tab.pending_scroll_offset = None;
+                    let start = Instant::now();
+                    let _ = tab.rebuild_search_after_reload(
+                        "emphasis",
+                        SearchOptions::default(),
+                        Some(reading),
+                        &change,
+                    );
+                    let search = ms(start);
+                    tab.search_matches.clear();
+                    // The same parse alone, after the fact: the share of
+                    // `apply_loaded_content` that is the app's parse.
+                    let start = Instant::now();
+                    let parsed = parse_document_with_stats(&tab.content, &tab.path);
+                    let lines = tab.content.lines().count();
+                    let parse = ms(start);
+                    drop((parsed, lines));
+                    let (first, passes, after) = settle(&mut tab);
+                    fs::write(&path, &base).unwrap();
+                    tab.reload().unwrap().expect("the base text again");
+                    settle(&mut tab);
+                    read_on(&mut tab);
+                    // `reload` itself, as a check on the sum of its steps.
+                    let (whole, ..) = reload_settled(&mut tab, &path, text, &base, false);
+                    // The first pass as before devlog 228.
+                    let (_, forgotten, ..) = reload_settled(&mut tab, &path, text, &base, true);
+                    let row = [
+                        read,
+                        diff,
+                        anchor_time,
+                        apply,
+                        parse,
+                        marked,
+                        search,
+                        whole,
+                        forgotten,
+                        first,
+                        passes as f64,
+                        after,
+                    ];
+                    for (kept, now) in best[shape].iter_mut().zip(row) {
+                        *kept = kept.min(now);
+                    }
+                }
+            }
+            for (shape, (name, _)) in edits.iter().enumerate() {
+                let [read, diff, anchor, apply, parse, marked, search, whole, forgotten, first, passes, after] =
+                    best[shape];
+                let ui_thread = read + diff + anchor + apply + marked;
+                eprintln!(
+                    "{bytes} {name:>14}: read+compare {read:.2} | diff {diff:.2} | anchor \
+                     {anchor:.2} ({}) | apply {apply:.2} (its parse {parse:.2}) | marks+headers \
+                     {marked:.2} | = {ui_thread:.2} ms (reload() {whole:.2}) | find bar \
+                     {search:.2} | first pass before {forgotten:.1} now {first:.1} | then \
+                     {passes} passes {after:.1} ms",
+                    if anchored[shape] { "anchored" } else { "none" },
+                );
+            }
+            // Where the reader is decides what the first pass lays out: at
+            // the top a line changed in the middle, and following the end
+            // (End) a paragraph appended, as an agent writing a log.
+            for (place, shape) in [("at the top", 1), ("following the end", 0)] {
+                if shape == 1 {
+                    tab.pending_scroll_offset = Some(0.0);
+                } else {
+                    tab.reload_anchor = Some(ReloadAnchor::end());
+                }
+                settle(&mut tab);
+                for _ in 0..5 {
+                    folding_pass(&ctx, &mut tab, vec![]);
+                }
+                // Before and now, alternating: (reload(), first, passes, after).
+                let mut best = [[f64::MAX; 4]; 2];
+                for _ in 0..3 {
+                    for (forget, kept) in best.iter_mut().enumerate() {
+                        let (whole, first, passes, after) =
+                            reload_settled(&mut tab, &path, &edits[shape].1, &base, forget == 1);
+                        for (kept, now) in kept.iter_mut().zip([whole, first, passes as f64, after])
+                        {
+                            *kept = kept.min(now);
+                        }
+                    }
+                }
+                let [[whole, first, passes, after], [_, forgotten, ..]] = best;
+                eprintln!(
+                    "{bytes} reader {place}, {}: reload() {whole:.2} ms | first pass before \
+                     {forgotten:.1} now {first:.1} | then {passes} passes {after:.1} ms (offset \
+                     {:.0} of {:.0})",
+                    edits[shape].0, tab.scroll_offset, tab.last_content_height,
+                );
+            }
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
     }
@@ -21465,6 +21769,194 @@ mod tests {
             "at {:.1}, the end is at {new_deepest:.1}",
             tab.scroll_offset
         );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// Measure all of `tab`'s document, then go back to the top.
+    fn measure_all(ctx: &egui::Context, tab: &mut Tab) {
+        tab.pending_scroll_offset = Some(1.0e7);
+        for _ in 0..3 {
+            preview_pass(ctx, tab, 400.0);
+        }
+        tab.pending_scroll_offset = Some(0.0);
+        for _ in 0..3 {
+            preview_pass(ctx, tab, 400.0);
+        }
+        assert_eq!(
+            tab.cache.measured_source_end(tab.id),
+            None,
+            "not measured to the end"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_layout_measured_above_the_change() {
+        // Devlog 228: a reload keeps the cache, and the first pass after it
+        // measures from the change on, not from the top. Measured to the
+        // end, the layout is the one a new tab gets.
+        let document = reload_test_folder("kept-layout");
+        let old = numbered_paragraphs("Paragraph", 150);
+        fs::write(&document, &old).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        measure_all(&ctx, &mut tab);
+        let at = old.find("Paragraph 140 ").unwrap();
+        let edited = old.replacen(
+            "Paragraph 140 ",
+            "Paragraph 140, rewritten a good deal longer than it was, ",
+            1,
+        );
+        fs::write(&document, &edited).unwrap();
+        assert!(tab.reload().unwrap().is_some());
+        preview_pass(&ctx, &mut tab, 400.0);
+        let kept = tab.cache.measured_source_end(tab.id);
+        assert!(
+            kept.is_some_and(|end| end <= at && end > at * 9 / 10),
+            "measured to {kept:?} after the reload, the change is at {at}"
+        );
+        measure_all(&ctx, &mut tab);
+        let mut fresh = Tab::new(document.clone()).unwrap();
+        measure_all(&ctx, &mut fresh);
+        assert!(
+            (tab.last_content_height - fresh.last_content_height).abs() < 0.5,
+            "measured to {}, a new tab to {}",
+            tab.last_content_height,
+            fresh.last_content_height
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_reload_that_adds_or_removes_a_link_lays_its_mentions_out_again() {
+        // Devlog 228: the renderer links text that spells a hooked
+        // destination, so a reload that adds or removes a hook changes the
+        // layout of each mention, above the change too.
+        let document = reload_test_folder("hook-mention");
+        let old = format!(
+            "{}Notes live in notes.md, read them first.\n\n{}",
+            numbered_paragraphs("Before", 40),
+            numbered_paragraphs("After", 100)
+        );
+        fs::write(&document, &old).unwrap();
+        let at = old.find("notes.md").unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let reload_to = |tab: &mut Tab, text: &str| {
+            measure_all(&ctx, tab);
+            fs::write(&document, text).unwrap();
+            assert!(tab.reload().unwrap().is_some());
+            preview_pass(&ctx, tab, 400.0);
+            tab.cache.measured_source_end(tab.id)
+        };
+        let kept = reload_to(&mut tab, &format!("{old}See [the notes](notes.md).\n"));
+        assert!(tab.cache.link_hooks().contains_key("notes.md"));
+        assert!(
+            kept.is_some_and(|end| end <= at),
+            "an added link: measured to {kept:?}, the mention is at {at}"
+        );
+        let kept = reload_to(&mut tab, &old);
+        assert!(!tab.cache.link_hooks().contains_key("notes.md"));
+        assert!(
+            kept.is_some_and(|end| end <= at),
+            "a removed link: measured to {kept:?}, the mention is at {at}"
+        );
+        // A link nothing above spells keeps the layout up to it.
+        let kept = reload_to(&mut tab, &format!("{old}See [elsewhere](elsewhere.md).\n"));
+        assert!(
+            kept.is_some_and(|end| end > old.len() * 9 / 10),
+            "measured to {kept:?} of {}",
+            old.len()
+        );
+        // A hook a Split parse left registered after its link was typed
+        // away (it only adds them) goes with the next reload too.
+        tab.cache.add_link_hook("notes.md");
+        let kept = reload_to(&mut tab, &old);
+        assert!(!tab.cache.link_hooks().contains_key("notes.md"));
+        assert!(
+            kept.is_some_and(|end| end <= at),
+            "a hook left over: measured to {kept:?}, the mention is at {at}"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_link_typed_in_split_lays_its_mentions_out_again_on_the_next_edit() {
+        // Devlog 228: the Split parse adds the hooks of links typed, and the
+        // next edit keeps no layout from a mention of one on.
+        let document = reload_test_folder("split-hook-mention");
+        let old = format!(
+            "{}Notes live in notes.md, read them first.\n\n{}",
+            numbered_paragraphs("Before", 40),
+            numbered_paragraphs("After", 100)
+        );
+        fs::write(&document, &old).unwrap();
+        let at = old.find("notes.md").unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.set_view_mode(ViewMode::Split);
+        let type_at_end = |tab: &mut Tab, typed: &str| {
+            measure_all(&ctx, tab);
+            tab.content.push_str(typed);
+            tab.split_edited(0.0);
+            preview_pass(&ctx, tab, 400.0);
+            tab.cache.measured_source_end(tab.id)
+        };
+        // Typing on at the end keeps what is above it.
+        let kept = type_at_end(&mut tab, "See [the notes](notes.md).\n");
+        assert!(kept.is_some_and(|end| end > at), "measured to {kept:?}");
+        tab.outline_stale = true;
+        tab.split_parsed_at = f64::NEG_INFINITY;
+        assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
+        let parse = tab.pending_split_parse.take().expect("a parse runs");
+        tab.apply_split_parse(parse.recv().unwrap());
+        assert!(tab.cache.link_hooks().contains_key("notes.md"));
+        let kept = type_at_end(&mut tab, "More.\n");
+        assert!(
+            kept.is_some_and(|end| end <= at),
+            "measured to {kept:?}, the mention is at {at}"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_reload_keeps_a_folded_section_folded() {
+        // Devlog 228: the cache stays across a reload, the fold states with
+        // it, for an edit after the folded section and inside it.
+        let document = reload_test_folder("fold-reload");
+        let content =
+            "# Guide\n\nIntro.\n\n## Install\n\nInstall text.\n\n## Usage\n\nUsage text.\n";
+        fs::write(&document, content).unwrap();
+        let ctx = egui::Context::default();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        for _ in 0..4 {
+            folding_pass(&ctx, &mut tab, vec![]);
+        }
+        click_fold_toggle(&ctx, &mut tab, "Install");
+        let painted = |texts: &[(String, egui::Rect)], needle: &str| {
+            texts.iter().any(|(text, _)| text.contains(needle))
+        };
+        let (texts, _) = folding_pass(&ctx, &mut tab, vec![]);
+        assert!(!painted(&texts, "Install text"), "the section did not fold");
+        for (edited, shown) in [
+            (
+                content.replace("Usage text.", "Usage text, edited."),
+                "Usage text, edited",
+            ),
+            (
+                content.replace("Install text.", "Install text, edited."),
+                "Usage text.",
+            ),
+        ] {
+            fs::write(&document, &edited).unwrap();
+            assert!(tab.reload().unwrap().is_some());
+            let (texts, _) = folding_pass(&ctx, &mut tab, vec![]);
+            assert!(painted(&texts, "Install"));
+            assert!(
+                !painted(&texts, "Install text"),
+                "the reload unfolded the section"
+            );
+            assert!(painted(&texts, shown));
+        }
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 

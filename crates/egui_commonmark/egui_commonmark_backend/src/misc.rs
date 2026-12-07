@@ -229,10 +229,13 @@ impl CommonMarkOptions<'_> {
 /// Font family name used for Markdown strong text when the app registers a bold face.
 pub const STRONG_FONT_FAMILY: &str = "MarkdownStrong";
 
+/// Prefix of [`header_position_key`].
+const HEADER_POSITION_PREFIX: &str = "heading-source:";
+
 /// Stable cache key for a heading position, derived from its source byte offset.
 /// This does not depend on formatting, emoji expansion, or duplicate titles.
 pub fn header_position_key(source_start: usize) -> String {
-    format!("heading-source:{source_start}")
+    format!("{HEADER_POSITION_PREFIX}{source_start}")
 }
 
 /// The destination of a `[[target]]` or `[[target|label]]` link: the target
@@ -4222,6 +4225,24 @@ impl CommonMarkCache {
         self.scroll.remove(&egui::Id::unique(source_id)).is_some()
     }
 
+    /// A scrollable viewer keeps the layout it measured for the start of a
+    /// text that a new text leaves unchanged (md-viewer devlog 228). Call
+    /// this with the destinations of link hooks registered or removed while
+    /// that layout stands: text that spells one is laid out as a link or as
+    /// prose depending on the hook, so the next new text keeps no layout
+    /// from the first event that mentions one. A width, zoom or theme
+    /// change, which measures everything again, forgets them.
+    pub fn link_hooks_changed<S: Into<String>>(
+        &mut self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        destinations: impl IntoIterator<Item = S>,
+    ) {
+        if let Some(sc) = self.scroll.get_mut(&egui::Id::unique(source_id)) {
+            sc.changed_hooks
+                .extend(destinations.into_iter().map(Into::into));
+        }
+    }
+
     /// How far a progressively measured scrollable viewer has measured its
     /// document: the source byte offset where the measured part ends, or
     /// `None` once the whole document is measured (or the viewer has not
@@ -4443,6 +4464,18 @@ impl CommonMarkCache {
     /// Should be called when content changes.
     pub fn clear_header_positions(&mut self) {
         self.header_positions.clear();
+    }
+
+    /// Keep the positions of the headings that start before source byte
+    /// `source_end` and forget the rest: a new text kept the layout up to
+    /// there (md-viewer devlog 228). Positions recorded under other keys
+    /// than [`header_position_key`] are forgotten too.
+    pub fn keep_header_positions_before(&mut self, source_end: usize) {
+        self.header_positions.retain(|key, _| {
+            key.strip_prefix(HEADER_POSITION_PREFIX)
+                .and_then(|start| start.parse::<usize>().ok())
+                .is_some_and(|start| start < source_end)
+        });
     }
 
     /// Replace the set of search-match byte ranges. Renderer paints a background color

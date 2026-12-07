@@ -2275,3 +2275,24 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** it called `parse_events` to read "the events the viewer draws". That picked the right parse (the viewer's options, LaTeX normalization, `settle_wikilinks`) and the wrong form: `into_static` for every event, adjacent text joined, 546,018 events of 96 bytes collected into a Vec, all of it for the renderer's cache, which keeps the stream. The reader kept a few strings.
 
 **Fix:** `latex_delimiters::visit_events` runs the same parse and calls a closure with each borrowed event (`settle_wikilinks` made generic over the event lifetime): 26 ms. Pin "the same events" with a test that compares the visited events with `parse_events`' after joining adjacent text on both sides, over a corpus and in every flag combination. Measure before shaving the owned stream itself: reserving its Vec to the exact count saved 1–4 ms, and joining text pieces costs about nothing (each join also leaves an event out of the Vec). Most of what is left is the ~52 MB the stream writes.
+
+### An uncapped catch-up runs before the cap meant to bound it
+**Context:** Devlog 228 — after a live reload of a 3 MB file, the first preview pass took 0.65–1.4 s for a reader in the middle and 2.5 s for one following the end, although the anchor's measuring on a bootstrap pass is capped at 100 ms.
+
+**Root cause:** `show_scrollable` forgot the whole layout on a new text, and the view stayed at the reader's offset. The viewport pass's catch-up (`measure_from_frontier` with `MeasureBudget::Nothing`, so the slice has positions to paint) runs before the anchor's capped measuring, and it measured from the top down to the reader in one go. The cap never got a turn.
+
+**Fix:** keep what does not need measuring again: the layout of the events before the first change (`reusable_prefix`). When adding a time cap, look for any uncapped path to the same work earlier in the frame; time the first pass after the event at the reader's real offset, not at the top, where the catch-up has nothing to do.
+
+### A `Start` event's range covers its whole block
+**Context:** Devlog 228 — comparing two event streams for their first difference found it at the start of the list or quote that held an edit, not at the edit.
+
+**Root cause:** pulldown-cmark gives `Start(tag)` the range of the whole block, so an edit inside a block moves the end of every enclosing `Start` while the events between them are the same.
+
+**Fix:** compare a `Start` by its tag and start offset; the edited event or the `End` whose range moved is the difference.
+
+### A timing loop's previous iteration can warm egui's galley cache
+**Context:** Devlog 228 — the same first preview pass after a reload took 37 ms on main and 60 ms in the branch's emulation of main (the layout forgotten), at the same offset and with the same cache.
+
+**Root cause:** egui keeps a laid-out text only while each pass uses it. The test reloaded the edit and the base text back to back. On main the base text's first pass measured the document from the top to the reader again, so the edit's pass found every paragraph above the reader still laid out. In the branch the base text's pass measured only from the cut, so the emulated "before" laid them out cold. Neither matches a reader, between whose reloads the app paints frames that evict what they do not draw.
+
+**Fix:** let a few passes run between the timed events (`read_on` in `reload_cost_on_a_large_document`), so the timed pass meets the galley cache a reader's would. When an emulation of the old code disagrees with the old code itself, look at what the step before the timed one left in egui's caches before looking at the timed code.

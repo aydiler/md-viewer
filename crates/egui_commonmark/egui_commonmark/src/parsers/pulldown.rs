@@ -3221,6 +3221,180 @@ fn progressive_budget(options: &CommonMarkOptions, ms: u64) -> MeasureBudget {
     }
 }
 
+/// Whether the layout measured for `old` holds for `new` as far as these two
+/// events go. A `Start` carries its whole block's range, so an edit inside a
+/// block moves the end of every enclosing `Start` while the events before the
+/// edit lay out the same: `Start`s with the same tag and start are the same
+/// here, and the edit itself, or the `End` whose range moved, differs.
+fn same_for_layout(
+    (old, old_span): &(pulldown_cmark::Event<'_>, Range<usize>),
+    (new, new_span): &(pulldown_cmark::Event<'_>, Range<usize>),
+) -> bool {
+    match (old, new) {
+        (pulldown_cmark::Event::Start(old), pulldown_cmark::Event::Start(new)) => {
+            old == new && old_span.start == new_span.start
+        }
+        _ => old == new && old_span == new_span,
+    }
+}
+
+/// Where a new text first differs from the measured one, in source bytes: the
+/// start of an event, or the end of a block whose `End` differs (an item
+/// appended to a list ends the old list where the new one goes on).
+fn change_position((event, span): &(pulldown_cmark::Event<'_>, Range<usize>)) -> usize {
+    if matches!(event, pulldown_cmark::Event::End(_)) {
+        span.end
+    } else {
+        span.start
+    }
+}
+
+/// Whether `event` may be laid out differently once a link hook in `hooks`
+/// is registered or removed: its text spells the destination, which prose
+/// and inline code then link (`registered_auto_link_ranges`,
+/// `registered_exact_auto_link`), or it links there. A wikilink's hook
+/// `[[target]]` is matched by its target. Errs on the side of yes.
+fn mentions_any_hook(
+    event: &pulldown_cmark::Event<'_>,
+    hooks: &std::collections::BTreeSet<String>,
+) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    let text: &str = match event {
+        Event::Text(text)
+        | Event::Code(text)
+        | Event::Html(text)
+        | Event::InlineHtml(text)
+        | Event::InlineMath(text)
+        | Event::DisplayMath(text) => text,
+        Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
+        _ => return false,
+    };
+    hooks.iter().any(|hook| {
+        let needle = crate::wikilink_target(hook).unwrap_or(hook);
+        !needle.is_empty() && text.contains(needle)
+    })
+}
+
+/// The source start of each region's opening unit or heading, by region
+/// index; `None` for a region that never closed (plain HTML).
+fn region_starts(
+    map: &egui_commonmark_backend_extended::details::DetailsMap,
+) -> Vec<Option<usize>> {
+    let mut starts = vec![None; map.regions.len()];
+    for (&start, unit) in &map.units {
+        if let Some(slot) = unit.opens.and_then(|index| starts.get_mut(index)) {
+            *slot = Some(start);
+        }
+    }
+    for (&start, &index) in &map.headings {
+        if let Some(slot) = starts.get_mut(index) {
+            *slot = Some(start);
+        }
+    }
+    starts
+}
+
+/// The split point up to which the layout measured for `sc.events` holds for
+/// `new_events` too (md-viewer devlog 228), or `None` when none does.
+///
+/// It is the last split point before the first event that differs, so even
+/// the event a block peeks at past its end is the same, and whose measured
+/// part ends at or before every source byte that changes what the text
+/// before it looks like:
+/// - the opening unit of a `<details>` region, in either text, that reaches
+///   the change: whether it pairs, and its key, can depend on the text after;
+/// - the region (heading or opening unit) of an outermost closed body found
+///   in one text's `closed` list and not the other's: a fold that changed,
+///   or one whose body moved.
+///
+/// It also lies at or before the first event that mentions a link hook in
+/// `changed_hooks`, which the caller registered or removed since the layout
+/// was measured.
+///
+/// Everything else the layout of a block reads is in its own events or in
+/// those before it.
+fn reusable_prefix(
+    sc: &ScrollableCache,
+    new_events: &EventStream,
+    new_details: &egui_commonmark_backend_extended::details::DetailsMap,
+    new_closed: &[Range<usize>],
+    changed_hooks: &std::collections::BTreeSet<String>,
+) -> Option<usize> {
+    let old = sc.events.events();
+    let new = new_events.events();
+    let first_change = old
+        .iter()
+        .zip(new)
+        .position(|(old, new)| !same_for_layout(old, new))
+        .unwrap_or(old.len().min(new.len()));
+    if first_change == 0 {
+        return None;
+    }
+    let changed_at = [old.get(first_change), new.get(first_change)]
+        .into_iter()
+        .flatten()
+        .map(change_position)
+        .min()
+        .unwrap_or(usize::MAX);
+    // A split point at the first event that mentions a changed hook may
+    // stay: the block it starts is measured again.
+    let last_split = if changed_hooks.is_empty() {
+        first_change - 1
+    } else {
+        new[..first_change]
+            .iter()
+            .position(|(event, _)| mentions_any_hook(event, changed_hooks))
+            .unwrap_or(first_change - 1)
+    };
+    let mut limit = usize::MAX;
+    let old_details = sc.details_map.as_ref();
+    for map in [old_details, new_details] {
+        for (region, start) in map.regions.iter().zip(region_starts(map)) {
+            if let (None, Some(start)) = (region.heading, start) {
+                if region.closer.unwrap_or(region.body.end) >= changed_at {
+                    limit = limit.min(start);
+                }
+            }
+        }
+    }
+    let old_closed: std::collections::HashSet<&Range<usize>> = sc.details_closed.iter().collect();
+    let new_closed_set: std::collections::HashSet<&Range<usize>> = new_closed.iter().collect();
+    for (closed, other, map) in [
+        (&old_closed, &new_closed_set, old_details),
+        (&new_closed_set, &old_closed, new_details),
+    ] {
+        let changed: Vec<&Range<usize>> = closed
+            .iter()
+            .filter(|body| !other.contains(*body))
+            .copied()
+            .collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let mut start_of_body: HashMap<&Range<usize>, usize> = HashMap::new();
+        for (region, start) in map.regions.iter().zip(region_starts(map)) {
+            if let Some(start) = start {
+                let slot = start_of_body.entry(&region.body).or_insert(start);
+                *slot = (*slot).min(start);
+            }
+        }
+        for body in changed {
+            // A body no region has (it cannot happen) keeps nothing.
+            limit = limit.min(start_of_body.get(body).copied().unwrap_or(0));
+        }
+    }
+    sc.split_points
+        .iter()
+        .rev()
+        .map(|(index, _, _)| *index)
+        .filter(|&index| index > 0 && index <= last_split)
+        .find(|index| {
+            sc.split_frontiers
+                .get(index)
+                .is_some_and(|frontier| frontier.src_end <= limit)
+        })
+}
+
 /// Extent of a partly measured document, extrapolated from the measured part
 /// by source length. Never less than what is already measured.
 fn estimated_extent(
@@ -4841,6 +5015,26 @@ impl CommonMarkViewerInternal {
                         index.saturating_add(1)
                     };
                     let end_y = content_y(end_position.y);
+                    // Where a measuring run that stopped here would resume.
+                    // Inside a quote the next block continues the frame's
+                    // row, not the outer ui's, which still stands where the
+                    // quote began.
+                    let (row, min_rect) = match (&self.open_item, &self.open_quote) {
+                        (Some(item), _) => (item.ui.cursor(), item.ui.min_rect()),
+                        (None, Some(quote)) => (
+                            quote.prepared.content_ui.cursor(),
+                            quote.prepared.content_ui.min_rect(),
+                        ),
+                        (None, None) => (ui.cursor(), ui.min_rect()),
+                    };
+                    let frontier_here = MeasureFrontier {
+                        event_index: split_index,
+                        y: end_y,
+                        src_end,
+                        row_top: f64::from(row.top() - origin_screen_y) + origin_content_y,
+                        min_rect_bottom: f64::from(min_rect.bottom() - origin_screen_y)
+                            + origin_content_y,
+                    };
                     let scroll_cache = scroll_cache(cache, &source_id);
                     let split_point_exists = scroll_cache
                         .split_points
@@ -4857,6 +5051,13 @@ impl CommonMarkViewerInternal {
                             .split_points
                             .push((split_index, relative_start, relative_end));
                     }
+                    // Every split point is a place to resume measuring: a new
+                    // text that keeps the events before one keeps the layout
+                    // up to it (md-viewer devlog 228).
+                    scroll_cache
+                        .split_frontiers
+                        .entry(split_index)
+                        .or_insert(frontier_here);
                     if quote_boundary {
                         scroll_cache.quote_boundaries.insert(split_index);
                     }
@@ -4892,27 +5093,9 @@ impl CommonMarkViewerInternal {
                             if index == first_index {
                                 self.line.should_not_start_newline_forced = false;
                             }
-                            // Inside a quote the next block continues the
-                            // frame's row, not the outer ui's, which still
-                            // stands where the quote began.
-                            let (row, min_rect) = match (&self.open_item, &self.open_quote) {
-                                (Some(item), _) => (item.ui.cursor(), item.ui.min_rect()),
-                                (None, Some(quote)) => (
-                                    quote.prepared.content_ui.cursor(),
-                                    quote.prepared.content_ui.min_rect(),
-                                ),
-                                (None, None) => (ui.cursor(), ui.min_rect()),
-                            };
                             self.close_item_flow(ui);
                             self.close_quote_frame(ui, false);
-                            return Some(MeasureFrontier {
-                                event_index: split_index,
-                                y: end_y,
-                                src_end,
-                                row_top: f64::from(row.top() - origin_screen_y) + origin_content_y,
-                                min_rect_bottom: f64::from(min_rect.bottom() - origin_screen_y)
-                                    + origin_content_y,
-                            });
+                            return Some(frontier_here);
                         }
                     }
                 }
@@ -5360,16 +5543,39 @@ impl CommonMarkViewerInternal {
                 state.pending_move = None;
             }
         }
+        // Where the layout kept from the last text ends, when a new text
+        // keeps its start (md-viewer devlog 228).
+        let mut kept_prefix: Option<MeasureFrontier> = None;
         {
+            let new_details = new_events.is_some().then(|| cache.details());
             let sc = scroll_cache(cache, &source_id);
-            if let Some(events) = new_events {
+            if let (Some(events), Some(new_details)) = (new_events, new_details) {
                 layout_invalidated = true;
-                sc.events = events;
-                sc.content_version = version;
                 // Content changed — cached split_points y-coords are no
-                // longer valid for this content. Drop them so the first
-                // post-change frame falls into the bootstrap branch below.
-                sc.forget_layout();
+                // longer valid past the first changed event. Keep the
+                // layout before it when one under this signature exists,
+                // else drop it all so the first post-change frame falls into
+                // the bootstrap branch below.
+                let changed_hooks = std::mem::take(&mut sc.changed_hooks);
+                let cut = (options.progressive_measure
+                    && sc.layout_signature == layout_sig
+                    && sc.layout_revision == layout_revision
+                    && sc.page_size.is_some()
+                    && sc.content_geometry.is_some())
+                .then(|| {
+                    reusable_prefix(sc, &events, &new_details, &details_closed, &changed_hooks)
+                })
+                .flatten();
+                sc.events = events;
+                sc.details_map = new_details;
+                sc.content_version = version;
+                kept_prefix = cut.and_then(|cut| sc.keep_layout_before(cut));
+                if kept_prefix.is_some() {
+                    // The regions before the cut were judged above.
+                    sc.details_digest = details_digest;
+                } else {
+                    sc.forget_layout();
+                }
             }
             // Width/zoom/theme change: y-coordinates are invalid for the
             // new layout, even though parsed events are still good.
@@ -5377,12 +5583,14 @@ impl CommonMarkViewerInternal {
                 layout_invalidated = true;
                 sc.layout_signature = layout_sig;
                 sc.forget_layout();
+                kept_prefix = None;
                 sc.available_size = available_size;
             }
             if sc.layout_revision != layout_revision {
                 layout_invalidated = true;
                 sc.layout_revision = layout_revision;
                 sc.forget_layout();
+                kept_prefix = None;
             }
             sc.details_closed = details_closed;
             // A region opened or closed: what follows it moved. Not
@@ -5392,6 +5600,12 @@ impl CommonMarkViewerInternal {
                 layout_invalidated = true;
                 sc.details_digest = details_digest;
                 sc.forget_layout();
+                kept_prefix = None;
+            }
+            // The kept part's extent, extrapolated over the new text as while
+            // a document is measured progressively.
+            if let (Some(frontier), Some(page_size)) = (kept_prefix, sc.page_size.as_mut()) {
+                page_size.y = estimated_extent(frontier, text.len(), &sc.details_closed);
             }
             // An unknown navigation target may require painting every event
             // so its precise position can be measured. Scrolling to an
@@ -5429,7 +5643,12 @@ impl CommonMarkViewerInternal {
         // position belongs to the old layout too: a jump to an unchanged match
         // would otherwise scroll to where it used to be (devlog 130).
         if layout_invalidated {
-            cache.clear_header_positions();
+            match kept_prefix {
+                // Positions are keyed by the heading's source start, the same
+                // in both texts before the cut.
+                Some(frontier) => cache.keep_header_positions_before(frontier.src_end),
+                None => cache.clear_header_positions(),
+            }
             cache.forget_active_search_y();
         }
 
@@ -5482,6 +5701,10 @@ impl CommonMarkViewerInternal {
         // later frames (devlog 103). A requested offset or a forced full
         // render needs the whole document, so those still measure it all.
         let bootstrap = scroll_cache(cache, &source_id).page_size.is_none();
+        // The first pass on a new text, whether it measures from the top or
+        // from the end of the kept layout (md-viewer devlog 228): it measures
+        // what the view and the anchor need, nothing more.
+        let first_pass = bootstrap || kept_prefix.is_some();
         let bootstrap_stop = (bootstrap
             && options.progressive_measure
             && pending_scroll_offset.is_none()
@@ -5903,9 +6126,10 @@ impl CommonMarkViewerInternal {
             // Progressive measurement: spend this frame's budget measuring on
             // from the frontier, then come back for more. A navigation target
             // past the frontier gets a larger budget (`measure_to_source`).
-            // A bootstrap frame has spent its budget already.
+            // A bootstrap frame has spent its budget already, and so has the
+            // first one after a kept layout, on what the view needs.
             if let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
-                if !bootstrap {
+                if !first_pass {
                     let budget = continue_budget(options, frontier.src_end, measure_target);
                     self.measure_from_frontier(
                         ui,
@@ -5922,15 +6146,16 @@ impl CommonMarkViewerInternal {
             }
 
             // Scroll anchor (devlog 157): measure to its block, then find
-            // where the view must start for it. A bootstrap pass measures
-            // toward it right away, up to a cap; later passes at the target
-            // budget above. Then a screen or two past the target, so the
+            // where the view must start for it. The first pass on a new text
+            // (a bootstrap, or one after a kept layout) measures toward it
+            // right away, up to a cap; later passes at the target budget
+            // above. Then a screen or two past the target, so the
             // estimated extent lets the next pass scroll there.
             if let Some(state) = scroll_cache(cache, &source_id)
                 .anchor
                 .filter(|state| state.active())
             {
-                if let (true, Some(wanted_src)) = (bootstrap, anchor_source) {
+                if let (true, Some(wanted_src)) = (first_pass, anchor_source) {
                     if scroll_cache(cache, &source_id)
                         .measure_frontier
                         .is_some_and(|frontier| frontier.src_end <= wanted_src)
@@ -9240,6 +9465,51 @@ pub(crate) mod tests {
                  hash_content (SipHash) {siphash:.2} ms, egui::util::hash (ahash) {ahash:.2} ms",
                 events.len(),
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p egui_commonmark_extended --features math --lib -- --ignored --nocapture prefix_compare_cost"]
+    fn prefix_compare_cost_on_a_large_document() {
+        // Devlog 228: finding the first event a new text changed, the part
+        // of `reusable_prefix` that grows with the document, for a paragraph
+        // appended (the whole stream compared) and a line changed in the
+        // middle.
+        let best = |f: &mut dyn FnMut() -> usize| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let parse =
+            |text: &str| super::super::latex_delimiters::parse_events(text, true, true, true);
+        for bytes in [300_000, 1_000_000, 3_000_000] {
+            let text = large_document(bytes);
+            let old = parse(&text);
+            let middle = text.len() / 2 + text[text.len() / 2..].find("**bold**").unwrap();
+            for (name, edited) in [
+                ("append", format!("{text}\nA paragraph appended.\n")),
+                (
+                    "one line",
+                    format!("{}**strong**{}", &text[..middle], &text[middle + 8..]),
+                ),
+            ] {
+                let new = parse(&edited);
+                let compared = best(&mut || {
+                    old.events()
+                        .iter()
+                        .zip(new.events())
+                        .position(|(old, new)| !super::same_for_layout(old, new))
+                        .unwrap_or(0)
+                });
+                eprintln!(
+                    "{bytes} bytes, {} events, {name}: first change found in {compared:.2} ms",
+                    old.events().len(),
+                );
+            }
         }
     }
 
