@@ -20,8 +20,10 @@
 //! 4. remaps every event range parsed from the rewritten copy back to
 //!    original coordinates before caching.
 
-use egui_commonmark_backend_extended::pulldown::{parse_with_front_matter, parser_options};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use egui_commonmark_backend_extended::pulldown::{
+    parse_with_front_matter, parser_options, EventStream,
+};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag};
 use std::ops::Range;
 
 /// One delimiter replacement: the two bytes starting at `at` in the original
@@ -65,20 +67,37 @@ impl OffsetMap {
 /// `\(...\)` / `\[...\]` delimiters to `$...$` / `$$...$$` on an in-memory
 /// copy when paired occurrences exist in prose. Returned event ranges always
 /// refer to `text`, the original source.
+///
+/// The stream keeps the text it parsed (a copy of `text`, or the rewritten
+/// copy), and the events borrow their texts from it instead of owning each
+/// one (devlog 226).
 pub fn parse_events(
     text: &str,
     math_enabled: bool,
     frontmatter_enabled: bool,
     wikilinks_enabled: bool,
-) -> Vec<(Event<'static>, Range<usize>)> {
+) -> EventStream {
     let Some((normalized, map)) = normalized(text, math_enabled) else {
-        return parse_owned(text, math_enabled, frontmatter_enabled, wikilinks_enabled);
+        return parse_stream(
+            text.into(),
+            math_enabled,
+            frontmatter_enabled,
+            wikilinks_enabled,
+        );
     };
-    let mut events = parse_owned(&normalized, true, frontmatter_enabled, wikilinks_enabled);
-    for (_, range) in events.iter_mut() {
-        map.map_range(range);
-    }
-    events
+    let mut stream = parse_stream(
+        normalized.into_boxed_str(),
+        true,
+        frontmatter_enabled,
+        wikilinks_enabled,
+    );
+    // After coalescing, which compares ranges with the parsed copy.
+    stream.with_dependent_mut(|_, events| {
+        for (_, range) in events.iter_mut() {
+            map.map_range(range);
+        }
+    });
+    stream
 }
 
 /// Call `visit` with every event `parse_events` would read from `text`, in
@@ -133,22 +152,24 @@ fn viewer_options(
     options
 }
 
-fn parse_owned(
-    text: &str,
+/// The events of `source`, parsed as it is, with ranges into it.
+fn parse_stream(
+    source: Box<str>,
     math_enabled: bool,
     frontmatter_enabled: bool,
     wikilinks_enabled: bool,
-) -> Vec<(Event<'static>, Range<usize>)> {
+) -> EventStream {
     let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
-    // A metadata block counts only as the first block (#390).
-    let events =
-        parse_with_front_matter(text, options).map(|(event, range)| (event.into_static(), range));
-    if wikilinks_enabled {
-        // Before coalescing, so a `[[…]]` that stays text joins its prose.
-        coalesce_adjacent_text(super::wikilinks::settle_wikilinks(events))
-    } else {
-        coalesce_adjacent_text(events)
-    }
+    EventStream::new(source, |source| {
+        // A metadata block counts only as the first block (#390).
+        let events = parse_with_front_matter(source, options);
+        if wikilinks_enabled {
+            // Before coalescing, so a `[[…]]` that stays text joins its prose.
+            coalesce_adjacent_text(source, super::wikilinks::settle_wikilinks(events))
+        } else {
+            coalesce_adjacent_text(source, events)
+        }
+    })
 }
 
 /// pulldown-cmark splits one run of prose into several `Text` events at
@@ -157,14 +178,20 @@ fn parse_owned(
 /// in pieces and no per-event scanner can recognize it (#209).
 ///
 /// Merge consecutive `Text` events whose source ranges touch and whose text is
-/// the source verbatim (`text.len() == range.len()`), so the merged event is
+/// as long as its range (`text.len() == range.len()`), so the merged event is
 /// still an exact source mapping. A backslash escape leaves a gap between the
-/// pieces and is never merged; entity-decoded text differs in length and is
-/// never merged either.
-fn coalesce_adjacent_text(
-    events: impl Iterator<Item = (Event<'static>, Range<usize>)>,
-) -> Vec<(Event<'static>, Range<usize>)> {
-    let mut out: Vec<(Event<'static>, Range<usize>)> = Vec::new();
+/// pieces and is never merged; entity-decoded text mostly differs in length
+/// and is not merged either.
+///
+/// Two pieces that are both `source` itself at their range join as one slice
+/// of `source`; any other join is a new `String`. The length alone does not
+/// tell: `&acE;` and 14 other entities decode to as many bytes as they take,
+/// as a static string pulldown-cmark borrows (devlog 226).
+fn coalesce_adjacent_text<'a>(
+    source: &'a str,
+    events: impl Iterator<Item = (Event<'a>, Range<usize>)>,
+) -> Vec<(Event<'a>, Range<usize>)> {
+    let mut out: Vec<(Event<'a>, Range<usize>)> = Vec::new();
     for (event, range) in events {
         if let (Event::Text(next), Some((Event::Text(prev), prev_range))) = (&event, out.last_mut())
         {
@@ -172,10 +199,16 @@ fn coalesce_adjacent_text(
                 && prev.len() == prev_range.len()
                 && prev_range.end == range.start
             {
-                let mut joined = String::with_capacity(prev.len() + next.len());
-                joined.push_str(prev);
-                joined.push_str(next);
-                *prev = joined.into();
+                *prev = if is_source_at(source, prev, prev_range)
+                    && is_source_at(source, next, &range)
+                {
+                    CowStr::Borrowed(&source[prev_range.start..range.end])
+                } else {
+                    let mut joined = String::with_capacity(prev.len() + next.len());
+                    joined.push_str(prev);
+                    joined.push_str(next);
+                    joined.into()
+                };
                 prev_range.end = range.end;
                 continue;
             }
@@ -183,6 +216,14 @@ fn coalesce_adjacent_text(
         out.push((event, range));
     }
     out
+}
+
+/// Whether `text` borrows `source[range]` itself: the same bytes at the same
+/// address, not a copy or a static string of the same length.
+fn is_source_at(source: &str, text: &CowStr<'_>, range: &Range<usize>) -> bool {
+    matches!(text, CowStr::Borrowed(piece)
+        if std::ptr::eq(piece.as_ptr(), source.as_ptr().wrapping_add(range.start))
+            && piece.len() == range.len())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +440,75 @@ pub(crate) mod tests {
     use super::*;
     use pulldown_cmark::TagEnd;
 
+    /// The events of [`super::parse_events`] as owned copies, so the tests
+    /// below keep and compare them as they did before the stream borrowed
+    /// its texts (devlog 226).
+    fn parse_events(
+        text: &str,
+        math_enabled: bool,
+        frontmatter_enabled: bool,
+        wikilinks_enabled: bool,
+    ) -> Vec<(Event<'static>, Range<usize>)> {
+        super::parse_events(text, math_enabled, frontmatter_enabled, wikilinks_enabled)
+            .to_owned_events()
+    }
+
+    /// `parse_events` as it was before devlog 226: every event made owned
+    /// with `into_static`, every join a new `String`.
+    pub(crate) fn owned_parse_events(
+        text: &str,
+        math_enabled: bool,
+        frontmatter_enabled: bool,
+        wikilinks_enabled: bool,
+    ) -> Vec<(Event<'static>, Range<usize>)> {
+        fn parse_owned(
+            text: &str,
+            math_enabled: bool,
+            frontmatter_enabled: bool,
+            wikilinks_enabled: bool,
+        ) -> Vec<(Event<'static>, Range<usize>)> {
+            let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
+            let events = parse_with_front_matter(text, options)
+                .map(|(event, range)| (event.into_static(), range));
+            if wikilinks_enabled {
+                owned_coalesce(super::super::wikilinks::settle_wikilinks(events))
+            } else {
+                owned_coalesce(events)
+            }
+        }
+        let Some((normalized, map)) = normalized(text, math_enabled) else {
+            return parse_owned(text, math_enabled, frontmatter_enabled, wikilinks_enabled);
+        };
+        let mut events = parse_owned(&normalized, true, frontmatter_enabled, wikilinks_enabled);
+        for (_, range) in events.iter_mut() {
+            map.map_range(range);
+        }
+        events
+    }
+
+    /// `coalesce_adjacent_text` as it was before devlog 226.
+    fn owned_coalesce(
+        events: impl Iterator<Item = (Event<'static>, Range<usize>)>,
+    ) -> Vec<(Event<'static>, Range<usize>)> {
+        let mut out: Vec<(Event<'static>, Range<usize>)> = Vec::new();
+        for (event, range) in events {
+            if let (Event::Text(next), Some((Event::Text(prev), prev_range))) =
+                (&event, out.last_mut())
+            {
+                if next.len() == range.len()
+                    && prev.len() == prev_range.len()
+                    && prev_range.end == range.start
+                {
+                    *prev = format!("{prev}{next}").into();
+                    prev_range.end = range.end;
+                    continue;
+                }
+            }
+            out.push((event, range));
+        }
+        out
+    }
+
     /// Collect (event-debug, original-slice) pairs.
     fn outline(text: &str) -> Vec<(String, String)> {
         parse_events(text, true, false, false)
@@ -611,7 +721,7 @@ pub(crate) mod tests {
         // No LaTeX pairs: identical output to a direct parse.
         assert_eq!(
             parse_events("plain $x$ text", true, false, false),
-            parse_owned("plain $x$ text", true, false, false)
+            parse_stream("plain $x$ text".into(), true, false, false).to_owned_events()
         );
     }
 
@@ -669,6 +779,99 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// Texts whose prose pulldown-cmark hands over in pieces, for the
+    /// coalescer to join by slicing the source or into a new `String`.
+    fn joining_texts() -> Vec<String> {
+        [
+            // Pieces that are all the source: one slice.
+            "Call read_config_file at https://en.wikipedia.org/wiki/Foo_(bar) [no link] 3 < 4 & 5\n",
+            // Entities that decode to as many bytes as they take, beside
+            // ones that do not.
+            "a&acE;b and x&nGg;y, then &amp; and &#124; and &nang;_z\n",
+            // Backslash escapes leave gaps.
+            "snake\\_case and a\\*b_c\n",
+            // Code block lines: CRLF, tabs in a list item's indented code.
+            "- item\n\n  \t\tcode\tline_a\r\n  \t\tmore_code\r\n\n```\nfence_d\r\nx_y\n```\n",
+            // Wikilinks that stay text, beside prose and a link.
+            "The matrix [[1, 2], [3, 4]] and [[a]b]] or [[ok]] x_y and [[n|l_b]]_c\n",
+            // LaTeX delimiters: parsed from the rewritten copy.
+            "Before \\(a_b\\) mid_dle &acE;_q \\[x\\] after_word end\n\n| a_b | \\(c\\) d_e |\n|---|---|\n",
+            "---\ntitle: x_y\n---\n\nfront_matter then_text\n",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    #[test]
+    fn stream_matches_the_owned_parse() {
+        // Devlog 226: the same events and ranges as the owned parse, every
+        // text compared as a string.
+        let mut texts = equivalence_corpus();
+        texts.extend(joining_texts());
+        texts.push(joining_texts().concat().repeat(40));
+        for text in &texts {
+            for flags in 0..8 {
+                let (math, frontmatter, wikilinks) =
+                    (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                let stream = super::parse_events(text, math, frontmatter, wikilinks);
+                let owned = owned_parse_events(text, math, frontmatter, wikilinks);
+                assert_eq!(
+                    stream.events(),
+                    owned.as_slice(),
+                    "math {math}, frontmatter {frontmatter}, wikilinks {wikilinks}: {text:?}"
+                );
+            }
+        }
+    }
+
+    /// The texts of `stream`, with whether each borrows its parsed source.
+    fn stream_texts(stream: &EventStream) -> Vec<(String, Range<usize>, bool)> {
+        let source = stream.source().as_bytes().as_ptr_range();
+        stream
+            .events()
+            .iter()
+            .filter_map(|(event, range)| match event {
+                Event::Text(text) => Some((
+                    text.to_string(),
+                    range.clone(),
+                    matches!(text, CowStr::Borrowed(piece)
+                        if source.contains(&piece.as_ptr()) && !piece.is_empty()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn joined_prose_borrows_from_the_parsed_source() {
+        // Pieces of one run of prose become one slice of the source, which
+        // holds the text as parsed, while the ranges point into `text`.
+        let text = "Call read_config_file at https://en.wikipedia.org/wiki/Foo_(bar) now\n";
+        for math in [false, true] {
+            let texts = stream_texts(&super::parse_events(text, math, true, true));
+            assert_eq!(
+                texts,
+                [(text.trim_end().to_owned(), 0..text.len() - 1, true)],
+                "math {math}"
+            );
+        }
+        // Rewritten LaTeX delimiters: the slices come from the rewritten
+        // copy, the ranges are the original's.
+        let text = "Call read_config_file \\(x_y\\) then snake_case_name\n";
+        let stream = super::parse_events(text, true, false, false);
+        assert_ne!(stream.source(), text, "the rewritten copy");
+        let texts = stream_texts(&stream);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        for (piece, range, borrowed) in &texts {
+            assert!(borrowed, "{piece:?}");
+            assert_eq!(piece, &text[range.clone()]);
+        }
+        // An entity as long as its source joins its neighbours as a new
+        // String holding what it decodes to.
+        let texts = stream_texts(&super::parse_events("a&acE;b c_d\n", false, false, false));
+        assert_eq!(texts, [("a\u{223E}\u{0333}b c_d".to_owned(), 0..11, false)]);
     }
 
     /// `unprotected_runs` as it was before devlog 222: every protected range
@@ -788,7 +991,6 @@ pub(crate) mod tests {
     fn parse_events_breakdown_on_a_large_document() {
         // Devlog 224: where `parse_events` spends the time pulldown-cmark
         // itself does not, on a 3 MB document.
-        use pulldown_cmark::CowStr;
         use std::time::Instant;
         type Owned = Vec<(Event<'static>, Range<usize>)>;
         // The fastest of three builds; the values are dropped untimed.
@@ -819,11 +1021,11 @@ pub(crate) mod tests {
             events
         });
         let (settled, _) = best(|| super::super::wikilinks::settle_wikilinks(owned()).count());
-        let (coalesced, _) = best(|| coalesce_adjacent_text(owned()));
-        let (whole, events) = best(|| parse_events(&doc, true, true, true));
+        let (coalesced, _) = best(|| owned_coalesce(owned()));
+        let (whole, events) = best(|| super::parse_events(&doc, true, true, true));
         let dropped = (0..3)
             .map(|_| {
-                let events = parse_events(&doc, true, true, true);
+                let events = super::parse_events(&doc, true, true, true);
                 let start = Instant::now();
                 drop(events);
                 start.elapsed().as_secs_f64() * 1000.0
@@ -844,7 +1046,7 @@ pub(crate) mod tests {
         let joiny_owned =
             || parse_with_front_matter(&joiny, options).map(|(e, r)| (e.into_static(), r));
         let (joiny_grown, joiny_raw) = best(|| joiny_owned().collect::<Owned>());
-        let (joiny_coalesced, joiny_events) = best(|| coalesce_adjacent_text(joiny_owned()));
+        let (joiny_coalesced, joiny_events) = best(|| owned_coalesce(joiny_owned()));
         eprintln!(
             "join-heavy {} bytes: {} events from pulldown, {} after coalescing; collected \
              {joiny_grown:.1} ms, coalesced {joiny_coalesced:.1} ms",
@@ -856,10 +1058,12 @@ pub(crate) mod tests {
         let (wikilinks, _) =
             best(|| super::super::wikilinks::wikilink_destinations(&with_link, true, true));
         let texts = events
+            .events()
             .iter()
             .filter(|(e, _)| matches!(e, Event::Text(_)))
             .count();
         let boxed = events
+            .events()
             .iter()
             .filter(|(e, _)| matches!(e, Event::Text(CowStr::Boxed(_))))
             .count();
@@ -877,5 +1081,81 @@ pub(crate) mod tests {
              {whole:.1}; dropping its stream {dropped:.1}; wikilink_destinations \
              {wikilinks:.1} ms"
         );
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p egui_commonmark_extended --features math --lib -- --ignored --nocapture borrowed_stream_cost"]
+    fn borrowed_stream_cost_on_a_large_document() {
+        // Devlog 226: `parse_events` building a stream that borrows its texts,
+        // against the owned parse it replaced, each with the drop of its
+        // result.
+        use std::time::Instant;
+        fn ms(start: Instant) -> f64 {
+            start.elapsed().as_secs_f64() * 1000.0
+        }
+        let mut joiny = String::with_capacity(3_004_096);
+        let mut i = 0;
+        while joiny.len() < 3_000_000 {
+            i += 1;
+            joiny.push_str(&format!(
+                "Call read_config_file_{i} then write_out_buf_{i}, see \
+                 https://en.wikipedia.org/wiki/Foo_(bar)_{i} [not a link] and 3 < 4 & 5 > 2 \
+                 for case_{i}_a and case_{i}_b.\n\n"
+            ));
+        }
+        let documents = [
+            (
+                "1 MB",
+                crate::parsers::pulldown::tests::large_document(1_000_000),
+            ),
+            (
+                "3 MB",
+                crate::parsers::pulldown::tests::large_document(3_000_000),
+            ),
+            ("3 MB join-heavy", joiny),
+        ];
+        for (name, doc) in &documents {
+            // Best of five each, build and drop timed apart; the two
+            // alternate so neither always runs after the other.
+            let (mut owned_build, mut owned_drop) = (f64::INFINITY, f64::INFINITY);
+            let (mut stream_build, mut stream_drop) = (f64::INFINITY, f64::INFINITY);
+            let mut counts = (0, 0, 0);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let events = owned_parse_events(doc, true, true, true);
+                owned_build = owned_build.min(ms(start));
+                let start = Instant::now();
+                drop(events);
+                owned_drop = owned_drop.min(ms(start));
+
+                let start = Instant::now();
+                let stream = super::parse_events(doc, true, true, true);
+                stream_build = stream_build.min(ms(start));
+                let texts = stream
+                    .events()
+                    .iter()
+                    .filter(|(e, _)| matches!(e, Event::Text(_)));
+                counts = (
+                    stream.len(),
+                    texts.clone().count(),
+                    texts
+                        .filter(|(e, _)| matches!(e, Event::Text(CowStr::Boxed(_))))
+                        .count(),
+                );
+                let start = Instant::now();
+                drop(stream);
+                stream_drop = stream_drop.min(ms(start));
+            }
+            let (events, texts, boxed) = counts;
+            eprintln!(
+                "{name} ({} bytes, {events} events, {texts} texts, {boxed} boxed): owned \
+                 {owned_build:.1} + drop {owned_drop:.1} = {:.1} ms; stream {stream_build:.1} \
+                 + drop {stream_drop:.1} = {:.1} ms; saved {:.1} ms",
+                doc.len(),
+                owned_build + owned_drop,
+                stream_build + stream_drop,
+                owned_build + owned_drop - stream_build - stream_drop,
+            );
+        }
     }
 }

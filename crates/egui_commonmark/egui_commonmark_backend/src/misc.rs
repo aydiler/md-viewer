@@ -4189,7 +4189,7 @@ impl CommonMarkCache {
     pub fn record_image_gallery(&mut self, uri: &str, options: &CommonMarkOptions) {
         self.clicked_image_gallery = self.cached_events.as_ref().and_then(|(_, events)| {
             image_gallery(
-                events.iter().filter_map(|(event, _)| match event {
+                events.events().iter().filter_map(|(event, _)| match event {
                     pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
                         dest_url, ..
                     }) => Some(dest_url.as_ref()),
@@ -4603,14 +4603,15 @@ impl CommonMarkCache {
         self.cached_events.as_ref().map(|(hash, _)| *hash)
     }
 
-    /// Get cached parsed events if the content hash matches.
+    /// Get cached parsed events if the content hash matches. Their texts may
+    /// borrow from the cached stream's source (devlog 226).
     pub fn get_cached_events(
         &self,
         content_hash: u64,
-    ) -> Option<&[(pulldown_cmark::Event<'static>, std::ops::Range<usize>)]> {
+    ) -> Option<&[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)]> {
         self.cached_events.as_ref().and_then(|(hash, events)| {
             if *hash == content_hash {
-                Some(events.as_slice())
+                Some(events.events())
             } else {
                 None
             }
@@ -4624,7 +4625,10 @@ impl CommonMarkCache {
         events: Vec<(pulldown_cmark::Event<'static>, std::ops::Range<usize>)>,
     ) {
         self.forget_parsed_tables_unless(content_hash);
-        self.cached_events = Some((content_hash, std::sync::Arc::new(events)));
+        self.cached_events = Some((
+            content_hash,
+            std::sync::Arc::new(crate::pulldown::EventStream::from_owned(events)),
+        ));
     }
 
     /// The cached events for `content_hash` as a shared handle, so a scroll
@@ -4679,15 +4683,15 @@ impl CommonMarkCache {
 
     /// Move the cached events for `content_hash` out of the cache, so a pass
     /// can iterate them by reference while it holds the cache mutably. Put
-    /// them back with [`Self::set_cached_events`].
+    /// them back with [`Self::set_cached_events`]. They come out as owned
+    /// copies, since the stream's texts borrow from its source (devlog 226);
+    /// [`Self::cached_events_shared`] gives the stream itself.
     pub fn take_cached_events(
         &mut self,
         content_hash: u64,
     ) -> Option<Vec<(pulldown_cmark::Event<'static>, std::ops::Range<usize>)>> {
         match self.cached_events.take() {
-            Some((hash, events)) if hash == content_hash => {
-                Some(std::sync::Arc::try_unwrap(events).unwrap_or_else(|shared| (*shared).clone()))
-            }
+            Some((hash, events)) if hash == content_hash => Some(events.to_owned_events()),
             other => {
                 self.cached_events = other;
                 None

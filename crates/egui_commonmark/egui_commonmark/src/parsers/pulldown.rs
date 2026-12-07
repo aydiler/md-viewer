@@ -4597,15 +4597,16 @@ impl CommonMarkViewerInternal {
         // LaTeX-style \(...\) / \[...\] support (#60): delimiters are
         // rewritten pre-parse on an in-memory copy and ranges are mapped
         // back, so they stay valid against the original text.
-        let owned_events: Vec<(pulldown_cmark::Event<'static>, Range<usize>)> =
-            super::latex_delimiters::parse_events(
-                text,
-                math_enabled,
-                options.render_frontmatter,
-                options.wikilinks,
-            );
+        // The events borrow their texts from the stream's own copy of the
+        // text (devlog 226).
+        let stream = super::latex_delimiters::parse_events(
+            text,
+            math_enabled,
+            options.render_frontmatter,
+            options.wikilinks,
+        );
         let indexes = stream_indexes(
-            &owned_events,
+            stream.events(),
             text,
             options.details,
             options.heading_folding,
@@ -4614,7 +4615,7 @@ impl CommonMarkViewerInternal {
         cache.set_alert_quote_starts(indexes.alerts);
         cache.set_details(indexes.details);
         cache.set_footnotes(indexes.footnotes);
-        let events = std::sync::Arc::new(owned_events);
+        let events = std::sync::Arc::new(stream);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
     }
@@ -5029,7 +5030,7 @@ impl CommonMarkViewerInternal {
                 // Iterate the cached events by reference and clone them one at a
                 // time; the whole stream used to be copied here with `to_vec`.
                 let event_count = events_data.len();
-                let mut events = SharedEvents::new(&events_data, 0, event_count).peekable();
+                let mut events = SharedEvents::new(events_data.events(), 0, event_count).peekable();
                 let frontier = self.run_events(
                     ui,
                     &mut events,
@@ -5239,7 +5240,7 @@ impl CommonMarkViewerInternal {
             let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
             let event_count = events_data.len();
             let start = frontier.event_index.min(event_count);
-            let mut events = SharedEvents::new(&events_data, start, event_count).peekable();
+            let mut events = SharedEvents::new(events_data.events(), start, event_count).peekable();
             let next = measurer.run_events(
                 &mut child,
                 &mut events,
@@ -5835,9 +5836,12 @@ impl CommonMarkViewerInternal {
                     }
 
                     let (slice_events, slice_range) = &events_range;
-                    let mut events =
-                        SharedEvents::new(slice_events, slice_range.start, slice_range.end)
-                            .peekable();
+                    let mut events = SharedEvents::new(
+                        slice_events.events(),
+                        slice_range.start,
+                        slice_range.end,
+                    )
+                    .peekable();
 
                     while let Some((index, (event, src_span))) = events.next() {
                         if events.peek().is_none() {
@@ -5882,6 +5886,7 @@ impl CommonMarkViewerInternal {
                 let at_end = sc.measure_frontier.is_none()
                     && blocks.last().is_some_and(|block| {
                         sc.events
+                            .events()
                             .last()
                             .is_some_and(|(_, span)| span.end <= block.source.end)
                     });
@@ -9040,21 +9045,22 @@ pub(crate) mod tests {
             let rewrites = best(&mut || {
                 std::hint::black_box(super::super::latex_delimiters::find_rewrites(&text));
             });
-            let mut events = Vec::new();
+            let mut stream = egui_commonmark_backend_extended::pulldown::EventStream::default();
             let parse = best(&mut || {
-                events = super::super::latex_delimiters::parse_events(&text, true, true, true);
+                stream = super::super::latex_delimiters::parse_events(&text, true, true, true);
             });
+            let events = stream.events();
             let rtl = best(&mut || {
-                std::hint::black_box(rtl_block_starts(&events));
+                std::hint::black_box(rtl_block_starts(events));
             });
             let alerts = best(&mut || {
-                std::hint::black_box(alert_quote_starts(&events));
+                std::hint::black_box(alert_quote_starts(events));
             });
             let folding = best(&mut || {
-                std::hint::black_box(details::folding_map(&events, &text, true, true));
+                std::hint::black_box(details::folding_map(events, &text, true, true));
             });
             let footnotes = best(&mut || {
-                std::hint::black_box(misc::footnote_index(&events));
+                std::hint::black_box(misc::footnote_index(events));
             });
             let options = CommonMarkOptions {
                 render_frontmatter: true,
@@ -9112,12 +9118,13 @@ pub(crate) mod tests {
         texts.push(large_document(300_000));
         let mut found = (0, 0, 0, 0);
         for text in &texts {
-            let events = super::super::latex_delimiters::parse_events(text, true, true, true);
+            let stream = super::super::latex_delimiters::parse_events(text, true, true, true);
+            let events = stream.events();
             for (details, headings) in [(false, false), (true, false), (false, true), (true, true)]
             {
-                let row = walk_in_a_row(&events, text, details, headings);
+                let row = walk_in_a_row(events, text, details, headings);
                 assert_eq!(
-                    walk_on_threads(&events, text, details, headings),
+                    walk_on_threads(events, text, details, headings),
                     row,
                     "details {details}, headings {headings}: {:?}",
                     text.get(..80)
@@ -9142,7 +9149,8 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn only_a_large_stream_is_walked_on_threads() {
         let text: String = (0..400).map(indexed_text).collect();
-        let events = super::super::latex_delimiters::parse_events(&text, true, true, true);
+        let stream = super::super::latex_delimiters::parse_events(&text, true, true, true);
+        let events = stream.events();
         assert!(
             events.len() > THREADED_WALK_EVENTS,
             "{} events",
@@ -9190,21 +9198,22 @@ pub(crate) mod tests {
         };
         for bytes in [300_000, 1_000_000, 3_000_000] {
             let text = large_document(bytes);
-            let events = super::super::latex_delimiters::parse_events(&text, true, true, true);
+            let stream = super::super::latex_delimiters::parse_events(&text, true, true, true);
+            let events = stream.events();
             let in_a_row = best(&mut || {
                 std::hint::black_box((
-                    rtl_block_starts(&events),
-                    alert_quote_starts(&events),
-                    details::folding_map(&events, &text, true, true),
-                    misc::footnote_index(&events),
+                    rtl_block_starts(events),
+                    alert_quote_starts(events),
+                    details::folding_map(events, &text, true, true),
+                    misc::footnote_index(events),
                 ));
             });
             let threaded = best(&mut || {
                 std::hint::black_box(std::thread::scope(|scope| {
-                    let rtl = scope.spawn(|| rtl_block_starts(&events));
-                    let alerts = scope.spawn(|| alert_quote_starts(&events));
-                    let footnotes = scope.spawn(|| misc::footnote_index(&events));
-                    let folding = details::folding_map(&events, &text, true, true);
+                    let rtl = scope.spawn(|| rtl_block_starts(events));
+                    let alerts = scope.spawn(|| alert_quote_starts(events));
+                    let footnotes = scope.spawn(|| misc::footnote_index(events));
+                    let folding = details::folding_map(events, &text, true, true);
                     (
                         rtl.join().expect("rtl walk"),
                         alerts.join().expect("alert walk"),
@@ -11294,6 +11303,7 @@ pub(crate) mod tests {
             );
             assert!(
                 scrolled_after
+                    .events()
                     .iter()
                     .any(|(event, _)| matches!(event, Event::Text(text) if text.as_ref() == "Two")),
                 "the scroll cache still holds the old document"
@@ -11335,7 +11345,7 @@ pub(crate) mod tests {
             assert!(sc.page_size.is_some_and(|size| size.y > 0.0));
             assert!(!sc.split_points.is_empty());
             for (index, _, _) in &sc.split_points {
-                if let Some((event, _)) = sc.events.get(*index) {
+                if let Some((event, _)) = sc.events.events().get(*index) {
                     assert!(
                         !matches!(event, Event::End(_)),
                         "split resumed at an unmatched End event: {event:?}"
@@ -11344,6 +11354,7 @@ pub(crate) mod tests {
             }
             let table_end_index = sc
                 .events
+                .events()
                 .iter()
                 .position(|(event, _)| matches!(event, Event::End(pulldown_cmark::TagEnd::Table)))
                 .expect("fixture contains a table end");
@@ -11881,7 +11892,8 @@ pub(crate) mod tests {
         let active_range = active_start..active_start + "ACTIVE_TABLE_MATCH".len();
         let heading_source_start =
             crate::parsers::latex_delimiters::parse_events(markdown, false, false, false)
-                .into_iter()
+                .events()
+                .iter()
                 .find_map(|(event, range)| {
                     matches!(event, Event::Start(Tag::Heading { .. })).then_some(range.start)
                 })
