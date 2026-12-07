@@ -1,9 +1,9 @@
 # Perf: Split mode parses the edited text on a background thread
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `perf/split-parse-thread`
 **Date:** 2026-12-07
-**Lines Changed:** TBD
+**Lines Changed:** +159 / -22 of code and +162 of tests in `src/main.rs`; ARCHITECTURE
 
 ## Summary
 
@@ -77,7 +77,11 @@ The thread sends its result first and calls `ctx.request_repaint()` after, as `u
   - the pause path waiting for one;
   - no repaint.
 - Scroll and visual guards pass.
-- Typing guard and a real-app check in Split: pending.
+- Typing guard (release build): pass. In all four scenarios the save lands 0.13–0.26 s after the last key (limit 0.8 s).
+- Real app on Xvfb, Split mode on a 1 MB document:
+  - typing `## Fresh heading zebra` and a line under it adds the outline row, and the word count goes from 193,708 to 193,714;
+  - the find bar counts `zebra` 1 / 2;
+  - typing one more `zebra` into the title takes it to 1 / 3 and renames the outline row.
 
 ## Future Improvements
 
