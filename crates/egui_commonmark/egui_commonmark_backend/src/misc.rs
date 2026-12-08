@@ -4277,6 +4277,10 @@ impl CommonMarkCache {
         }
         let anchor = sc.anchor.take();
         let restored = sc.parked.take().filter(|_| restore);
+        // The reader's place (md-viewer devlog 231) goes with its layout: the
+        // pane's scroll offset is in the place's coordinates, and without it
+        // would land far past the measured part, which the pass would then
+        // measure to at once.
         let current = crate::pulldown::ParkedLayout {
             layout: std::mem::take(sc),
             header_positions: std::mem::take(&mut self.header_positions),
@@ -4391,6 +4395,9 @@ impl CommonMarkCache {
     /// `ys`, in document order, each with its source range and content y
     /// span (blocks as in [`measured_block_top`](Self::measured_block_top)).
     /// Empty without a measured layout; nothing past the measured part.
+    /// While the viewer shows a place laid out ahead of the measurement
+    /// ([`shows_place_ahead`](Self::shows_place_ahead)), the blocks are the
+    /// place's, in the view's coordinates.
     pub fn measured_blocks(
         &self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
@@ -4398,14 +4405,15 @@ impl CommonMarkCache {
     ) -> Vec<crate::pulldown::MeasuredBlock> {
         self.scroll
             .get(&egui::Id::unique(source_id))
-            .map(|sc| sc.measured_blocks(ys))
+            .map(|sc| sc.view_layout().measured_blocks(ys))
             .unwrap_or_default()
     }
 
     /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows or
     /// a code block's lines in its place, once its layout recorded them: the units a
     /// [`ScrollAnchor`](crate::pulldown::ScrollAnchor) keeps (md-viewer
-    /// devlog 157).
+    /// devlog 157). Like the blocks, the units of a place shown ahead of the
+    /// measurement while there is one (devlog 231).
     pub fn measured_units(
         &self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
@@ -4413,8 +4421,40 @@ impl CommonMarkCache {
     ) -> Vec<crate::pulldown::MeasuredBlock> {
         self.scroll
             .get(&egui::Id::unique(source_id))
-            .map(|sc| sc.measured_units(ys))
+            .map(|sc| sc.view_layout().measured_units(ys))
             .unwrap_or_default()
+    }
+
+    /// Whether a scrollable viewer shows the reader's place laid out ahead
+    /// of the measurement from the top (md-viewer devlog 231). Its offset
+    /// and [`measured_units`](Self::measured_units) are then the place's,
+    /// while heading positions, [`measured_unit_top`](Self::measured_unit_top)
+    /// and [`measured_source_end`](Self::measured_source_end) stay the
+    /// measured layout's: a jump there waits for the measurement, which
+    /// takes the view out of the place when it gets there.
+    pub fn shows_place_ahead(&self, source_id: impl std::hash::Hash + std::fmt::Debug) -> bool {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .is_some_and(|sc| sc.place.is_some())
+    }
+
+    /// The source bytes of the closed `<details>` body or folded section
+    /// that hides `offset` in a scrollable viewer, outermost, or `None`
+    /// when the offset is shown (devlog 152, 195).
+    pub fn closed_range_at(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        offset: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let closed = &self
+            .scroll
+            .get(&egui::Id::unique(source_id))?
+            .details_closed;
+        let after = closed.partition_point(|range| range.start <= offset);
+        closed[..after]
+            .last()
+            .filter(|range| range.contains(&offset))
+            .cloned()
     }
 
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook
@@ -4982,6 +5022,17 @@ pub fn scroll_cache<'a>(cache: &'a mut CommonMarkCache, id: &egui::Id) -> &'a mu
         cache.scroll.insert(*id, Default::default());
     }
     cache.scroll.get_mut(id).unwrap()
+}
+
+/// The layout a pass of viewer `id` records into: the place's for a pass
+/// that lays out the reader's place (md-viewer devlog 231), else the
+/// measured one.
+pub fn layout_cache<'a>(
+    cache: &'a mut CommonMarkCache,
+    id: &egui::Id,
+    place: bool,
+) -> &'a mut ScrollableCache {
+    scroll_cache(cache, id).layout_mut(place)
 }
 
 /// Should be called before any rendering

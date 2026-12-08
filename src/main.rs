@@ -1322,16 +1322,7 @@ fn active_heading(
     content_height: f32,
     bottom_slack: f32,
 ) -> ActiveHeading {
-    let max_scroll = content_height - viewport_height;
-    // A document that scrolls less than the slack must not start out with
-    // its last heading active.
-    let at_bottom = scroll_offset > 0.5 && scroll_offset + bottom_slack >= max_scroll;
-    let line = scroll_offset
-        + if at_bottom {
-            viewport_height
-        } else {
-            OUTLINE_READING_LINE
-        };
+    let line = reading_line(scroll_offset, viewport_height, content_height, bottom_slack);
     let mut lookups = 0;
     let mut known = false;
     let mut found = None;
@@ -1371,6 +1362,55 @@ fn active_heading(
         None if known => ActiveHeading::BeforeFirst,
         None => ActiveHeading::Unknown,
     }
+}
+
+/// The content y the outline reads the active heading at: `OUTLINE_READING_LINE`
+/// below the pane top, or at the bottom (the view has left the top and at most
+/// `bottom_slack` of scroll range is left) the pane's bottom edge.
+fn reading_line(
+    scroll_offset: f32,
+    viewport_height: f32,
+    content_height: f32,
+    bottom_slack: f32,
+) -> f32 {
+    let max_scroll = content_height - viewport_height;
+    // A document that scrolls less than the slack must not start out with
+    // its last heading active.
+    let at_bottom = scroll_offset > 0.5 && scroll_offset + bottom_slack >= max_scroll;
+    scroll_offset
+        + if at_bottom {
+            viewport_height
+        } else {
+            OUTLINE_READING_LINE
+        }
+}
+
+/// The active heading while the preview shows the reader's place laid out
+/// ahead of the measurement (devlog 231). The place records no heading
+/// positions and its offsets are its own, so the heading is the last one
+/// starting at or before `source`, the text on the reading line, that is
+/// drawn: `closed(offset)` gives the closed `<details>` body or folded
+/// section hiding an offset, whose headings the renderer never draws.
+/// `None` (no text measured on the line) keeps the current highlight.
+fn active_heading_by_source(
+    headers: &[Header],
+    source: Option<usize>,
+    closed: impl Fn(usize) -> Option<std::ops::Range<usize>>,
+) -> ActiveHeading {
+    let Some(source) = source else {
+        return ActiveHeading::Unknown;
+    };
+    let mut end = headers.partition_point(|header| header.source_start <= source);
+    while let Some(i) = end.checked_sub(1) {
+        match closed(headers[i].source_start) {
+            // Every heading in the hidden range is hidden: go on before it.
+            Some(range) => {
+                end = headers.partition_point(|header| header.source_start < range.start)
+            }
+            None => return ActiveHeading::At(i),
+        }
+    }
+    ActiveHeading::BeforeFirst
 }
 
 /// The outline row that shows heading `index`: its own row, or the row of the
@@ -4063,6 +4103,10 @@ struct Tab {
     /// each pane's text (`keep_split_places`, devlog 216). `None` until
     /// Split mode draws.
     split_widths: Option<(f32, f32)>,
+    /// Preview mode's pane width and zoom factor in the last frame it drew,
+    /// so an anchor still landing when either changes goes on under the new
+    /// layout (`keep_preview_anchor`, devlog 231).
+    preview_geometry: Option<(f32, f32)>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -4380,6 +4424,7 @@ impl Tab {
             split_edited_at: None,
 
             split_widths: None,
+            preview_geometry: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -4633,6 +4678,27 @@ impl Tab {
             }
         }
         (editor_width, preview_width) != (last_editor, last_preview)
+    }
+
+    /// Preview mode, before the preview's pass (devlog 231): an anchor the
+    /// app holds for the preview (End followed, or a zoom step, Fold All,
+    /// Back/Forward, a bookmark or a restored place still landing) goes on
+    /// when the pane is now `width` wide at `zoom` and was not last frame.
+    /// The viewer releases an anchor set under another layout, and then
+    /// measured the new layout down to the old offset at once, which lands
+    /// on other text: a zoom keeps End's anchor, so zooming while End is
+    /// followed froze the window and left the end. So the viewer's anchor
+    /// state is reset, and the anchor is a fresh one under the new layout,
+    /// as in Split (`keep_split_places`). Returns whether either changed.
+    fn keep_preview_anchor(&mut self, width: f32, zoom: f32) -> bool {
+        let changed = self
+            .preview_geometry
+            .replace((width, zoom))
+            .is_some_and(|last| last != (width, zoom));
+        if changed && self.reload_anchor.is_some() {
+            self.cache.reset_scroll_anchor(self.id);
+        }
+        changed
     }
 
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
@@ -5223,7 +5289,9 @@ impl Tab {
     /// position and recorded heading positions (devlog 145). Called after the
     /// document pass with the body text's line height; returns whether the
     /// heading changed. While no position is known, as right after a reload,
-    /// the previous heading stays.
+    /// the previous heading stays. While the preview shows the reader's
+    /// place ahead of the measurement, the text on the reading line decides
+    /// (`active_heading_by_source`, devlog 231).
     fn update_active_header(&mut self, body_line_height: f32) -> bool {
         // A heading the reader jumped to stays active until they scroll away
         // from where the jump landed.
@@ -5253,20 +5321,42 @@ impl Tab {
             return changed;
         }
         let headers = &self.outline_headers;
-        // Headings before the end of the measured part have a position.
-        let measured = match self.cache.measured_source_end(self.id) {
-            Some(end) => headers.partition_point(|header| header.source_start < end),
-            None => headers.len(),
-        };
         let cache = &self.cache;
-        let active = match active_heading(
-            measured,
-            |i| cache.get_header_position(&header_position_key(headers[i].source_start)),
-            self.scroll_offset,
-            self.last_viewport_height,
-            self.last_content_height,
-            OUTLINE_BOTTOM_BODY_LINES * body_line_height,
-        ) {
+        let bottom_slack = OUTLINE_BOTTOM_BODY_LINES * body_line_height;
+        let found = if cache.shows_place_ahead(self.id) {
+            // The place's offsets are its own and it records no heading
+            // positions: go by the source of the text on the reading line.
+            let line = reading_line(
+                self.scroll_offset,
+                self.last_viewport_height,
+                self.last_content_height,
+                bottom_slack,
+            );
+            let source = cache
+                .measured_units(self.id, self.scroll_offset..line + 1.0)
+                .iter()
+                .rev()
+                .find(|unit| unit.top <= line)
+                .map(|unit| unit.source.start);
+            active_heading_by_source(headers, source, |offset| {
+                cache.closed_range_at(self.id, offset)
+            })
+        } else {
+            // Headings before the end of the measured part have a position.
+            let measured = match cache.measured_source_end(self.id) {
+                Some(end) => headers.partition_point(|header| header.source_start < end),
+                None => headers.len(),
+            };
+            active_heading(
+                measured,
+                |i| cache.get_header_position(&header_position_key(headers[i].source_start)),
+                self.scroll_offset,
+                self.last_viewport_height,
+                self.last_content_height,
+                bottom_slack,
+            )
+        };
+        let active = match found {
             ActiveHeading::Unknown => self.active_header.filter(|&i| i < headers.len()),
             ActiveHeading::BeforeFirst => None,
             ActiveHeading::At(i) => Some(i),
@@ -11253,6 +11343,10 @@ impl MarkdownApp {
                 if split {
                     // A pane whose width changed keeps its text.
                     tab.keep_split_places(editor_rect.width(), preview_rect.width());
+                } else if mode == ViewMode::Preview {
+                    // An anchor the app holds goes on under a new width or
+                    // zoom.
+                    tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
                 }
                 // Split mode: the pane the reader points at or scrolls with
                 // leads the scroll sync (devlog 213). Only input moves the
@@ -17743,6 +17837,48 @@ mod tests {
     }
 
     #[test]
+    fn in_the_place_the_active_heading_goes_by_source() {
+        // Devlog 231: while the preview shows the reader's place ahead of
+        // the measurement, the heading is the last drawn one at or before
+        // the text on the reading line.
+        let text = "# T\n\nIntro.\n\n## A\n\nA text.\n\n<details>\n\n## Hidden\n\nBody.\n\n\
+                    </details>\n\nAfter.\n\n## B\n\nB text.\n";
+        let headers = parse_headers(text).outline_headers;
+        let at = |needle: &str| Some(text.find(needle).unwrap());
+        let open = |_| None;
+        let by_source = |source, closed: &dyn Fn(usize) -> Option<std::ops::Range<usize>>| {
+            active_heading_by_source(&headers, source, closed)
+        };
+        assert_eq!(by_source(None, &open), ActiveHeading::Unknown);
+        assert_eq!(by_source(Some(0), &open), ActiveHeading::At(0));
+        assert_eq!(by_source(at("Intro."), &open), ActiveHeading::At(0));
+        // A heading's own text makes it active.
+        assert_eq!(by_source(at("## A"), &open), ActiveHeading::At(1));
+        assert_eq!(by_source(at("A text."), &open), ActiveHeading::At(1));
+        assert_eq!(by_source(at("After."), &open), ActiveHeading::At(2));
+        assert_eq!(by_source(at("B text."), &open), ActiveHeading::At(3));
+        // A closed `<details>` body: its heading is never drawn.
+        let body = text.find("\n\n## Hidden").unwrap()..text.find("</details>").unwrap();
+        let closed = |offset: usize| body.contains(&offset).then(|| body.clone());
+        assert_eq!(by_source(at("After."), &closed), ActiveHeading::At(1));
+        assert_eq!(by_source(at("B text."), &closed), ActiveHeading::At(3));
+        // Text before the first heading.
+        let untitled = parse_headers("Lead.\n\n## A\n").outline_headers;
+        assert_eq!(
+            active_heading_by_source(&untitled, Some(0), |_| None),
+            ActiveHeading::BeforeFirst
+        );
+        // Everything before the text hidden: nothing is active.
+        let all = 0..text.find("After.").unwrap();
+        assert_eq!(
+            active_heading_by_source(&headers, at("After."), |offset| {
+                all.contains(&offset).then(|| all.clone())
+            }),
+            ActiveHeading::BeforeFirst
+        );
+    }
+
+    #[test]
     fn a_hidden_active_heading_lights_its_collapsed_ancestor() {
         // T, A, A1, A1a, B, B1
         let headers = parse_headers("# T\n## A\n### A1\n#### A1a\n## B\n### B1\n").outline_headers;
@@ -20845,6 +20981,30 @@ mod tests {
 
     /// `preview_pass` in a window of `size`.
     fn preview_pass_sized(ctx: &egui::Context, tab: &mut Tab, size: egui::Vec2) {
+        preview_pass_with(ctx, tab, size, None, false);
+    }
+
+    /// `preview_pass_sized` with md-viewer's folding (`with_folding`),
+    /// measuring `blocks` block boundaries per pass instead of the time
+    /// budget (`progressive_measure_blocks`), so a test knows how far the
+    /// measurement from the top gets (devlog 231).
+    fn preview_pass_measuring(
+        ctx: &egui::Context,
+        tab: &mut Tab,
+        size: egui::Vec2,
+        blocks: Option<usize>,
+    ) {
+        preview_pass_with(ctx, tab, size, blocks, true);
+    }
+
+    fn preview_pass_with(
+        ctx: &egui::Context,
+        tab: &mut Tab,
+        size: egui::Vec2,
+        blocks: Option<usize>,
+        folding: bool,
+    ) {
+        let path = tab.path.clone();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
@@ -20854,9 +21014,16 @@ mod tests {
             ctx.root_ui(|root| {
                 egui::CentralPanel::default().show(root, |ui| {
                     let (pending, measure_target) = tab.take_scroll_requests();
-                    let output = CommonMarkViewer::new()
+                    let viewer = CommonMarkViewer::new();
+                    let viewer = if folding {
+                        with_folding(viewer, &path)
+                    } else {
+                        viewer
+                    };
+                    let output = viewer
                         .default_width(Some(600))
                         .progressive_measure(true)
+                        .progressive_measure_blocks(blocks)
                         .content_version(tab.content_version)
                         .pending_scroll_offset(pending)
                         .measure_to_source(measure_target)
@@ -23357,6 +23524,261 @@ mod tests {
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
+    /// A document of `sections` sections under a title, each a heading and
+    /// four numbered paragraphs.
+    fn sectioned_document(sections: usize) -> String {
+        let mut text = String::from("# Report\n\n");
+        for section in 0..sections {
+            text += &format!("## Section {section}\n\n");
+            for paragraph in 0..4 {
+                text += &format!(
+                    "Paragraph {section}.{paragraph} has enough words in it to wrap \
+                     onto a second line in a pane this narrow, and then some more.\n\n"
+                );
+            }
+        }
+        text
+    }
+
+    /// The title of the tab's active outline heading.
+    fn active_title(tab: &Tab) -> Option<&str> {
+        tab.active_header
+            .map(|index| tab.outline_headers[index].title.as_str())
+    }
+
+    #[test]
+    fn entering_split_shows_the_place_at_once() {
+        // Devlog 231: the first entry into Split lays the narrow pane out
+        // anew. The preview shows the editor's text within two passes, laid
+        // out ahead of the measurement from the top, which goes on behind
+        // it and takes over with the text where it was.
+        let document = reload_test_folder("place-split-entry");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 400 has").unwrap();
+        let after = text.find("Paragraph 401 has").unwrap();
+        let ctx = egui::Context::default();
+        let (wide, narrow) = (egui::vec2(640.0, 400.0), egui::vec2(300.0, 400.0));
+        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
+
+        tab.set_view_mode(ViewMode::Split);
+        let top = place_editor(&ctx, &mut tab);
+        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
+        assert!(tab.sync_split_panes(true), "the preview follows");
+        for _ in 0..2 {
+            preview_pass_measuring(&ctx, &mut tab, narrow, Some(1));
+        }
+        assert!(tab.cache.shows_place_ahead(tab.id), "the place shows");
+        let measured = tab.cache.measured_source_end(tab.id).expect("measuring");
+        // The bootstrap pass measures 8 ms at least, two screens or more.
+        assert!(measured < reading / 4, "measured to {measured} only");
+        let (source, delta) = tab.preview_top().expect("a unit at the top");
+        assert!(
+            (reading..after).contains(&source),
+            "the preview shows Paragraph 400: {:?}",
+            &tab.content[source..source + 16]
+        );
+
+        // The measurement catches up; the text stays at the top.
+        let mut passes = 0;
+        while tab.cache.shows_place_ahead(tab.id) {
+            passes += 1;
+            assert!(passes < 200, "the measurement never took over");
+            preview_pass_measuring(&ctx, &mut tab, narrow, Some(32));
+            let (now, now_delta) = tab.preview_top().expect("a unit at the top");
+            assert_eq!(now, source, "pass {passes}: the top unit stays");
+            assert!(
+                (now_delta - delta).abs() <= 1.0,
+                "pass {passes}: {now_delta:.1} into it, was {delta:.1}"
+            );
+        }
+        assert!(
+            tab.cache
+                .measured_source_end(tab.id)
+                .is_none_or(|end| end > after),
+            "measured past the place"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_outline_follows_a_place_shown_ahead_of_the_measurement() {
+        // Devlog 231: the place records no heading positions and its offsets
+        // are its own, so the outline goes by the text on its reading line,
+        // and agrees with the measured layout once that takes over.
+        let document = reload_test_folder("place-outline");
+        // A closed `<details>` with a heading in it, above the reading
+        // place: the renderer never draws its heading.
+        let text = sectioned_document(150).replace(
+            "Paragraph 100.1 has",
+            "<details>\n<summary>More</summary>\n\n## Hidden notes\n\nHidden text.\n\n\
+             </details>\n\nParagraph 100.1 has",
+        );
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 100.2 has").unwrap();
+        let ctx = egui::Context::default();
+        let size = egui::vec2(640.0, 400.0);
+        let mut tab = Tab::new(document.clone()).unwrap();
+        // Back, a bookmark or a restored session opens the document there.
+        tab.go_to_place(Some(ReadingPlace {
+            source: reading,
+            delta: 0.0,
+        }));
+        let pass = |tab: &mut Tab, blocks| {
+            preview_pass_measuring(&ctx, tab, size, Some(blocks));
+            tab.update_active_header(tab.last_body_line_height);
+        };
+        for _ in 0..2 {
+            pass(&mut tab, 1);
+        }
+        assert!(tab.cache.shows_place_ahead(tab.id), "the place shows");
+        assert_eq!(active_title(&tab), Some("Section 100"));
+
+        // Three screens down, inside the place.
+        tab.pending_scroll_offset = Some(tab.scroll_offset + 1200.0);
+        pass(&mut tab, 1);
+        pass(&mut tab, 1);
+        assert!(tab.cache.shows_place_ahead(tab.id), "still the place");
+        let read = active_title(&tab).expect("a heading").to_owned();
+        let number: usize = read["Section ".len()..].parse().unwrap();
+        assert!(number > 102, "the outline followed to {read}");
+
+        let mut passes = 0;
+        while tab.cache.shows_place_ahead(tab.id) {
+            passes += 1;
+            assert!(passes < 200, "the measurement never took over");
+            pass(&mut tab, 32);
+        }
+        pass(&mut tab, 32);
+        assert_eq!(
+            active_title(&tab),
+            Some(read.as_str()),
+            "the measured layout agrees"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_back_step_taken_in_the_place_returns_there() {
+        // Devlog 231: the reading place a Back step keeps is the place's
+        // text, not whatever the measured layout has at that offset.
+        let document = reload_test_folder("place-back");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 400 has").unwrap();
+        let ctx = egui::Context::default();
+        let size = egui::vec2(640.0, 400.0);
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.go_to_place(Some(ReadingPlace {
+            source: reading,
+            delta: 0.0,
+        }));
+        for _ in 0..2 {
+            preview_pass_measuring(&ctx, &mut tab, size, Some(1));
+        }
+        tab.pending_scroll_offset = Some(tab.scroll_offset + 30.0);
+        for _ in 0..2 {
+            preview_pass_measuring(&ctx, &mut tab, size, Some(1));
+        }
+        assert!(tab.cache.shows_place_ahead(tab.id), "the place shows");
+        let here = tab.here();
+        let place = here.place.expect("a reading place");
+        assert!(
+            (reading..text.find("Paragraph 402 has").unwrap()).contains(&place.source),
+            "the place's text: {:?}",
+            &text[place.source..place.source + 16]
+        );
+
+        // A jump to the top, as an outline click makes one.
+        tab.push_history_step(here);
+        tab.pending_scroll_offset = Some(0.0);
+        for _ in 0..3 {
+            preview_pass_measuring(&ctx, &mut tab, size, Some(1));
+        }
+        assert!(!tab.cache.shows_place_ahead(tab.id), "the top is measured");
+        assert!(tab.scroll_offset < 1.0);
+
+        assert!(tab.navigate_back().unwrap());
+        for _ in 0..2 {
+            preview_pass_measuring(&ctx, &mut tab, size, Some(1));
+        }
+        let (source, delta) = tab.preview_top().expect("a unit at the top");
+        assert_eq!(source, place.source, "back at the place's text");
+        assert!(
+            (delta - place.delta).abs() <= 1.0,
+            "{delta:.1} into it, was {:.1}",
+            place.delta
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_zoom_while_end_is_followed_shows_the_end_at_once() {
+        // Devlog 231: a zoom keeps End's anchor (no zoom anchor while End is
+        // followed), and the zoom lays the document out anew. The viewer
+        // released an anchor set under the old layout and then measured the
+        // new one down to the old offset at once, which lands on other text.
+        // The anchor now goes on under the new layout, shown through a place
+        // laid out ahead of the measurement.
+        let document = reload_test_folder("zoom-end");
+        let text = large_document(300_000);
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let none = egui::Modifiers::NONE;
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_event(egui::Key::End, true, none),
+                key_event(egui::Key::End, false, none),
+            ],
+        );
+        // The end is on screen when the last unit in the pane ends the text.
+        let end = text.trim_end().len();
+        let shows_end = |tab: &Tab| {
+            let top = tab.scroll_offset;
+            tab.cache
+                .measured_units(tab.id, top..top + tab.last_viewport_height)
+                .last()
+                .is_some_and(|unit| unit.source.end + 8 >= end)
+        };
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let tab = &app.tabs[app.active_tab];
+        assert!(shows_end(tab), "End shows the end");
+        assert!(
+            tab.reload_anchor
+                .as_ref()
+                .is_some_and(|held| held.anchor == ScrollAnchor::End),
+            "End is followed"
+        );
+
+        app.set_zoom(1.25);
+        let mut place = false;
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+            let tab = &app.tabs[app.active_tab];
+            place |= ctx.zoom_factor() == 1.25 && tab.cache.shows_place_ahead(tab.id);
+        }
+        assert_eq!(ctx.zoom_factor(), 1.25);
+        let tab = &app.tabs[app.active_tab];
+        assert!(place, "the end is laid out ahead of the measurement");
+        assert!(shows_end(tab), "the end shows at the new zoom");
+        assert!(
+            tab.cache
+                .measured_source_end(tab.id)
+                .is_some_and(|measured| measured < end / 2),
+            "the measurement from the top goes on behind the place"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
     #[test]
     fn a_divider_drag_keeps_the_preview_layout_kept_for_preview() {
         // Devlog 230: dragging the divider gives Split's preview another
@@ -24013,9 +24435,11 @@ mod tests {
     /// One frame of the whole app in a 1200 × 800 window, as eframe runs it.
     fn app_frame(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
         let mut input = egui::RawInput {
+            // The window's size in points at the zoom of the moment, as
+            // egui-winit gives it.
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1200.0, 800.0),
+                egui::vec2(1200.0, 800.0) / ctx.zoom_factor(),
             )),
             events,
             ..Default::default()
