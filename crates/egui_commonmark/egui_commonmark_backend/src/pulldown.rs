@@ -185,6 +185,15 @@ pub struct ScrollableCache {
     /// from the top (md-viewer devlog 231). While it is `Some`, the view's
     /// offset is in its coordinates.
     pub place: Option<Box<PlaceLayout>>,
+    /// The event index and source start of every top-level block of
+    /// `events`, in order (md-viewer devlog 231): where a pass may start
+    /// with the renderer's state at its defaults. Built when a place first
+    /// needs it; reset with `events`.
+    pub top_level_starts: Option<std::sync::Arc<Vec<(usize, usize)>>>,
+    /// This layout starts at its first split point instead of the document's
+    /// top (a place layout, md-viewer devlog 231): nothing before that split
+    /// point is measured.
+    pub starts_at_first_split: bool,
 }
 
 /// The reader's place, laid out from a top-level block start at an estimated
@@ -201,12 +210,78 @@ pub struct PlaceLayout {
     pub start_index: usize,
     /// Source start of that block.
     pub start_src: usize,
-    /// Estimated content y of that block's start.
+    /// Estimated content y of that block's start: the top of the place.
     pub origin_y: f32,
-    /// The offset in the measured layout that shows what the view shows
-    /// now, found once the measurement reached it: the next pass applies it
-    /// and drops the place.
-    pub pending_exit: Option<f32>,
+    /// A move of the view's coordinates that the next pass makes, before
+    /// anything reads them: the place and the offset move together, so the
+    /// text on screen stays put.
+    pub pending: Option<PlaceMove>,
+    /// Whether the view's offset is in the place's coordinates yet: the
+    /// pass that lays a place out still started in the measured layout's,
+    /// and the next one enters it with the anchor's move.
+    pub entered: bool,
+    /// Whether the measurement from the top has reached the place's start
+    /// and the place was moved to where the measurement put it: its
+    /// coordinates are then the measured layout's, up to the rounding of a
+    /// block or two laid out at another pixel phase.
+    pub aligned: bool,
+}
+
+/// A move of a place's view (md-viewer devlog 231), made at the start of the
+/// next pass: every content y, the view's offset with it, moves by `by`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceMove {
+    pub by: f32,
+    /// The view leaves the place for the measured layout: `by` takes the
+    /// place's coordinates to the measured layout's, and the place goes.
+    pub exit: bool,
+    /// The place was moved to where the measurement put its start.
+    pub aligns: bool,
+}
+
+impl PlaceLayout {
+    /// A place starting at top-level block `start_index` (source start
+    /// `start_src`) at content y `origin_y`, in a column `width` wide, for
+    /// the measured layout `main`.
+    pub fn new(
+        main: &ScrollableCache,
+        start_index: usize,
+        start_src: usize,
+        origin_y: f32,
+        width: f32,
+    ) -> Self {
+        let origin = Pos2::new(0.0, origin_y);
+        let layout = ScrollableCache {
+            available_size: main.available_size,
+            page_size: Some(Vec2::new(width, origin_y)),
+            split_points: vec![(start_index, origin, origin)],
+            events: std::sync::Arc::clone(&main.events),
+            content_version: main.content_version,
+            layout_signature: main.layout_signature,
+            layout_revision: main.layout_revision,
+            details_digest: main.details_digest,
+            details_closed: main.details_closed.clone(),
+            content_geometry: main.content_geometry,
+            details_map: std::sync::Arc::clone(&main.details_map),
+            starts_at_first_split: true,
+            ..Default::default()
+        };
+        Self {
+            layout,
+            start_index,
+            start_src,
+            origin_y,
+            pending: None,
+            entered: false,
+            aligned: false,
+        }
+    }
+
+    /// Move every content y of the place by `by`.
+    pub fn shift(&mut self, by: f32) {
+        self.origin_y += by;
+        self.layout.shift(by);
+    }
 }
 
 /// A scrollable viewer's layout kept aside for a later pass under its layout
@@ -333,6 +408,68 @@ impl ScrollableCache {
         } else {
             self
         }
+    }
+
+    /// The layout the view is in: the place's while there is one (md-viewer
+    /// devlog 231), else this one.
+    pub fn view_layout(&self) -> &ScrollableCache {
+        self.place.as_ref().map_or(self, |place| &place.layout)
+    }
+
+    /// Move every recorded content y of this layout by `by` (a place's,
+    /// md-viewer devlog 231).
+    pub fn shift(&mut self, by: f32) {
+        let by64 = f64::from(by);
+        let move_frontier = |frontier: &mut MeasureFrontier| {
+            frontier.y += by;
+            frontier.row_top += by64;
+            frontier.min_rect_bottom += by64;
+        };
+        for (_, start, end) in &mut self.split_points {
+            start.y += by;
+            end.y += by;
+        }
+        self.split_frontiers.values_mut().for_each(move_frontier);
+        if let Some(frontier) = self.measure_frontier.as_mut() {
+            move_frontier(frontier);
+        }
+        for rows in self.block_rows.values_mut() {
+            rows.tops.iter_mut().for_each(|top| *top += by);
+            rows.bottom += by;
+        }
+        if let Some(page_size) = self.page_size.as_mut() {
+            page_size.y += by;
+        }
+        if self.observed_extent_bottom > 0.0 {
+            self.observed_extent_bottom += by;
+        }
+    }
+
+    /// The event index and source start of every top-level block of
+    /// `events`, in order (md-viewer devlog 231): blocks at depth 0, where
+    /// no list, quote, table or footnote is open.
+    pub fn top_level_starts(&mut self) -> std::sync::Arc<Vec<(usize, usize)>> {
+        if let Some(starts) = &self.top_level_starts {
+            return std::sync::Arc::clone(starts);
+        }
+        let mut depth = 0usize;
+        let mut starts = Vec::new();
+        for (index, (event, span)) in self.events.events().iter().enumerate() {
+            match event {
+                pulldown_cmark::Event::Start(_) => {
+                    if depth == 0 {
+                        starts.push((index, span.start));
+                    }
+                    depth += 1;
+                }
+                pulldown_cmark::Event::End(_) => depth = depth.saturating_sub(1),
+                _ if depth == 0 => starts.push((index, span.start)),
+                _ => {}
+            }
+        }
+        let starts = std::sync::Arc::new(starts);
+        self.top_level_starts = Some(std::sync::Arc::clone(&starts));
+        starts
     }
 
     /// Forget every measured position, so the next frame measures the
@@ -602,6 +739,8 @@ impl ScrollableCache {
         });
         let (start_event, top) = match before.checked_sub(1) {
             Some(i) => (self.split_points[i].0, self.split_points[i].2.y),
+            // A place layout has nothing before its start.
+            None if self.starts_at_first_split => return None,
             None => (0, 0.0),
         };
         let (end_event, bottom) = self
@@ -634,6 +773,8 @@ impl ScrollableCache {
         let first = self
             .split_points
             .partition_point(|(_, _, end)| end.y <= ys.start);
+        // A place layout has nothing before its start (md-viewer devlog 231).
+        let first = first.max(usize::from(self.starts_at_first_split));
         let mut blocks = Vec::new();
         for k in first..self.split_points.len() {
             let (start_event, top) = match k.checked_sub(1) {

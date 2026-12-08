@@ -4395,6 +4395,9 @@ impl CommonMarkCache {
     /// `ys`, in document order, each with its source range and content y
     /// span (blocks as in [`measured_block_top`](Self::measured_block_top)).
     /// Empty without a measured layout; nothing past the measured part.
+    /// While the viewer shows a place laid out ahead of the measurement
+    /// ([`shows_place_ahead`](Self::shows_place_ahead)), the blocks are the
+    /// place's, in the view's coordinates.
     pub fn measured_blocks(
         &self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
@@ -4402,14 +4405,15 @@ impl CommonMarkCache {
     ) -> Vec<crate::pulldown::MeasuredBlock> {
         self.scroll
             .get(&egui::Id::unique(source_id))
-            .map(|sc| sc.measured_blocks(ys))
+            .map(|sc| sc.view_layout().measured_blocks(ys))
             .unwrap_or_default()
     }
 
     /// Like [`measured_blocks`](Self::measured_blocks), but a table's rows or
     /// a code block's lines in its place, once its layout recorded them: the units a
     /// [`ScrollAnchor`](crate::pulldown::ScrollAnchor) keeps (md-viewer
-    /// devlog 157).
+    /// devlog 157). Like the blocks, the units of a place shown ahead of the
+    /// measurement while there is one (devlog 231).
     pub fn measured_units(
         &self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
@@ -4417,8 +4421,21 @@ impl CommonMarkCache {
     ) -> Vec<crate::pulldown::MeasuredBlock> {
         self.scroll
             .get(&egui::Id::unique(source_id))
-            .map(|sc| sc.measured_units(ys))
+            .map(|sc| sc.view_layout().measured_units(ys))
             .unwrap_or_default()
+    }
+
+    /// Whether a scrollable viewer shows the reader's place laid out ahead
+    /// of the measurement from the top (md-viewer devlog 231). Its offset
+    /// and [`measured_units`](Self::measured_units) are then the place's,
+    /// while heading positions, [`measured_unit_top`](Self::measured_unit_top)
+    /// and [`measured_source_end`](Self::measured_source_end) stay the
+    /// measured layout's: a jump there waits for the measurement, which
+    /// takes the view out of the place when it gets there.
+    pub fn shows_place_ahead(&self, source_id: impl std::hash::Hash + std::fmt::Debug) -> bool {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .is_some_and(|sc| sc.place.is_some())
     }
 
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook

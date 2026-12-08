@@ -3043,6 +3043,10 @@ pub(crate) struct MeasureStop {
     src_target: Option<usize>,
     /// Safe block boundaries passed so far in this run.
     blocks: usize,
+    /// Content y the run stops at, whatever else it was to do: the
+    /// measurement from the top stays clear of a place laid out ahead of it
+    /// (md-viewer devlog 231).
+    max_y: f32,
     /// Whether `reached` has answered yes. A run that stops at the end of a
     /// layout chunk (`MEASURE_CHUNK`) instead continues in the next chunk.
     satisfied: bool,
@@ -3395,6 +3399,153 @@ fn reusable_prefix(
         })
 }
 
+/// Bytes of `range` outside the closed bodies `closed` (sorted, disjoint):
+/// the bytes that are shown.
+fn shown_bytes(range: Range<usize>, closed: &[Range<usize>]) -> usize {
+    let hidden: usize = closed
+        .iter()
+        .map(|body| {
+            body.end
+                .min(range.end)
+                .saturating_sub(body.start.max(range.start))
+        })
+        .sum();
+    range.len().saturating_sub(hidden)
+}
+
+/// `y` rounded to the physical pixel grid, so a layout placed there has the
+/// pixel phase of one placed at a whole pixel.
+fn on_pixel_grid(ui: &Ui, y: f32) -> f32 {
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    (y * pixels_per_point).round() / pixels_per_point
+}
+
+/// What to do with a scroll anchor the measurement from the top has not
+/// reached (md-viewer devlog 231).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceDecision {
+    /// Its place is laid out ahead of the measurement.
+    Made,
+    /// The measurement is close enough to measure on to it now.
+    MeasureMain,
+    /// Neither: the anchor waits for the measurement, as before.
+    NoPlace,
+}
+
+/// A place starts at a top-level block no more than this many screens of
+/// text before its anchor (md-viewer devlog 231); an anchor deeper into one
+/// block waits for the measurement.
+const PLACE_MAX_LEAD_SCREENS: f32 = 8.0;
+
+/// Screens between the measured part and a place's start (md-viewer devlog
+/// 231): the measurement stays `PLACE_CLEARANCE_SCREENS` clear of the place,
+/// so an offset the app takes from it is told apart from one in the place.
+const PLACE_MIN_GAP_SCREENS: f32 = 4.0;
+const PLACE_CLEARANCE_SCREENS: f32 = 3.0;
+/// An offset the app asks for this many screens or more above a place's top
+/// is in the measured layout's coordinates, and the view leaves the place.
+const PLACE_LEAVE_SCREENS: f32 = 2.0;
+/// Screens of a place kept laid out above the view (md-viewer devlog 231),
+/// so a key's step up stays in it, and how many screens of text one step of
+/// laying it out upward takes, at most so many steps a pass.
+const PLACE_ABOVE_SCREENS: f32 = 2.0;
+const PLACE_EXTEND_SCREENS: f32 = 3.0;
+const PLACE_EXTENSIONS_PER_PASS: usize = 4;
+
+/// The measurement from the top covers this many screens past the text at
+/// the top of the view before the view leaves a place for it (md-viewer
+/// devlog 231).
+const PLACE_EXIT_SCREENS: f32 = 3.0;
+
+/// Where the view must start for `anchor` in layout `sc` (the measured
+/// layout or a place), once that layout has measured it (devlog 157).
+fn anchor_target_in(sc: &ScrollableCache, anchor: ScrollAnchor, view_height: f32) -> Option<f32> {
+    match anchor {
+        // The row in a table, so a table edited above the row being read
+        // keeps that row in place.
+        ScrollAnchor::Source { source, delta } => sc
+            .measured_unit_span(source)
+            .map(|(top, bottom)| top + delta.min(bottom - top)),
+        // Not the extent floor: it is reset with every layout, and the view
+        // would bounce by the trailing padding.
+        ScrollAnchor::End => sc.measure_frontier.is_none().then(|| {
+            sc.page_size
+                .map_or(0.0, |size| (size.y - view_height).max(0.0))
+        }),
+        _ => None,
+    }
+}
+
+/// Decide the next move of the place `sc` shows (md-viewer devlog 231), for
+/// the next pass to make: out of the place, once the measured layout covers
+/// `view_top` (the place's unit at the top of the view) and a few screens
+/// past it; to where the measurement put the place's start, once both have a
+/// split point in common; down, when the measurement reached the clearance
+/// above the place without reaching its start.
+fn steer_place(
+    ui: &Ui,
+    sc: &mut ScrollableCache,
+    view_top: Option<&MeasuredBlock>,
+    view_height: f32,
+) {
+    let Some(place) = sc.place.as_ref() else {
+        return;
+    };
+    if place.pending.is_some() || !place.entered {
+        return;
+    }
+    let mut decision = None;
+    if let Some(unit) = view_top {
+        if let Some((top, _)) = sc.measured_unit_span(unit.source.start) {
+            if sc
+                .measure_frontier
+                .is_none_or(|frontier| frontier.y >= top + PLACE_EXIT_SCREENS * view_height)
+            {
+                decision = Some(PlaceMove {
+                    by: top - unit.top,
+                    exit: true,
+                    aligns: false,
+                });
+            }
+        }
+    }
+    if decision.is_none() && !place.aligned {
+        let common = place.layout.split_points.iter().find_map(|(index, _, end)| {
+            sc.split_points
+                .binary_search_by_key(index, |(main_index, _, _)| *main_index)
+                .ok()
+                .map(|at| sc.split_points[at].2.y - end.y)
+        });
+        if let Some(by) = common {
+            decision = Some(PlaceMove {
+                by,
+                exit: false,
+                aligns: true,
+            });
+        } else if let Some(frontier) = sc.measure_frontier {
+            let limit = place.origin_y - PLACE_CLEARANCE_SCREENS * view_height;
+            if frontier.y >= limit && frontier.src_end < place.start_src {
+                let points_per_byte =
+                    frontier.y / shown_bytes(0..frontier.src_end, &sc.details_closed).max(1) as f32;
+                let rest = shown_bytes(frontier.src_end..place.start_src, &sc.details_closed);
+                let origin = on_pixel_grid(
+                    ui,
+                    frontier.y + rest as f32 * points_per_byte + PLACE_MIN_GAP_SCREENS * view_height,
+                );
+                decision = Some(PlaceMove {
+                    by: (origin - place.origin_y).max(on_pixel_grid(ui, view_height)),
+                    exit: false,
+                    aligns: false,
+                });
+            }
+        }
+    }
+    if let (Some(place), Some(decision)) = (sc.place.as_mut(), decision) {
+        place.pending = Some(decision);
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Extent of a partly measured document, extrapolated from the measured part
 /// by source length. Never less than what is already measured.
 fn estimated_extent(
@@ -3426,8 +3577,15 @@ impl MeasureStop {
             budget,
             src_target: None,
             blocks: 0,
+            max_y: f32::INFINITY,
             satisfied: false,
         }
+    }
+
+    /// The same rule, stopping at the first boundary at or past content y
+    /// `max_y` too.
+    fn below(self, max_y: f32) -> Self {
+        Self { max_y, ..self }
     }
 
     /// Measure until the block that holds source offset `target` is measured
@@ -3450,6 +3608,10 @@ impl MeasureStop {
     /// the source offset where the measured part then ends.
     fn reached(&mut self, y: f32, src_end: usize) -> bool {
         self.blocks += 1;
+        if y >= self.max_y {
+            self.satisfied = true;
+            return true;
+        }
         let spent = match self.budget {
             MeasureBudget::Nothing => true,
             MeasureBudget::Blocks(n) => self.blocks >= n,
@@ -5500,6 +5662,432 @@ impl CommonMarkViewerInternal {
         }
     }
 
+    /// Decide where to show a scroll anchor that the measurement from the
+    /// top has not reached (md-viewer devlog 231), and lay its place out when
+    /// that is the answer: from the top-level block start about a screen
+    /// (and what the anchor keeps above its text) before the anchor, at a
+    /// content y estimated from the measured part's points per shown byte.
+    #[allow(clippy::too_many_arguments)]
+    fn make_place(
+        &self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        source_id: Id,
+        content_left: f32,
+        max_width: f32,
+        total_src_len: usize,
+        anchor: ScrollAnchor,
+        view_height: f32,
+    ) -> PlaceDecision {
+        let (anchor_src, above) = match anchor {
+            ScrollAnchor::Source { source, delta } => (source, view_height + (-delta).max(0.0)),
+            ScrollAnchor::End => (total_src_len, 2.0 * view_height),
+            _ => return PlaceDecision::NoPlace,
+        };
+        let details = cache.details();
+        let sc = scroll_cache(cache, &source_id);
+        let Some(frontier) = sc.measure_frontier else {
+            return PlaceDecision::NoPlace;
+        };
+        if frontier.src_end > anchor_src || view_height <= 0.0 {
+            return PlaceDecision::MeasureMain;
+        }
+        let closed = sc.details_closed.clone();
+        let points_per_byte = frontier.y / shown_bytes(0..frontier.src_end, &closed).max(1) as f32;
+        if !points_per_byte.is_finite() || points_per_byte <= 0.0 {
+            return PlaceDecision::MeasureMain;
+        }
+        let starts = sc.top_level_starts();
+        let valid = |&(index, src): &(usize, usize)| {
+            index > 0
+                && !closed.iter().any(|body| body.contains(&src))
+                && !details.unit(src).is_some_and(|unit| unit.is_bare_closer())
+        };
+        let before = |src: usize| starts.partition_point(|&(_, start)| start <= src);
+        // The anchor's own top-level block: a place starts no further back
+        // than a few screens before the anchor, or it lays out more than a
+        // frame can (a document that is one long list).
+        let Some(&own) = starts[..before(anchor_src)].iter().rev().find(|start| valid(start))
+        else {
+            return PlaceDecision::MeasureMain;
+        };
+        let screen_bytes = view_height / points_per_byte;
+        if shown_bytes(own.1..anchor_src, &closed) as f32 > PLACE_MAX_LEAD_SCREENS * screen_bytes {
+            return PlaceDecision::NoPlace;
+        }
+        let wanted_src = anchor_src.saturating_sub((above / points_per_byte) as usize);
+        let start = starts[..before(wanted_src)]
+            .iter()
+            .rev()
+            .find(|start| valid(start))
+            .copied()
+            .filter(|start| start.1 > own.1.saturating_sub((4.0 * screen_bytes) as usize))
+            .unwrap_or(own);
+        // The measured part within a few screens of the start: measuring on
+        // to the anchor is quicker than a place.
+        if start.1 <= frontier.src_end {
+            return PlaceDecision::MeasureMain;
+        }
+        let gap = shown_bytes(frontier.src_end..start.1, &closed) as f32 * points_per_byte;
+        if gap < PLACE_MIN_GAP_SCREENS * view_height {
+            return PlaceDecision::MeasureMain;
+        }
+        let origin_y = on_pixel_grid(ui, frontier.y + gap);
+        let place = PlaceLayout::new(sc, start.0, start.1, origin_y, max_width);
+        sc.place = Some(Box::new(place));
+        let mut stop = MeasureStop::to_source(anchor_src, MeasureBudget::Nothing);
+        self.measure_place(
+            ui,
+            cache,
+            options,
+            source_id,
+            content_left,
+            max_width,
+            total_src_len,
+            &mut stop,
+        );
+        PlaceDecision::Made
+    }
+
+    /// Lay the place out from its start (md-viewer devlog 231) until `stop`:
+    /// the first chunk as a viewport slice that starts at a split point does
+    /// (row height, the first block's newline), then on from its frontier.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_place(
+        &self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        source_id: Id,
+        content_left: f32,
+        max_width: f32,
+        total_src_len: usize,
+        stop: &mut MeasureStop,
+    ) {
+        let Some((start_index, origin_y)) = scroll_cache(cache, &source_id)
+            .place
+            .as_ref()
+            .map(|place| (place.start_index, place.origin_y))
+        else {
+            return;
+        };
+        let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
+        let event_count = events_data.len();
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(content_left, measure_origin_for(f64::from(origin_y))),
+            egui::vec2(max_width, 0.0),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true))
+                .id_salt(source_id.with("place_measure"))
+                .invisible(),
+        );
+        child.spacing_mut().item_spacing.x = 0.0;
+        let starts_with_heading = matches!(
+            events_data.get(start_index),
+            Some((
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. }),
+                _
+            ))
+        );
+        let row_height = if starts_with_heading {
+            0.0
+        } else {
+            body_row_height(&child, options)
+        };
+        child.set_row_height(row_height);
+        let mut measurer = CommonMarkViewerInternal::new();
+        measurer.source_id = Some(source_id);
+        measurer.place_pass = true;
+        measurer.column_right = content_left + max_width;
+        measurer.scrollbar_gutter = self.scrollbar_gutter;
+        measurer.slice_start_y = origin_y;
+        measurer.render_origin_y = rect.top();
+        let start = start_index.min(event_count);
+        let mut events = SharedEvents::new(events_data.events(), start, event_count).peekable();
+        let next = measurer.run_events(
+            &mut child,
+            &mut events,
+            start,
+            event_count,
+            rect.top(),
+            f64::from(origin_y),
+            cache,
+            options,
+            max_width,
+            Some(source_id),
+            Some(&mut *stop),
+            origin_y + MEASURE_CHUNK,
+        );
+        drop(events);
+        drop(events_data);
+        let sc = layout_cache(cache, &source_id, true);
+        match next {
+            Some(next) => {
+                sc.measure_frontier = Some(next);
+                if let Some(page_size) = &mut sc.page_size {
+                    page_size.y = estimated_extent(next, total_src_len, &sc.details_closed);
+                }
+            }
+            None => {
+                sc.measure_frontier = None;
+                if let Some(page_size) = &mut sc.page_size {
+                    page_size.y = child.min_rect().bottom() - rect.top() + origin_y;
+                }
+            }
+        }
+        if next.is_some() && !stop.satisfied {
+            self.measure_from_frontier(
+                ui,
+                cache,
+                options,
+                source_id,
+                content_left,
+                max_width,
+                total_src_len,
+                stop,
+                true,
+            );
+        }
+    }
+
+    /// Keep two screens of the place laid out above the view (md-viewer
+    /// devlog 231): lay out the blocks from an earlier top-level start up to
+    /// the place's start in a place of their own, and put them on top of the
+    /// place, ending where it starts. When that start is close to the
+    /// measured part instead, measure on from there to the text on screen
+    /// and a few screens past it: the view then leaves the place
+    /// (`steer_place`), and this pass, which may show nothing above the
+    /// place, is discarded.
+    #[allow(clippy::too_many_arguments)]
+    fn extend_place_up(
+        &self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        source_id: Id,
+        content_left: f32,
+        max_width: f32,
+        total_src_len: usize,
+        viewport: egui::Rect,
+    ) {
+        let wanted_top = viewport.min.y - PLACE_ABOVE_SCREENS * viewport.height();
+        let details = cache.details();
+        for _ in 0..PLACE_EXTENSIONS_PER_PASS {
+            let sc = scroll_cache(cache, &source_id);
+            let Some(place) = sc.place.as_ref() else {
+                return;
+            };
+            if place.origin_y <= wanted_top || place.start_index == 0 || place.pending.is_some() {
+                return;
+            }
+            let (start_index, start_src, origin_y, aligned) =
+                (place.start_index, place.start_src, place.origin_y, place.aligned);
+            let closed = sc.details_closed.clone();
+            let main_end = sc.measure_frontier.map_or(total_src_len, |frontier| frontier.src_end);
+            let main_points_per_byte = sc.measure_frontier.map_or(0.0, |frontier| {
+                frontier.y / shown_bytes(0..frontier.src_end, &closed).max(1) as f32
+            });
+            // The place's own text tells best how tall the text before it is.
+            let place_points_per_byte = place
+                .layout
+                .measure_frontier
+                .map(|frontier| (frontier.y - origin_y, frontier.src_end))
+                .or_else(|| {
+                    place
+                        .layout
+                        .page_size
+                        .map(|size| (size.y - origin_y, total_src_len))
+                })
+                .map(|(height, end)| {
+                    height / shown_bytes(start_src..end, &closed).max(1) as f32
+                })
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+                .unwrap_or(main_points_per_byte);
+            let starts = sc.top_level_starts();
+            let back = (PLACE_EXTEND_SCREENS * viewport.height()
+                / place_points_per_byte.max(f32::EPSILON)) as usize;
+            let target_src = start_src.saturating_sub(back.max(1));
+            let candidate = starts[..starts.partition_point(|&(index, _)| index < start_index)]
+                .iter()
+                .rev()
+                .find(|&&(index, src)| {
+                    src <= target_src
+                        && index > 0
+                        && !closed.iter().any(|body| body.contains(&src))
+                        && !details.unit(src).is_some_and(|unit| unit.is_bare_closer())
+                })
+                .copied();
+            let close = aligned
+                || candidate.is_none_or(|(_, src)| {
+                    src <= main_end
+                        || (shown_bytes(main_end..src, &closed) as f32) * main_points_per_byte
+                            < PLACE_CLEARANCE_SCREENS * viewport.height()
+                });
+            if close {
+                self.measure_main_to_view(
+                    ui,
+                    cache,
+                    options,
+                    source_id,
+                    content_left,
+                    max_width,
+                    total_src_len,
+                    viewport,
+                );
+                ui.ctx().request_discard("the view leaves the reader's place");
+                return;
+            }
+            let Some((new_index, new_src)) = candidate else {
+                return;
+            };
+            // Lay the blocks out in a place of their own, at about the right
+            // height above, so their pixel phase is about the one they get.
+            let estimate = shown_bytes(new_src..start_src, &closed) as f32 * place_points_per_byte;
+            let place = sc.place.take().expect("checked above");
+            let scratch = PlaceLayout::new(
+                sc,
+                new_index,
+                new_src,
+                on_pixel_grid(ui, origin_y - estimate),
+                max_width,
+            );
+            sc.place = Some(Box::new(scratch));
+            // Up to the boundary at the place's start, and a block past it.
+            let mut stop = MeasureStop::to_source(start_src, MeasureBudget::Nothing);
+            self.measure_place(
+                ui,
+                cache,
+                options,
+                source_id,
+                content_left,
+                max_width,
+                total_src_len,
+                &mut stop,
+            );
+            let sc = scroll_cache(cache, &source_id);
+            let scratch = sc.place.take().expect("laid out above");
+            sc.place = Some(place);
+            let Some(&(_, scratch_start, scratch_end)) = scratch
+                .layout
+                .split_points
+                .iter()
+                .find(|(index, _, _)| *index == start_index)
+            else {
+                // No boundary at the place's start (it is never cut there):
+                // nothing to put on top.
+                return;
+            };
+            let by = on_pixel_grid(ui, origin_y - scratch_end.y);
+            let mut above = scratch.layout;
+            above.shift(by);
+            let place = sc.place.as_mut().expect("put back above");
+            let layout = &mut place.layout;
+            let mut split_points: Vec<_> = above
+                .split_points
+                .iter()
+                .copied()
+                .filter(|(index, _, _)| *index < start_index)
+                .collect();
+            split_points.push((start_index, scratch_start + egui::vec2(0.0, by), {
+                let mut end = scratch_end;
+                end.y = origin_y;
+                end
+            }));
+            split_points.extend(layout.split_points.iter().skip(1).copied());
+            layout.split_points = split_points;
+            for (index, frontier) in above.split_frontiers {
+                if index <= start_index {
+                    layout.split_frontiers.entry(index).or_insert(frontier);
+                }
+            }
+            for (start, rows) in above.block_rows {
+                if start < start_src {
+                    layout.block_rows.insert(start, rows);
+                }
+            }
+            for (index, resume) in above.item_resumes {
+                if index < start_index {
+                    layout.item_resumes.insert(index, resume);
+                }
+            }
+            for (index, resume) in above.nested_item_resumes {
+                if index < start_index {
+                    layout.nested_item_resumes.insert(index, resume);
+                }
+            }
+            for index in above.quote_boundaries {
+                if index < start_index {
+                    layout.quote_boundaries.insert(index);
+                }
+            }
+            place.start_index = new_index;
+            place.start_src = new_src;
+            place.origin_y = layout.split_points[0].2.y;
+        }
+    }
+
+    /// Measure the measured layout on, whatever its clearance below a place,
+    /// to the place's first unit on screen and a few screens past it
+    /// (md-viewer devlog 231), so the view can leave the place for it.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_main_to_view(
+        &self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        source_id: Id,
+        content_left: f32,
+        max_width: f32,
+        total_src_len: usize,
+        viewport: egui::Rect,
+    ) {
+        let Some(unit) = layout_cache(cache, &source_id, true)
+            .measured_units(viewport.min.y..viewport.max.y)
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        if scroll_cache(cache, &source_id)
+            .measure_frontier
+            .is_some_and(|frontier| frontier.src_end <= unit.source.start)
+        {
+            self.measure_from_frontier(
+                ui,
+                cache,
+                options,
+                source_id,
+                content_left,
+                max_width,
+                total_src_len,
+                &mut MeasureStop::to_source(unit.source.start, MeasureBudget::Nothing),
+                false,
+            );
+        }
+        let sc = scroll_cache(cache, &source_id);
+        if let (Some((top, _)), Some(_)) = (
+            sc.measured_unit_span(unit.source.start),
+            sc.measure_frontier,
+        ) {
+            let wanted = top + (PLACE_EXIT_SCREENS + 0.5) * viewport.height();
+            self.measure_from_frontier(
+                ui,
+                cache,
+                options,
+                source_id,
+                content_left,
+                max_width,
+                total_src_len,
+                &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
+                false,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_scrollable(
         &mut self,
@@ -5615,6 +6203,7 @@ impl CommonMarkViewerInternal {
                 })
                 .flatten();
                 sc.events = events;
+                sc.top_level_starts = None;
                 sc.details_map = new_details;
                 sc.content_version = version;
                 kept_prefix = cut.and_then(|cut| sc.keep_layout_before(cut));
@@ -5669,15 +6258,21 @@ impl CommonMarkViewerInternal {
                 sc.page_size = None;
                 sc.observed_extent_bottom = 0.0;
                 sc.measure_frontier = None;
+                sc.place = None;
             }
             // A requested offset past the estimated extent of a progressively
             // measured document would be clamped against an estimate: measure
             // all of it now, as a full bootstrap at that offset (today's
             // behaviour). Offsets inside the estimate (Page Down, a fragment
-            // near the top) are handled by the viewport pass's catch-up.
-            if let (Some(_), Some(offset), Some(page_size)) =
-                (sc.measure_frontier, pending_scroll_offset, sc.page_size)
-            {
+            // near the top) are handled by the viewport pass's catch-up. An
+            // offset while a place is shown is judged below (md-viewer devlog
+            // 231).
+            if let (Some(_), Some(offset), Some(page_size), None) = (
+                sc.measure_frontier,
+                pending_scroll_offset,
+                sc.page_size,
+                &sc.place,
+            ) {
                 if offset + available_size.y > page_size.y {
                     sc.page_size = None;
                     sc.observed_extent_bottom = 0.0;
@@ -5779,8 +6374,47 @@ impl CommonMarkViewerInternal {
         // bootstrap pass too: images first seen in the last pass invalidate
         // the layout again, and `pending_clamp` waits for a measured extent.
         let scroll_state_id = ui.make_persistent_id(egui::IdSalt::new(scroll_id));
-        let stored_offset = egui::scroll_area::State::load(ui.ctx(), scroll_state_id)
+        let mut stored_offset = egui::scroll_area::State::load(ui.ctx(), scroll_state_id)
             .map(|state| state.unclamped_offset().y);
+        // The reader's place (md-viewer devlog 231). An offset the app asks
+        // for is in its coordinates when it is near or in it (a key's step
+        // from where the view is), else in the measured layout's (a heading,
+        // match or change the measurement found, all well above the place):
+        // the view then leaves the place there. A move of the place's
+        // coordinates decided by the last pass happens now, before anything
+        // reads them, with every offset kept in them.
+        let mut pending_scroll_offset = pending_scroll_offset;
+        let mut place_offset = None;
+        {
+            let sc = scroll_cache(cache, &source_id);
+            if let Some(mut place) = sc.place.take() {
+                let keep = match pending_scroll_offset {
+                    None => true,
+                    Some(offset) => {
+                        place.entered
+                            && offset >= place.origin_y - PLACE_LEAVE_SCREENS * available_size.y
+                    }
+                };
+                if let (true, Some(by)) = (keep, place.pending.take()) {
+                    let by_offset = |offset: f32| offset + by.by;
+                    stored_offset = Some(stored_offset.map_or(by.by, by_offset));
+                    pending_scroll_offset = pending_scroll_offset.map(by_offset);
+                    place_offset = stored_offset;
+                    sc.pending_clamp = sc.pending_clamp.map(by_offset);
+                    if let Some(state) = sc.anchor.as_mut() {
+                        state.pending_move = state.pending_move.map(by_offset);
+                        state.rest = state.rest.map(by_offset);
+                    }
+                    if !by.exit {
+                        place.shift(by.by);
+                        place.aligned |= by.aligns;
+                        sc.place = Some(place);
+                    }
+                } else if keep {
+                    sc.place = Some(place);
+                }
+            }
+        }
         let anchor_move = {
             let explicit_offset = pending_scroll_offset.is_some() || deferred_offset.is_some();
             let sc = scroll_cache(cache, &source_id);
@@ -5807,6 +6441,19 @@ impl CommonMarkViewerInternal {
                 }
             }
         };
+        // The pass that laid a place out started in the measured layout's
+        // coordinates; the anchor's move takes the view into the place now.
+        // Without that move the view is still in the measured layout.
+        {
+            let sc = scroll_cache(cache, &source_id);
+            if let Some(place) = sc.place.as_mut().filter(|place| !place.entered) {
+                if anchor_move.is_some() && pending_scroll_offset.is_none() {
+                    place.entered = true;
+                } else {
+                    sc.place = None;
+                }
+            }
+        }
         // Where the anchor needs measuring to: its block, or the end.
         let anchor_source = scroll_cache(cache, &source_id)
             .anchor
@@ -5861,11 +6508,12 @@ impl CommonMarkViewerInternal {
             }
             Some(page_size) => {
                 let sc = scroll_cache(cache, &source_id);
-                let deepest_scroll = deepest_offset(
-                    page_size.y,
-                    sc.observed_extent_bottom,
-                    ui.available_height(),
-                );
+                // The extent of the layout the view is in: a place's while
+                // one is shown (md-viewer devlog 231).
+                let view = sc.view_layout();
+                let page_size = view.page_size.unwrap_or(page_size);
+                let deepest_scroll =
+                    deepest_offset(page_size.y, view.observed_extent_bottom, ui.available_height());
                 let carried = sc.pending_clamp.take();
                 let stored_overshoot = egui::scroll_area::State::load(ui.ctx(), scroll_state_id)
                     .is_some_and(|state| state.unclamped_offset().y > page_size.y);
@@ -5880,6 +6528,7 @@ impl CommonMarkViewerInternal {
                 pending_scroll_offset
                     .map(|offset| offset.min(deepest_scroll))
                     .or(anchor_move)
+                    .or(place_offset)
                     .or(carried)
                     .or(stored_overshoot.then_some(deepest_scroll))
                     .map(|offset| {
@@ -5904,7 +6553,11 @@ impl CommonMarkViewerInternal {
             if bootstrap {
                 self.measure_document(ui, cache, options, text, source_id, bootstrap_stop);
             }
-            let Some(page_size) = scroll_cache(cache, &source_id).page_size else {
+            // While the reader's place is shown, the view paints the place's
+            // layout and the measurement from the top goes on unseen
+            // (md-viewer devlog 231).
+            let mut in_place = scroll_cache(cache, &source_id).place.is_some();
+            let Some(page_size) = scroll_cache(cache, &source_id).view_layout().page_size else {
                 unreachable!("measure_document records an extent")
             };
             ui.set_height(page_size.y);
@@ -5932,11 +6585,111 @@ impl CommonMarkViewerInternal {
             let max_width = max_width.min((ui.max_rect().right() - content_left).max(0.0));
             self.column_right = content_left + max_width;
 
+            // Scroll anchor (devlog 157): the first pass on a new text (a
+            // bootstrap, or one after a kept layout) measures toward it right
+            // away, up to a cap. One the measurement has not reached then has
+            // its place laid out ahead of it (md-viewer devlog 231), before
+            // the catch-up below would measure toward an offset the anchor's
+            // move replaces.
+            if let Some(state) = scroll_cache(cache, &source_id)
+                .anchor
+                .filter(|state| state.active())
+            {
+                if !in_place {
+                    if let (true, Some(wanted_src)) = (first_pass, anchor_source) {
+                        if scroll_cache(cache, &source_id)
+                            .measure_frontier
+                            .is_some_and(|frontier| frontier.src_end <= wanted_src)
+                        {
+                            self.measure_from_frontier(
+                                ui,
+                                cache,
+                                options,
+                                source_id,
+                                content_left,
+                                max_width,
+                                text.len(),
+                                &mut MeasureStop::to_source(wanted_src, anchor_budget(options)),
+                                false,
+                            );
+                        }
+                    }
+                    // Not measured after this pass's budget: lay its place out
+                    // ahead of the measurement (md-viewer devlog 231), or
+                    // measure on to it when it is close.
+                    let measured = anchor_target_in(
+                        scroll_cache(cache, &source_id),
+                        state.anchor,
+                        viewport.height(),
+                    )
+                    .is_some();
+                    if !measured && options.progressive_measure {
+                        match self.make_place(
+                            ui,
+                            cache,
+                            options,
+                            source_id,
+                            content_left,
+                            max_width,
+                            text.len(),
+                            state.anchor,
+                            viewport.height(),
+                        ) {
+                            PlaceDecision::Made => in_place = true,
+                            PlaceDecision::MeasureMain => {
+                                if let Some(wanted_src) = anchor_source {
+                                    self.measure_from_frontier(
+                                        ui,
+                                        cache,
+                                        options,
+                                        source_id,
+                                        content_left,
+                                        max_width,
+                                        text.len(),
+                                        &mut MeasureStop::to_source(
+                                            wanted_src,
+                                            MeasureBudget::Nothing,
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                            PlaceDecision::NoPlace => {}
+                        }
+                    }
+                }
+            }
+            // A place laid out in this pass is entered by the next one: this
+            // pass's view is still the measured layout's, and is discarded.
+            let entering = scroll_cache(cache, &source_id)
+                .place
+                .as_ref()
+                .is_some_and(|place| !place.entered);
+            // Above the place's top: the blocks before its start, laid out and
+            // put on top of it, or, with the measurement close, the
+            // measurement on to the view, which then leaves the place.
+            if in_place && !entering {
+                self.extend_place_up(
+                    ui,
+                    cache,
+                    options,
+                    source_id,
+                    content_left,
+                    max_width,
+                    text.len(),
+                    viewport,
+                );
+            }
+
             // Progressive measurement (devlog 103): before choosing the slice,
             // make sure the measured part reaches a screen past the viewport,
             // so a scrollbar drag or End into the estimated region paints real
             // content. This lays out only the distance actually travelled.
-            if let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
+            // The place catches up the same way, below its start.
+            if let (Some(frontier), false) = (
+                layout_cache(cache, &source_id, in_place).measure_frontier,
+                entering,
+            ) {
                 let wanted = viewport.max.y + viewport.height();
                 if frontier.y < wanted {
                     self.measure_from_frontier(
@@ -5948,11 +6701,11 @@ impl CommonMarkViewerInternal {
                         max_width,
                         text.len(),
                         &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
-                        false,
+                        in_place,
                     );
                 }
             }
-            let frontier_index = scroll_cache(cache, &source_id)
+            let frontier_index = layout_cache(cache, &source_id, in_place)
                 .measure_frontier
                 .map(|frontier| frontier.event_index);
 
@@ -5964,7 +6717,7 @@ impl CommonMarkViewerInternal {
                 diag_viewport_max_y,
                 slice_reached_end,
             ) = {
-                let scroll_cache = scroll_cache(cache, &source_id);
+                let scroll_cache = layout_cache(cache, &source_id, in_place);
 
                 // Resume after the last complete block above the viewport.
                 // Re-rendering an additional fully off-screen table here is
@@ -5975,6 +6728,9 @@ impl CommonMarkViewerInternal {
                     .partition_point(|(_, _, end)| end.y < viewport.min.y);
                 let (first_event_index, _, first_end_position) = if above >= 1 {
                     scroll_cache.split_points[above - 1]
+                } else if scroll_cache.starts_at_first_split {
+                    // A place starts at its first split point.
+                    scroll_cache.split_points[0]
                 } else {
                     (0, Pos2::ZERO, Pos2::ZERO)
                 };
@@ -6024,16 +6780,16 @@ impl CommonMarkViewerInternal {
 
             // A slice that starts between two items of a top-level list
             // continues that list (devlog 132).
-            let item_resume = scroll_cache(cache, &source_id)
+            let item_resume = layout_cache(cache, &source_id, in_place)
                 .item_resumes
                 .get(&first_event_index)
                 .copied();
-            let resumes_quote = scroll_cache(cache, &source_id)
+            let resumes_quote = layout_cache(cache, &source_id, in_place)
                 .quote_boundaries
                 .contains(&first_event_index);
             // One that starts between two nested items of a top-level item
             // continues that item (devlog 151).
-            let nested_item_resume = scroll_cache(cache, &source_id)
+            let nested_item_resume = layout_cache(cache, &source_id, in_place)
                 .nested_item_resumes
                 .get(&first_event_index)
                 .copied();
@@ -6067,6 +6823,9 @@ impl CommonMarkViewerInternal {
             // others. With derived ids the slice's widgets changed ids between
             // such frames, and a press on a link in one frame did not belong
             // to the link the next frame drew, so the click was lost.
+            // A slice of the place records its rows there, and no heading or
+            // match positions: those stay the measured layout's.
+            self.place_pass = in_place;
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -6146,13 +6905,14 @@ impl CommonMarkViewerInternal {
                     self.close_quote_frame(ui, false);
                 },
             );
+            self.place_pass = false;
 
             // What the last reload changed (devlog 157): bars left of the
             // column beside the blocks on screen that a change touches.
             if !cache.change_marks().is_empty() {
                 // From a screen above, so the block before the first one on
                 // screen tells whether text was removed right above it.
-                let sc = scroll_cache(cache, &source_id);
+                let sc = scroll_cache(cache, &source_id).view_layout();
                 let blocks = sc.measured_blocks(viewport.min.y - viewport.height()..viewport.max.y);
                 // Text removed after the last block is marked below it.
                 let at_end = sc.measure_frontier.is_none()
@@ -6177,20 +6937,56 @@ impl CommonMarkViewerInternal {
             // past the frontier gets a larger budget (`measure_to_source`).
             // A bootstrap frame has spent its budget already, and so has the
             // first one after a kept layout, on what the view needs.
+            //
+            // While a place is shown, the measurement heads for the text on
+            // screen, and stays clear of the place until it reaches the
+            // place's start (md-viewer devlog 231).
+            let view_top = (in_place && !entering)
+                .then(|| {
+                    layout_cache(cache, &source_id, true)
+                        .measured_units(viewport.min.y..viewport.max.y)
+                        .into_iter()
+                        .next()
+                })
+                .flatten();
+            let place_limit = scroll_cache(cache, &source_id)
+                .place
+                .as_ref()
+                .filter(|place| !place.aligned)
+                .map(|place| {
+                    (
+                        place.start_src,
+                        place.origin_y - PLACE_CLEARANCE_SCREENS * viewport.height(),
+                    )
+                });
             if let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
                 if !first_pass {
-                    let budget = continue_budget(options, frontier.src_end, measure_target);
-                    self.measure_from_frontier(
-                        ui,
-                        cache,
-                        options,
-                        source_id,
-                        content_left,
-                        max_width,
-                        text.len(),
-                        &mut MeasureStop::new(0.0, budget),
-                        false,
-                    );
+                    let target = [measure_target, view_top.as_ref().map(|unit| unit.source.start)]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let budget = continue_budget(options, frontier.src_end, target);
+                    let mut stop = MeasureStop::new(0.0, budget);
+                    let mut blocked = false;
+                    if let Some((start_src, limit)) = place_limit {
+                        if frontier.src_end < start_src {
+                            stop = stop.below(limit);
+                            blocked = frontier.y >= limit;
+                        }
+                    }
+                    if !blocked {
+                        self.measure_from_frontier(
+                            ui,
+                            cache,
+                            options,
+                            source_id,
+                            content_left,
+                            max_width,
+                            text.len(),
+                            &mut stop,
+                            false,
+                        );
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -6205,42 +7001,14 @@ impl CommonMarkViewerInternal {
                 .anchor
                 .filter(|state| state.active())
             {
-                if let (true, Some(wanted_src)) = (first_pass, anchor_source) {
-                    if scroll_cache(cache, &source_id)
-                        .measure_frontier
-                        .is_some_and(|frontier| frontier.src_end <= wanted_src)
-                    {
-                        self.measure_from_frontier(
-                            ui,
-                            cache,
-                            options,
-                            source_id,
-                            content_left,
-                            max_width,
-                            text.len(),
-                            &mut MeasureStop::to_source(wanted_src, anchor_budget(options)),
-                            false,
-                        );
-                    }
-                }
-                let sc = scroll_cache(cache, &source_id);
-                anchor_target = match state.anchor {
-                    // The row in a table, so a table edited above the row
-                    // being read keeps that row in place.
-                    ScrollAnchor::Source { source, delta } => sc
-                        .measured_unit_span(source)
-                        .map(|(top, bottom)| top + delta.min(bottom - top)),
-                    // Not the extent floor: it is reset with every layout,
-                    // and the view would bounce by the trailing padding.
-                    ScrollAnchor::End => sc.measure_frontier.is_none().then(|| {
-                        sc.page_size
-                            .map_or(0.0, |size| (size.y - viewport.height()).max(0.0))
-                    }),
-                    _ => None,
-                };
+                anchor_target = anchor_target_in(
+                    layout_cache(cache, &source_id, in_place),
+                    state.anchor,
+                    viewport.height(),
+                );
                 if let Some(target) = anchor_target {
                     let wanted = target + 2.0 * viewport.height();
-                    if scroll_cache(cache, &source_id)
+                    if layout_cache(cache, &source_id, in_place)
                         .measure_frontier
                         .is_some_and(|frontier| frontier.y < wanted)
                     {
@@ -6253,10 +7021,23 @@ impl CommonMarkViewerInternal {
                             max_width,
                             text.len(),
                             &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
-                            false,
+                            in_place,
                         );
                     }
                 }
+            }
+
+            // Where the place goes next (md-viewer devlog 231): out, once the
+            // measurement covers the text on screen; to where the measurement
+            // put its start, once it got there; or down, when the measurement
+            // ran into the clearance above it before reaching its start.
+            if in_place {
+                steer_place(
+                    ui,
+                    scroll_cache(cache, &source_id),
+                    view_top.as_ref(),
+                    viewport.height(),
+                );
             }
 
             // Extent floor. The bootstrap's `page_size` is the base measurement, but
@@ -6274,22 +7055,36 @@ impl CommonMarkViewerInternal {
             // child origin), so it cannot feed back. The child's coordinates
             // are absolute, so content y = child y minus the child's origin.
             let child_origin = ui.max_rect().top();
-            let page_size_y = scroll_cache(cache, &source_id)
+            // The layout the view is in: a place laid out in this pass is the
+            // next pass's (md-viewer devlog 231).
+            let page_size_y = layout_cache(cache, &source_id, in_place)
                 .page_size
                 .as_ref()
                 .map_or(0.0, |s| s.y);
             let mut reported_extent = {
-                let sc = scroll_cache(cache, &source_id);
+                let sc = layout_cache(cache, &source_id, in_place);
                 page_size_y.max(sc.observed_extent_bottom)
             };
-            if slice_reached_end && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON {
+            if slice_reached_end
+                && !entering
+                && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON
+            {
                 let padding = TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body);
                 let content_bottom = slice_re.response.rect.bottom() - child_origin;
                 let floor = content_bottom + padding;
                 if floor > reported_extent {
-                    scroll_cache(cache, &source_id).observed_extent_bottom = floor;
+                    layout_cache(cache, &source_id, in_place).observed_extent_bottom = floor;
                     reported_extent = floor;
                 }
+            }
+            // A move of the place's coordinates for the next pass: its offset
+            // must fit this pass's extent, or the scroll area springs back.
+            if let Some(by) = scroll_cache(cache, &source_id)
+                .place
+                .as_ref()
+                .and_then(|place| place.pending)
+            {
+                reported_extent = reported_extent.max(viewport.max.y + by.by);
             }
             if reported_extent > 0.0 {
                 // The child's min_rect spans from its origin (pane top minus

@@ -366,7 +366,7 @@ fn a_deletion_above_keeps_the_text_at_the_top_where_it_was() {
 }
 
 #[test]
-fn an_anchor_past_the_first_measurement_is_placed_once_measured() {
+fn an_anchor_past_the_first_measurement_is_placed_at_once() {
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
     let progressive = View {
@@ -378,7 +378,9 @@ fn an_anchor_past_the_first_measurement_is_placed_once_measured() {
     let (before, label, source, delta) = reader_in_the_middle(&ctx, &mut cache, &old, progressive);
     let y_before = before.y_of(&label).unwrap();
 
-    // Far more inserted than a bootstrap pass and its capped measuring reach.
+    // Far more inserted than a bootstrap pass and its capped measuring reach:
+    // the anchor's place is laid out ahead of the measurement (md-viewer
+    // devlog 231) and shown on the first frame.
     let insert = inserted_above(400);
     let new = format!("{insert}{old}");
     let mut cache = CommonMarkCache::default();
@@ -393,26 +395,22 @@ fn an_anchor_past_the_first_measurement_is_placed_once_measured() {
     let first = render(&ctx, &mut cache, &new, view);
     assert_eq!(
         cache.scroll_anchor_status("doc"),
-        Some(ScrollAnchorStatus::Measuring)
-    );
-    assert!(!first.texts.is_empty(), "the view keeps painting meanwhile");
-    for _ in 0..200 {
-        if cache.scroll_anchor_status("doc") == Some(ScrollAnchorStatus::Placed) {
-            break;
-        }
-        let frame = render(&ctx, &mut cache, &new, view);
-        assert!(!frame.texts.is_empty());
-    }
-    assert_eq!(
-        cache.scroll_anchor_status("doc"),
         Some(ScrollAnchorStatus::Placed)
     );
-    let frame = render(&ctx, &mut cache, &new, view);
-    let y_after = frame.y_of(&label).expect("the anchor text is painted");
+    assert!(cache.shows_place_ahead("doc"));
     assert!(
-        (y_after - y_before).abs() <= 1.0,
-        "{label:?} at {y_after:.1}, was at {y_before:.1}"
+        cache
+            .measured_source_end("doc")
+            .is_some_and(|end| end < insert.len()),
+        "the measurement is far from the anchor"
     );
+    for frame in [first, render(&ctx, &mut cache, &new, view)] {
+        let y_after = frame.y_of(&label).expect("the anchor text is painted");
+        assert!(
+            (y_after - y_before).abs() <= 1.0,
+            "{label:?} at {y_after:.1}, was at {y_before:.1}"
+        );
+    }
 }
 
 #[test]
