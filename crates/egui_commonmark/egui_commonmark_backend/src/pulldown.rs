@@ -181,6 +181,32 @@ pub struct ScrollableCache {
     /// this layout aside in `parked` instead of forgetting it (md-viewer
     /// devlog 230). Every pass clears it.
     pub park_on_resize: bool,
+    /// The layout of the reader's place, laid out ahead of the measurement
+    /// from the top (md-viewer devlog 231). While it is `Some`, the view's
+    /// offset is in its coordinates.
+    pub place: Option<Box<PlaceLayout>>,
+}
+
+/// The reader's place, laid out from a top-level block start at an estimated
+/// content y before the measurement from the top reaches it (md-viewer
+/// devlog 231). Its split points, frontiers and rows are kept apart from the
+/// measured layout, whose readers assume one run from the top.
+#[derive(Debug)]
+pub struct PlaceLayout {
+    /// Split points, frontiers, rows and resumes of the place, in the view's
+    /// content coordinates; `events` is the stream's `Arc`.
+    pub layout: ScrollableCache,
+    /// Event index of the block the place starts with: a top-level block
+    /// start.
+    pub start_index: usize,
+    /// Source start of that block.
+    pub start_src: usize,
+    /// Estimated content y of that block's start.
+    pub origin_y: f32,
+    /// The offset in the measured layout that shows what the view shows
+    /// now, found once the measurement reached it: the next pass applies it
+    /// and drops the place.
+    pub pending_exit: Option<f32>,
 }
 
 /// A scrollable viewer's layout kept aside for a later pass under its layout
@@ -299,9 +325,19 @@ impl ScrollableCache {
         self.page_size.is_some() || !self.split_points.is_empty()
     }
 
+    /// The layout a pass records into: the place's when `place` is set and
+    /// there is one (md-viewer devlog 231), else this one.
+    pub fn layout_mut(&mut self, place: bool) -> &mut ScrollableCache {
+        if place && self.place.is_some() {
+            &mut self.place.as_mut().expect("checked above").layout
+        } else {
+            self
+        }
+    }
+
     /// Forget every measured position, so the next frame measures the
     /// document again from the top: the extent, its floor, the split points
-    /// with everything keyed by them, and the frontier. For when y positions
+    /// with everything keyed by them, the frontier and the reader's place. For when y positions
     /// stop matching the layout: new content, a new width or zoom, async
     /// content that changed size.
     pub fn forget_layout(&mut self) {
@@ -315,6 +351,7 @@ impl ScrollableCache {
         self.split_frontiers.clear();
         self.changed_hooks.clear();
         self.measure_frontier = None;
+        self.place = None;
     }
 
     /// Keep the measured layout up to the split point at event index `cut`,
@@ -333,6 +370,7 @@ impl ScrollableCache {
         self.block_rows.retain(|start, _| *start < frontier.src_end);
         self.measure_frontier = Some(frontier);
         self.observed_extent_bottom = 0.0;
+        self.place = None;
         Some(frontier)
     }
 }

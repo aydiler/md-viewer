@@ -4277,10 +4277,14 @@ impl CommonMarkCache {
         }
         let anchor = sc.anchor.take();
         let restored = sc.parked.take().filter(|_| restore);
-        let current = crate::pulldown::ParkedLayout {
+        let mut current = crate::pulldown::ParkedLayout {
             layout: std::mem::take(sc),
             header_positions: std::mem::take(&mut self.header_positions),
         };
+        // The reader's place is laid out for the view of the moment
+        // (md-viewer devlog 231): an anchor that still applies lays it out
+        // again when the layout comes back.
+        current.layout.place = None;
         if let Some(restored) = restored {
             *sc = restored.layout;
             self.header_positions = restored.header_positions;
@@ -4982,6 +4986,17 @@ pub fn scroll_cache<'a>(cache: &'a mut CommonMarkCache, id: &egui::Id) -> &'a mu
         cache.scroll.insert(*id, Default::default());
     }
     cache.scroll.get_mut(id).unwrap()
+}
+
+/// The layout a pass of viewer `id` records into: the place's for a pass
+/// that lays out the reader's place (md-viewer devlog 231), else the
+/// measured one.
+pub fn layout_cache<'a>(
+    cache: &'a mut CommonMarkCache,
+    id: &egui::Id,
+    place: bool,
+) -> &'a mut ScrollableCache {
+    scroll_cache(cache, id).layout_mut(place)
 }
 
 /// Should be called before any rendering

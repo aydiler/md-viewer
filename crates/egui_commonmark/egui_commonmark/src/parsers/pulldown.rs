@@ -4089,6 +4089,11 @@ pub struct CommonMarkViewerInternal {
     /// Raw text of the frontmatter block being collected. `Some` only between
     /// `Tag::MetadataBlock` and its end, so ordinary text is unaffected.
     frontmatter: Option<String>,
+    /// This pass lays out the reader's place ahead of the measurement
+    /// (md-viewer devlog 231): split points, frontiers and rows go to the
+    /// place layout, and no heading or search position is recorded, since
+    /// those are trusted as measured from the top.
+    place_pass: bool,
 }
 
 pub(crate) struct CheckboxClickEvent {
@@ -4145,6 +4150,7 @@ impl CommonMarkViewerInternal {
             render_origin_y: 0.0,
             column_right: f32::INFINITY,
             scrollbar_gutter: 0.0,
+            place_pass: false,
         }
     }
 }
@@ -5056,7 +5062,7 @@ impl CommonMarkViewerInternal {
                         min_rect_bottom: f64::from(min_rect.bottom() - origin_screen_y)
                             + origin_content_y,
                     };
-                    let scroll_cache = scroll_cache(cache, &source_id);
+                    let scroll_cache = layout_cache(cache, &source_id, self.place_pass);
                     let split_point_exists = scroll_cache
                         .split_points
                         .iter()
@@ -5348,6 +5354,7 @@ impl CommonMarkViewerInternal {
             geometry.width,
             text.len(),
             &mut stop,
+            false,
         );
     }
 
@@ -5361,7 +5368,8 @@ impl CommonMarkViewerInternal {
     /// are the child's offsets plus the frontier's content y, added once
     /// (devlog 122). A fresh renderer keeps the slice renderer's list, line
     /// and heading state untouched; it starts at a safe block boundary, like a
-    /// slice does.
+    /// slice does. With `place`, the frontier and everything recorded are
+    /// the place layout's (md-viewer devlog 231).
     #[allow(clippy::too_many_arguments)]
     fn measure_from_frontier(
         &self,
@@ -5373,9 +5381,10 @@ impl CommonMarkViewerInternal {
         max_width: f32,
         total_src_len: usize,
         stop: &mut MeasureStop,
+        place: bool,
     ) {
         let layout = egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true);
-        while let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
+        while let Some(frontier) = layout_cache(cache, &source_id, place).measure_frontier {
             // Start on the bootstrap's own cursor row at the frontier, reaching
             // as far down as its laid-out content, so the next block's leading
             // newline and a heading's `end_row` move the cursor exactly as
@@ -5399,6 +5408,7 @@ impl CommonMarkViewerInternal {
 
             let mut measurer = CommonMarkViewerInternal::new();
             measurer.source_id = Some(source_id);
+            measurer.place_pass = place;
             measurer.column_right = content_left + max_width;
             measurer.scrollbar_gutter = self.scrollbar_gutter;
             measurer.slice_start_y = frontier.row_top as f32;
@@ -5406,14 +5416,14 @@ impl CommonMarkViewerInternal {
             // The bootstrap clears this after event 0: a resumed run is never
             // at the document top, so its first block opens with a newline too.
             measurer.line.should_not_start_newline_forced = false;
-            if let Some(resume) = scroll_cache(cache, &source_id)
+            if let Some(resume) = layout_cache(cache, &source_id, place)
                 .item_resumes
                 .get(&frontier.event_index)
                 .copied()
             {
                 measurer.restore_item_resume(resume);
             }
-            if scroll_cache(cache, &source_id)
+            if layout_cache(cache, &source_id, place)
                 .quote_boundaries
                 .contains(&frontier.event_index)
             {
@@ -5427,7 +5437,7 @@ impl CommonMarkViewerInternal {
                     );
                 }
             }
-            if let Some(resume) = scroll_cache(cache, &source_id)
+            if let Some(resume) = layout_cache(cache, &source_id, place)
                 .nested_item_resumes
                 .get(&frontier.event_index)
                 .copied()
@@ -5441,7 +5451,7 @@ impl CommonMarkViewerInternal {
                 }
             }
 
-            let events_data = std::sync::Arc::clone(&scroll_cache(cache, &source_id).events);
+            let events_data = std::sync::Arc::clone(&layout_cache(cache, &source_id, place).events);
             let event_count = events_data.len();
             let start = frontier.event_index.min(event_count);
             let mut events = SharedEvents::new(events_data.events(), start, event_count).peekable();
@@ -5462,7 +5472,7 @@ impl CommonMarkViewerInternal {
             drop(events);
 
             drop(events_data);
-            let sc = scroll_cache(cache, &source_id);
+            let sc = layout_cache(cache, &source_id, place);
             match next {
                 Some(next) => {
                     sc.measure_frontier = Some(next);
@@ -5938,6 +5948,7 @@ impl CommonMarkViewerInternal {
                         max_width,
                         text.len(),
                         &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
+                        false,
                     );
                 }
             }
@@ -6178,6 +6189,7 @@ impl CommonMarkViewerInternal {
                         max_width,
                         text.len(),
                         &mut MeasureStop::new(0.0, budget),
+                        false,
                     );
                 }
                 ui.ctx().request_repaint();
@@ -6207,6 +6219,7 @@ impl CommonMarkViewerInternal {
                             max_width,
                             text.len(),
                             &mut MeasureStop::to_source(wanted_src, anchor_budget(options)),
+                            false,
                         );
                     }
                 }
@@ -6240,6 +6253,7 @@ impl CommonMarkViewerInternal {
                             max_width,
                             text.len(),
                             &mut MeasureStop::new(wanted, MeasureBudget::Nothing),
+                            false,
                         );
                     }
                 }
@@ -7084,12 +7098,14 @@ impl CommonMarkViewerInternal {
                                                 body_ui.spacing().item_spacing.y,
                                                 row,
                                             );
-                                            record_active_search_content_y(
-                                                cache,
-                                                top,
-                                                self.render_origin_y,
-                                                self.slice_start_y,
-                                            );
+                                            if !self.place_pass {
+                                                record_active_search_content_y(
+                                                    cache,
+                                                    top,
+                                                    self.render_origin_y,
+                                                    self.slice_start_y,
+                                                );
+                                            }
                                         }
                                         body.heterogeneous_rows(heights.iter().copied(), |mut row_ui| {
                                             if row_ui.index() + 1 == table_rows.len() {
@@ -7206,7 +7222,7 @@ impl CommonMarkViewerInternal {
                     self.render_origin_y,
                     self.slice_start_y,
                 );
-                scroll_cache(cache, &source_id)
+                layout_cache(cache, &source_id, self.place_pass)
                     .block_rows
                     .entry(key)
                     .or_insert(rows);
@@ -7280,7 +7296,7 @@ impl CommonMarkViewerInternal {
                 // 172), the lead paragraph of a right-to-left item too.
                 if paragraph && !self.is_table {
                     let recorded = self.source_id.is_some_and(|source_id| {
-                        scroll_cache(cache, &source_id)
+                        layout_cache(cache, &source_id, self.place_pass)
                             .block_rows
                             .contains_key(&src_span.start)
                     });
@@ -7640,7 +7656,7 @@ impl CommonMarkViewerInternal {
                 self.emit_text(segment_text.into(), None, source, hl, ui, options);
             },
         );
-        if let Some(y) = active_y {
+        if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
     }
@@ -7813,7 +7829,7 @@ impl CommonMarkViewerInternal {
                 },
             );
         });
-        if let Some(y) = active_y {
+        if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
     }
@@ -8177,7 +8193,9 @@ impl CommonMarkViewerInternal {
                         // stale (under-shot) position. Updating each paint
                         // keeps the click target in sync with the current
                         // rendered layout.
-                        cache.record_header_content_y(&key, content_y);
+                        if !self.place_pass {
+                            cache.record_header_content_y(&key, content_y);
+                        }
                     }
                 }
                 self.current_heading_source_start = None;
@@ -8375,7 +8393,7 @@ impl CommonMarkViewerInternal {
             let next = rows.rows.get(index + 1).map_or(rows.end, |&(_, next)| next);
             sources.push(at..next.max(at));
         }
-        scroll_cache(cache, &source_id)
+        layout_cache(cache, &source_id, self.place_pass)
             .block_rows
             .entry(rows.start)
             .or_insert_with(|| BlockRows {
@@ -8421,7 +8439,7 @@ impl CommonMarkViewerInternal {
                 if count > 0 && rect.height() > 0.0 {
                     let row = rect.height() / count as f32;
                     let (origin, slice_start) = (self.render_origin_y, self.slice_start_y);
-                    scroll_cache(cache, &source_id)
+                    layout_cache(cache, &source_id, self.place_pass)
                         .block_rows
                         .entry(lines.start)
                         .or_insert_with(|| BlockRows {
@@ -8951,7 +8969,7 @@ impl CommonMarkViewerInternal {
                 ui.ctx().request_repaint();
             }
         }
-        if active {
+        if active && !self.place_pass {
             record_active_search_content_y(
                 cache,
                 rect.top(),
