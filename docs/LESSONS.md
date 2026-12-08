@@ -2305,3 +2305,24 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Fix:** every path that dispatches events hands a table to `table()` (`quote_event` also lowers its depth, since the table's `End` never reaches it), and `end_tag(TagEnd::Table)` resets the flag as a guard.
 
 **How to catch it:** a new event path is a new place for every block handler `process_event` runs after `event()` (`table`, `blockquote`, `item_list_wrapping`, `def_list_def_wrapping`). Grep the call sites of `self.event(` and check what each one skips. A flag set by `start_tag` and reset only by a handler leaks silently: the split-point tests of devlog 136 had no table in a quote, and everything rendered "fine" up to the quote.
+
+### A frame's passes share their input
+**Context:** Devlog 231 — a test that left the reader's place by scrolling up landed the text 43 pt off.
+
+**Root cause:** egui runs a discarded pass again on the same input, and the caller of `show_scrollable` passed the frame's `pending_scroll_offset` to every pass. The first pass applied a move of the place's coordinates (1589 pt down) at its start; the second read the same offset as if it were in the moved coordinates, and its exit from the place took the text elsewhere.
+
+**Fix:** `ScrollableCache::place_shift` records the shift the frame's passes made (by `cumulative_frame_nr`), and an offset given again is translated by it first. Any state a pass changes that gives an offset its meaning must be keyed by the frame, not applied twice: md-viewer takes its offsets once a frame, so only the renderer's own tests hit this one.
+
+### A test harness must give the screen in points at the current zoom
+**Context:** Devlog 231 — an app test of a zoom step saw the preview's width change twice, the second time back to the zoom-1 geometry, while the real app changes it once.
+
+**Root cause:** `RawInput::screen_rect` is in points. egui rescales it only on the frame the zoom factor changes; egui-winit gives the window's physical size over the new pixels per point on every frame. `app_frame` passed 1200 × 800 points at any zoom, so from the second zoomed frame on, the app laid itself out for a window 1.25 times larger.
+
+**Fix:** divide the harness's window size by `ctx.zoom_factor()`, as `zoomed_preview_pass` does. Before chasing a bug only a zoomed test shows, check its geometry against the real app (a diag build on Xvfb).
+
+### A layout kept aside keeps whatever the view's offset is in
+**Context:** Devlog 231 — the second Preview→Split on a 3 MB document froze for 1.65 s, where the first took 0.7 s.
+
+**Root cause:** each pane's ScrollArea keeps its own offset in egui memory. Split's offset was in the coordinates of the reader's place, a layout laid out ahead of the measurement. Parking the layout for the mode switch (devlog 230) dropped the place, so when the layout came back, the restored measured layout read that offset as its own, about 3.3 M points past its frontier, and the catch-up measured down to it before the app's anchor came back two frames later.
+
+**Fix:** the parked layout keeps its place. When a layout's coordinate system can change (a place, a shift), whatever is kept with it, or outside it in egui memory, must come back in the same coordinates.

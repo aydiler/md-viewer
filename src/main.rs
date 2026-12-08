@@ -4103,6 +4103,10 @@ struct Tab {
     /// each pane's text (`keep_split_places`, devlog 216). `None` until
     /// Split mode draws.
     split_widths: Option<(f32, f32)>,
+    /// Preview mode's pane width and zoom factor in the last frame it drew,
+    /// so an anchor still landing when either changes goes on under the new
+    /// layout (`keep_preview_anchor`, devlog 231).
+    preview_geometry: Option<(f32, f32)>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -4420,6 +4424,7 @@ impl Tab {
             split_edited_at: None,
 
             split_widths: None,
+            preview_geometry: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -4673,6 +4678,27 @@ impl Tab {
             }
         }
         (editor_width, preview_width) != (last_editor, last_preview)
+    }
+
+    /// Preview mode, before the preview's pass (devlog 231): an anchor the
+    /// app holds for the preview (End followed, or a zoom step, Fold All,
+    /// Back/Forward, a bookmark or a restored place still landing) goes on
+    /// when the pane is now `width` wide at `zoom` and was not last frame.
+    /// The viewer releases an anchor set under another layout, and then
+    /// measured the new layout down to the old offset at once, which lands
+    /// on other text: a zoom keeps End's anchor, so zooming while End is
+    /// followed froze the window and left the end. So the viewer's anchor
+    /// state is reset, and the anchor is a fresh one under the new layout,
+    /// as in Split (`keep_split_places`). Returns whether either changed.
+    fn keep_preview_anchor(&mut self, width: f32, zoom: f32) -> bool {
+        let changed = self
+            .preview_geometry
+            .replace((width, zoom))
+            .is_some_and(|last| last != (width, zoom));
+        if changed && self.reload_anchor.is_some() {
+            self.cache.reset_scroll_anchor(self.id);
+        }
+        changed
     }
 
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
@@ -11317,6 +11343,10 @@ impl MarkdownApp {
                 if split {
                     // A pane whose width changed keeps its text.
                     tab.keep_split_places(editor_rect.width(), preview_rect.width());
+                } else if mode == ViewMode::Preview {
+                    // An anchor the app holds goes on under a new width or
+                    // zoom.
+                    tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
                 }
                 // Split mode: the pane the reader points at or scrolls with
                 // leads the scroll sync (devlog 213). Only input moves the
@@ -23683,6 +23713,73 @@ mod tests {
     }
 
     #[test]
+    fn a_zoom_while_end_is_followed_shows_the_end_at_once() {
+        // Devlog 231: a zoom keeps End's anchor (no zoom anchor while End is
+        // followed), and the zoom lays the document out anew. The viewer
+        // released an anchor set under the old layout and then measured the
+        // new one down to the old offset at once, which lands on other text.
+        // The anchor now goes on under the new layout, shown through a place
+        // laid out ahead of the measurement.
+        let document = reload_test_folder("zoom-end");
+        let text = large_document(300_000);
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let none = egui::Modifiers::NONE;
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_event(egui::Key::End, true, none),
+                key_event(egui::Key::End, false, none),
+            ],
+        );
+        // The end is on screen when the last unit in the pane ends the text.
+        let end = text.trim_end().len();
+        let shows_end = |tab: &Tab| {
+            let top = tab.scroll_offset;
+            tab.cache
+                .measured_units(tab.id, top..top + tab.last_viewport_height)
+                .last()
+                .is_some_and(|unit| unit.source.end + 8 >= end)
+        };
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let tab = &app.tabs[app.active_tab];
+        assert!(shows_end(tab), "End shows the end");
+        assert!(
+            tab.reload_anchor
+                .as_ref()
+                .is_some_and(|held| held.anchor == ScrollAnchor::End),
+            "End is followed"
+        );
+
+        app.set_zoom(1.25);
+        let mut place = false;
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+            let tab = &app.tabs[app.active_tab];
+            place |= ctx.zoom_factor() == 1.25 && tab.cache.shows_place_ahead(tab.id);
+        }
+        assert_eq!(ctx.zoom_factor(), 1.25);
+        let tab = &app.tabs[app.active_tab];
+        assert!(place, "the end is laid out ahead of the measurement");
+        assert!(shows_end(tab), "the end shows at the new zoom");
+        assert!(
+            tab.cache
+                .measured_source_end(tab.id)
+                .is_some_and(|measured| measured < end / 2),
+            "the measurement from the top goes on behind the place"
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn a_divider_drag_keeps_the_preview_layout_kept_for_preview() {
         // Devlog 230: dragging the divider gives Split's preview another
         // width, which measures anew; the Preview column's layout, kept
@@ -24338,9 +24435,11 @@ mod tests {
     /// One frame of the whole app in a 1200 × 800 window, as eframe runs it.
     fn app_frame(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
         let mut input = egui::RawInput {
+            // The window's size in points at the zoom of the moment, as
+            // egui-winit gives it.
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1200.0, 800.0),
+                egui::vec2(1200.0, 800.0) / ctx.zoom_factor(),
             )),
             events,
             ..Default::default()

@@ -1,13 +1,13 @@
 # Feature: Show the reader's place before the measurement reaches it
 
-**Status:** 🚧 In Progress
+**Status:** ✅ Complete
 **Branch:** `perf/place-first`
 **Date:** 2026-12-08
-**Lines Changed:** (at completion)
+**Lines Changed:** renderer `parsers/pulldown.rs` +930 −81; renderer backend `pulldown.rs` +191 −3, `misc.rs` +54 −3; app `src/main.rs` +118 −24; tests +1290 −20 (`place_first.rs`, `reload_anchor.rs`, `src/main.rs`); docs
 
 ## Summary
 
-The first Preview→Split on a 3 MB document showed the preview's top for 7 s before the reader's place appeared. The narrower pane needs a new layout, and the viewer showed a place only once everything above it was measured: about 84 frames of 32 ms measuring each. The same wait hit every scroll anchor into an unmeasured part of a long document: End on a fresh document, session restore, Back/Forward to another document, bookmarks, zoom, Fold All, and the Split sync when the editor jumps far.
+The first Preview→Split on a 3 MB document showed the preview's top for 7 s before the reader's place appeared. The narrower pane needs a new layout, and the viewer showed a place only once everything above it was measured: about 84 frames of 32 ms measuring each. The same wait hit every scroll anchor into an unmeasured part of a long document: End on a fresh document, session restore, Back/Forward to another document, bookmarks, zoom, Unfold All, and the Split sync when the editor jumps far.
 
 The viewer now lays the anchor's place out first, in a layout of its own (the *place layout*) at an estimated position, and shows it within a frame. The measurement from the top goes on in the background. When it reaches the place, the view moves into the measured coordinates with the same text in the same spot on screen; only the scrollbar thumb jumps.
 
@@ -21,7 +21,7 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 - [x] Leaving the place when the measurement arrives
 - [x] The reader scrolling in the place (down, up, explicit offsets, moving down)
 - [x] Readers the app uses; outline highlight in the place
-- [ ] Tests, mutants, measurements
+- [x] Tests, mutants, measurements
 
 ## Key Discoveries
 
@@ -34,6 +34,8 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 - **A shared `egui::Context` in tests leaks scroll state.** A one-shot reference render in the same Context left its offset in the ScrollArea state under the same id. The progressive viewer's catch-up then measured down to it, and no place was ever made. Each viewer under test, and each reference render, gets its own Context.
 - **A frame's passes share their input.** egui runs a discarded pass again on the same input, so a caller that passes `pending_scroll_offset` from that frame's events gives it on every pass. When the first pass applied a move of the place's coordinates (a move down of 1589 pt), the second pass read the same offset in the moved coordinates, and the exit it then applied landed the text 43 pt off. `ScrollableCache::place_shift` records the shift this frame's passes made (by `cumulative_frame_nr`), and an offset is translated by it first. md-viewer takes its offsets once a frame, so only other callers and the renderer's tests hit this.
 - **A parked layout keeps its place.** At first parking (devlog 230) dropped the place, on the idea that the anchor would lay it out again. But the pane's ScrollArea keeps its offset in the place's coordinates, and the anchor comes back only on the third frame (`keep_split_places`). In between, the restored layout read that offset as its own: about 3.3 M points past its frontier, which the catch-up measured to at once. The second Preview→Split took 1.65 s on its first frame (main: 0.59 s) and showed the wrong text for two frames. The place now goes with its layout. Everything that invalidates the layout (`forget_layout`, `keep_layout_before`, a full render, the past-extent rule) still drops it, so it only comes back under the signature and text it was laid out for.
+- **A zoom kept End's anchor, which the viewer then released.** To verify the CHANGELOG's claims, the real app on Xvfb (a diag build) zoomed at the end of the 3 MB document. Zoom steps and a restored session were placed at once, and in a headless trace Unfold All too (Fold All needs no place: the folded document is measured within a frame). A zoom while End is followed was not: `zoom_anchor` gives no zoom anchor then and the app keeps End's, which the viewer had made under the old layout signature and so released. The pass then measured the new layout down to the old offset at once and showed other text. On main the same: a frame of 1.69 s, then Section 7838 of 8273. Split already gives its anchor anew on a width change (`keep_split_places`); Preview now does the same for an anchor the app holds when the pane's width or the zoom changes (`keep_preview_anchor`).
+- **`app_frame` gave the window in points at zoom 1.** egui rescales `screen_rect` only on the frame the zoom changes; egui-winit gives the window's physical size over the new pixels per point every frame. The harness passed 1200 × 800 points at any zoom, so a zoomed app frame went back to zoom 1's geometry the frame after, and a test saw a second width change that the real app never makes. It now divides by `ctx.zoom_factor()`, as `zoomed_preview_pass` already did.
 - **Place passes record no heading positions or search hits.** The app treats a heading position as "measured from the top" (`resolve_header_jump`, `active_heading`) and a search hit's y the same way. Those stay main-only, so jumps wait for the measurement as before. The outline highlight goes by source while the place shows (`active_heading_by_source`).
 
 ## Architecture
@@ -77,17 +79,54 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 **App** (`src/main.rs`):
 - `update_active_header` calls `active_heading_by_source` while `shows_place_ahead`: the last outline heading at or before the source of the unit on the reading line, skipping headings that `closed_range_at` reports hidden.
 - `reading_line` is shared with `active_heading`.
+- `Tab::keep_preview_anchor(width, zoom)`, called in Preview before the pass with the pane's width and `zoom_factor`: when either differs from last frame (`Tab::preview_geometry`) and the app holds a `reload_anchor`, `reset_scroll_anchor` makes the anchor a fresh one under the new layout signature, as `keep_split_places` does in Split.
 
 ## Testing Notes
 
-- Renderer: `tests/place_first.rs` (13 tests; `View::pane` gives a viewer its own ScrollArea state, as Preview's column and Split's pane have); `reload_anchor.rs`'s far-anchor test renamed to "placed at once". App: `entering_split_shows_the_place_at_once`, `the_outline_follows_a_place_shown_ahead_of_the_measurement`, `a_back_step_taken_in_the_place_returns_there`, `in_the_place_the_active_heading_goes_by_source`.
-- All green: app suite (412), renderer in default features, with the app's features, and on the vendored epaint; clippy and fmt for both manifests.
-- Hand mutants: all 13 are killed. The list: no place; place headings recorded; no y limit on main; exit without keeping the text; view extent from main; offset classification inverted; no upward extension; hidden ranges allowed as starts; past-extent rule skipped in a place; an offset repeated in a later pass not shifted; app outline by position in the place; app closed bodies ignored; parking drops the place (the code before the fix, on which `a_place_comes_back_with_its_layout` failed). Two of them first survived, and the tests that now catch them found a real bug (see Key Discoveries, "a frame's passes share their input"):
+- Renderer: `tests/place_first.rs` (13 tests; `View::pane` gives a viewer its own ScrollArea state, as Preview's column and Split's pane have); `reload_anchor.rs`'s far-anchor test renamed to "placed at once". App: `a_zoom_while_end_is_followed_shows_the_end_at_once`, `entering_split_shows_the_place_at_once`, `the_outline_follows_a_place_shown_ahead_of_the_measurement`, `a_back_step_taken_in_the_place_returns_there`, `in_the_place_the_active_heading_goes_by_source`.
+- Guards on Xvfb (`:103`, no session bus): `scroll-regression.sh` and `visual-regression.sh` pass, run again after the last app change; `typing-regression.sh` on a release build passes its four scenarios, each saved within 0.26 s of the last key (limit 0.8 s).
+- All green: app suite (416 passed), renderer in default features (503), with the app's features (469) and on the vendored epaint (469); clippy and fmt for both manifests. No clippy warning of the renderer's (CI does not deny them) is on a line this branch added.
+- Hand mutants: all 14 are killed. The list: no place; place headings recorded; no y limit on main; exit without keeping the text; view extent from main; offset classification inverted; no upward extension; hidden ranges allowed as starts; past-extent rule skipped in a place; an offset repeated in a later pass not shifted; app outline by position in the place; app closed bodies ignored; parking drops the place (the code before the fix, on which `a_place_comes_back_with_its_layout` failed); `keep_preview_anchor` without the reset (`a_zoom_while_end_is_followed_shows_the_end_at_once` fails: no place at the new zoom). Two of them first survived, and the tests that now catch them found a real bug (see Key Discoveries, "a frame's passes share their input"):
   - "no y limit on main": `assert_clear_of_the_place` now checks every frame of the move-down and scroll-up tests;
   - "exit without keeping the text": in the normal flow the place aligns before it exits, so the exit moves by 0. `scrolling_up_into_the_measurement_keeps_the_text_in_place` leaves through `measure_main_to_view`, where it does not.
+
+## Measurements
+
+Real app on Xvfb (`scratchpad/split-entry/roundtrip.sh`), release-dev builds, a 3 MB document in a 1600 × 900 window, read at its end: seconds from the key until a preview pass shows the end (the first pass's own time in brackets).
+
+| Step | main 0662625 | branch |
+|---|---|---|
+| End on the freshly opened document | 1.84 s, 35 passes at other text first | 0.05 s |
+| Preview→Split, the first time | 3.87 s (0.74), 51 passes at the top first | 0.71 s (0.65) |
+| Split→Preview | 0.05 s | 0.05 s |
+| Preview→Split again | 0.67 s | 0.65 s |
+| Edit→Preview | 0.05 s | 0.05 s |
+
+Screenshots at 1, 2 and 4 s after the first Split: main shows the document's top at 1 and 2 s; the branch shows the same end of the document in all three, to the pixel, so the move out of the place does not show.
+
+The app's `mode_switch_cost_on_a_large_document` (headless, 1200 × 800, read at 80 %, median of 5 runs, release-dev):
+
+| Step | main 0662625 | branch, before the parked-place fix | branch |
+|---|---|---|---|
+| Preview→Split (1st) | 38 frames, 1975 ms | 3 frames, 715 ms | 3 frames, 692 ms |
+| Split→Preview | 1 frame, 28 ms | 1 frame, 31 ms | 1 frame, 30 ms |
+| Preview→Split (2nd) | 1 frame, 590 ms | 3 frames, 1699 ms | 1 frame, 636 ms |
+| Split→Edit | 2 frames, 605 ms | 2 frames, 596 ms | 2 frames, 619 ms |
+| Edit→Preview | 1 frame, 24 ms | 1 frame, 25 ms | 1 frame, 26 ms |
+
+The ~0.6 s left on a Split entry is the editor's first layout of the text (Future Improvements).
+
+Zoom while End is followed (`scratchpad/split-entry/zoomcheck.sh`, the same document and window: End, then Ctrl++ and Ctrl+0), seconds from the key until a preview pass shows the end:
+
+| Step | main 0662625 | branch |
+|---|---|---|
+| End | 1.78 s | 0.02 s |
+| Ctrl++ | first pass after 1.69 s; the end never shown (Section 7838 at 3 s) | 0.20 s |
+| Ctrl+0 | 1.88 s | 0.10 s |
 
 ## Future Improvements
 
 - [ ] Outline, find-bar, F7 and footnote jumps as anchors, so they use the place too.
 - [ ] A scrollbar drag far past the measured part making a place instead of the synchronous catch-up.
 - [ ] The editor's own first layout of 3 MB (1.1 s) on every Edit/Split entry.
+- [ ] A window resize in Preview with no anchor held keeps the offset, which in the new layout is other text, and measures down to it at once. Anchoring the top unit, as Split does, would keep the text and show it through a place.
