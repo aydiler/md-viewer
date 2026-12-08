@@ -32,6 +32,7 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 - **The anchor decision has to come before the catch-up.** After a resize, the offset egui kept is in the old layout's coordinates. The synchronous catch-up measured the new layout down to it before the anchor could make a place, which is the very wait this removes. The anchor now decides first. While a place is made but not yet entered (its move pending), the catch-up is skipped.
 - **Explicit offsets need a rule.** While the place shows, the app's keys scroll relative to `scroll_offset`, in the place's coordinates. Its jumps (headings, search, changes, footnotes, Home) take positions from the measured layout, which never measures past `origin_y − 3 screens` before the two align. So an offset at or past `origin_y − 2 screens` is the place's, and a lower one leaves the place. A jump of more than two screens upward from inside the place is therefore taken as a measured-layout offset, by design.
 - **A shared `egui::Context` in tests leaks scroll state.** A one-shot reference render in the same Context left its offset in the ScrollArea state under the same id. The progressive viewer's catch-up then measured down to it, and no place was ever made. Each viewer under test, and each reference render, gets its own Context.
+- **A frame's passes share their input.** egui runs a discarded pass again on the same input, so a caller that passes `pending_scroll_offset` from that frame's events gives it on every pass. When the first pass applied a move of the place's coordinates (a move down of 1589 pt), the second pass read the same offset in the moved coordinates, and the exit it then applied landed the text 43 pt off. `ScrollableCache::place_shift` records the shift this frame's passes made (by `cumulative_frame_nr`), and an offset is translated by it first. md-viewer takes its offsets once a frame, so only other callers and the renderer's tests hit this.
 - **Place passes record no heading positions or search hits.** The app treats a heading position as "measured from the top" (`resolve_header_jump`, `active_heading`) and a search hit's y the same way. Those stay main-only, so jumps wait for the measurement as before. The outline highlight goes by source while the place shows (`active_heading_by_source`).
 
 ## Architecture
@@ -80,20 +81,9 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 
 - Renderer: `tests/place_first.rs` (11 tests); `reload_anchor.rs`'s far-anchor test renamed to "placed at once". App: `entering_split_shows_the_place_at_once`, `the_outline_follows_a_place_shown_ahead_of_the_measurement`, `a_back_step_taken_in_the_place_returns_there`, `in_the_place_the_active_heading_goes_by_source`.
 - All green: app suite (412), renderer in default features, with the app's features, and on the vendored epaint; clippy and fmt for both manifests.
-- Hand mutants: 8 of 11 killed:
-  - **killed:**
-    - no place;
-    - place headings recorded;
-    - view extent from main;
-    - offset classification inverted;
-    - no upward extension;
-    - past-extent rule skipped in a place;
-    - app outline by position;
-    - app closed bodies ignored.
-  - **survived, to investigate:**
-    - "no y limit on main";
-    - "exit without keeping the text": probably because the place aligns before it exits, so the exit's `by` is 0 in the tests.
-  - **not run:** "hidden ranges allowed as starts" (its pattern matched twice).
+- Hand mutants: all 12 are killed. The list: no place; place headings recorded; no y limit on main; exit without keeping the text; view extent from main; offset classification inverted; no upward extension; hidden ranges allowed as starts; past-extent rule skipped in a place; an offset repeated in a later pass not shifted; app outline by position in the place; app closed bodies ignored. Two of them first survived, and the tests that now catch them found a real bug (see Key Discoveries, "a frame's passes share their input"):
+  - "no y limit on main": `assert_clear_of_the_place` now checks every frame of the move-down and scroll-up tests;
+  - "exit without keeping the text": in the normal flow the place aligns before it exits, so the exit moves by 0. `scrolling_up_into_the_measurement_keeps_the_text_in_place` leaves through `measure_main_to_view`, where it does not.
 
 ## Future Improvements
 
