@@ -4438,6 +4438,25 @@ impl CommonMarkCache {
             .is_some_and(|sc| sc.place.is_some())
     }
 
+    /// The source bytes of the closed `<details>` body or folded section
+    /// that hides `offset` in a scrollable viewer, outermost, or `None`
+    /// when the offset is shown (devlog 152, 195).
+    pub fn closed_range_at(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        offset: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let closed = &self
+            .scroll
+            .get(&egui::Id::unique(source_id))?
+            .details_closed;
+        let after = closed.partition_point(|range| range.start <= offset);
+        closed[..after]
+            .last()
+            .filter(|range| range.contains(&offset))
+            .cloned()
+    }
+
     /// If the user clicks on a link in the markdown render that has `name` as a link. The hook
     /// specified with this method will be set to true. It's status can be acquired
     /// with [`get_link_hook`](Self::get_link_hook). Be aware that all hook state is reset once

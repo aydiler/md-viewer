@@ -336,8 +336,21 @@ fn the_reader_scrolls_inside_the_place() {
         "{middle:?} at {y:.1}, expected {:.1}",
         middle_y - 100.0
     );
-    render(&ctx, &mut cache, &md, step(start + 3.0 * VIEW_HEIGHT));
-    assert!(cache.shows_place_ahead("doc"));
+    // Three screens down, a screen at a time, each within the extent the
+    // last frame reported, as md-viewer's Page Down clamps its step.
+    let mut frame = down;
+    for page in 0..3 {
+        let deepest = frame.out.content_size.y - frame.out.inner_rect.height();
+        let to = (frame.offset() + VIEW_HEIGHT).min(deepest);
+        frame = render(&ctx, &mut cache, &md, step(to));
+        assert!(cache.shows_place_ahead("doc"), "page {page}: in the place");
+        assert!((frame.offset() - to).abs() < 0.5, "page {page}");
+    }
+    assert!(
+        frame.offset() > start + 2.0 * VIEW_HEIGHT,
+        "{:.0} is not far below {start:.0}",
+        frame.offset()
+    );
     let back = render(&ctx, &mut cache, &md, step(start));
     assert_at(&back, &reader, "back where it was");
     // Six screens up, half a screen at a time, above where the place
@@ -409,7 +422,9 @@ fn the_end_anchor_shows_the_end_at_once() {
         Some(ScrollAnchorStatus::Placed)
     );
     assert!(cache.shows_place_ahead("doc"));
-    let y = first.y_of("Heading 39").expect("the end is painted at once");
+    let y = first
+        .y_of("Heading 39")
+        .expect("the end is painted at once");
     assert!(
         (y - last_y).abs() <= 1.0,
         "the last heading at {y:.1}, one pass puts it at {last_y:.1}"
@@ -449,6 +464,28 @@ fn an_offset_into_the_measured_part_leaves_the_place() {
 }
 
 #[test]
+fn an_offset_past_the_place_measures_the_whole_document() {
+    // An offset past the end of what the view shows (an app asking for the
+    // whole layout) drops the place and measures all of it, as it does
+    // without a place.
+    let ctx = Context::default();
+    let (md, reader) = far_reader(&ctx);
+    let mut cache = CommonMarkCache::default();
+    let view = anchored(PROGRESSIVE, &reader);
+    for _ in 0..2 {
+        render(&ctx, &mut cache, &md, view);
+    }
+    assert!(cache.shows_place_ahead("doc"));
+    let past = View {
+        offset: Some(1.0e7),
+        ..view
+    };
+    render(&ctx, &mut cache, &md, past);
+    assert!(!cache.shows_place_ahead("doc"));
+    assert_eq!(cache.measured_source_end("doc"), None, "measured whole");
+}
+
+#[test]
 fn a_new_width_or_text_rebuilds_the_place_around_its_anchor() {
     let ctx = Context::default();
     // The reference layout keeps its scroll offset apart from the viewer's.
@@ -478,7 +515,9 @@ fn a_new_width_or_text_rebuilds_the_place_around_its_anchor() {
             render(&reference, &mut one_shot, &md, anchored(one, &reader))
         };
         Reader {
-            y: frame.y_of(&reader.label).expect("one pass shows the anchor"),
+            y: frame
+                .y_of(&reader.label)
+                .expect("one pass shows the anchor"),
             label: reader.label.clone(),
             ..reader
         }
@@ -598,7 +637,10 @@ fn the_place_never_shows_a_folded_body() {
         "its summary is painted: {:?}",
         frame.texts
     );
-    assert!(!frame.texts.iter().any(|(text, _)| text.starts_with("Hidden")));
+    assert!(!frame
+        .texts
+        .iter()
+        .any(|(text, _)| text.starts_with("Hidden")));
 }
 
 trait MaxByOffset {
@@ -668,7 +710,10 @@ fn the_place_moves_down_when_the_measurement_runs_into_it() {
             break;
         }
     }
-    assert!(moved_down, "the place moved down out of the measurement's way");
+    assert!(
+        moved_down,
+        "the place moved down out of the measurement's way"
+    );
     assert!(!cache.shows_place_ahead("doc"), "the view left the place");
     // Measured units never overlap.
     let units = cache.measured_units("doc", 0.0..f32::INFINITY);

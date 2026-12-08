@@ -3510,12 +3510,16 @@ fn steer_place(
         }
     }
     if decision.is_none() && !place.aligned {
-        let common = place.layout.split_points.iter().find_map(|(index, _, end)| {
-            sc.split_points
-                .binary_search_by_key(index, |(main_index, _, _)| *main_index)
-                .ok()
-                .map(|at| sc.split_points[at].2.y - end.y)
-        });
+        let common = place
+            .layout
+            .split_points
+            .iter()
+            .find_map(|(index, _, end)| {
+                sc.split_points
+                    .binary_search_by_key(index, |(main_index, _, _)| *main_index)
+                    .ok()
+                    .map(|at| sc.split_points[at].2.y - end.y)
+            });
         if let Some(by) = common {
             decision = Some(PlaceMove {
                 by,
@@ -3530,7 +3534,9 @@ fn steer_place(
                 let rest = shown_bytes(frontier.src_end..place.start_src, &sc.details_closed);
                 let origin = on_pixel_grid(
                     ui,
-                    frontier.y + rest as f32 * points_per_byte + PLACE_MIN_GAP_SCREENS * view_height,
+                    frontier.y
+                        + rest as f32 * points_per_byte
+                        + PLACE_MIN_GAP_SCREENS * view_height,
                 );
                 decision = Some(PlaceMove {
                     by: (origin - place.origin_y).max(on_pixel_grid(ui, view_height)),
@@ -5708,7 +5714,10 @@ impl CommonMarkViewerInternal {
         // The anchor's own top-level block: a place starts no further back
         // than a few screens before the anchor, or it lays out more than a
         // frame can (a document that is one long list).
-        let Some(&own) = starts[..before(anchor_src)].iter().rev().find(|start| valid(start))
+        let Some(&own) = starts[..before(anchor_src)]
+            .iter()
+            .rev()
+            .find(|start| valid(start))
         else {
             return PlaceDecision::MeasureMain;
         };
@@ -5884,10 +5893,16 @@ impl CommonMarkViewerInternal {
             if place.origin_y <= wanted_top || place.start_index == 0 || place.pending.is_some() {
                 return;
             }
-            let (start_index, start_src, origin_y, aligned) =
-                (place.start_index, place.start_src, place.origin_y, place.aligned);
+            let (start_index, start_src, origin_y, aligned) = (
+                place.start_index,
+                place.start_src,
+                place.origin_y,
+                place.aligned,
+            );
             let closed = sc.details_closed.clone();
-            let main_end = sc.measure_frontier.map_or(total_src_len, |frontier| frontier.src_end);
+            let main_end = sc
+                .measure_frontier
+                .map_or(total_src_len, |frontier| frontier.src_end);
             let main_points_per_byte = sc.measure_frontier.map_or(0.0, |frontier| {
                 frontier.y / shown_bytes(0..frontier.src_end, &closed).max(1) as f32
             });
@@ -5902,9 +5917,7 @@ impl CommonMarkViewerInternal {
                         .page_size
                         .map(|size| (size.y - origin_y, total_src_len))
                 })
-                .map(|(height, end)| {
-                    height / shown_bytes(start_src..end, &closed).max(1) as f32
-                })
+                .map(|(height, end)| height / shown_bytes(start_src..end, &closed).max(1) as f32)
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
                 .unwrap_or(main_points_per_byte);
             let starts = sc.top_level_starts();
@@ -5938,7 +5951,8 @@ impl CommonMarkViewerInternal {
                     total_src_len,
                     viewport,
                 );
-                ui.ctx().request_discard("the view leaves the reader's place");
+                ui.ctx()
+                    .request_discard("the view leaves the reader's place");
                 return;
             }
             let Some((new_index, new_src)) = candidate else {
@@ -6264,19 +6278,27 @@ impl CommonMarkViewerInternal {
             // measured document would be clamped against an estimate: measure
             // all of it now, as a full bootstrap at that offset (today's
             // behaviour). Offsets inside the estimate (Page Down, a fragment
-            // near the top) are handled by the viewport pass's catch-up. An
-            // offset while a place is shown is judged below (md-viewer devlog
-            // 231).
-            if let (Some(_), Some(offset), Some(page_size), None) = (
-                sc.measure_frontier,
-                pending_scroll_offset,
-                sc.page_size,
-                &sc.place,
-            ) {
-                if offset + available_size.y > page_size.y {
+            // near the top) are handled by the viewport pass's catch-up.
+            // While a place shows, the extent is the place's (md-viewer devlog
+            // 231): a key's step stays inside it, and an offset past it drops
+            // the place too. Other offsets while it shows are judged below.
+            if let (Some(_), Some(offset), Some(page_size)) =
+                (sc.measure_frontier, pending_scroll_offset, sc.page_size)
+            {
+                // As the last pass reported it, a pending move's room included.
+                let extent = sc.place.as_ref().map_or(page_size.y, |place| {
+                    let layout = &place.layout;
+                    layout
+                        .page_size
+                        .map_or(0.0, |size| size.y)
+                        .max(layout.observed_extent_bottom)
+                        + place.pending.map_or(0.0, |by| by.by.abs())
+                });
+                if offset + available_size.y > extent {
                     sc.page_size = None;
                     sc.observed_extent_bottom = 0.0;
                     sc.measure_frontier = None;
+                    sc.place = None;
                 }
             }
         }
@@ -6512,8 +6534,11 @@ impl CommonMarkViewerInternal {
                 // one is shown (md-viewer devlog 231).
                 let view = sc.view_layout();
                 let page_size = view.page_size.unwrap_or(page_size);
-                let deepest_scroll =
-                    deepest_offset(page_size.y, view.observed_extent_bottom, ui.available_height());
+                let deepest_scroll = deepest_offset(
+                    page_size.y,
+                    view.observed_extent_bottom,
+                    ui.available_height(),
+                );
                 let carried = sc.pending_clamp.take();
                 let stored_overshoot = egui::scroll_area::State::load(ui.ctx(), scroll_state_id)
                     .is_some_and(|state| state.unclamped_offset().y > page_size.y);
@@ -6961,10 +6986,13 @@ impl CommonMarkViewerInternal {
                 });
             if let Some(frontier) = scroll_cache(cache, &source_id).measure_frontier {
                 if !first_pass {
-                    let target = [measure_target, view_top.as_ref().map(|unit| unit.source.start)]
-                        .into_iter()
-                        .flatten()
-                        .min();
+                    let target = [
+                        measure_target,
+                        view_top.as_ref().map(|unit| unit.source.start),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
                     let budget = continue_budget(options, frontier.src_end, target);
                     let mut stop = MeasureStop::new(0.0, budget);
                     let mut blocked = false;
@@ -7065,10 +7093,7 @@ impl CommonMarkViewerInternal {
                 let sc = layout_cache(cache, &source_id, in_place);
                 page_size_y.max(sc.observed_extent_bottom)
             };
-            if slice_reached_end
-                && !entering
-                && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON
-            {
+            if slice_reached_end && !entering && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON {
                 let padding = TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body);
                 let content_bottom = slice_re.response.rect.bottom() - child_origin;
                 let floor = content_bottom + padding;
