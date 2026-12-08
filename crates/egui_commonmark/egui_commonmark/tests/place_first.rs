@@ -250,6 +250,20 @@ fn a_far_anchor_is_shown_on_the_first_frame() {
             .any(|unit| unit.source.contains(&reader.source)),
         "the anchor's unit is on screen"
     );
+    // Its headings get no position: the app takes a heading's position for
+    // one the measurement from the top found.
+    let heading = reader.source + md[reader.source..].find("## Heading").expect("a heading");
+    assert!(
+        cache
+            .measured_units("doc", 0.0..f32::INFINITY)
+            .iter()
+            .any(|unit| unit.source.contains(&heading)),
+        "the heading is laid out in the place"
+    );
+    assert_eq!(
+        cache.get_header_position(&header_position_key(heading)),
+        None
+    );
 }
 
 #[test]
@@ -619,6 +633,18 @@ fn the_place_never_shows_a_folded_body() {
             .collect();
         assert!(shown.is_empty(), "the closed body is painted: {shown:?}");
     }
+    // The body's bytes are reported hidden (md-viewer's outline skips its
+    // headings); the summary and the text after it are not.
+    let body = md.find("Hidden paragraph 0").expect("the body");
+    let closed = cache
+        .closed_range_at("doc", body)
+        .expect("the body is hidden");
+    assert!(closed.contains(&md.find("Hidden paragraph 59").expect("its end")));
+    assert_eq!(
+        cache.closed_range_at("doc", md.find("<summary>").unwrap()),
+        None
+    );
+    assert_eq!(cache.closed_range_at("doc", reader.source), None);
     // Just above the view: the region's summary, and still not its body.
     let offset = render(&ctx, &mut cache, &md, view).offset();
     let frame = render(

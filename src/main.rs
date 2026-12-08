@@ -20951,18 +20951,30 @@ mod tests {
 
     /// `preview_pass` in a window of `size`.
     fn preview_pass_sized(ctx: &egui::Context, tab: &mut Tab, size: egui::Vec2) {
-        preview_pass_measuring(ctx, tab, size, None);
+        preview_pass_with(ctx, tab, size, None, false);
     }
 
-    /// `preview_pass_sized` measuring `blocks` block boundaries per pass
-    /// instead of the time budget (`progressive_measure_blocks`), so a test
-    /// knows how far the measurement from the top gets.
+    /// `preview_pass_sized` with md-viewer's folding (`with_folding`),
+    /// measuring `blocks` block boundaries per pass instead of the time
+    /// budget (`progressive_measure_blocks`), so a test knows how far the
+    /// measurement from the top gets (devlog 231).
     fn preview_pass_measuring(
         ctx: &egui::Context,
         tab: &mut Tab,
         size: egui::Vec2,
         blocks: Option<usize>,
     ) {
+        preview_pass_with(ctx, tab, size, blocks, true);
+    }
+
+    fn preview_pass_with(
+        ctx: &egui::Context,
+        tab: &mut Tab,
+        size: egui::Vec2,
+        blocks: Option<usize>,
+        folding: bool,
+    ) {
+        let path = tab.path.clone();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
@@ -20972,7 +20984,13 @@ mod tests {
             ctx.root_ui(|root| {
                 egui::CentralPanel::default().show(root, |ui| {
                     let (pending, measure_target) = tab.take_scroll_requests();
-                    let output = CommonMarkViewer::new()
+                    let viewer = CommonMarkViewer::new();
+                    let viewer = if folding {
+                        with_folding(viewer, &path)
+                    } else {
+                        viewer
+                    };
+                    let output = viewer
                         .default_width(Some(600))
                         .progressive_measure(true)
                         .progressive_measure_blocks(blocks)
@@ -23559,7 +23577,13 @@ mod tests {
         // are its own, so the outline goes by the text on its reading line,
         // and agrees with the measured layout once that takes over.
         let document = reload_test_folder("place-outline");
-        let text = sectioned_document(150);
+        // A closed `<details>` with a heading in it, above the reading
+        // place: the renderer never draws its heading.
+        let text = sectioned_document(150).replace(
+            "Paragraph 100.1 has",
+            "<details>\n<summary>More</summary>\n\n## Hidden notes\n\nHidden text.\n\n\
+             </details>\n\nParagraph 100.1 has",
+        );
         fs::write(&document, &text).unwrap();
         let reading = text.find("Paragraph 100.2 has").unwrap();
         let ctx = egui::Context::default();

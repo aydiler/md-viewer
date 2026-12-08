@@ -402,6 +402,9 @@ impl ScrollableCache {
 
     /// The layout a pass records into: the place's when `place` is set and
     /// there is one (md-viewer devlog 231), else this one.
+    // `if let Some(..) = self.place.as_mut()` returning its borrow while the
+    // other branch returns `self` is the conditional borrow NLL rejects.
+    #[allow(clippy::unnecessary_unwrap)]
     pub fn layout_mut(&mut self, place: bool) -> &mut ScrollableCache {
         if place && self.place.is_some() {
             &mut self.place.as_mut().expect("checked above").layout
