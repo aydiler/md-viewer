@@ -78,7 +78,22 @@ Second of two steps; devlog 230 kept the measured layouts across mode switches.
 
 ## Testing Notes
 
-(during implementation)
+- Renderer: `tests/place_first.rs` (11 tests); `reload_anchor.rs`'s far-anchor test renamed to "placed at once". App: `entering_split_shows_the_place_at_once`, `the_outline_follows_a_place_shown_ahead_of_the_measurement`, `a_back_step_taken_in_the_place_returns_there`, `in_the_place_the_active_heading_goes_by_source`.
+- All green: app suite (412), renderer in default features, with the app's features, and on the vendored epaint; clippy and fmt for both manifests.
+- Hand mutants: 8 of 11 killed:
+  - **killed:**
+    - no place;
+    - place headings recorded;
+    - view extent from main;
+    - offset classification inverted;
+    - no upward extension;
+    - past-extent rule skipped in a place;
+    - app outline by position;
+    - app closed bodies ignored.
+  - **survived, to investigate:**
+    - "no y limit on main";
+    - "exit without keeping the text": probably because the place aligns before it exits, so the exit's `by` is 0 in the tests.
+  - **not run:** "hidden ranges allowed as starts" (its pattern matched twice).
 
 ## Future Improvements
 
