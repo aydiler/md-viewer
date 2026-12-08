@@ -291,8 +291,9 @@ impl PlaceLayout {
 
 /// A scrollable viewer's layout kept aside for a later pass under its layout
 /// signature (md-viewer devlog 230): its whole state but the scroll anchor,
-/// which stays with the viewer, and the heading positions measured in it,
-/// which `CommonMarkCache` keeps for the layout in use.
+/// which stays with the viewer, the reader's place included (devlog 231),
+/// and the heading positions measured in it, which `CommonMarkCache` keeps
+/// for the layout in use.
 #[derive(Debug)]
 pub struct ParkedLayout {
     pub layout: ScrollableCache,

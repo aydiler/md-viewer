@@ -4277,14 +4277,14 @@ impl CommonMarkCache {
         }
         let anchor = sc.anchor.take();
         let restored = sc.parked.take().filter(|_| restore);
-        let mut current = crate::pulldown::ParkedLayout {
+        // The reader's place (md-viewer devlog 231) goes with its layout: the
+        // pane's scroll offset is in the place's coordinates, and without it
+        // would land far past the measured part, which the pass would then
+        // measure to at once.
+        let current = crate::pulldown::ParkedLayout {
             layout: std::mem::take(sc),
             header_positions: std::mem::take(&mut self.header_positions),
         };
-        // The reader's place is laid out for the view of the moment
-        // (md-viewer devlog 231): an anchor that still applies lays it out
-        // again when the layout comes back.
-        current.layout.place = None;
         if let Some(restored) = restored {
             *sc = restored.layout;
             self.header_positions = restored.header_positions;

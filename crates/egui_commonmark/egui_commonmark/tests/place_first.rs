@@ -26,6 +26,9 @@ struct View {
     offset: Option<f32>,
     width: f32,
     details: bool,
+    /// The pane the viewer is drawn in: each keeps its own scroll offset, as
+    /// md-viewer's Preview column and Split's preview pane do.
+    pane: u8,
 }
 
 const ONE_SHOT: View = View {
@@ -36,6 +39,7 @@ const ONE_SHOT: View = View {
     offset: None,
     width: WIDTH,
     details: false,
+    pane: 0,
 };
 
 /// One block measured per frame: the measurement from the top is far
@@ -79,7 +83,7 @@ fn render(ctx: &Context, cache: &mut CommonMarkCache, md: &str, view: View) -> F
     let full = ctx.run_frame(input, |ctx| {
         egui::CentralPanel::default().show_ctx(ctx, |ui| {
             ui.set_max_width(view.width);
-            out = Some(
+            let mut show = |ui: &mut egui::Ui| {
                 CommonMarkViewer::new()
                     .default_width(Some(view.width as usize))
                     .progressive_measure(view.progressive)
@@ -88,8 +92,13 @@ fn render(ctx: &Context, cache: &mut CommonMarkCache, md: &str, view: View) -> F
                     .content_version(view.version)
                     .scroll_anchor(view.anchor)
                     .pending_scroll_offset(view.offset)
-                    .show_scrollable("doc", ui, cache, md),
-            );
+                    .show_scrollable("doc", ui, cache, md)
+            };
+            out = Some(if view.pane == 0 {
+                show(ui)
+            } else {
+                ui.push_id(view.pane, show).inner
+            });
         });
     });
     let mut texts = Vec::new();
@@ -558,6 +567,69 @@ fn a_new_width_or_text_rebuilds_the_place_around_its_anchor() {
     let frame = render(&ctx, &mut cache, &new, moved);
     assert!(cache.shows_place_ahead("doc"));
     assert_at(&frame, &reader, "new text");
+}
+
+#[test]
+fn a_place_comes_back_with_its_layout() {
+    // md-viewer's Split pane shows the reader's place; the reader goes to
+    // Preview and back. The pane's scroll offset is in the place's
+    // coordinates, so the layout kept aside for the switch (devlog 230)
+    // keeps the place too: without it the offset lands far past the
+    // measured part, which the pass then measures to at once.
+    let ctx = Context::default();
+    let (md, reader) = far_reader(&ctx);
+    let mut cache = CommonMarkCache::default();
+    let split = View {
+        width: WIDTH - 60.0,
+        pane: 2,
+        ..anchored(PROGRESSIVE, &reader)
+    };
+    let mut frame = render(&ctx, &mut cache, &md, split);
+    for _ in 0..3 {
+        frame = render(&ctx, &mut cache, &md, split);
+    }
+    assert!(cache.shows_place_ahead("doc"));
+    let y = frame
+        .y_of(&reader.label)
+        .expect("the place shows the anchor");
+    let measured = cache.measured_source_end("doc").expect("measuring");
+
+    let preview = View {
+        pane: 1,
+        ..PROGRESSIVE
+    };
+    cache.park_layout_on_resize("doc");
+    for _ in 0..3 {
+        render(&ctx, &mut cache, &md, preview);
+    }
+
+    // Back in the pane, before the app gives its anchor again.
+    cache.park_layout_on_resize("doc");
+    let frame = render(
+        &ctx,
+        &mut cache,
+        &md,
+        View {
+            anchor: None,
+            ..split
+        },
+    );
+    assert!(cache.shows_place_ahead("doc"), "the place is back");
+    assert_at(
+        &frame,
+        &Reader {
+            y,
+            label: reader.label.clone(),
+            ..reader
+        },
+        "back in the pane",
+    );
+    let now = cache.measured_source_end("doc").expect("still measuring");
+    assert!(
+        now < measured + (reader.source - measured) / 4,
+        "measured on from {measured} to {now}, the anchor is at {}",
+        reader.source
+    );
 }
 
 #[test]
