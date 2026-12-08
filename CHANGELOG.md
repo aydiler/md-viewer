@@ -19,6 +19,7 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Performance
 - **A live reload no longer freezes the window on a long document.** When the file you were reading changed on disk, md-viewer laid the document out again from the top down to where you were before it showed the next frame, so the deeper you read, the longer the freeze. On a 3 MB file the first frame after a change took 1.3–1.4 s for a reader in the middle and 2.8 s for one following the end of a growing log. md-viewer now keeps the layout of the text above the first change and lays out only from there: 70–140 ms, most of it reading the new text (measured on a busy machine). Typing in Split mode far down a long document gets the same.
+- **Switching back to Preview, or into Split again, no longer freezes the window on a long document.** Each switch between Preview, Edit and Split made the preview lay the whole document out again, even when its column kept its width: at the end of a 3 MB file, going back to Preview from Edit or Split froze the window for about 3 s, and a second switch into Split for 4.4 s. The preview now keeps its layout across a switch, one for the Preview column and one for Split's narrower pane: going back to Preview takes under 0.1 s, and Split again 1.3 s, most of it the editor laying out the text. Text you edited meanwhile is laid out again from the first change only. The first switch into Split still lays the narrower pane out (measured on a busy machine).
 
 ## [0.3.22] - 2026-12-05
 

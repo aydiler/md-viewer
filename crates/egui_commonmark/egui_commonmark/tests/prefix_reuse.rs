@@ -15,7 +15,10 @@ use common::{FrameExt as _, PanelExt as _};
 use egui::{Context, Id, Pos2, Rect};
 use egui_commonmark_backend_extended::misc::{header_position_key, scroll_cache};
 use egui_commonmark_backend_extended::pulldown::MeasureFrontier;
-use egui_commonmark_extended::{list_items_started_for_test, CommonMarkCache, CommonMarkViewer};
+use egui_commonmark_extended::{
+    list_items_started_for_test, CommonMarkCache, CommonMarkViewer, ScrollAnchor,
+    ScrollAnchorStatus,
+};
 
 const VIEWPORT_HEIGHT: f32 = 500.0;
 const WIDTH: f32 = 560.0;
@@ -26,12 +29,17 @@ struct View {
     width: f32,
     progressive: bool,
     offset: Option<f32>,
+    /// The caller's content version; `None` lets the viewer hash the text.
+    version: Option<u64>,
+    anchor: Option<ScrollAnchor>,
 }
 
 const VIEW: View = View {
     width: WIDTH,
     progressive: true,
     offset: None,
+    version: None,
+    anchor: None,
 };
 
 fn render(
@@ -51,17 +59,19 @@ fn render(
     ctx.run_frame(input, |ctx| {
         egui::CentralPanel::default().show_ctx(ctx, |ui| {
             ui.set_max_width(view.width);
-            out = Some(
-                CommonMarkViewer::new()
-                    .default_width(Some(view.width as usize))
-                    .table_max_width(Some(view.width as usize))
-                    .progressive_measure(view.progressive)
-                    .progressive_measure_blocks(view.progressive.then_some(4))
-                    .details(true)
-                    .heading_folding(true)
-                    .pending_scroll_offset(view.offset)
-                    .show_scrollable("doc", ui, cache, md),
-            );
+            let mut viewer = CommonMarkViewer::new()
+                .default_width(Some(view.width as usize))
+                .table_max_width(Some(view.width as usize))
+                .progressive_measure(view.progressive)
+                .progressive_measure_blocks(view.progressive.then_some(4))
+                .details(true)
+                .heading_folding(true)
+                .pending_scroll_offset(view.offset)
+                .scroll_anchor(view.anchor);
+            if let Some(version) = view.version {
+                viewer = viewer.content_version(version);
+            }
+            out = Some(viewer.show_scrollable("doc", ui, cache, md));
         });
     });
     out.expect("the panel ran")
@@ -1001,5 +1011,337 @@ fn a_reader_in_the_middle_keeps_the_frontiers_measured_there() {
             offset: Some(middle),
             ..SETUP
         },
+    );
+}
+
+// A layout kept aside for a view-mode switch (md-viewer devlog 230): the
+// app parks the viewer's layout when it switches to a mode whose column has
+// another width, and the viewer takes it back under its own signature.
+
+const THIRD_WIDTH: f32 = 470.0;
+
+fn at_width(width: f32) -> View {
+    View { width, ..VIEW }
+}
+
+/// Switch to `width` as the app does at a view-mode switch: keep the layout
+/// aside if the next pass has another signature.
+fn switch_to(ctx: &Context, cache: &mut CommonMarkCache, md: &str, width: f32) {
+    cache.park_layout_on_resize("doc");
+    render(ctx, cache, md, at_width(width));
+}
+
+#[test]
+fn a_layout_kept_for_a_view_switch_comes_back_whole() {
+    let md = document(SECTIONS);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+    let wide = geometry(&mut cache, &md);
+
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    assert!(
+        frontier(&mut cache).is_some(),
+        "the narrow column is measured anew"
+    );
+    measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+    let narrow = geometry(&mut cache, &md);
+
+    for (width, want, what) in [
+        (WIDTH, &wide, "back at the wide column"),
+        (NARROW, &narrow, "back at the narrow column"),
+        (WIDTH, &wide, "at the wide column again"),
+    ] {
+        switch_to(&ctx, &mut cache, &md, width);
+        assert!(
+            frontier(&mut cache).is_none(),
+            "{what}: the first pass has the whole layout"
+        );
+        // Split points, extent, frontiers, heading positions and rows all
+        // come back as they were measured.
+        let got = geometry(&mut cache, &md);
+        assert_same(&got, want, 0.0, what);
+        assert_same_frontiers(&got, want, what);
+    }
+}
+
+#[test]
+fn a_resize_without_a_view_switch_forgets_as_before() {
+    let md = document(SECTIONS);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+    let wide = geometry(&mut cache, &md);
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+
+    // A window resize in the narrow mode: the narrow layout is forgotten,
+    // the wide one stays kept.
+    render(&ctx, &mut cache, &md, at_width(THIRD_WIDTH));
+    assert!(
+        frontier(&mut cache).is_some(),
+        "a resize measures the new width anew"
+    );
+    measure_all(&ctx, &mut cache, &md, at_width(THIRD_WIDTH));
+    switch_to(&ctx, &mut cache, &md, WIDTH);
+    assert!(
+        frontier(&mut cache).is_none(),
+        "the wide layout outlived the resize"
+    );
+    assert_same(&geometry(&mut cache, &md), &wide, 0.0, "after a resize");
+
+    // The narrow layout was forgotten by the resize, not kept.
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    assert!(
+        frontier(&mut cache).is_some(),
+        "the narrow layout was forgotten"
+    );
+}
+
+#[test]
+fn a_kept_layout_of_an_older_text_keeps_what_is_above_the_change() {
+    let a = document(SECTIONS);
+    let b = replaced(&a, "Section 20 opens with", "Section 20 now opens with");
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &a, at_width(WIDTH));
+    switch_to(&ctx, &mut cache, &a, NARROW);
+    measure_all(&ctx, &mut cache, &a, at_width(NARROW));
+    // Edited in the narrow mode.
+    measure_all(&ctx, &mut cache, &b, at_width(NARROW));
+
+    switch_to(&ctx, &mut cache, &b, WIDTH);
+    let first = frontier(&mut cache).expect("the edited part is measured again");
+    assert!(
+        at(&a, "## Section 20") <= first.src_end && first.src_end <= at(&a, "Section 20 opens"),
+        "the wide layout came back up to byte {}, want the section before the edit",
+        first.src_end
+    );
+    measure_all(&ctx, &mut cache, &b, at_width(WIDTH));
+    let kept = geometry(&mut cache, &b);
+
+    let fresh_ctx = Context::default();
+    let mut fresh = CommonMarkCache::default();
+    measure_all(&fresh_ctx, &mut fresh, &b, at_width(WIDTH));
+    let remeasured = geometry(&mut fresh, &b);
+    assert_same(&kept, &remeasured, 0.01, "kept, measured again");
+    assert_same_frontiers(&kept, &remeasured, "kept");
+}
+
+#[test]
+fn a_kept_layout_is_forgotten_after_a_layout_revision_or_fold_change() {
+    let md = document(SECTIONS);
+    type Change = fn(&mut CommonMarkCache);
+    let changes: [(&str, Change); 2] = [
+        ("layout revision", |cache| cache.mark_layout_changed()),
+        ("fold", |cache| fold_section(cache, "Section 10", false)),
+    ];
+    for (what, change) in changes {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+        switch_to(&ctx, &mut cache, &md, NARROW);
+        measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+        change(&mut cache);
+        measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+
+        switch_to(&ctx, &mut cache, &md, WIDTH);
+        assert!(
+            frontier(&mut cache).is_some(),
+            "{what}: the kept layout is measured again"
+        );
+        measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+        let got = geometry(&mut cache, &md);
+
+        // The same history without the switch: measured at the wide
+        // column after the change.
+        let fresh_ctx = Context::default();
+        let mut fresh = CommonMarkCache::default();
+        render(&fresh_ctx, &mut fresh, &md, at_width(WIDTH));
+        change(&mut fresh);
+        measure_all(&fresh_ctx, &mut fresh, &md, at_width(WIDTH));
+        assert_same(&got, &geometry(&mut fresh, &md), 0.01, what);
+    }
+}
+
+#[test]
+fn a_hook_registered_while_a_layout_is_kept_limits_its_reuse() {
+    let a = replaced(
+        &document(SECTIONS),
+        "Closing words of section 10.",
+        "Closing words of section 10, see guide.md for more.",
+    );
+    let b = replaced(&a, "Section 20 opens with", "Section 20 now opens with");
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &a, at_width(WIDTH));
+    switch_to(&ctx, &mut cache, &a, NARROW);
+    measure_all(&ctx, &mut cache, &a, at_width(NARROW));
+    cache.add_link_hook("guide.md");
+    cache.link_hooks_changed("doc", ["guide.md"]);
+    measure_all(&ctx, &mut cache, &b, at_width(NARROW));
+
+    switch_to(&ctx, &mut cache, &b, WIDTH);
+    let first = frontier(&mut cache).expect("measured again from the mention");
+    assert!(
+        at(&a, "## Section 10") <= first.src_end
+            && first.src_end <= at(&a, "Closing words of section 10"),
+        "the wide layout came back up to byte {}, want the section before the mention",
+        first.src_end
+    );
+}
+
+#[test]
+fn a_new_version_of_the_same_text_keeps_the_whole_layout() {
+    // md-viewer bumps its content version at every view-mode switch, since
+    // the editor may have changed the text (devlog 230).
+    let a = replaced(
+        &document(SECTIONS),
+        "Closing words of section 10.",
+        "Closing words of section 10, see guide.md for more.",
+    );
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let version = |version| View {
+        version: Some(version),
+        ..VIEW
+    };
+    measure_all(&ctx, &mut cache, &a, version(1));
+    let measured = geometry(&mut cache, &a);
+    render(&ctx, &mut cache, &a, version(2));
+    assert!(
+        frontier(&mut cache).is_none(),
+        "the same text measured anew"
+    );
+    assert_same(&geometry(&mut cache, &a), &measured, 0.0, "a new version");
+
+    // A hook registered meanwhile lays its mentions out again.
+    cache.add_link_hook("guide.md");
+    cache.link_hooks_changed("doc", ["guide.md"]);
+    render(&ctx, &mut cache, &a, version(3));
+    let first = frontier(&mut cache).expect("measured again from the mention");
+    assert!(
+        at(&a, "## Section 10") <= first.src_end
+            && first.src_end <= at(&a, "Closing words of section 10"),
+        "kept up to byte {}, want the section before the mention",
+        first.src_end
+    );
+}
+
+#[test]
+fn a_switch_that_keeps_the_width_parks_nothing_on_a_later_resize() {
+    // A switch whose next pass has the same width (Preview→Edit→Preview)
+    // keeps the layout as it is, and the request ends with that pass: a
+    // later resize forgets the layout as before, and the one kept aside
+    // stays.
+    let md = document(SECTIONS);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+    let narrow = geometry(&mut cache, &md);
+    switch_to(&ctx, &mut cache, &md, WIDTH);
+    switch_to(&ctx, &mut cache, &md, WIDTH);
+    assert!(
+        frontier(&mut cache).is_none(),
+        "the same width keeps the layout"
+    );
+
+    render(&ctx, &mut cache, &md, at_width(THIRD_WIDTH));
+    assert!(
+        frontier(&mut cache).is_some(),
+        "a resize measures the new width anew"
+    );
+    measure_all(&ctx, &mut cache, &md, at_width(THIRD_WIDTH));
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    assert!(
+        frontier(&mut cache).is_none(),
+        "the narrow layout outlived the resize"
+    );
+    assert_same(&geometry(&mut cache, &md), &narrow, 0.0, "after a resize");
+}
+
+#[test]
+fn a_kept_layout_lets_a_scroll_anchor_go_at_a_resize_as_before() {
+    // Keeping a layout aside changes how fast a width comes back, nothing
+    // else: an anchor held at one width lets go at another, whether that
+    // width's layout was kept or is measured anew.
+    let md = document(SECTIONS);
+    let anchored = |width| View {
+        anchor: Some(ScrollAnchor::Source {
+            source: at(&md, "Section 20 opens with"),
+            delta: 0.0,
+        }),
+        ..at_width(width)
+    };
+    for kept in [true, false] {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+        switch_to(&ctx, &mut cache, &md, NARROW);
+        measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+        for _ in 0..3 {
+            render(&ctx, &mut cache, &md, anchored(NARROW));
+        }
+        assert_ne!(
+            cache.scroll_anchor_status("doc"),
+            Some(ScrollAnchorStatus::Released),
+            "the anchor holds at the narrow width"
+        );
+        let width = if kept { WIDTH } else { THIRD_WIDTH };
+        render(&ctx, &mut cache, &md, anchored(width));
+        assert_eq!(
+            frontier(&mut cache).is_none(),
+            kept,
+            "the wide layout comes back, the third width is measured"
+        );
+        assert_eq!(
+            cache.scroll_anchor_status("doc"),
+            Some(ScrollAnchorStatus::Released),
+            "a resize lets the anchor go (kept layout: {kept})"
+        );
+    }
+}
+
+#[test]
+fn a_kept_layout_forgets_the_active_match_position_of_the_other() {
+    // The active find-bar match's recorded position belongs to the layout
+    // it was laid out in: a jump must not scroll to the narrow layout's y
+    // in the wide one.
+    let md = document(SECTIONS);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    measure_all(&ctx, &mut cache, &md, at_width(WIDTH));
+    switch_to(&ctx, &mut cache, &md, NARROW);
+    measure_all(&ctx, &mut cache, &md, at_width(NARROW));
+    let start = at(&md, "Section 25 opens with");
+    let heading = cache
+        .get_header_position(&header_position_key(at(&md, "## Section 25")))
+        .expect("Section 25 is measured");
+    let found = start..start + "Section 25".len();
+    cache.set_search_ranges(vec![found.clone()]);
+    cache.set_active_search_range(Some(found));
+    for _ in 0..3 {
+        render(
+            &ctx,
+            &mut cache,
+            &md,
+            View {
+                offset: Some(heading),
+                ..at_width(NARROW)
+            },
+        );
+    }
+    let narrow_y = cache.active_search_y().expect("the match is laid out");
+
+    switch_to(&ctx, &mut cache, &md, WIDTH);
+    assert!(frontier(&mut cache).is_none(), "the wide layout came back");
+    assert!(
+        cache
+            .active_search_y()
+            .is_none_or(|y| (y - narrow_y).abs() > 1.0),
+        "the narrow layout's position {narrow_y} is not the wide one's: {:?}",
+        cache.active_search_y()
     );
 }
