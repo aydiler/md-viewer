@@ -6123,6 +6123,16 @@ impl CommonMarkViewerInternal {
         let scroll_id = source_id.with("_scroll_area");
         let layout_sig = compute_layout_signature(ui, options);
         let layout_revision = cache.layout_revision();
+        // Moves of the place's coordinates made by this frame's earlier
+        // passes (md-viewer devlog 231): egui runs a frame's passes on the
+        // same input, so an offset given again is in the coordinates the
+        // caller saw before them.
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let place_shift = scroll_cache(cache, &source_id)
+            .place_shift
+            .filter(|(nr, _)| *nr == frame_nr)
+            .map_or(0.0, |(_, by)| by);
+        let pending_scroll_offset = pending_scroll_offset.map(|offset| offset + place_shift);
         // A layout kept aside at a view-mode switch comes back under its own
         // signature, and the one in use is kept aside when the app asked for
         // it (md-viewer devlog 230). Before the text is judged: a layout of
@@ -6418,6 +6428,7 @@ impl CommonMarkViewerInternal {
                     }
                 };
                 if let (true, Some(by)) = (keep, place.pending.take()) {
+                    sc.place_shift = Some((frame_nr, place_shift + by.by));
                     let by_offset = |offset: f32| offset + by.by;
                     stored_offset = Some(stored_offset.map_or(by.by, by_offset));
                     pending_scroll_offset = pending_scroll_offset.map(by_offset);

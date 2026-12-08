@@ -684,6 +684,85 @@ impl MaxByOffset for Frame {
     }
 }
 
+/// Content y of the top of the last block the measurement from the top
+/// measured, or `None` before it measured one.
+fn last_measured_top(cache: &CommonMarkCache) -> Option<f32> {
+    let end = cache.measured_source_end("doc")?;
+    // The bytes between two blocks belong to neither.
+    (end.saturating_sub(16)..end)
+        .rev()
+        .find_map(|source| cache.measured_block_top("doc", source))
+}
+
+/// While a place shows and the measurement has not reached its start, the
+/// measurement stays clear of it: more than two screens above the place,
+/// so an offset the app takes from it (a heading, a match, a change) is
+/// told apart from one in the place.
+fn assert_clear_of_the_place(cache: &CommonMarkCache, what: &str) {
+    if !cache.shows_place_ahead("doc") {
+        return;
+    }
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let first = units.first().expect("the place's units");
+    let (Some(end), Some(top)) = (cache.measured_source_end("doc"), last_measured_top(cache))
+    else {
+        return;
+    };
+    if end <= first.source.start {
+        assert!(
+            top < first.top - 2.0 * VIEW_HEIGHT,
+            "{what}: the measurement reached {top:.0}, the place starts at {:.0}",
+            first.top
+        );
+    }
+}
+
+#[test]
+fn scrolling_up_into_the_measurement_keeps_the_text_in_place() {
+    // The reader scrolls up from the place until the measurement from the
+    // top takes over: every step shows the text above the last, the step
+    // that leaves the place too, and the one after it.
+    let ctx = Context::default();
+    let (md, reader) = far_reader(&ctx);
+    let mut cache = CommonMarkCache::default();
+    let mut previous = render(&ctx, &mut cache, &md, anchored(PROGRESSIVE, &reader));
+    assert!(cache.shows_place_ahead("doc"));
+    let half = VIEW_HEIGHT / 2.0;
+    let mut left_at = None;
+    for step_index in 0..400 {
+        // A key's step from where the view is.
+        let view = View {
+            offset: Some(previous.offset() - half),
+            ..PROGRESSIVE
+        };
+        let frame = render(&ctx, &mut cache, &md, view);
+        let (text, y) = previous
+            .texts
+            .iter()
+            .find(|(text, y)| text.trim().len() > 8 && (0.0..half - 30.0).contains(y))
+            .cloned()
+            .expect("a text on screen");
+        let text: String = text.chars().take(28).collect();
+        let now = frame
+            .y_of(&text)
+            .unwrap_or_else(|| panic!("step {step_index}: {text:?} painted"));
+        assert!(
+            (now - (y + half)).abs() <= 1.0,
+            "step {step_index}: {text:?} at {now:.1}, expected {:.1}",
+            y + half
+        );
+        assert_clear_of_the_place(&cache, &format!("step {step_index}"));
+        previous = frame;
+        match left_at {
+            None if !cache.shows_place_ahead("doc") => left_at = Some(step_index),
+            Some(_) => break,
+            None => {}
+        }
+    }
+    let left_at = left_at.expect("the measurement took over");
+    assert!(left_at > 2, "left the place after {left_at} steps");
+}
+
 #[test]
 fn the_place_moves_down_when_the_measurement_runs_into_it() {
     let ctx = Context::default();
@@ -732,6 +811,7 @@ fn the_place_moves_down_when_the_measurement_runs_into_it() {
         if cache.shows_place_ahead("doc") && frame.offset() > first_offset + 1.0 {
             moved_down = true;
         }
+        assert_clear_of_the_place(&cache, &format!("frame {frame_index}"));
         if !cache.shows_place_ahead("doc") {
             break;
         }

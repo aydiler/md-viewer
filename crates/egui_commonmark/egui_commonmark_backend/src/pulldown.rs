@@ -194,6 +194,11 @@ pub struct ScrollableCache {
     /// top (a place layout, md-viewer devlog 231): nothing before that split
     /// point is measured.
     pub starts_at_first_split: bool,
+    /// How far the place's moves shifted the view's coordinates in the frame
+    /// with this number (md-viewer devlog 231). egui runs a frame's passes
+    /// on the same input, so an offset the caller gives again in a later
+    /// pass is in the coordinates it saw before those moves.
+    pub place_shift: Option<(u64, f32)>,
 }
 
 /// The reader's place, laid out from a top-level block start at an estimated
