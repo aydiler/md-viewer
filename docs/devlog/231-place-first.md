@@ -102,7 +102,7 @@ Real app on Xvfb (`scratchpad/split-entry/roundtrip.sh`), release-dev builds, a 
 | Preview→Split again | 0.67 s | 0.65 s |
 | Edit→Preview | 0.05 s | 0.05 s |
 
-Screenshots at 1, 2 and 4 s after the first Split: main shows the document's top at 1 and 2 s; the branch shows the same end of the document in all three, to the pixel, so the move out of the place does not show.
+Screenshots at 1, 2 and 4 s after the first Split: main shows the document's top at 1 and 2 s; the branch shows the end of the document in all three, and the 2 s and 4 s shots are the same to the pixel, so the move out of the place (at about 4.2 s) does not show. The place appears about 0.3 s before the Split sync has placed the editor: in the next 0.3 s the preview moves up 4 pt and then 21 pt, and the editor one line, once (a second run's 1 s shot caught the panes before that move). Main shows nothing at the end until both have settled, and lands where the branch settles (offset 4550298 vs 4550302). A second run on the final commit gave the same times (first Split 0.77 s, Split again 0.66 s).
 
 The app's `mode_switch_cost_on_a_large_document` (headless, 1200 × 800, read at 80 %, median of 5 runs, release-dev):
 
@@ -129,4 +129,5 @@ Zoom while End is followed (`scratchpad/split-entry/zoomcheck.sh`, the same docu
 - [ ] Outline, find-bar, F7 and footnote jumps as anchors, so they use the place too.
 - [ ] A scrollbar drag far past the measured part making a place instead of the synchronous catch-up.
 - [ ] The editor's own first layout of 3 MB (1.1 s) on every Edit/Split entry.
+- [ ] The first Split entry's one-line nudge: the preview's place shows at the Preview's top unit, then follows the editor's top once the editor is placed. Placing the preview at the text the editor will settle on from the start would show the place where it stays.
 - [ ] A window resize in Preview with no anchor held keeps the offset, which in the new layout is other text, and measures down to it at once. Anchoring the top unit, as Split does, would keep the text and show it through a place.
