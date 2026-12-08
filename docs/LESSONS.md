@@ -2296,3 +2296,12 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** egui keeps a laid-out text only while each pass uses it. The test reloaded the edit and the base text back to back. On main the base text's first pass measured the document from the top to the reader again, so the edit's pass found every paragraph above the reader still laid out. In the branch the base text's pass measured only from the cut, so the emulated "before" laid them out cold. Neither matches a reader, between whose reloads the app paints frames that evict what they do not draw.
 
 **Fix:** let a few passes run between the timed events (`read_on` in `reload_cost_on_a_large_document`), so the timed pass meets the galley cache a reader's would. When an emulation of the old code disagrees with the old code itself, look at what the step before the timed one left in egui's caches before looking at the timed code.
+
+### An event path that bypasses `process_event` skips the handlers that end a block's state
+**Context:** Devlog 229 — a GFM table in a blockquote.
+
+**Root cause:** `start_tag(Tag::Table)` sets `is_table`, and only `table()`, which `process_event` calls after each event, takes the table's events and resets it; `end_tag(TagEnd::Table)` did nothing, since no path was meant to reach it. Both quote paths (`quote_event` and the collected `quote_events`) called `event()` alone. The table's cells went through the text path as wrapping labels, and `is_table` stayed set. The next event `process_event` saw then ran `table()`, whose `parse_table` collects events up to an `End(Table)` that never came: it took the rest of the document. A stream that ends inside a table is not cached, so every pass did it again. A 1 MB document with a quoted table near the top measured 147 pt, showed nothing after the quote and cost 10 ms a frame.
+
+**Fix:** every path that dispatches events hands a table to `table()` (`quote_event` also lowers its depth, since the table's `End` never reaches it), and `end_tag(TagEnd::Table)` resets the flag as a guard.
+
+**How to catch it:** a new event path is a new place for every block handler `process_event` runs after `event()` (`table`, `blockquote`, `item_list_wrapping`, `def_list_def_wrapping`). Grep the call sites of `self.event(` and check what each one skips. A flag set by `start_tag` and reset only by a handler leaks silently: the split-point tests of devlog 136 had no table in a quote, and everything rendered "fine" up to the quote.

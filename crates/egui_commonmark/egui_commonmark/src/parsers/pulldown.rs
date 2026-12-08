@@ -4333,6 +4333,11 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Event::End(_) => quote.depth = quote.depth.saturating_sub(1),
             _ => {}
         }
+        let table_source_start = matches!(
+            &event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
+        )
+        .then_some(src_span.start);
         self.event(
             &mut quote.prepared.content_ui,
             event,
@@ -4341,6 +4346,21 @@ impl CommonMarkViewerInternal {
             options,
             max_width,
         );
+        // A table is `table()`'s, as in `process_event`: it takes the
+        // table's events, its `End(Table)` included, draws it and leaves
+        // table mode. Without it the cells were drawn as one run of text and
+        // `is_table` stayed set for the rest of the document (devlog 229).
+        if table_source_start.is_some() {
+            self.table(
+                events,
+                cache,
+                options,
+                &mut quote.prepared.content_ui,
+                max_width,
+                table_source_start,
+            );
+            quote.depth = quote.depth.saturating_sub(1);
+        }
         // A list item or definition inside the quote sets the flag that asks
         // for an item or definition flow, but events inside a quote never
         // reach those flows. Left set, it laid the block after the quote,
@@ -4958,8 +4978,9 @@ impl CommonMarkViewerInternal {
                 );
             // Between two top-level blocks of a top-level quote, whose frame
             // is open. A pass that starts here reopens it
-            // (`quote_boundaries`, devlog 136).
-            let quote_boundary = is_block_end
+            // (`quote_boundaries`, devlog 136). A table in the quote is
+            // atomic here too: `table()` took its end (devlog 229).
+            let quote_boundary = (is_block_end || is_atomic_table)
                 && self
                     .open_quote
                     .as_ref()
@@ -8195,7 +8216,13 @@ impl CommonMarkViewerInternal {
                     self.line.try_insert_end(ui);
                 }
             }
-            pulldown_cmark::TagEnd::Table => {}
+            // `table()` takes a table's events, this end included, on every
+            // path that lays a table out; were one to reach `event()` again,
+            // table mode ends here instead of lasting to the end of the
+            // document (devlog 229). No path reaches it now.
+            pulldown_cmark::TagEnd::Table => {
+                self.is_table = false;
+            }
             pulldown_cmark::TagEnd::TableHead => {}
             pulldown_cmark::TagEnd::TableRow => {}
             pulldown_cmark::TagEnd::TableCell => {
@@ -8566,7 +8593,25 @@ impl CommonMarkViewerInternal {
             if count {
                 count_quote_event();
             }
+            let table_source_start = matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
+            )
+            .then_some(src_span.start);
             self.event(ui, event, src_span, cache, options, max_width);
+            // As in `quote_event` (devlog 229). The collected events end
+            // with the quote's own `End(BlockQuote)`, so `table()` never sees
+            // them run out and leaves the document's newline rules alone.
+            if table_source_start.is_some() {
+                self.table(
+                    &mut events,
+                    cache,
+                    options,
+                    ui,
+                    max_width,
+                    table_source_start,
+                );
+            }
         }
     }
 

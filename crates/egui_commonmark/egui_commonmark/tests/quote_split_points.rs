@@ -757,3 +757,88 @@ fn measuring_the_mixed_quote_document_in_steps_ends_with_the_one_shot_geometry()
     run_to_completion(&ctx, &mut cache, &md, WIDTH);
     assert_same_geometry(&geometry(&mut cache, &md), &reference, "progressive");
 }
+
+const TABLE_BLOCKS: usize = 300;
+
+/// One long top-level quote whose every 25th block is a table, the first
+/// block included (devlog 229). Every text is unique.
+fn document_with_tables() -> String {
+    let mut md = String::from("# Tables in a quote\n\nIntro paragraph before the quote.\n\n");
+    for i in 0..TABLE_BLOCKS {
+        if i % 25 == 0 {
+            md.push_str(&format!(
+                "> | Key {i} | Value {i} |\n> |---|---|\n> | key {i} a | value {i} a |\n\
+                 > | key {i} b | value {i} b is long enough to wrap in its column at the \
+                 fixture's reading width |\n>\n"
+            ));
+        } else if i % 5 == 0 {
+            md.push_str(&format!(
+                "> quote paragraph {i} is long enough to wrap onto a second row at the fixture's \
+                 reading width\n>\n"
+            ));
+        } else {
+            md.push_str(&format!("> quote paragraph {i} short\n>\n"));
+        }
+    }
+    md.push_str("\nA paragraph after the quote.\n\n## After the quote\n\nClosing paragraph.\n");
+    md
+}
+
+#[test]
+fn measuring_a_quote_with_tables_in_steps_ends_with_the_one_shot_geometry() {
+    let md = document_with_tables();
+    let reference = one_shot_geometry(&md, WIDTH);
+    // A boundary after every block of the quote but its last, tables
+    // included: `table()` takes a table's events, its end included, so the
+    // boundary is recorded from its `Start(Table)`.
+    assert_eq!(
+        reference.boundaries.len(),
+        TABLE_BLOCKS - 1,
+        "quote boundaries recorded"
+    );
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let frames = run_to_completion(&ctx, &mut cache, &md, WIDTH);
+    assert!(frames > 5, "measurement finished in {frames} frames");
+    assert_same_geometry(&geometry(&mut cache, &md), &reference, "progressive");
+}
+
+#[test]
+fn a_slice_after_a_table_in_a_quote_paints_where_one_pass_lays_out() {
+    let md = document_with_tables();
+    let reference = one_pass(&md, WIDTH);
+    let reference_xs = one_pass_xs(&md);
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    settle(&ctx, &mut cache, &md, SETTLED);
+    for needle in [
+        "quote paragraph 1 ",
+        "key 100 b",
+        "quote paragraph 101 ",
+        "quote paragraph 226 ",
+        "quote paragraph 299 ",
+        "A paragraph after the quote.",
+    ] {
+        let frame = at(
+            &ctx,
+            &mut cache,
+            &md,
+            reference_y(&reference, needle) - 200.0,
+        );
+        let compared = assert_same_positions(&frame, &reference, needle);
+        assert!(
+            compared >= 10,
+            "only {compared} texts compared at {needle:?}"
+        );
+        for (text, x) in &frame.xs {
+            let mut matches = reference_xs.iter().filter(|(t, _)| t == text);
+            let (Some((_, expected)), None) = (matches.next(), matches.next()) else {
+                continue;
+            };
+            assert!(
+                (x - expected).abs() <= 1.0,
+                "{needle}: {text:?} painted at x {x:.1}, one pass at {expected:.1}"
+            );
+        }
+    }
+}
