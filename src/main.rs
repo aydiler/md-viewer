@@ -4487,7 +4487,12 @@ impl Tab {
         self.split_preview =
             (to == ViewMode::Split && self.split_preview_slow()).then(|| self.content.clone());
         self.view_mode = to;
-        self.cache.clear_scrollable();
+        // The preview keeps its measured layout (devlog 230): a mode whose
+        // column has the same width shows it at once (an edit keeps what is
+        // before it, devlog 228), and a switch to another width keeps it
+        // aside for the way back. The anchor set above starts afresh.
+        self.cache.reset_scroll_anchor(self.id);
+        self.cache.park_layout_on_resize(self.id);
         self.content_version = self.content_version.wrapping_add(1);
     }
 
@@ -4594,9 +4599,10 @@ impl Tab {
     /// the text at its top while its text wraps anew. The editor is placed
     /// again at its text: the target being placed, else its top. The preview
     /// keeps its anchor, else anchors its top unit. The viewer releases an
-    /// anchor set under another width, so the preview's scroll state is
-    /// forgotten too (the new width forgets its layout anyway) and the
-    /// anchor is a fresh one under the new width. The lead stays: each pane
+    /// anchor set under another width, so its anchor state is reset and the
+    /// anchor is a fresh one under the new width; the viewer forgets the
+    /// layout of another width itself, and keeps the one kept aside for
+    /// Preview (devlog 230). The lead stays: each pane
     /// keeps its own text, and the sync goes on from there. Returns whether
     /// a width changed.
     fn keep_split_places(&mut self, editor_width: f32, preview_width: f32) -> bool {
@@ -4623,7 +4629,7 @@ impl Tab {
             });
             if anchor.is_some() {
                 self.reload_anchor = anchor;
-                self.cache.clear_scrollable_with_id(self.id);
+                self.cache.reset_scroll_anchor(self.id);
             }
         }
         (editor_width, preview_width) != (last_editor, last_preview)
@@ -23056,9 +23062,18 @@ mod tests {
             preview_pass_sized(&ctx, &mut tab, narrow(260.0));
         }
         assert_eq!(top_text(&tab), "Paragraph 30 has");
+        // Wider again, where the paragraphs above wrap into fewer rows (the
+        // drift above): the anchor held at the narrow width moves this one
+        // too (devlog 230).
+        assert!(tab.reload_anchor.is_some(), "placed, not released");
+        assert!(tab.keep_split_places(300.0, 640.0));
+        for _ in 0..4 {
+            preview_pass_sized(&ctx, &mut tab, narrow(640.0));
+        }
+        assert_eq!(top_text(&tab), "Paragraph 30 has");
         // A frame with the same widths leaves the preview alone.
         let held = tab.reload_anchor.clone();
-        assert!(!tab.keep_split_places(300.0, 260.0));
+        assert!(!tab.keep_split_places(300.0, 640.0));
         assert_eq!(tab.reload_anchor, held);
 
         // At the very top the top stays without an anchor.
@@ -23128,6 +23143,265 @@ mod tests {
         tab.pending_edit_offset = Some(50.0);
         assert!(tab.keep_split_places(360.0, 240.0));
         assert_eq!(tab.pending_edit_target, None);
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// A tab on a document of `paragraphs` numbered paragraphs, its preview
+    /// measured whole in a window `size` wide and a few points into the
+    /// paragraph holding `reading` (devlog 230).
+    fn measured_tab_reading(
+        ctx: &egui::Context,
+        document: &Path,
+        reading: usize,
+        size: egui::Vec2,
+    ) -> Tab {
+        let mut tab = Tab::new(document.to_path_buf()).unwrap();
+        // An offset past the end measures the whole document at once.
+        tab.pending_scroll_offset = Some(1.0e7);
+        for _ in 0..3 {
+            preview_pass_sized(ctx, &mut tab, size);
+        }
+        scroll_preview_to(ctx, &mut tab, reading, size);
+        tab
+    }
+
+    /// Scroll the preview a few points into the unit holding `reading`.
+    fn scroll_preview_to(ctx: &egui::Context, tab: &mut Tab, reading: usize, size: egui::Vec2) {
+        let unit = tab
+            .cache
+            .measured_units(tab.id, 0.0..f32::INFINITY)
+            .into_iter()
+            .find(|unit| unit.source.contains(&reading))
+            .expect("the reading place is measured");
+        tab.reload_anchor = None;
+        tab.pending_scroll_offset = Some(unit.top + 3.0);
+        for _ in 0..3 {
+            preview_pass_sized(ctx, tab, size);
+        }
+    }
+
+    /// Whether the preview's layout is measured to the end.
+    fn preview_measured_whole(tab: &Tab) -> bool {
+        tab.cache.measured_source_end(tab.id).is_none()
+            && !tab
+                .cache
+                .measured_units(tab.id, 0.0..f32::INFINITY)
+                .is_empty()
+    }
+
+    /// The editor's galley for the tab's text.
+    fn editor_galley(ctx: &egui::Context, tab: &Tab) -> std::sync::Arc<egui::Galley> {
+        let job = egui::text::LayoutJob::simple(
+            tab.content.clone(),
+            egui::FontId::monospace(13.0),
+            egui::Color32::WHITE,
+            300.0,
+        );
+        ctx.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    /// The editor's first frames after a switch to Edit or Split: placed at
+    /// its target, its top recorded. Returns the byte at its top.
+    fn place_editor(ctx: &egui::Context, tab: &mut Tab) -> usize {
+        let galley = editor_galley(ctx, tab);
+        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
+        let offset = tab.pending_edit_offset.take().expect("an offset");
+        assert!(!tab.editor_frame(&galley, 2.0, offset));
+        tab.edit_top.expect("the editor's top").0
+    }
+
+    #[test]
+    fn leaving_edit_mode_keeps_the_measured_preview() {
+        // Devlog 230: the column has the same width before and after Edit
+        // mode, so the preview shows the place at once, measuring nothing.
+        let document = reload_test_folder("keep-layout-edit");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 400 has").unwrap();
+        let ctx = egui::Context::default();
+        let wide = egui::vec2(640.0, 400.0);
+        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
+        let top_before = tab.preview_top().expect("a unit at the top");
+
+        tab.set_view_mode(ViewMode::Edit);
+        let top = place_editor(&ctx, &mut tab);
+        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
+        tab.set_view_mode(ViewMode::Preview);
+        assert!(
+            preview_measured_whole(&tab),
+            "the layout outlived Edit mode"
+        );
+        for pass in 0..2 {
+            preview_pass_sized(&ctx, &mut tab, wide);
+            assert!(preview_measured_whole(&tab), "pass {pass} measured anew");
+        }
+        let (source, delta) = tab.preview_top().expect("a unit at the top");
+        assert_eq!(source, top_before.0, "back at Paragraph 400");
+        assert!(
+            (delta - top_before.1).abs() <= 1.0,
+            "{delta:.1} into the row, was {:.1}",
+            top_before.1
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn each_preview_width_keeps_its_layout_across_split_mode() {
+        // Devlog 230: Split's preview pane is narrower than the Preview
+        // column. Its first entry measures the narrow layout; from then on
+        // each switch takes back the layout of its width.
+        let document = reload_test_folder("keep-layout-split");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 400 has").unwrap();
+        let ctx = egui::Context::default();
+        let wide = egui::vec2(640.0, 400.0);
+        // Narrow enough that a paragraph wraps onto more rows than in the
+        // wide column, so each place is at another height in each layout.
+        let narrow = egui::vec2(300.0, 400.0);
+        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
+        let wide_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
+
+        tab.set_view_mode(ViewMode::Split);
+        place_editor(&ctx, &mut tab);
+        assert!(tab.sync_split_panes(true), "the preview follows");
+        preview_pass_sized(&ctx, &mut tab, narrow);
+        assert!(
+            !preview_measured_whole(&tab),
+            "the first entry measures the narrow pane"
+        );
+        tab.pending_scroll_offset = Some(1.0e7);
+        for _ in 0..3 {
+            preview_pass_sized(&ctx, &mut tab, narrow);
+        }
+        scroll_preview_to(&ctx, &mut tab, reading, narrow);
+        let narrow_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
+        assert_ne!(narrow_units, wide_units, "the narrow pane wraps anew");
+
+        for (to, size, want) in [
+            (ViewMode::Preview, wide, &wide_units),
+            (ViewMode::Split, narrow, &narrow_units),
+            (ViewMode::Preview, wide, &wide_units),
+        ] {
+            tab.set_view_mode(to);
+            if to == ViewMode::Split {
+                // The editor opens at the preview's top and leads.
+                place_editor(&ctx, &mut tab);
+                assert!(tab.sync_split_panes(true), "the preview follows");
+            }
+            preview_pass_sized(&ctx, &mut tab, size);
+            assert!(preview_measured_whole(&tab), "{to:?}: measured anew");
+            assert_eq!(
+                &tab.cache.measured_units(tab.id, 0.0..f32::INFINITY),
+                want,
+                "{to:?}: the layout of its width"
+            );
+            for _ in 0..2 {
+                preview_pass_sized(&ctx, &mut tab, size);
+            }
+            let (source, _) = tab.preview_top().expect("a unit at the top");
+            assert!(
+                tab.content[source..].starts_with("Paragraph 400 has"),
+                "{to:?}: the preview shows Paragraph 400"
+            );
+        }
+
+        // The reader scrolls the editor in Split; the preview follows. Back
+        // in Preview the anchor is the one the sync gave Split's preview,
+        // yet it moves the Preview column there: it starts afresh.
+        tab.set_view_mode(ViewMode::Split);
+        place_editor(&ctx, &mut tab);
+        assert!(tab.sync_split_panes(true));
+        for _ in 0..3 {
+            preview_pass_sized(&ctx, &mut tab, narrow);
+        }
+        let galley = editor_galley(&ctx, &tab);
+        let earlier = text.find("Paragraph 100 has").unwrap();
+        let [narrow_top, wide_top] = [&narrow_units, &wide_units].map(|units| {
+            units
+                .iter()
+                .find(|unit| unit.source.contains(&earlier))
+                .expect("Paragraph 100 is measured")
+                .top
+        });
+        assert!(
+            narrow_top - wide_top > 400.0,
+            "Paragraph 100 is more than a screen lower in the narrow layout, \
+             so the Preview column shows it only if it moves there"
+        );
+        let earlier_top = galley
+            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
+                &tab.content,
+                earlier,
+            )))
+            .top();
+        tab.editor_frame(&galley, 2.0, 2.0 + earlier_top);
+        assert!(tab.sync_split_panes(true), "the preview follows the editor");
+        for _ in 0..3 {
+            preview_pass_sized(&ctx, &mut tab, narrow);
+            tab.sync_split_panes(true);
+        }
+        let (source, _) = tab.preview_top().expect("a unit at the top");
+        assert!(tab.content[source..].starts_with("Paragraph 100 has"));
+        tab.set_view_mode(ViewMode::Preview);
+        for _ in 0..3 {
+            preview_pass_sized(&ctx, &mut tab, wide);
+        }
+        assert!(preview_measured_whole(&tab));
+        let (source, _) = tab.preview_top().expect("a unit at the top");
+        assert!(
+            tab.content[source..].starts_with("Paragraph 100 has"),
+            "Preview shows Paragraph 100: {:?}",
+            &tab.content[source..source + 16]
+        );
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_divider_drag_keeps_the_preview_layout_kept_for_preview() {
+        // Devlog 230: dragging the divider gives Split's preview another
+        // width, which measures anew; the Preview column's layout, kept
+        // aside at the switch, stays kept. A width that rounds to the same
+        // pixel keeps the Split layout too.
+        let document = reload_test_folder("keep-layout-divider");
+        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
+        fs::write(&document, &text).unwrap();
+        let reading = text.find("Paragraph 400 has").unwrap();
+        let ctx = egui::Context::default();
+        let wide = egui::vec2(640.0, 400.0);
+        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
+
+        tab.set_view_mode(ViewMode::Split);
+        place_editor(&ctx, &mut tab);
+        let narrow = |width: f32| egui::vec2(width, 400.0);
+        assert!(!tab.keep_split_places(300.0, 360.0), "the first widths");
+        tab.pending_scroll_offset = Some(1.0e7);
+        for _ in 0..3 {
+            preview_pass_sized(&ctx, &mut tab, narrow(360.0));
+        }
+        scroll_preview_to(&ctx, &mut tab, reading, narrow(360.0));
+        assert!(preview_measured_whole(&tab));
+
+        // Less than a pixel: the same layout, at the same text.
+        assert!(tab.keep_split_places(300.0, 360.2));
+        preview_pass_sized(&ctx, &mut tab, narrow(360.2));
+        assert!(
+            preview_measured_whole(&tab),
+            "a sub-pixel width kept the layout"
+        );
+
+        // The divider dragged: the pane measures its new width.
+        assert!(tab.keep_split_places(260.0, 400.0));
+        preview_pass_sized(&ctx, &mut tab, narrow(400.0));
+        assert!(!preview_measured_whole(&tab), "a new width measures anew");
+
+        place_editor(&ctx, &mut tab);
+        tab.set_view_mode(ViewMode::Preview);
+        preview_pass_sized(&ctx, &mut tab, wide);
+        assert!(
+            preview_measured_whole(&tab),
+            "the Preview column's layout outlived the drag"
+        );
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
@@ -23868,6 +24142,106 @@ mod tests {
             }
             let tab = &app.tabs[app.active_tab];
             assert_eq!(tab.content.matches("abcde").count(), 32, "every key typed");
+        }
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture mode_switch_cost"]
+    fn mode_switch_cost_on_a_large_document() {
+        // Devlog 230: how long each switch between Preview, Split and Edit
+        // takes to show the reader's place again in a 3 MB document, read
+        // at 80 % of its height in the whole app's 1200 × 800 window. A
+        // switch is done when the pane it opens has the place at its top:
+        // the preview's top unit (`preview_top`), or the editor's top line
+        // (`edit_top`), within a few sections of the byte read before.
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        const NEAR: usize = 2_000;
+        const MAX_FRAMES: usize = 2_000;
+        let document = reload_test_folder("mode-switch-cost");
+        fs::write(&document, large_document(3_000_000)).unwrap();
+        let steps = [
+            ViewMode::Split,
+            ViewMode::Preview,
+            ViewMode::Split,
+            ViewMode::Edit,
+            ViewMode::Preview,
+        ];
+        // Per step: the switch frame, the frames until the place shows,
+        // and their time.
+        let mut first = vec![Vec::new(); steps.len()];
+        let mut frames = vec![Vec::new(); steps.len()];
+        let mut total = vec![Vec::new(); steps.len()];
+        let place_of = |tab: &Tab| match tab.view_mode {
+            ViewMode::Edit => tab.edit_top.map(|(byte, _)| byte),
+            _ => tab.preview_top().map(|(byte, _)| byte),
+        };
+        for run in 0..5 {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+            // An offset past the end measures the whole document at once.
+            app.tabs[app.active_tab].pending_scroll_offset = Some(1.0e9);
+            for _ in 0..MAX_FRAMES {
+                app_frame(&ctx, &mut app, vec![]);
+                let tab = &app.tabs[app.active_tab];
+                if tab.cache.measured_source_end(tab.id).is_none() {
+                    break;
+                }
+            }
+            let tab = &mut app.tabs[app.active_tab];
+            assert!(
+                tab.cache.measured_source_end(tab.id).is_none(),
+                "measured whole"
+            );
+            tab.pending_scroll_offset = Some(tab.last_content_height * 0.8);
+            for _ in 0..5 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            for (step, &mode) in steps.iter().enumerate() {
+                let tab = &mut app.tabs[app.active_tab];
+                let from = tab.view_mode;
+                let target = place_of(tab).expect("a place before the switch");
+                tab.set_view_mode(mode);
+                let start = Instant::now();
+                let mut reached = None;
+                for frame in 1..=MAX_FRAMES {
+                    app_frame(&ctx, &mut app, vec![]);
+                    if frame == 1 {
+                        first[step].push(ms(start));
+                    }
+                    let tab = &app.tabs[app.active_tab];
+                    if place_of(tab).is_some_and(|byte| byte.abs_diff(target) < NEAR) {
+                        reached = Some(frame);
+                        break;
+                    }
+                }
+                let reached = reached.unwrap_or_else(|| {
+                    panic!("run {run}: {from:?}→{mode:?} never showed byte {target}")
+                });
+                frames[step].push(reached as f64);
+                total[step].push(ms(start));
+                // Let the follower settle before the next switch.
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+            }
+        }
+        let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        eprintln!("load: {}", load.trim());
+        let mut from = ViewMode::Preview;
+        for (step, &mode) in steps.iter().enumerate() {
+            eprintln!(
+                "{from:?}→{mode:?}: first frame {:.0} ms; place shown after {} frames, {:.0} ms (median of 5)",
+                median(first[step].clone()),
+                median(frames[step].clone()),
+                median(total[step].clone()),
+            );
+            from = mode;
         }
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }

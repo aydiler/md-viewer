@@ -173,6 +173,24 @@ pub struct ScrollableCache {
     /// layout from the first event that mentions one. Taken by the next new
     /// text; reset by `forget_layout`.
     pub changed_hooks: std::collections::BTreeSet<String>,
+    /// A layout kept aside for a later pass under its own layout signature
+    /// (md-viewer devlog 230), with the heading positions measured in it.
+    /// See `CommonMarkCache::park_layout_on_resize`.
+    pub parked: Option<Box<ParkedLayout>>,
+    /// Whether the next pass, if it has another layout signature, keeps
+    /// this layout aside in `parked` instead of forgetting it (md-viewer
+    /// devlog 230). Every pass clears it.
+    pub park_on_resize: bool,
+}
+
+/// A scrollable viewer's layout kept aside for a later pass under its layout
+/// signature (md-viewer devlog 230): its whole state but the scroll anchor,
+/// which stays with the viewer, and the heading positions measured in it,
+/// which `CommonMarkCache` keeps for the layout in use.
+#[derive(Debug)]
+pub struct ParkedLayout {
+    pub layout: ScrollableCache,
+    pub header_positions: std::collections::HashMap<String, f32>,
 }
 
 /// The rows of a table, the lines of a code block, or the wrapped rows of a
@@ -276,6 +294,11 @@ impl AnchorState {
 }
 
 impl ScrollableCache {
+    /// Whether anything is measured: an extent or a split point.
+    pub fn has_measured_layout(&self) -> bool {
+        self.page_size.is_some() || !self.split_points.is_empty()
+    }
+
     /// Forget every measured position, so the next frame measures the
     /// document again from the top: the extent, its floor, the split points
     /// with everything keyed by them, and the frontier. For when y positions

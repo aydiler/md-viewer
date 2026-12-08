@@ -4225,21 +4225,93 @@ impl CommonMarkCache {
         self.scroll.remove(&egui::Id::unique(source_id)).is_some()
     }
 
+    /// Keep a scrollable viewer's measured layout aside if its next pass has
+    /// another layout signature (width, zoom, theme), instead of forgetting
+    /// it (md-viewer devlog 230). A view-mode switch that changes the
+    /// column calls it: the layout of the mode left comes back whole when
+    /// the viewer is shown at its signature again, and a text changed
+    /// meanwhile keeps the layout before its first change, as a new text
+    /// does (devlog 228). One layout is kept per viewer, the latest. Applies
+    /// to the next pass only, so a later resize forgets as before; a pass
+    /// under the kept layout's signature takes it back either way.
+    pub fn park_layout_on_resize(&mut self, source_id: impl std::hash::Hash + std::fmt::Debug) {
+        if let Some(sc) = self.scroll.get_mut(&egui::Id::unique(source_id)) {
+            sc.park_on_resize = true;
+        }
+    }
+
+    /// Forget a scrollable viewer's scroll anchor and keep its measured
+    /// layouts (md-viewer devlog 230): the next anchor passed starts afresh
+    /// under the viewer's current layout signature, where an anchor set
+    /// under another one would be released.
+    pub fn reset_scroll_anchor(&mut self, source_id: impl std::hash::Hash + std::fmt::Debug) {
+        if let Some(sc) = self.scroll.get_mut(&egui::Id::unique(source_id)) {
+            sc.anchor = None;
+        }
+    }
+
+    /// Used by the renderer at the start of a scrollable viewer's pass
+    /// under `layout_signature` (md-viewer devlog 230). When the viewer's
+    /// layout has another signature, it takes the parked layout back if
+    /// that one was measured under it, parking the current layout in its
+    /// place, or parks the current layout if
+    /// [`park_layout_on_resize`](Self::park_layout_on_resize) asked for it.
+    /// The scroll anchor stays with the viewer, the heading positions go
+    /// with their layout. The pass then judges the layout it has as any
+    /// other: a new text, revision or fold state forgets what it must.
+    /// Returns whether the viewer's layout was swapped or parked.
+    pub fn restore_or_park_layout(&mut self, source_id: egui::Id, layout_signature: u64) -> bool {
+        let Some(sc) = self.scroll.get_mut(&source_id) else {
+            return false;
+        };
+        let park = std::mem::take(&mut sc.park_on_resize);
+        if sc.layout_signature == layout_signature {
+            return false;
+        }
+        let restore = sc
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.layout.layout_signature == layout_signature);
+        if !restore && !(park && sc.has_measured_layout()) {
+            return false;
+        }
+        let anchor = sc.anchor.take();
+        let restored = sc.parked.take().filter(|_| restore);
+        let current = crate::pulldown::ParkedLayout {
+            layout: std::mem::take(sc),
+            header_positions: std::mem::take(&mut self.header_positions),
+        };
+        if let Some(restored) = restored {
+            *sc = restored.layout;
+            self.header_positions = restored.header_positions;
+        }
+        sc.anchor = anchor;
+        sc.parked = Some(Box::new(current));
+        true
+    }
+
     /// A scrollable viewer keeps the layout it measured for the start of a
     /// text that a new text leaves unchanged (md-viewer devlog 228). Call
     /// this with the destinations of link hooks registered or removed while
     /// that layout stands: text that spells one is laid out as a link or as
     /// prose depending on the hook, so the next new text keeps no layout
     /// from the first event that mentions one. A width, zoom or theme
-    /// change, which measures everything again, forgets them.
+    /// change, which measures everything again, forgets them. A layout kept
+    /// aside for a later pass (devlog 230) takes them too.
     pub fn link_hooks_changed<S: Into<String>>(
         &mut self,
         source_id: impl std::hash::Hash + std::fmt::Debug,
         destinations: impl IntoIterator<Item = S>,
     ) {
         if let Some(sc) = self.scroll.get_mut(&egui::Id::unique(source_id)) {
-            sc.changed_hooks
-                .extend(destinations.into_iter().map(Into::into));
+            let destinations: Vec<String> = destinations.into_iter().map(Into::into).collect();
+            if let Some(parked) = sc.parked.as_mut() {
+                parked
+                    .layout
+                    .changed_hooks
+                    .extend(destinations.iter().cloned());
+            }
+            sc.changed_hooks.extend(destinations);
         }
     }
 

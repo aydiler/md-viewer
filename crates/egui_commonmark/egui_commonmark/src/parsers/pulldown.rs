@@ -5511,6 +5511,14 @@ impl CommonMarkViewerInternal {
         let scroll_id = source_id.with("_scroll_area");
         let layout_sig = compute_layout_signature(ui, options);
         let layout_revision = cache.layout_revision();
+        // A layout kept aside at a view-mode switch comes back under its own
+        // signature, and the one in use is kept aside when the app asked for
+        // it (md-viewer devlog 230). Before the text is judged: a layout of
+        // an older text keeps what is before its first change (devlog 228).
+        // The active match's position was the other layout's.
+        if cache.restore_or_park_layout(source_id, layout_sig) {
+            cache.forget_active_search_y();
+        }
 
         // Ensure parsed events are cached on the ScrollableCache, keyed by a
         // content version. The caller can provide a monotonic version (bumped
@@ -5570,7 +5578,16 @@ impl CommonMarkViewerInternal {
         {
             let new_details = new_events.is_some().then(|| cache.details());
             let sc = scroll_cache(cache, &source_id);
-            if let (Some(events), Some(new_details)) = (new_events, new_details) {
+            // A new version of the very text laid out (md-viewer devlog 230:
+            // a view-mode switch bumps it, since the editor may have changed
+            // the text) parses to the stream in use: the whole layout stands.
+            // A hook changed meanwhile still re-lays its mentions out below.
+            let same_stream = new_events.as_ref().is_some_and(|events| {
+                std::sync::Arc::ptr_eq(events, &sc.events) && sc.changed_hooks.is_empty()
+            });
+            if same_stream {
+                sc.content_version = version;
+            } else if let (Some(events), Some(new_details)) = (new_events, new_details) {
                 layout_invalidated = true;
                 // Content changed — cached split_points y-coords are no
                 // longer valid past the first changed event. Keep the
