@@ -563,34 +563,30 @@ impl Document {
         let Some(owner) = &self.owner else {
             return Ok(false);
         };
-        let mut change = None;
-        let mut error = None;
-        ui.horizontal_wrapped(|ui| {
-            for control in &mut self.form.controls {
-                ui.label(&control.label);
-                let value = match control.kind.as_str() {
-                    "read" => {ui.label(control.value.as_str().unwrap_or_default()); None}
-                    "text" => {
-                        let mut text=control.value.as_str().unwrap_or_default().to_owned();
-                        ui.add(egui::TextEdit::singleline(&mut text).id_salt((&control.key,path))).changed().then(||json!(text))
+        let change = ui
+            .horizontal_wrapped(|ui| -> io::Result<_> {
+                let mut change = None;
+                for control in &mut self.form.controls {
+                    ui.label(&control.label);
+                    let key = control.key.clone();
+                    let choices = || {
+                        let response = owner.call(json!({
+                            "op": "choices", "key": key, "path": path, "root": root, "draft": draft
+                        }))?;
+                        serde_json::from_value(response).map_err(io::Error::other)
+                    };
+                    if let Some(value) = control.show(ui, path, &mut self.search, choices)? {
+                        change = Some((key, value));
                     }
-                    "single" | "multi" | "search_multi" => {
-                        let key=control.key.clone();
-                        let mut load=||owner.call(json!({"op":"choices","key":key,"path":path,"root":root,"draft":draft}))
-                            .and_then(|v|serde_json::from_value(v).map_err(io::Error::other));
-                        let choices=control.pick(ui,path,&mut self.search,&mut load);
-                        match choices {Ok(value)=>value,Err(e)=>{error=Some(e);None}}
-                    }
-                    _=>None,
-                };
-                if let Some(value)=value{change=Some((control.key.clone(),value));}
-            }
-        });
-        if let Some(e) = error {
-            return Err(e);
-        }
+                }
+                Ok(change)
+            })
+            .inner?;
         if let Some((key, value)) = change {
-            let result=owner.call(json!({"op":"change","path":path,"root":root,"draft":draft,"key":key,"value":value}))?;
+            let result = owner.call(json!({
+                "op": "change", "path": path, "root": root, "draft": draft,
+                "key": key, "value": value
+            }))?;
             *draft = result["draft"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("Missing edited draft"))?
@@ -602,6 +598,28 @@ impl Document {
 }
 
 impl Control {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        search: &mut String,
+        mut choices: impl FnMut() -> io::Result<Vec<Choice>>,
+    ) -> io::Result<Option<Value>> {
+        match self.kind.as_str() {
+            "read" => {
+                ui.label(self.value.as_str().unwrap_or_default());
+                Ok(None)
+            }
+            "text" => {
+                let mut text = self.value.as_str().unwrap_or_default().to_owned();
+                let edit = egui::TextEdit::singleline(&mut text).id_salt((&self.key, path));
+                Ok(ui.add(edit).changed().then_some(Value::String(text)))
+            }
+            "single" | "multi" | "search_multi" => self.pick(ui, path, search, &mut choices),
+            _ => Ok(None),
+        }
+    }
+
     fn pick(
         &mut self,
         ui: &mut egui::Ui,
