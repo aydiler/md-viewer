@@ -704,3 +704,50 @@ impl Control {
         Ok(change)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Plugin {
+        Plugin {
+            program: PathBuf::from("missing-plugin-program"),
+            manifest: Manifest {
+                api: 1,
+                id: "example".into(),
+                tab: "Example".into(),
+                commands: Vec::new(),
+                document_prefix: Some("---".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn plain_markdown_can_save_with_an_unavailable_unrelated_plugin() {
+        let path = Path::new("note.md");
+        let result = prepare_save(&[fixture()], path, "before", "after").unwrap();
+        assert_eq!(result, (path.to_owned(), "after".to_owned()));
+    }
+
+    #[test]
+    fn refresh_during_a_view_load_is_kept_until_the_worker_finishes() {
+        let ctx = egui::Context::default();
+        let mut page = Page::new(fixture(), PathBuf::from("."));
+        let (sender, receiver) = mpsc::channel();
+        page.pending_view = Some(receiver);
+        page.refresh();
+        page.update_view(&ctx);
+        assert!(page.dirty.load(Ordering::Acquire));
+
+        sender
+            .send(Ok(View {
+                message: "first".into(),
+                ..View::default()
+            }))
+            .unwrap();
+        page.update_view(&ctx);
+        assert_eq!(page.view.message, "first");
+        assert!(page.pending_view.is_some());
+        assert!(!page.dirty.load(Ordering::Acquire));
+    }
+}
