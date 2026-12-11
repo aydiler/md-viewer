@@ -211,6 +211,11 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Bounds for controls that share a scrollable document's reading column.
+    pub fn reading_column_rect(&self, ui: &egui::Ui) -> egui::Rect {
+        parsers::pulldown::scrollable_column_rect(ui, self.options.max_width(ui))
+    }
+
     /// Independent width bound for tables (markdown and HTML). Lets wide
     /// tables use the full content pane while prose stays at the reading
     /// column set by [`default_width`](Self::default_width).

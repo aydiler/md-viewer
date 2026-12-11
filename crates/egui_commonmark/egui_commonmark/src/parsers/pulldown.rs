@@ -4566,6 +4566,22 @@ fn floating_scrollbar_reach(scroll: &egui::style::ScrollStyle) -> f32 {
     }
 }
 
+pub(crate) fn scrollable_column_rect(ui: &egui::Ui, width: f32) -> egui::Rect {
+    column_rect(ui, width, floating_scrollbar_reach(&ui.spacing().scroll))
+}
+
+fn column_rect(ui: &egui::Ui, width: f32, gutter: f32) -> egui::Rect {
+    let available = ui.available_width();
+    let width = width.min((ui.max_rect().width() - gutter).max(0.0));
+    let margin = ((available - width) / 2.0)
+        .min(available - gutter - width)
+        .max(0.0);
+    egui::Rect::from_min_size(
+        egui::pos2(ui.cursor().left() + margin, ui.cursor().top()),
+        egui::vec2(width, 0.0),
+    )
+}
+
 /// Hash the layout-affecting render context.
 ///
 /// `split_points` cache y-positions, which become invalid when anything that
@@ -5376,25 +5392,8 @@ impl CommonMarkViewerInternal {
         // document column at its right edge.
         // In the renderer's own scroll area, also keep clear of a floating
         // scrollbar, which egui paints over the content's right edge.
-        let max_width = max_width
-            .min((ui.max_rect().right() - self.scrollbar_gutter - scroll_area_left).max(0.0));
-        // Center the content column in the viewport: allocate the bootstrap
-        // region at a centered left edge. The margin is recorded below as
-        // `left_offset` (`content_origin_x - scroll_area_left`) and the
-        // viewport-slice pass re-anchors slices at the same column, so the
-        // two passes stay aligned. Zero margin in full-width mode and when
-        // the pane is narrower than the column.
-        // Centred as before, but never so far right that the column reaches
-        // into the scrollbar gutter: Full Width keeps its left edge and the
-        // gutter stays on the right, while a narrower reading column with
-        // room on both sides does not move (devlog 111).
-        let column_margin = ((ui.available_width() - max_width) / 2.0)
-            .min(ui.available_width() - self.scrollbar_gutter - max_width)
-            .max(0.0);
-        let column_rect = egui::Rect::from_min_size(
-            egui::pos2(ui.cursor().left() + column_margin, ui.cursor().top()),
-            egui::vec2(max_width, 0.0),
-        );
+        let column_rect = column_rect(ui, max_width, self.scrollbar_gutter);
+        let max_width = column_rect.width();
         self.column_right = column_rect.right();
         let re = ui.scope_builder(
             egui::UiBuilder::new().max_rect(column_rect).layout(layout),
@@ -9166,7 +9165,11 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::TagEnd::MetadataBlock(_) => {
-                if let Some(raw) = self.frontmatter.take().filter(|_| !options.hide_frontmatter_table) {
+                if let Some(raw) = self
+                    .frontmatter
+                    .take()
+                    .filter(|_| !options.hide_frontmatter_table)
+                {
                     render_frontmatter_table(ui, &raw, options, max_width);
                     self.line.try_insert_end(ui);
                 }

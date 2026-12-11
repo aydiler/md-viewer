@@ -11519,8 +11519,12 @@ impl MarkdownApp {
                     && tab.has_file()
                     && !self.active_plugins.is_empty()
                 {
+                    let column = CommonMarkViewer::new()
+                        .default_width(content_default_width(self.full_width_content))
+                        .reading_column_rect(ui);
                     match self.plugin_document.show(
                         ui,
+                        column,
                         &self.active_plugins,
                         &tab.path,
                         self.file_explorer.root.as_deref(),

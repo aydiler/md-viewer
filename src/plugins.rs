@@ -559,6 +559,7 @@ impl Document {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        column: egui::Rect,
         plugins: &[Plugin],
         path: &Path,
         root: Option<&Path>,
@@ -585,22 +586,29 @@ impl Document {
             return Ok(false);
         };
         let change = ui
-            .horizontal_wrapped(|ui| -> io::Result<_> {
-                let mut change = None;
-                for control in &mut self.form.controls {
-                    ui.label(&control.label);
-                    let key = control.key.clone();
-                    let choices = || {
-                        let response = owner.call(json!({
+            .scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                egui::Grid::new(("plugin-document", path))
+                    .show(ui, |ui| -> io::Result<_> {
+                        let mut change = None;
+                        for control in &mut self.form.controls {
+                            ui.label(&control.label);
+                            let key = control.key.clone();
+                            let choices = || {
+                                let response = owner.call(json!({
                             "op": "choices", "key": key, "path": path, "root": root, "draft": draft
                         }))?;
-                        serde_json::from_value(response).map_err(io::Error::other)
-                    };
-                    if let Some(value) = control.show(ui, path, &mut self.search, choices)? {
-                        change = Some((key, value));
-                    }
-                }
-                Ok(change)
+                                serde_json::from_value(response).map_err(io::Error::other)
+                            };
+                            if let Some(value) =
+                                control.show(ui, path, &mut self.search, choices)?
+                            {
+                                change = Some((key, value));
+                            }
+                            ui.end_row();
+                        }
+                        Ok(change)
+                    })
+                    .inner
             })
             .inner?;
         if let Some((key, value)) = change {
