@@ -7985,9 +7985,10 @@ fn spawn_font_family_scan() -> Option<Receiver<Vec<String>>> {
 }
 
 struct MarkdownApp {
-    plugins: Vec<plugins::Plugin>,
+    installed_plugins: Vec<plugins::Plugin>,
+    active_plugins: Vec<plugins::Plugin>,
     plugin_document: plugins::Document,
-    plugin_job: Option<Receiver<std::io::Result<serde_json::Value>>>,
+    plugin_job: Option<Receiver<(PathBuf, std::io::Result<serde_json::Value>)>>,
     plugin_message: Option<String>,
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -8385,12 +8386,13 @@ impl MarkdownApp {
             .map(|d| d != ":0" && d != ":0.0" && !d.is_empty())
             .unwrap_or(false);
 
-        let plugins = plugins::installed().unwrap_or_else(|e| {
+        let installed_plugins = plugins::installed().unwrap_or_else(|e| {
             startup_error.get_or_insert(e.to_string());
             Vec::new()
         });
         let mut app = Self {
-            plugins,
+            active_plugins: plugins::active_in(&installed_plugins, file_explorer.root.as_deref()),
+            installed_plugins,
             plugin_document: Default::default(),
             plugin_job: None,
             plugin_message: None,
@@ -8851,11 +8853,20 @@ impl MarkdownApp {
         });
     }
 
+    fn refresh_active_plugins(&mut self) {
+        self.active_plugins =
+            plugins::active_in(&self.installed_plugins, self.file_explorer.root.as_deref());
+        self.plugin_document = Default::default();
+        for tab in &mut self.tabs {
+            tab.separate_editor = false;
+        }
+    }
+
     fn open_plugin_pages(&mut self) {
         let Some(root) = self.file_explorer.root.clone() else {
             return;
         };
-        for plugin in self.plugins.clone().into_iter().rev() {
+        for plugin in self.active_plugins.clone().into_iter().rev() {
             self.open_plugin_page(plugin, &root);
         }
     }
@@ -8882,7 +8893,7 @@ impl MarkdownApp {
                 self.close_tab_now(i);
             }
         }
-        self.plugin_document = Default::default();
+        self.plugin_message = None;
     }
     fn plugin_command(&mut self, plugin: plugins::Plugin, action: plugins::Action, root: PathBuf) {
         let request = serde_json::json!({"op":"command","root":root,"key":action.id});
@@ -8896,7 +8907,7 @@ impl MarkdownApp {
             let ctx = self.egui_ctx.clone();
             std::thread::spawn(move || {
                 let result = plugin.call(request);
-                let _ = tx.send(result);
+                let _ = tx.send((root, result));
                 ctx.request_repaint();
             });
         } else {
@@ -8936,6 +8947,7 @@ impl MarkdownApp {
         self.close_plugin_pages();
         push_recent_folder(&mut self.recent_folders, &path);
         self.file_explorer.set_root(path);
+        self.refresh_active_plugins();
         self.show_explorer = true;
         self.open_plugin_pages();
         if self.watch_enabled {
@@ -8946,6 +8958,7 @@ impl MarkdownApp {
     fn close_folder(&mut self) {
         self.close_plugin_pages();
         self.file_explorer.close_root();
+        self.refresh_active_plugins();
         // Keep the watcher even with no tab open: a file opened next is then
         // watched directly, not through the failed-watcher recovery path.
         self.reconcile_explorer_watches();
@@ -9442,7 +9455,7 @@ impl MarkdownApp {
             return;
         }
         let previous = tab.path.clone();
-        match tab.save_to_disk(&self.plugins) {
+        match tab.save_to_disk(&self.active_plugins) {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
                 tab.save_flash = Some((true, Instant::now()));
@@ -11502,11 +11515,13 @@ impl MarkdownApp {
             })
             .show(ui, |ui| {
                 let mut custom_metadata = false;
-                if tab.view_mode == ViewMode::Preview && tab.has_file() && !self.plugins.is_empty()
+                if tab.view_mode == ViewMode::Preview
+                    && tab.has_file()
+                    && !self.active_plugins.is_empty()
                 {
                     match self.plugin_document.show(
                         ui,
-                        &self.plugins,
+                        &self.active_plugins,
                         &tab.path,
                         self.file_explorer.root.as_deref(),
                         tab.content_version,
@@ -14679,13 +14694,15 @@ impl eframe::App for MarkdownApp {
             }
         }
 
-        if let Some(result) = self.plugin_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some((root, result)) = self.plugin_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.plugin_job = None;
-            self.plugin_result(result);
+            if self.file_explorer.root.as_ref() == Some(&root) {
+                self.plugin_result(result);
+            }
         }
         if plugin_new {
             if let Some(root) = self.file_explorer.root.clone() {
-                let command = self.plugins.iter().find_map(|p| {
+                let command = self.active_plugins.iter().find_map(|p| {
                     p.manifest
                         .commands
                         .iter()
@@ -14847,7 +14864,7 @@ impl eframe::App for MarkdownApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if let Some(root) = self.file_explorer.root.clone() {
-                        for p in self.plugins.clone() {
+                        for p in self.active_plugins.clone() {
                             for a in p
                                 .manifest
                                 .commands
@@ -14872,8 +14889,9 @@ impl eframe::App for MarkdownApp {
                         {
                             match plugins::install(&path).and_then(|_| plugins::installed()) {
                                 Ok(list) => {
-                                    self.plugins = list;
-                                    self.plugin_document = Default::default();
+                                    self.close_plugin_pages();
+                                    self.installed_plugins = list;
+                                    self.refresh_active_plugins();
                                     self.open_plugin_pages();
                                 }
                                 Err(e) => self.error_message = Some(e.to_string()),
@@ -14881,7 +14899,7 @@ impl eframe::App for MarkdownApp {
                         }
                     }
                     if let Some(root) = self.file_explorer.root.clone() {
-                        for p in self.plugins.clone() {
+                        for p in self.active_plugins.clone() {
                             if ui.button(&p.manifest.tab).clicked() {
                                 self.open_plugin_page(p, &root);
                                 ui.close();

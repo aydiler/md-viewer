@@ -29,6 +29,8 @@ pub struct Manifest {
     pub tab: String,
     #[serde(default)]
     pub document_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_root_file: Option<String>,
     pub commands: Vec<Action>,
 }
 #[derive(Clone)]
@@ -130,6 +132,25 @@ pub fn installed() -> io::Result<Vec<Plugin>> {
     result.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     Ok(result)
 }
+/// Resolve folder-scoped providers once when the opened folder changes.
+pub fn active_in(installed: &[Plugin], root: Option<&Path>) -> Vec<Plugin> {
+    installed
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .manifest
+                .required_root_file
+                .as_ref()
+                .is_none_or(|name| {
+                    Path::new(name).file_name().and_then(|part| part.to_str())
+                        == Some(name.as_str())
+                        && root.is_some_and(|dir| dir.join(name).is_file())
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 impl Plugin {
     pub fn call(&self, req: Value) -> io::Result<Value> {
         invoke(&self.program, req)
@@ -718,6 +739,7 @@ mod tests {
                 tab: "Example".into(),
                 commands: Vec::new(),
                 document_prefix: Some("---".into()),
+                required_root_file: None,
             },
         }
     }
