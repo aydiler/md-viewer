@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
 };
 
@@ -197,6 +197,33 @@ pub enum Event {
     Open(PathBuf),
     Command(Action),
 }
+/// A single background operation. Dropping the receiver discards its result
+/// when a tab closes or live reload is disabled.
+type Pending<T> = Option<mpsc::Receiver<io::Result<T>>>;
+
+fn background<T: Send + 'static>(
+    ctx: &egui::Context,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Pending<T> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+        ctx.request_repaint();
+    });
+    Some(receiver)
+}
+
+fn poll<T>(pending: &mut Pending<T>) -> Option<io::Result<T>> {
+    let result = match pending.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("Plugin worker stopped")),
+    };
+    *pending = None;
+    Some(result)
+}
+
 pub struct Page {
     pub plugin: Plugin,
     pub root: PathBuf,
@@ -206,7 +233,10 @@ pub struct Page {
     sort: usize,
     descending: bool,
     dirty: Arc<AtomicBool>,
-    _watch: Option<notify::RecommendedWatcher>,
+    watch: Option<notify::RecommendedWatcher>,
+    pending_watch: Pending<notify::RecommendedWatcher>,
+    pending_view: Pending<View>,
+    watch_error: Option<String>,
     watching: bool,
     error: String,
 }
@@ -222,7 +252,10 @@ impl Page {
             sort: 0,
             descending: false,
             dirty,
-            _watch: None,
+            watch: None,
+            pending_watch: None,
+            pending_view: None,
+            watch_error: None,
             watching: false,
             error: String::new(),
         }
@@ -232,40 +265,46 @@ impl Page {
             return;
         }
         self.watching = enabled;
-        self._watch = None;
+        self.watch = None;
+        self.pending_watch = None;
+        self.watch_error = None;
         if !enabled {
             return;
         }
+        let root = self.root.clone();
         let flag = self.dirty.clone();
-        let ctx = ctx.clone();
-        let watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|e| !matches!(e.kind, notify::EventKind::Access(_))) {
-                flag.store(true, Ordering::Release);
-                ctx.request_repaint();
-            }
-        })
-        .and_then(|mut w| {
-            w.watch(&self.root, notify::RecursiveMode::Recursive)?;
-            Ok(w)
+        let repaint = ctx.clone();
+        self.pending_watch = background(ctx, move || {
+            let mut watcher =
+                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                    if event.is_ok_and(|e| !matches!(e.kind, notify::EventKind::Access(_))) {
+                        flag.store(true, Ordering::Release);
+                        repaint.request_repaint();
+                    }
+                })
+                .map_err(io::Error::other)?;
+            watcher
+                .watch(&root, notify::RecursiveMode::Recursive)
+                .map_err(io::Error::other)?;
+            Ok(watcher)
         });
-        let (watch, error) = match watch {
-            Ok(w) => (Some(w), String::new()),
-            Err(e) => (None, e.to_string()),
-        };
-        self._watch = watch;
-        self.error = error;
-        self.refresh();
     }
     pub fn refresh(&self) {
         self.dirty.store(true, Ordering::Release);
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Event> {
-        if self.dirty.swap(false, Ordering::AcqRel) {
-            match self
-                .plugin
-                .call(json!({"op":"view","root":self.root}))
-                .and_then(|v| serde_json::from_value::<View>(v).map_err(io::Error::other))
-            {
+    fn update_view(&mut self, ctx: &egui::Context) {
+        if let Some(result) = poll(&mut self.pending_watch) {
+            match result {
+                Ok(watcher) => {
+                    self.watch = Some(watcher);
+                    // Include changes made while the watch was being registered.
+                    self.refresh();
+                }
+                Err(error) => self.watch_error = Some(error.to_string()),
+            }
+        }
+        if let Some(result) = poll(&mut self.pending_view) {
+            match result {
                 Ok(view) => {
                     if !self
                         .view
@@ -284,6 +323,21 @@ impl Page {
                 }
                 Err(e) => self.error = e.to_string(),
             }
+        }
+        if self.pending_view.is_none() && self.dirty.swap(false, Ordering::AcqRel) {
+            let plugin = self.plugin.clone();
+            let root = self.root.clone();
+            self.pending_view = background(ctx, move || {
+                let value = plugin.call(json!({"op": "view", "root": root}))?;
+                serde_json::from_value(value).map_err(io::Error::other)
+            });
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Event> {
+        self.update_view(ui.ctx());
+        if let Some(error) = &self.watch_error {
+            ui.label(format!("Live reload unavailable: {error}"));
         }
         let mut event = None;
         ui.horizontal_wrapped(|ui| {
