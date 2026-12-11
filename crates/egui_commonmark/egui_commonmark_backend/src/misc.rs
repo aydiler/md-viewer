@@ -81,6 +81,7 @@ pub struct CommonMarkOptions<'f> {
     /// document that starts with `---` is *parsed*, not just painted, so it
     /// must not silently alter existing consumers' output.
     pub render_frontmatter: bool,
+    pub hide_frontmatter_table: bool,
     /// Opt into Obsidian-style `[[target]]`, `[[target|label]]` and
     /// `![[target]]` links. Off by default for the same reason as
     /// `render_frontmatter`: it changes how `[[…]]` is parsed. Such a link's
@@ -185,6 +186,7 @@ impl Default for CommonMarkOptions<'_> {
             progressive_measure: false,
             progressive_measure_blocks: None,
             render_frontmatter: false,
+            hide_frontmatter_table: false,
             wikilinks: false,
             details: false,
             heading_folding: false,

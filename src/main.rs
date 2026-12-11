@@ -35,6 +35,7 @@ mod fold_memory;
 mod folder_search;
 mod heading_slug;
 mod link_preview;
+mod plugins;
 mod print_pdf;
 mod reload_diff;
 mod system_fonts;
@@ -3717,6 +3718,7 @@ fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
 /// Save the tabs at `indices` (the Save answer). The first that fails
 /// stops it, with the message for the error bar; the action then does not
 /// run, so nothing is lost.
+#[cfg(test)]
 fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
     for &index in indices {
         let tab = &mut tabs[index];
@@ -3956,6 +3958,8 @@ impl SplitSync {
 
 /// Per-tab state for a document
 struct Tab {
+    plugin_page: Option<plugins::Page>,
+    separate_editor: bool,
     id: egui::Id,
     path: PathBuf,
     content: String,
@@ -4371,6 +4375,8 @@ impl Tab {
 
         let saved_content = content.clone();
         Self {
+            plugin_page: None,
+            separate_editor: false,
             id: egui::Id::unique(&path),
             path,
             content,
@@ -4474,6 +4480,9 @@ impl Tab {
     /// toggle), keeping the text at the top of the pane. Standard input and
     /// web documents have no file to edit and save, so they stay in Preview.
     fn set_view_mode(&mut self, to: ViewMode) {
+        if to == ViewMode::Split && self.separate_editor {
+            return;
+        }
         let from = self.view_mode;
         if from == to || (to.is_editing() && self.is_virtual()) {
             return;
@@ -4918,6 +4927,9 @@ impl Tab {
     }
 
     fn title(&self) -> String {
+        if let Some(page) = &self.plugin_page {
+            return page.plugin.manifest.tab.clone();
+        }
         if self.is_stdin() {
             return STDIN_TAB_TITLE.to_string();
         }
@@ -5217,17 +5229,31 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        let tmp = PathBuf::from(format!(
-            "{}.mdv-tmp-{}",
-            self.path.display(),
-            std::process::id()
-        ));
-        fs::write(&tmp, &self.content)?;
-        if let Err(error) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
+        use std::io::Write;
+        if !self.has_unsaved_edits() {
+            return Ok(());
         }
-        self.saved_content = self.content.clone();
+        let (target, content) =
+            plugins::prepare_save(&self.path, &self.saved_content, &self.content)?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(self.path.parent().unwrap_or(Path::new(".")))?;
+        if let Ok(metadata) = fs::metadata(&self.path) {
+            file.as_file().set_permissions(metadata.permissions())?;
+        }
+        file.write_all(content.as_bytes())?;
+        if target == self.path {
+            file.persist(&target)?;
+        } else {
+            file.persist_noclobber(&target)?;
+            if let Err(e) = fs::remove_file(&self.path) {
+                fs::remove_file(&target)?;
+                return Err(e);
+            }
+            self.path = target;
+        }
+        self.content = content;
+        self.saved_content.clone_from(&self.content);
+        self.content_version = self.content_version.wrapping_add(1);
         Ok(())
     }
 
@@ -5371,6 +5397,8 @@ impl Tab {
             return Ok(());
         }
         let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+        self.plugin_page = None;
+        self.separate_editor = false;
         self.apply_loaded_content(path.to_path_buf(), content, true);
         Ok(())
     }
@@ -7401,6 +7429,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(version)]
 #[command(about = "A lightweight markdown viewer", long_about = None)]
 struct Args {
+    /// Install a trusted native plugin executable and exit
+    #[arg(long, value_name = "EXECUTABLE")]
+    install_plugin: Option<PathBuf>,
+    /// List installed plugins and exit
+    #[arg(long)]
+    list_plugins: bool,
     /// Markdown file or folder to open, `-` to read Markdown from standard input,
     /// or an http(s):// address to read it from the web
     ///
@@ -7634,6 +7668,22 @@ fn main() -> eframe::Result<()> {
     env_logger::init();
 
     let args = Args::parse();
+    if args.install_plugin.is_some() || args.list_plugins {
+        let result = if let Some(path) = args.install_plugin {
+            plugins::install(&path).map(|id| println!("Installed {id}"))
+        } else {
+            plugins::installed().map(|list| {
+                for p in list {
+                    println!("{}\t{}", p.manifest.id, p.manifest.tab);
+                }
+            })
+        };
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // `-` reads the whole document while still attached to the terminal: a
     // detached child must not read a terminal the shell has taken back, and
@@ -7935,6 +7985,10 @@ fn spawn_font_family_scan() -> Option<Receiver<Vec<String>>> {
 }
 
 struct MarkdownApp {
+    plugins: Vec<plugins::Plugin>,
+    plugin_document: plugins::Document,
+    plugin_job: Option<Receiver<std::io::Result<serde_json::Value>>>,
+    plugin_message: Option<String>,
     tabs: Vec<Tab>,
     active_tab: usize,
     dark_mode: bool,
@@ -8331,7 +8385,15 @@ impl MarkdownApp {
             .map(|d| d != ":0" && d != ":0.0" && !d.is_empty())
             .unwrap_or(false);
 
+        let plugins = plugins::installed().unwrap_or_else(|e| {
+            startup_error.get_or_insert(e.to_string());
+            Vec::new()
+        });
         let mut app = Self {
+            plugins,
+            plugin_document: Default::default(),
+            plugin_job: None,
+            plugin_message: None,
             tabs,
             active_tab,
             dark_mode,
@@ -8459,6 +8521,9 @@ impl MarkdownApp {
             app.start_watching();
         }
 
+        if matches!(target, StartupTarget::Folder(_) | StartupTarget::Session) {
+            app.open_plugin_pages();
+        }
         app.finish_startup_fonts(&cc.egui_ctx, font_loader, &base_fonts);
 
         app
@@ -8786,20 +8851,100 @@ impl MarkdownApp {
         });
     }
 
+    fn open_plugin_pages(&mut self) {
+        let Some(root) = self.file_explorer.root.clone() else {
+            return;
+        };
+        for plugin in self.plugins.clone().into_iter().rev() {
+            self.open_plugin_page(plugin, &root);
+        }
+    }
+    fn open_plugin_page(&mut self, plugin: plugins::Plugin, root: &Path) {
+        if let Some(idx) = self.tabs.iter().position(|tab| {
+            tab.plugin_page
+                .as_ref()
+                .is_some_and(|p| p.root == root && p.plugin.manifest.id == plugin.manifest.id)
+        }) {
+            self.active_tab = idx;
+        } else {
+            let mut tab =
+                Tab::from_stdin("", &root.join(format!("<plugin-{}>", plugin.manifest.id)));
+            tab.plugin_page = Some(plugins::Page::new(plugin, root.to_owned()));
+            self.tabs.insert(0, tab);
+            self.active_tab = 0;
+            self.refresh_open_tab_paths();
+        }
+        self.title_dirty = true;
+    }
+    fn close_plugin_pages(&mut self) {
+        for i in (0..self.tabs.len()).rev() {
+            if self.tabs[i].plugin_page.is_some() {
+                self.close_tab_now(i);
+            }
+        }
+        self.plugin_document = Default::default();
+    }
+    fn plugin_command(&mut self, plugin: plugins::Plugin, action: plugins::Action, root: PathBuf) {
+        let request = serde_json::json!({"op":"command","root":root,"key":action.id});
+        if action.background {
+            if self.plugin_job.is_some() {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.plugin_job = Some(rx);
+            self.plugin_message = Some(format!("{}…", action.label));
+            let ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let result = plugin.call(request);
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        } else {
+            self.plugin_result(plugin.call(request));
+        }
+    }
+    fn plugin_result(&mut self, result: io::Result<serde_json::Value>) {
+        match result {
+            Err(e) => {
+                self.plugin_message = None;
+                self.error_message = Some(e.to_string());
+            }
+            Ok(v) => {
+                self.plugin_message = v["message"].as_str().map(str::to_owned);
+                for tab in &self.tabs {
+                    if let Some(p) = &tab.plugin_page {
+                        p.refresh();
+                    }
+                }
+                self.plugin_document = Default::default();
+                if let Some(path) = v["open"].as_str() {
+                    self.open_in_new_tab(path.into());
+                    if v["edit"] == true {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.set_view_mode(ViewMode::Edit);
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn open_folder(&mut self, path: PathBuf) {
         if !path.is_dir() {
             self.error_message = Some(format!("Folder is unavailable: {}", path.display()));
             return;
         }
+        self.close_plugin_pages();
         push_recent_folder(&mut self.recent_folders, &path);
         self.file_explorer.set_root(path);
         self.show_explorer = true;
+        self.open_plugin_pages();
         if self.watch_enabled {
             self.start_watching();
         }
     }
 
     fn close_folder(&mut self) {
+        self.close_plugin_pages();
         self.file_explorer.close_root();
         // Keep the watcher even with no tab open: a file opened next is then
         // watched directly, not through the failed-watcher recovery path.
@@ -8992,7 +9137,11 @@ impl MarkdownApp {
     fn navigate_active_tab_to(&mut self, path: &Path) {
         // A tab with unsaved edits keeps them: the document opens in a new
         // tab instead (devlog 214).
-        if self.tabs.is_empty()
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.plugin_page.is_some())
+            || self.tabs.is_empty()
             || self
                 .tabs
                 .get(self.active_tab)
@@ -9226,10 +9375,13 @@ impl MarkdownApp {
             Some(PromptChoice::Cancel) => self.unsaved_prompt = None,
             Some(PromptChoice::Save) => {
                 self.unsaved_prompt = None;
-                match save_unsaved_tabs(&mut self.tabs, &indices) {
-                    Ok(()) => self.perform_unsaved_action(action),
-                    Err(message) => self.error_message = Some(message),
+                for index in indices {
+                    self.save_tab_edits(self.tabs[index].id, ctx);
+                    if self.tabs[index].has_unsaved_edits() {
+                        return;
+                    }
                 }
+                self.perform_unsaved_action(action);
             }
             Some(PromptChoice::DontSave) => {
                 self.unsaved_prompt = None;
@@ -9286,13 +9438,30 @@ impl MarkdownApp {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if !tab.is_editing() || tab.content == tab.saved_content {
+        if tab.content == tab.saved_content {
             return;
         }
+        let previous = tab.path.clone();
         match tab.save_to_disk() {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
                 tab.save_flash = Some((true, Instant::now()));
+                if tab.path != previous {
+                    let path = tab.path.clone();
+                    self.recent_files.retain(|entry| entry.path != previous);
+                    self.record_recent(&path);
+                    self.title_dirty = true;
+                    self.refresh_open_tab_paths();
+                    if self.watch_enabled {
+                        self.update_watched_paths();
+                    }
+                }
+                self.plugin_document = Default::default();
+                for tab in &self.tabs {
+                    if let Some(page) = &tab.plugin_page {
+                        page.refresh();
+                    }
+                }
             }
             Err(error) => {
                 log::error!("Failed to save {:?}: {error}", tab.path);
@@ -10347,6 +10516,9 @@ impl MarkdownApp {
                                     ("Edit", ViewMode::Edit),
                                     ("Preview", ViewMode::Preview),
                                 ] {
+                                    if mode == ViewMode::Split && tab.separate_editor {
+                                        continue;
+                                    }
                                     let active = tab.view_mode == mode;
                                     let text_color = if active {
                                         ui.visuals().text_color()
@@ -11214,6 +11386,23 @@ impl MarkdownApp {
     ) -> Option<(PathBuf, Option<String>)> {
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
         let mut navigation_error = None;
+        if let Some(page) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(|t| t.plugin_page.as_mut())
+        {
+            self.plugin_document = Default::default();
+            page.set_watch(self.watch_enabled, ui.ctx());
+            let event = page.show(ui);
+            let plugin = page.plugin.clone();
+            let root = page.root.clone();
+            match event {
+                Some(plugins::Event::Open(path)) => return Some((path, None)),
+                Some(plugins::Event::Command(action)) => self.plugin_command(plugin, action, root),
+                None => {}
+            }
+            return None;
+        }
 
         // Snapshot search state before taking a mutable borrow on the active tab
         let search_is_open = self.search.is_open;
@@ -11312,6 +11501,29 @@ impl MarkdownApp {
                 ..Default::default()
             })
             .show(ui, |ui| {
+                let mut custom_metadata = false;
+                if tab.view_mode == ViewMode::Preview && tab.has_file() && !self.plugins.is_empty()
+                {
+                    match self.plugin_document.show(
+                        ui,
+                        &self.plugins,
+                        &tab.path,
+                        self.file_explorer.root.as_deref(),
+                        tab.content_version,
+                        &mut tab.content,
+                    ) {
+                        Ok(changed) => {
+                            custom_metadata = self.plugin_document.replaces_metadata();
+                            tab.separate_editor = self.plugin_document.separate_editor();
+                            if changed {
+                                tab.outline_stale = true;
+                                tab.words_edited(ui.input(|i| i.time));
+                                tab.preview_takes_content();
+                            }
+                        }
+                        Err(e) => self.error_message = Some(e.to_string()),
+                    }
+                }
                 let content_rect = ui.available_rect_before_wrap();
 
                 // The renderer owns the ScrollArea now (via show_scrollable),
@@ -11537,6 +11749,7 @@ impl MarkdownApp {
                             // key/value table rather than a thematic break plus a
                             // paragraph of raw `key: value` lines (#117).
                             .render_frontmatter(true)
+                            .hide_frontmatter_table(custom_metadata)
                             // `[[note]]` links between notes (devlog 149).
                             .wikilinks(true)
                             .math_scale(self.math_scale)
@@ -13727,7 +13940,7 @@ fn reload_tabs_showing(
         if tab.path != path {
             continue;
         }
-        if tab.is_editing() && tab.content != tab.saved_content {
+        if tab.has_unsaved_edits() {
             log::info!("Skipping reload of dirty edit tab: {:?}", path);
             continue;
         }
@@ -14114,6 +14327,7 @@ impl eframe::App for MarkdownApp {
         let mut go_forward = false;
         let mut close_tab = false;
         let mut new_tab = false;
+        let mut plugin_new = false;
         let mut next_tab = false;
         let mut prev_tab = false;
         let mut focus_tab: Option<usize> = None;
@@ -14237,6 +14451,7 @@ impl eframe::App for MarkdownApp {
                     }
                     return;
                 }
+                plugin_new = chord(egui::Key::N, |m| m.ctrl && !m.alt && !m.shift);
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
                     open_quick_open = true;
@@ -14464,6 +14679,24 @@ impl eframe::App for MarkdownApp {
             }
         }
 
+        if let Some(result) = self.plugin_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.plugin_job = None;
+            self.plugin_result(result);
+        }
+        if plugin_new {
+            if let Some(root) = self.file_explorer.root.clone() {
+                let command = self.plugins.iter().find_map(|p| {
+                    p.manifest
+                        .commands
+                        .iter()
+                        .find(|a| a.shortcut == "Ctrl+N")
+                        .map(|a| (p.clone(), a.clone()))
+                });
+                if let Some((p, a)) = command {
+                    self.plugin_command(p, a, root);
+                }
+            }
+        }
         if open_dialog || new_tab {
             self.open_file_dialog();
         }
@@ -14613,6 +14846,48 @@ impl eframe::App for MarkdownApp {
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if let Some(root) = self.file_explorer.root.clone() {
+                        for p in self.plugins.clone() {
+                            for a in p
+                                .manifest
+                                .commands
+                                .iter()
+                                .filter(|a| a.shortcut == "Ctrl+N")
+                            {
+                                if ui
+                                    .add(egui::Button::new(&a.label).shortcut_text(&a.shortcut))
+                                    .clicked()
+                                {
+                                    self.plugin_command(p.clone(), a.clone(), root.clone());
+                                    ui.close();
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Install Plugin…").clicked() {
+                        ui.close();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Install a trusted plugin executable")
+                            .pick_file()
+                        {
+                            match plugins::install(&path).and_then(|_| plugins::installed()) {
+                                Ok(list) => {
+                                    self.plugins = list;
+                                    self.plugin_document = Default::default();
+                                    self.open_plugin_pages();
+                                }
+                                Err(e) => self.error_message = Some(e.to_string()),
+                            }
+                        }
+                    }
+                    if let Some(root) = self.file_explorer.root.clone() {
+                        for p in self.plugins.clone() {
+                            if ui.button(&p.manifest.tab).clicked() {
+                                self.open_plugin_page(p, &root);
+                                ui.close();
+                            }
+                        }
+                    }
                     if ui
                         .add(egui::Button::new("Open File in New Tab...").shortcut_text("Ctrl+T"))
                         .clicked()
@@ -15049,6 +15324,14 @@ impl eframe::App for MarkdownApp {
                         ("Edit Mode", ViewMode::Edit, "Ctrl+E"),
                         ("Split Editor", ViewMode::Split, "Ctrl+Alt+E"),
                     ] {
+                        if mode == ViewMode::Split
+                            && self
+                                .tabs
+                                .get(self.active_tab)
+                                .is_some_and(|t| t.separate_editor)
+                        {
+                            continue;
+                        }
                         let on = current_mode == Some(mode);
                         let text = if on {
                             format!("✓ {label}")
@@ -15504,6 +15787,14 @@ impl eframe::App for MarkdownApp {
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
+                if let Some(message) = self.plugin_message.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(message);
+                        if ui.small_button("Dismiss").clicked() {
+                            self.plugin_message = None;
+                        }
+                    });
+                }
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
             });
         self.document_rect = central.response.rect;

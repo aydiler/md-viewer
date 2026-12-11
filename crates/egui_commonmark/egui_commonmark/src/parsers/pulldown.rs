@@ -9166,7 +9166,7 @@ impl CommonMarkViewerInternal {
             }
 
             pulldown_cmark::TagEnd::MetadataBlock(_) => {
-                if let Some(raw) = self.frontmatter.take() {
+                if let Some(raw) = self.frontmatter.take().filter(|_| !options.hide_frontmatter_table) {
                     render_frontmatter_table(ui, &raw, options, max_width);
                     self.line.try_insert_end(ui);
                 }

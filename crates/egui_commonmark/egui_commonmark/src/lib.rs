@@ -394,6 +394,12 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// The host supplies its own controls for the parsed metadata block.
+    pub fn hide_frontmatter_table(mut self, hide: bool) -> Self {
+        self.options.hide_frontmatter_table = hide;
+        self
+    }
+
     /// Parse Obsidian-style wikilinks: `[[target]]` shows `target` and
     /// `[[target|label]]` shows `label`, both as links whose destination is
     /// [`wikilink_destination`]`(target)`. Register a link hook for that

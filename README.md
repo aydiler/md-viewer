@@ -278,3 +278,7 @@ When launched from a terminal, `md-viewer` detaches by default so the shell prom
 ## License
 
 MIT
+
+## Installable plugins
+
+Open **File → Install Plugin…** to install a trusted native plugin. A plugin can contribute a project tab, commands and Preview controls. [Installation and protocol reference](docs/plugins.md).
