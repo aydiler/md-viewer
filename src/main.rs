@@ -3722,7 +3722,7 @@ fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
 fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
     for &index in indices {
         let tab = &mut tabs[index];
-        if let Err(error) = tab.save_to_disk() {
+        if let Err(error) = tab.save_to_disk(&[]) {
             return Err(format!("Unable to save {}: {error}", tab.path.display()));
         }
     }
@@ -5215,7 +5215,7 @@ impl Tab {
     /// it (mirrors the dsh-better-sidebar editor's tmp+rename save path).
     /// On success `saved_content` is refreshed so the buffer is no longer
     /// dirty.
-    fn save_to_disk(&mut self) -> io::Result<()> {
+    fn save_to_disk(&mut self, plugins: &[plugins::Plugin]) -> io::Result<()> {
         // Never create a `<stdin>` or `<url-…>` file next to the user's
         // documents.
         if self.is_virtual() {
@@ -5234,7 +5234,7 @@ impl Tab {
             return Ok(());
         }
         let (target, content) =
-            plugins::prepare_save(&self.path, &self.saved_content, &self.content)?;
+            plugins::prepare_save(plugins, &self.path, &self.saved_content, &self.content)?;
         let mut file =
             tempfile::NamedTempFile::new_in(self.path.parent().unwrap_or(Path::new(".")))?;
         if let Ok(metadata) = fs::metadata(&self.path) {
@@ -9442,7 +9442,7 @@ impl MarkdownApp {
             return;
         }
         let previous = tab.path.clone();
-        match tab.save_to_disk() {
+        match tab.save_to_disk(&self.plugins) {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
                 tab.save_flash = Some((true, Instant::now()));
@@ -16647,7 +16647,7 @@ mod tests {
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
         tab.set_edit_mode(true);
         assert!(!tab.is_editing());
-        assert!(tab.save_to_disk().is_err());
+        assert!(tab.save_to_disk(&[]).is_err());
         tab.reload().unwrap();
         assert_eq!(tab.content, markdown);
         assert!(
@@ -16969,7 +16969,7 @@ mod tests {
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
         tab.set_edit_mode(true);
         assert!(!tab.is_editing());
-        assert!(tab.save_to_disk().is_err());
+        assert!(tab.save_to_disk(&[]).is_err());
         tab.reload().unwrap();
         assert_eq!(tab.content, markdown);
         assert!(!root.join(STDIN_DOCUMENT_NAME).exists());

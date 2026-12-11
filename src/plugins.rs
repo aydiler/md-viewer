@@ -141,8 +141,13 @@ impl Plugin {
             .is_some_and(|p| draft.starts_with(p))
     }
 }
-pub fn prepare_save(path: &Path, saved: &str, draft: &str) -> io::Result<(PathBuf, String)> {
-    for plugin in installed()?.into_iter().filter(|p| p.matches(draft)) {
+pub fn prepare_save(
+    plugins: &[Plugin],
+    path: &Path,
+    saved: &str,
+    draft: &str,
+) -> io::Result<(PathBuf, String)> {
+    for plugin in plugins.iter().filter(|p| p.matches(draft)) {
         let result = plugin.call(json!({"op":"save","path":path,"draft":draft,"saved":saved}))?;
         if result.is_null() {
             continue;
