@@ -57,7 +57,7 @@ better_syntax_highlighting = [
 
 ## Enable loading of images. Make sure to also opt in to what image format you need
 ## through the image crate.
-load-images = ["egui_extras/image", "egui_extras/file"]
+load-images = ["egui_extras/image", "egui_extras/file", "egui_extras/webp"]
 
 ## Support loading svg images
 svg = ["egui_extras/svg", "dep:resvg"]
