@@ -14,6 +14,8 @@ use egui_commonmark_backend_extended::elements::{
     heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule,
     ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
 };
+use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece};
+use egui_commonmark_backend_extended::html_table::HtmlCell;
 use egui_commonmark_backend_extended::misc::*;
 use egui_commonmark_backend_extended::pulldown::*;
 use pulldown_cmark::{CowStr, HeadingLevel};
@@ -1679,6 +1681,7 @@ fn one_line_cell(
                 (code, &mut bounds.code)
             }
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => return false,
+            event if is_html_img(event) => return false,
             pulldown_cmark::Event::Start(_) | pulldown_cmark::Event::End(_) => continue,
             _ => return false,
         };
@@ -1964,6 +1967,17 @@ fn bounded_table_cell_height(
             height = height.max(image_height);
         }
 
+        if let pulldown_cmark::Event::InlineHtml(tag) = event {
+            if let Some(img) = egui_commonmark_backend_extended::html::parse_img(tag) {
+                let uri = html_image(&img, options).uri;
+                let image_height = match cache.observed_image_size(&uri) {
+                    Some(size) if size.y > 0.0 => size.y,
+                    _ => column_width.min(line_height * 8.0),
+                };
+                height = height.max(image_height);
+            }
+        }
+
         if let pulldown_cmark::Event::InlineMath(_tex) = event {
             let conservative = line_height * 2.0;
             #[cfg(feature = "math")]
@@ -2023,7 +2037,7 @@ fn single_row_math_cell_height(
                 | pulldown_cmark::Event::HardBreak
                 | pulldown_cmark::Event::DisplayMath(_)
                 | pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. })
-        )
+        ) || is_html_img(event)
     });
     if breaks_row {
         return None;
@@ -2069,6 +2083,7 @@ fn markdown_cell_text(cell: &[(pulldown_cmark::Event, Range<usize>)]) -> String 
     let mut text = String::new();
     for (event, _) in cell {
         match event {
+            pulldown_cmark::Event::InlineHtml(tag) if is_hidden_tag(tag) => {}
             pulldown_cmark::Event::Text(value)
             | pulldown_cmark::Event::Code(value)
             | pulldown_cmark::Event::InlineHtml(value)
@@ -2113,7 +2128,91 @@ impl<H: Hasher> std::fmt::Write for HasherWriter<'_, H> {
     }
 }
 
-fn html_table_digest(rows: &[(bool, &[String])]) -> u64 {
+/// The gap between two pictures side by side in an HTML block: the space a
+/// browser leaves for the line break between two `<img>` tags.
+const HTML_IMAGE_GAP: f32 = 4.0;
+
+/// Whether the event is an inline `<img>`, which is drawn as a picture.
+fn is_html_img(event: &pulldown_cmark::Event) -> bool {
+    matches!(event, pulldown_cmark::Event::InlineHtml(tag)
+        if egui_commonmark_backend_extended::html::parse_img(tag).is_some())
+}
+
+/// Whether `inline_html` acts on the tag instead of showing it.
+fn is_hidden_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "<sub>" | "</sub>" | "<sup>" | "</sup>" | "</a>"
+    ) || egui_commonmark_backend_extended::html::parse_img(tag).is_some()
+        || !egui_commonmark_backend_extended::html::hrefs(tag).is_empty()
+}
+
+/// The image viewer's `Image` for an HTML `<img>`.
+fn html_image(html: &HtmlImage, options: &CommonMarkOptions) -> crate::Image {
+    let mut image = crate::Image::new(&html.src, options);
+    image.width = html.width;
+    image.height = html.height;
+    if !html.alt.is_empty() {
+        image.alt_text = vec![egui::RichText::new(&html.alt)];
+    }
+    image
+}
+
+/// The height a table cell with pictures or several HTML lines takes in a
+/// column `column_width` wide. A picture not painted yet is guessed square.
+fn html_cell_height(
+    ui: &Ui,
+    cache: &CommonMarkCache,
+    options: &CommonMarkOptions,
+    fragment: &HtmlFragment,
+    column_width: f32,
+    line_height: f32,
+) -> f32 {
+    let spacing = ui.spacing().item_spacing;
+    let mut height = 0.0;
+    for line in fragment.lines() {
+        let mut picture_height: f32 = 0.0;
+        let mut pictures_width = 0.0;
+        let mut text = String::new();
+        for piece in line {
+            match piece {
+                HtmlPiece::Image { image, .. } => {
+                    let uri = html_image(image, options).uri;
+                    let size = cache.observed_image_size(&uri).unwrap_or_else(|| {
+                        let width = image
+                            .width
+                            .map_or(line_height * 8.0, |w| w.points(column_width))
+                            .min(column_width);
+                        egui::Vec2::splat(width)
+                    });
+                    picture_height = picture_height.max(size.y);
+                    pictures_width += size.x + spacing.x;
+                }
+                HtmlPiece::Text { text: piece, .. } => text.push_str(piece),
+                HtmlPiece::Break => {}
+            }
+        }
+        let text_height = if text.is_empty() {
+            0.0
+        } else {
+            wrapped_text_height(ui, &text, column_width, line_height)
+        };
+        let beside = pictures_width == 0.0
+            || text.is_empty()
+            || pictures_width + natural_text_width(ui, &text) <= column_width;
+        height += if beside {
+            picture_height.max(text_height)
+        } else {
+            picture_height + text_height
+        }
+        .max(line_height)
+            + spacing.y;
+    }
+    (height - spacing.y).max(line_height)
+}
+
+fn html_table_digest(rows: &[(bool, &[HtmlCell])]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (is_header, row) in rows {
         is_header.hash(&mut hasher);
@@ -4161,6 +4260,9 @@ pub struct CommonMarkViewerInternal {
 
     /// Only populated if the html_fn option has been set
     html_block: String,
+    /// `link` was opened by an inline `<a href>`, so `</a>` or the end of
+    /// its block closes it.
+    html_link: bool,
     is_list_item: bool,
     def_list: DefinitionList,
     is_table: bool,
@@ -4286,6 +4388,7 @@ impl CommonMarkViewerInternal {
             code_lines: None,
             paragraph_rows: None,
             html_block: String::new(),
+            html_link: false,
             is_table: false,
             is_blockquote: false,
             in_footnote: false,
@@ -8117,6 +8220,10 @@ impl CommonMarkViewerInternal {
                     _ => None,
                 };
                 self.footnote_back = back_label.as_ref().map(|_| false);
+                // A Markdown link would replace one an inline `<a>` left open.
+                if matches!(tag, pulldown_cmark::Tag::Link { .. }) {
+                    self.close_html_link(ui, cache);
+                }
                 self.start_tag(ui, tag, src_span.clone(), options);
                 if let (Some(label), Some(true)) = (back_label, self.footnote_back.take()) {
                     cache.follow_footnote_back(&label);
@@ -8219,7 +8326,7 @@ impl CommonMarkViewerInternal {
                 self.text_style.code = false;
             }
             pulldown_cmark::Event::InlineHtml(text) => {
-                self.event_text(text, ui, options);
+                self.inline_html(text, ui, cache, options);
             }
 
             pulldown_cmark::Event::Html(text) => {
@@ -8873,6 +8980,18 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if !matches!(
+            tag,
+            pulldown_cmark::TagEnd::Emphasis
+                | pulldown_cmark::TagEnd::Strong
+                | pulldown_cmark::TagEnd::Strikethrough
+                | pulldown_cmark::TagEnd::Superscript
+                | pulldown_cmark::TagEnd::Subscript
+                | pulldown_cmark::TagEnd::Link
+                | pulldown_cmark::TagEnd::Image
+        ) {
+            self.close_html_link(ui, cache);
+        }
         match tag {
             pulldown_cmark::TagEnd::Paragraph => {
                 if self.rtl_item.is_some() {
@@ -9161,7 +9280,7 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::HtmlBlock => {
                 if !self.html_block.is_empty() {
                     let html = std::mem::take(&mut self.html_block);
-                    self.render_html_text(ui, html, options, max_width, false);
+                    self.render_html_text(ui, cache, html, options, max_width, false);
                 }
             }
 
@@ -9333,7 +9452,7 @@ impl CommonMarkViewerInternal {
         if let Some(html) = &unit.trailing_html {
             // HTML after `</details>`, outside the regions the block closes.
             self.line.try_insert_start(ui);
-            self.render_html_text(ui, html.clone(), options, max_width, true);
+            self.render_html_text(ui, cache, html.clone(), options, max_width, true);
         }
         if let Some(index) = unit.opens {
             let region = &details.regions[index];
@@ -9351,7 +9470,7 @@ impl CommonMarkViewerInternal {
                     // Not `try_insert_start`: a pass that starts at this
                     // region still has its first-block flag set here.
                     newline(ui);
-                    self.render_html_text(ui, raw.clone(), options, max_width, true);
+                    self.render_html_text(ui, cache, raw.clone(), options, max_width, true);
                     // The block holds the whole region, so it ends like a
                     // closed one: GitHub gives every `<details>` the margin
                     // of a paragraph.
@@ -9853,18 +9972,171 @@ impl CommonMarkViewerInternal {
     /// the `html_fn` callback, otherwise as plain text: the source as it is,
     /// or, with `as_text` (raw HTML inside a `<details>` region, devlog 152),
     /// its text without the tags.
+    /// An inline tag: `<img>` is drawn, the `<a>` around one makes it
+    /// clickable, and every other tag shows as written. Right-to-left blocks
+    /// keep the tags, their text being one galley.
+    fn inline_html(
+        &mut self,
+        tag: pulldown_cmark::CowStr<'_>,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) {
+        let drawn = self.rtl_paragraph.is_none()
+            && self.image.is_none()
+            && !(self.text_style.heading.is_some() && self.current_heading_rtl);
+        if drawn {
+            if let Some(img) = egui_commonmark_backend_extended::html::parse_img(&tag) {
+                let mut image = html_image(&img, options);
+                image.link = self.link.as_ref().map(|link| link.destination.clone());
+                image.end(ui, cache, options);
+                let row = ui.cursor();
+                if row.height() > body_line_height(ui, options) + 0.5 {
+                    self.tall_image_row = Some((ui.scope_id(), row.top()));
+                }
+                return;
+            }
+            let lower = tag.to_ascii_lowercase();
+            // Like Markdown's own sub- and superscript: the text, unstyled.
+            if matches!(lower.as_str(), "<sub>" | "</sub>" | "<sup>" | "</sup>") {
+                return;
+            }
+            if let Some(destination) = egui_commonmark_backend_extended::html::hrefs(&tag).pop() {
+                // The words up to `</a>` collect in it, as a Markdown link's.
+                if self.link.is_none() {
+                    self.link = Some(crate::Link {
+                        destination,
+                        text: Vec::new(),
+                    });
+                    self.html_link = true;
+                    return;
+                }
+            } else if lower == "</a>" {
+                self.close_html_link(ui, cache);
+                return;
+            }
+        }
+        self.event_text(tag, ui, options);
+    }
+
+    /// Draw the link an inline `<a href>` opened. One around a picture alone
+    /// holds no text and draws nothing more.
+    fn close_html_link(&mut self, ui: &mut Ui, cache: &mut CommonMarkCache) {
+        if !std::mem::take(&mut self.html_link) {
+            return;
+        }
+        if let Some(link) = self.link.take() {
+            if !link.text.is_empty() {
+                self.finish_link(link, ui, cache);
+            }
+        }
+    }
+
+    /// One line of an HTML fragment's pieces, into a wrapping row.
+    fn html_pieces(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        line: &[HtmlPiece],
+    ) {
+        let mut after_image = false;
+        for piece in line {
+            let is_image = matches!(piece, HtmlPiece::Image { .. });
+            if is_image && after_image {
+                ui.add_space(HTML_IMAGE_GAP);
+            }
+            after_image = is_image;
+            match piece {
+                HtmlPiece::Image { image, link } => {
+                    let mut image = html_image(image, options);
+                    image.link = link.clone();
+                    image.end(ui, cache, options);
+                }
+                HtmlPiece::Text { text, link, strong } => {
+                    let was_strong = self.text_style.strong;
+                    self.text_style.strong |= *strong;
+                    let text = self.text_style.to_richtext_with_options(ui, text, options);
+                    self.text_style.strong = was_strong;
+                    match link {
+                        Some(destination) => crate::Link {
+                            destination: destination.clone(),
+                            text: vec![text],
+                        }
+                        .end(ui, cache),
+                        None => {
+                            ui.label(text);
+                        }
+                    }
+                }
+                HtmlPiece::Break => {}
+            }
+        }
+    }
+
+    /// An HTML block with pictures: a row per line, centred when it asks to
+    /// be.
+    fn render_html_fragment(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        fragment: &HtmlFragment,
+    ) {
+        let width = options.max_width(ui);
+        let line_height = body_line_height(ui, options);
+        for line in fragment.lines() {
+            // The row's width, once every picture on it has a size.
+            let used = line.iter().try_fold(0.0, |used, piece| {
+                let spacing = ui.spacing().item_spacing.x;
+                Some(match piece {
+                    HtmlPiece::Image { image, .. } => {
+                        let uri = html_image(image, options).uri;
+                        used + cache.observed_image_size(&uri)?.x + HTML_IMAGE_GAP + spacing
+                    }
+                    HtmlPiece::Text { text, .. } => used + natural_text_width(ui, text) - 16.0,
+                    HtmlPiece::Break => used,
+                })
+            });
+            let indent = used
+                .filter(|_| fragment.centered)
+                .map_or(0.0, |used| ((width - used) / 2.0).max(0.0));
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, line_height),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_min_width(width);
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                    }
+                    self.html_pieces(ui, cache, options, line);
+                },
+            );
+            ui.end_row();
+        }
+    }
+
     fn render_html_text(
         &mut self,
         ui: &mut Ui,
+        cache: &mut CommonMarkCache,
         html: String,
         options: &CommonMarkOptions,
         max_width: f32,
         as_text: bool,
     ) {
         if let Some(table) = egui_commonmark_backend_extended::html_table::parse_html_table(&html) {
-            self.render_html_table(ui, &table, options, max_width);
-        } else if let Some(html_fn) = options.html_fn {
+            self.render_html_table(ui, cache, &table, options, max_width);
+            return;
+        }
+        if let Some(html_fn) = options.html_fn {
             html_fn(ui, &html);
+            return;
+        }
+        let fragment = egui_commonmark_backend_extended::html::parse_fragment(&html);
+        if fragment.has_images() {
+            self.render_html_fragment(ui, cache, options, &fragment);
+            self.line.try_insert_end(ui);
         } else if as_text {
             let text = egui_commonmark_backend_extended::details::html_text(&html);
             if !text.is_empty() {
@@ -9878,6 +10150,7 @@ impl CommonMarkViewerInternal {
     fn render_html_table(
         &mut self,
         ui: &mut Ui,
+        cache: &mut CommonMarkCache,
         table: &egui_commonmark_backend_extended::html_table::HtmlTable,
         options: &CommonMarkOptions,
         max_width: f32,
@@ -9920,7 +10193,7 @@ impl CommonMarkViewerInternal {
         } else {
             table_bound
         };
-        let table_rows: Vec<(bool, &[String])> = table
+        let table_rows: Vec<(bool, &[HtmlCell])> = table
             .header
             .iter()
             .map(|row| (true, row.as_slice()))
@@ -9932,7 +10205,7 @@ impl CommonMarkViewerInternal {
                     .header
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| unbreakable_text_width(ui, cell))
+                    .map(|cell| unbreakable_text_width(ui, &cell.text))
                     .fold(40.0, f32::max)
             })
             .collect();
@@ -9941,7 +10214,7 @@ impl CommonMarkViewerInternal {
                 table_rows
                     .iter()
                     .filter_map(|(_, row)| row.get(column))
-                    .map(|cell| natural_text_width(ui, cell))
+                    .map(|cell| natural_text_width(ui, &cell.text))
                     .fold(40.0, f32::max)
             })
             .collect();
@@ -9972,8 +10245,12 @@ impl CommonMarkViewerInternal {
                 table_rows
                     .iter()
                     .map(|(_, row)| {
-                        row.get(column).map_or(0.0, |cell| {
-                            wrapped_text_height(ui, cell, width - 16.0, line_h) + 8.0
+                        row.get(column).map_or(0.0, |cell| match &cell.rich {
+                            Some(rich) => {
+                                html_cell_height(ui, cache, options, rich, width - 16.0, line_h)
+                                    + 8.0
+                            }
+                            None => wrapped_text_height(ui, &cell.text, width - 16.0, line_h) + 8.0,
                         })
                     })
                     .collect()
@@ -10071,16 +10348,25 @@ impl CommonMarkViewerInternal {
                                                 row.iter()
                                                     .enumerate()
                                                     .map(|(column, cell)| {
-                                                        wrapped_text_height(
-                                                            measure_ui,
-                                                            cell,
-                                                            widths
-                                                                .get(column)
-                                                                .copied()
-                                                                .unwrap_or(40.0)
-                                                                - 16.0,
-                                                            line_h,
-                                                        ) + 8.0
+                                                        let width = widths
+                                                            .get(column)
+                                                            .copied()
+                                                            .unwrap_or(40.0)
+                                                            - 16.0;
+                                                        match &cell.rich {
+                                                            Some(rich) => {
+                                                                html_cell_height(
+                                                                    measure_ui, cache, options,
+                                                                    rich, width, line_h,
+                                                                ) + 8.0
+                                                            }
+                                                            None => {
+                                                                wrapped_text_height(
+                                                                    measure_ui, &cell.text, width,
+                                                                    line_h,
+                                                                ) + 8.0
+                                                            }
+                                                        }
                                                     })
                                                     .fold(cell_h, f32::max)
                                             })
@@ -10093,8 +10379,27 @@ impl CommonMarkViewerInternal {
                                             row_ui.col(|ui| {
                                                 ui.style_mut().wrap_mode =
                                                     Some(egui::TextWrapMode::Wrap);
-                                                if is_header {
-                                                    render_cell_strong(ui, cell);
+                                                if let Some(rich) = &cell.rich {
+                                                    egui::Frame::NONE
+                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                        .show(ui, |ui| {
+                                                            ui.vertical(|ui| {
+                                                                let was_strong =
+                                                                    self.text_style.strong;
+                                                                self.text_style.strong |= is_header;
+                                                                for line in rich.lines() {
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        self.html_pieces(
+                                                                            ui, cache, options,
+                                                                            line,
+                                                                        );
+                                                                    });
+                                                                }
+                                                                self.text_style.strong = was_strong;
+                                                            });
+                                                        });
+                                                } else if is_header {
+                                                    render_cell_strong(ui, &cell.text);
                                                 } else {
                                                     egui::Frame::NONE
                                                         .inner_margin(egui::Margin::symmetric(8, 4))
@@ -10102,7 +10407,7 @@ impl CommonMarkViewerInternal {
                                                             let rich_text = self
                                                                 .text_style
                                                                 .to_richtext_with_options(
-                                                                    ui, cell, options,
+                                                                    ui, &cell.text, options,
                                                                 );
                                                             ui.label(rich_text);
                                                         });

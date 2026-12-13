@@ -6699,6 +6699,16 @@ impl<'p> LinkCollector<'p> {
                     self.links.insert(destination.to_owned());
                 }
             }
+            pulldown_cmark::Event::Html(html) | pulldown_cmark::Event::InlineHtml(html) => {
+                for destination in egui_commonmark_extended::html::hrefs(html) {
+                    if is_local_markdown_link(&destination)
+                        || destination.starts_with('#')
+                        || is_local_source_link(&destination)
+                    {
+                        self.links.insert(destination);
+                    }
+                }
+            }
             pulldown_cmark::Event::Code(code) => {
                 register_existing_markdown_path(code, self.document_dir, &mut self.links);
             }
