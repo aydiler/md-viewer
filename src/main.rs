@@ -38,6 +38,7 @@ mod link_preview;
 mod print_pdf;
 mod reload_diff;
 mod system_fonts;
+mod system_theme;
 mod url_fetch;
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
@@ -968,6 +969,7 @@ fn tab_bar_visible(show_tab_bar: bool, active_tab_editing: bool) -> bool {
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedState {
     dark_mode: Option<bool>,
+    follow_system_theme: Option<bool>,
     zoom_level: Option<f32>,
     show_outline: Option<bool>,
     /// Tab bar visibility (#208). `None` (older state files) shows it.
@@ -7948,6 +7950,8 @@ struct MarkdownApp {
     tabs: Vec<Tab>,
     active_tab: usize,
     dark_mode: bool,
+    follow_system_theme: bool,
+    system_theme: system_theme::SystemTheme,
     zoom_level: f32,
     show_outline: bool,
     /// Whether the tab bar is shown (#208). The bar is still shown while the
@@ -8149,7 +8153,7 @@ impl MarkdownApp {
             .options_mut(|opt| opt.input_options.line_scroll_speed = WHEEL_LINE_SCROLL_SPEED);
 
         // Set constant styles once at init (never changes at runtime)
-        cc.egui_ctx.global_style_mut(|style| {
+        cc.egui_ctx.all_styles_mut(|style| {
             // Constant floating-scrollbar geometry (#139).
             //
             // egui's floating bar animates its width between `floating_width`
@@ -8198,6 +8202,10 @@ impl MarkdownApp {
         cc.egui_ctx
             .replace_widget_theme(ChromeButtonStyle(egui::theme::DefaultStyle));
 
+        let follow_system_theme = persisted
+            .follow_system_theme
+            .unwrap_or(persisted.dark_mode.is_none());
+        let system_theme = system_theme::SystemTheme::new(cc.egui_ctx.clone());
         let dark_mode = persisted
             .dark_mode
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
@@ -8345,6 +8353,8 @@ impl MarkdownApp {
             tabs,
             active_tab,
             dark_mode,
+            follow_system_theme,
+            system_theme,
             zoom_level,
             show_outline,
             show_tab_bar,
@@ -13839,6 +13849,7 @@ impl eframe::App for MarkdownApp {
         }
         let state = PersistedState {
             dark_mode: Some(self.dark_mode),
+            follow_system_theme: Some(self.follow_system_theme),
             zoom_level: Some(self.zoom_level),
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
@@ -13988,6 +13999,10 @@ impl eframe::App for MarkdownApp {
         if self.is_virtual_display {
             std::thread::sleep(Duration::from_millis(16)); // ~60 FPS cap
         }
+
+        self.dark_mode = self
+            .system_theme
+            .apply(ctx, self.follow_system_theme, self.dark_mode);
 
         // Apply theme settings when dark_mode or a color override changes
         if self.last_applied_dark_mode != Some(self.dark_mode)
@@ -14490,6 +14505,7 @@ impl eframe::App for MarkdownApp {
             }
         }
         if toggle_dark {
+            self.follow_system_theme = false;
             self.dark_mode = !self.dark_mode;
         }
         if toggle_outline {
@@ -14950,23 +14966,46 @@ impl eframe::App for MarkdownApp {
 
                 #[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
                 let view_menu = ui.menu_button("View", |ui| {
-                    let theme_text = if self.dark_mode {
-                        "☀ Light Mode" // ☀ is text-presentation → monochrome
-                    } else {
-                        "☾ Dark Mode" // ☾ (U+263E) is a text symbol, not emoji
-                    };
-                    let theme_btn = ui.add(egui::Button::new(theme_text).shortcut_text("Ctrl+D"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Dark Mode",
-                        "button",
-                        &theme_btn,
-                        Some(if self.dark_mode { "dark" } else { "light" }),
-                    );
-                    if theme_btn.clicked() {
-                        self.dark_mode = !self.dark_mode;
-                        ui.close();
-                    }
+                    ui.menu_button("Theme", |ui| {
+                        let preference = (!self.follow_system_theme).then_some(self.dark_mode);
+                        let target_label = if self.dark_mode { "Light" } else { "Dark" };
+                        let shortcut_hint = if self.follow_system_theme {
+                            format!("Ctrl+D switches to {target_label} mode and stops following the system.")
+                        } else {
+                            format!("Ctrl+D switches to {target_label} mode.")
+                        };
+                        for (label, value) in [
+                            ("Light", Some(false)),
+                            ("Dark", Some(true)),
+                            ("System", None),
+                        ] {
+                            let text = if preference == value {
+                                format!("✓ {label}")
+                            } else {
+                                label.to_owned()
+                            };
+                            let mut button = egui::Button::new(text);
+                            if value == Some(!self.dark_mode) {
+                                button = button.shortcut_text("Ctrl+D");
+                            }
+                            let response = ui.add(button).on_hover_text(&shortcut_hint);
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                &format!("Menu: View → Theme → {label}"),
+                                "button",
+                                &response,
+                                Some(if preference == value { "on" } else { "off" }),
+                            );
+                            if response.clicked() {
+                                self.follow_system_theme = value.is_none();
+                                if let Some(dark) = value {
+                                    self.dark_mode = dark;
+                                }
+                                ctx.request_repaint();
+                                ui.close();
+                            }
+                        }
+                    });
 
                     let explorer_text = if self.show_explorer {
                         "✓ Show Explorer"
@@ -20882,6 +20921,30 @@ mod tests {
         let old: PersistedState =
             eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
         assert!(!old.code_line_numbers.unwrap_or(false));
+    }
+
+    #[test]
+    fn system_theme_preference_survives_restart_and_accepts_old_state() {
+        for follow in [true, false] {
+            let mut storage = MemoryStorage(HashMap::new());
+            eframe::set_value(
+                &mut storage,
+                APP_KEY,
+                &PersistedState {
+                    dark_mode: Some(true),
+                    follow_system_theme: Some(follow),
+                    ..PersistedState::default()
+                },
+            );
+            let restored: PersistedState = eframe::get_value(&storage, APP_KEY).unwrap();
+            assert_eq!(restored.follow_system_theme, Some(follow));
+            assert_eq!(restored.dark_mode, Some(true));
+        }
+        let mut storage = MemoryStorage(HashMap::new());
+        eframe::Storage::set_string(&mut storage, APP_KEY, "(dark_mode: Some(false))".into());
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).unwrap();
+        assert_eq!(restored.follow_system_theme, None);
+        assert_eq!(restored.dark_mode, Some(false));
     }
 
     #[test]
