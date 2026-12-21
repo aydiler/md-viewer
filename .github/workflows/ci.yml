@@ -55,6 +55,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # This job builds three sets of renderer test binaries (default features,
+      # the app's features, the vendored epaint) in one target dir, and its last
+      # step has filled the runner's disk: "No space left on device", or the
+      # linker dying with `signal 7 [Bus error]` on an mmapped output (run
+      # 48095666046). Drop preinstalled toolchains no step here uses; the two
+      # df lines show what that frees.
+      - name: Free disk space
+        timeout-minutes: 5
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Install system dependencies
         timeout-minutes: 8
         run: |
