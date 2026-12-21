@@ -166,6 +166,14 @@ CommonMarkViewer::new()
 
 ---
 
+### A painted size cached per URI is wrong once one picture has two sizes
+**Context:** Devlog 235. An HTML table with the same picture at `width="300"` and `width="100"` clipped the larger one.
+**Problem:** `observe_image_size` kept one size per URI, and table rows reserve their height from it before painting. Each frame the size last painted won, so both rows got it. Two HTML blocks with the same picture looked right (headless and in the app): a block is sized as it paints, and reads the cache only to centre a row.
+**Fix:** `Image::size_key`: the URI plus the `width` / `height` an HTML `<img>` asks for. Every reader of `observed_image_size` must build the same key as the painter (`html_image(..).size_key()`), as `Image::new` must resolve the same URI (#124).
+**Files:** `crates/egui_commonmark/egui_commonmark_backend/src/misc.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`
+
+---
+
 ### Emoji shortcode expansion must preserve raw source identity
 **Context:** Issue #38 — render recognized GitHub shortcodes such as `:pushpin:` as emoji glyphs.
 **Problem:** Replacing shortcodes in the whole Markdown string changes byte offsets and can mutate code, links, image syntax, and heading identity before pulldown-cmark parses them. Replacing text without retaining raw spelling also breaks search ranges and duplicate-heading keys because `:pushpin:` is 9 source bytes while `📌` is 4 UTF-8 bytes.

@@ -1969,8 +1969,8 @@ fn bounded_table_cell_height(
 
         if let pulldown_cmark::Event::InlineHtml(tag) = event {
             if let Some(img) = egui_commonmark_backend_extended::html::parse_img(tag) {
-                let uri = html_image(&img, options).uri;
-                let image_height = match cache.observed_image_size(&uri) {
+                let key = html_image(&img, options).size_key();
+                let image_height = match cache.observed_image_size(&key) {
                     Some(size) if size.y > 0.0 => size.y,
                     _ => column_width.min(line_height * 8.0),
                 };
@@ -2145,7 +2145,7 @@ fn is_hidden_tag(tag: &str) -> bool {
         lower.as_str(),
         "<sub>" | "</sub>" | "<sup>" | "</sup>" | "</a>"
     ) || egui_commonmark_backend_extended::html::parse_img(tag).is_some()
-        || !egui_commonmark_backend_extended::html::hrefs(tag).is_empty()
+        || egui_commonmark_backend_extended::html::is_link_tag(tag)
 }
 
 /// The image viewer's `Image` for an HTML `<img>`.
@@ -2178,8 +2178,8 @@ fn html_cell_height(
         for piece in line {
             match piece {
                 HtmlPiece::Image { image, .. } => {
-                    let uri = html_image(image, options).uri;
-                    let size = cache.observed_image_size(&uri).unwrap_or_else(|| {
+                    let key = html_image(image, options).size_key();
+                    let size = cache.observed_image_size(&key).unwrap_or_else(|| {
                         let width = image
                             .width
                             .map_or(line_height * 8.0, |w| w.points(column_width))
@@ -10014,6 +10014,10 @@ impl CommonMarkViewerInternal {
             } else if lower == "</a>" {
                 self.close_html_link(ui, cache);
                 return;
+            } else if egui_commonmark_backend_extended::html::is_link_tag(&tag) {
+                // `<a name>` or `<a id>`: a link target, nothing to show. Its
+                // words are plain text, and its `</a>` closes no link.
+                return;
             }
         }
         self.event_text(tag, ui, options);
@@ -10091,8 +10095,8 @@ impl CommonMarkViewerInternal {
                 let spacing = ui.spacing().item_spacing.x;
                 Some(match piece {
                     HtmlPiece::Image { image, .. } => {
-                        let uri = html_image(image, options).uri;
-                        used + cache.observed_image_size(&uri)?.x + HTML_IMAGE_GAP + spacing
+                        let key = html_image(image, options).size_key();
+                        used + cache.observed_image_size(&key)?.x + HTML_IMAGE_GAP + spacing
                     }
                     HtmlPiece::Text { text, .. } => used + natural_text_width(ui, text) - 16.0,
                     HtmlPiece::Break => used,
