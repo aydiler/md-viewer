@@ -7,7 +7,9 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
 - **MarkdownApp**: Main struct implementing `eframe::App`. Holds:
   - `tabs: Vec<Tab>` - list of open tabs
   - `active_tab: usize` - index of the currently active tab
-  - `dark_mode: bool` - global theme setting
+  - `dark_mode: bool` - global theme setting: the appearance in effect, the system's while it is followed
+  - `follow_system_theme: bool` - View → Theme → System (devlog 232); Light, Dark and Ctrl+D turn it off
+  - `system_theme: SystemTheme` - the desktop's latest light or dark setting, see "System theme"
   - `zoom_level: f32` - global zoom (0.5 to 3.0)
   - `show_outline: bool` - toggle outline sidebar visibility
   - `outline_revealed: Option<(egui::Id, usize)>` - the highlighted outline row last scrolled into view (tab id, heading index); the outline follows the active heading only when this changes (devlog 145)
@@ -45,6 +47,7 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
 
 - **PersistedState**: Serializable struct for session persistence:
   - `dark_mode: Option<bool>`
+  - `follow_system_theme: Option<bool>` - `None` (state written before devlog 232) follows the system only when `dark_mode` is `None` too, so an existing install keeps the theme it chose
   - `zoom_level: Option<f32>`
   - `show_outline: Option<bool>`
   - `show_tab_bar: Option<bool>` - `None` (state written before #208) shows the bar
@@ -137,6 +140,8 @@ Single-file Rust desktop application (`src/main.rs`, ~1300 lines) for viewing ma
 - **Code themes (devlog 197)**: `src/code_theme.rs`. `CodeThemes` on `MarkdownApp` holds the chosen dark and light theme (`PersistedState::code_theme_dark` / `code_theme_light`, `None` for base16-ocean) and the names to offer: the renderer's `bundled_syntax_themes()` and the `*.tmTheme` stems in `themes_dir()` (`eframe::storage_dir("md-viewer")/themes`), read and parsed (`parse_syntax_theme`) by `scan_themes` on a `code-theme-scan` thread at startup and on the frame after View → Code Theme opens (`menu_shown`, `end_frame`). Before each preview pass `CodeThemes::prepare` gives the tab's cache a chosen custom theme it lacks (`add_syntax_theme`) and returns the names to pass to `syntax_theme_dark` / `syntax_theme_light`, the default while a custom theme is not read yet, since the renderer caches highlighted code under the theme name (`syntax_layouts` key) and would keep a fallback's colours. The renderer finds a block's syntax with `find_syntax_by_token`, so `rust` works as well as `rs`. Exported pages take the same choice (devlog 201): `CodeThemes::export_colours` gives `ExportInput::code_colours` (`CodeColours`, a `ThemeSource` per mode: a custom theme as read, or a bundled name), and `export_page` writes `CodeColours::css` (`highlight_css_for`, a bundled theme loaded by `bundled_syntax_theme` on the export's thread) instead of the default `highlight_css`. Each exported code block's `<pre>` carries `hl-code`, the class of syntect's theme rule, so it takes the theme's background and text colour (devlog 202).
 
 - **Inline code colours (devlog 209, #389)**: View → Colors… has Code Background and Code Text rows (`MarkdownApp::color_row`, shared with Highlight and Link), persisted as `PersistedState::code_bg_color` / `code_text_color`. The background goes into `Visuals::code_bg_color` with the theme (egui's `RichText::code()` paints it; alpha 0 is allowed); the text colour goes to `CommonMarkViewer::inline_code_color`, applied by `Style::with_code_color` in `to_richtext_with_options` and in the search-highlight monospace path. A link's colour still wins inside a link.
+
+- **System theme (devlog 232)**: `src/system_theme.rs`. On Linux, where winit reports no system theme, `SystemTheme::new` starts a `system-theme` thread that subscribes to the XDG portal's `SettingChanged` for `org.freedesktop.appearance` `color-scheme` (D-Bus filters the arguments) before reading it (`ReadOne`, else the older `Read`, whose value comes wrapped twice; `downcast_ref` takes both), so a change during startup is not missed, and sends `color-scheme == 1` (prefer dark) over a channel with a repaint. Each frame, before the theme block, `SystemTheme::apply` takes the latest value (else `ctx.system_theme()`, winit's, on Windows and macOS) when `follow_system_theme`, and pins egui's theme with `ctx.set_theme`, so the theme block's `set_visuals` writes the style in use. egui keeps a light and a dark style, and `global_style_mut` changes only the active one: the constant chrome settings at startup and `apply_text_size_class` use `all_styles_mut`, or a theme switch would bring back egui's default sizes. The thread holds its D-Bus connection for the app's life and does not reconnect if the portal restarts.
 
 - **Code line numbers (devlog 189)**: with `CommonMarkViewer::code_line_numbers(true)` (View → Code Line Numbers, persisted as `PersistedState::code_line_numbers`) `elements::code_block_with_line_numbers` lays a code block's frame out as a top-aligned row: `line_number_gutter` (a galley painted in the code's first `TextFormat`, so each number shares its line's row; not a label, so no selection takes it) and the code's horizontal `ScrollArea`. The returned text rect keeps its top and height, so the code-line units of devlog 162 and the change bars do not move. Mermaid blocks return before it.
 
