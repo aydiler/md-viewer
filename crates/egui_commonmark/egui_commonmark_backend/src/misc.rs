@@ -1744,7 +1744,19 @@ impl Image {
         }
     }
 
+    /// The key its painted size is kept under (`observe_image_size`): the
+    /// URI, with the `width` and `height` an HTML `<img>` asks for, so one
+    /// picture drawn at two sizes keeps both. Under the URI alone a table row
+    /// was reserved at the size last painted and clipped a larger one.
+    pub fn size_key(&self) -> String {
+        if self.width.is_none() && self.height.is_none() {
+            return self.uri.clone();
+        }
+        format!("{}\u{0}{:?}\u{0}{:?}", self.uri, self.width, self.height)
+    }
+
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache, options: &CommonMarkOptions) {
+        let size_key = self.size_key();
         if !options.load_remote_images && is_remote_image_uri(&self.uri) {
             // No `egui::Image`: creating one is what starts the fetch.
             let label = blocked_image_label(&self.alt_text, &self.uri);
@@ -1756,7 +1768,7 @@ impl Image {
                 .on_hover_text(format!("Remote image not loaded: {}", self.uri));
             // Tables reserve the size an image last painted at; give them
             // the placeholder's, and let a later real image re-measure.
-            cache.observe_image_size(&self.uri, response.rect.size());
+            cache.observe_image_size(&size_key, response.rect.size());
             cache.note_blocked_remote_image(&self.uri);
             if response.clicked() {
                 cache.request_remote_images();
@@ -1770,7 +1782,7 @@ impl Image {
                 .fit_to_original_size(1.0)
                 .max_width(options.max_width(ui)),
         });
-        cache.observe_image_size(&self.uri, response.rect.size());
+        cache.observe_image_size(&size_key, response.rect.size());
 
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

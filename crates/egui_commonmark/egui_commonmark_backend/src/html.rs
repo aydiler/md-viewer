@@ -10,13 +10,24 @@ pub enum HtmlLength {
 }
 
 impl HtmlLength {
+    /// As a browser reads a dimension attribute: the leading number, a
+    /// percentage when `%` follows it, and nothing after that counts, so the
+    /// all-contributors table's `100px;` is 100.
     fn parse(value: &str) -> Option<Self> {
-        let value = value.trim();
-        let (number, percent) = match value.strip_suffix('%') {
-            Some(number) => (number, true),
-            None => (value.strip_suffix("px").unwrap_or(value), false),
+        let value = value.trim_start();
+        let digits = |text: &str| {
+            text.find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len())
         };
-        let number: f32 = number.trim().parse().ok()?;
+        let mut end = digits(value);
+        if let Some(fraction) = value[end..].strip_prefix('.') {
+            let fraction = digits(fraction);
+            if fraction > 0 {
+                end += 1 + fraction;
+            }
+        }
+        let number: f32 = value[..end].parse().ok()?;
+        let percent = value[end..].starts_with('%');
         if !(number.is_finite() && number > 0.0) {
             return None;
         }
@@ -232,6 +243,12 @@ pub fn parse_img(html: &str) -> Option<HtmlImage> {
     }
 }
 
+/// Whether an inline HTML event is a single `<a …>` or `</a>` tag, with or
+/// without `href`: `<a name>` and `<a id>` are link targets and show nothing.
+pub fn is_link_tag(html: &str) -> bool {
+    matches!(tokens(html.trim()).as_slice(), [Token::Tag(tag)] if tag.name == "a")
+}
+
 /// Every `<a href>` of an HTML chunk.
 pub fn hrefs(html: &str) -> Vec<String> {
     tokens(html)
@@ -405,6 +422,36 @@ mod tests {
                 strong: false,
             }]
         );
+    }
+
+    #[test]
+    fn lengths_read_the_leading_number() {
+        let parse = HtmlLength::parse;
+        assert_eq!(parse("100px;"), Some(HtmlLength::Points(100.0)));
+        assert_eq!(parse(" 28"), Some(HtmlLength::Points(28.0)));
+        assert_eq!(parse("60%"), Some(HtmlLength::Percent(60.0)));
+        assert_eq!(parse("14.28%"), Some(HtmlLength::Percent(14.28)));
+        assert_eq!(parse("12.px"), Some(HtmlLength::Points(12.0)));
+        assert_eq!(parse(".5em"), Some(HtmlLength::Points(0.5)));
+        for none in ["", "auto", "px", "0", "-5", "."] {
+            assert_eq!(parse(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn link_tags() {
+        for tag in [
+            "<a name=\"x\">",
+            "<A id=x>",
+            "<a href=\"b.md\">",
+            "</a>",
+            " </A> ",
+        ] {
+            assert!(is_link_tag(tag), "{tag}");
+        }
+        for tag in ["<abbr>", "<a name=x>text</a>", "<img src=a.png>", "<b>"] {
+            assert!(!is_link_tag(tag), "{tag}");
+        }
     }
 
     #[test]

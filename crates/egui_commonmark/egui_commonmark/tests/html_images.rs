@@ -42,6 +42,8 @@ struct Painted {
     text: String,
     /// Each text shape: its text, colour and width.
     labels: Vec<(String, egui::Color32, f32)>,
+    /// Each text shape's text and rect.
+    label_rects: Vec<(String, Rect)>,
     images: Vec<Rect>,
 }
 
@@ -55,6 +57,10 @@ fn walk(shape: &Shape, painted: &mut Painted) {
                 t.galley.job.text.clone(),
                 color.unwrap_or_default(),
                 t.galley.size().x,
+            ));
+            painted.label_rects.push((
+                t.galley.job.text.clone(),
+                Rect::from_min_size(t.pos, t.galley.size()),
             ));
         }
         Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() => {
@@ -189,4 +195,78 @@ fn a_pipe_table_holds_an_img_at_its_size() {
     assert!((image.width() - 200.0).abs() < 1.0, "{image:?}");
     assert!((image.height() - 100.0).abs() < 1.0, "{image:?}");
     assert!(!painted.text.contains('<'), "{}", painted.text);
+}
+
+/// The all-contributors table writes `width="100px;"`; a browser reads the
+/// number and ignores the rest.
+#[test]
+fn a_width_with_trailing_characters_is_read() {
+    let painted = render(
+        "<table>\n<tr>\n<td align=\"center\"><a href=\"a.md\"><img src=\"test://a.png\" width=\"100px;\" alt=\"Ann\"/><br /><sub><b>Ann</b></sub></a></td>\n</tr>\n</table>\n",
+    );
+    assert_eq!(painted.images.len(), 1, "{:?}", painted.images);
+    assert!(
+        (painted.images[0].width() - 100.0).abs() < 1.0,
+        "{:?}",
+        painted.images
+    );
+}
+
+/// `<a name>` and `<a id>` are link targets: nothing to show, like `</a>`.
+#[test]
+fn an_anchor_without_href_shows_no_markup() {
+    let painted = render(
+        "<a name=\"install\"></a>\n\n## Install\n\nText with <a id=\"here\">a target</a> in it.\n",
+    );
+    assert!(!painted.text.contains('<'), "{}", painted.text);
+    assert!(painted.text.contains("a target"), "{}", painted.text);
+}
+
+/// One picture drawn at two sizes: each block takes the room of its own
+/// size, so nothing after it overlaps it.
+#[test]
+fn the_same_picture_at_two_sizes_takes_the_room_of_each() {
+    for (first, second) in [(300.0, 100.0), (100.0, 300.0)] {
+        let painted = render(&format!(
+            "<p><img src=\"test://a.png\" width=\"{first}\"></p>\n\n<p><img src=\"test://a.png\" width=\"{second}\"></p>\n\nAfter.\n"
+        ));
+        assert_eq!(painted.images.len(), 2, "{:?}", painted.images);
+        let (a, b) = (painted.images[0], painted.images[1]);
+        assert!((a.width() - first).abs() < 1.0, "{a:?}");
+        assert!((b.width() - second).abs() < 1.0, "{b:?}");
+        let after = painted
+            .label_rects
+            .iter()
+            .find(|(text, _)| text == "After.")
+            .map(|(_, rect)| *rect)
+            .expect("After. painted");
+        assert!(a.bottom() <= b.top() + 0.5, "{first}/{second}: {a:?} {b:?}");
+        assert!(
+            b.bottom() <= after.top() + 0.5,
+            "{first}/{second}: {b:?} {after:?}"
+        );
+    }
+}
+
+/// The same in table cells, whose row heights are reserved before painting.
+#[test]
+fn the_same_picture_at_two_sizes_in_a_table_keeps_both_rows() {
+    for (first, second) in [(300.0, 100.0), (100.0, 300.0)] {
+        let painted = render(&format!(
+            "<table>\n<tr><td><img src=\"test://a.png\" width=\"{first}\"></td></tr>\n<tr><td><img src=\"test://a.png\" width=\"{second}\"></td></tr>\n</table>\n\nAfter.\n"
+        ));
+        assert_eq!(painted.images.len(), 2, "{:?}", painted.images);
+        let (a, b) = (painted.images[0], painted.images[1]);
+        let after = painted
+            .label_rects
+            .iter()
+            .find(|(text, _)| text == "After.")
+            .map(|(_, rect)| *rect)
+            .expect("After. painted");
+        assert!(a.bottom() <= b.top() + 0.5, "{first}/{second}: {a:?} {b:?}");
+        assert!(
+            b.bottom() <= after.top() + 0.5,
+            "{first}/{second}: {b:?} {after:?}"
+        );
+    }
 }
