@@ -166,6 +166,14 @@ CommonMarkViewer::new()
 
 ---
 
+### A font family built by copying a chain misses faces added later
+**Context:** `**Bold 💻**` drew a missing-glyph box (devlog 234).
+**Problem:** `install_strong_font_family` builds `MarkdownStrong` from a copy of the `Proportional` chain; the bundled fallbacks (color emoji, Noto Emoji, UI symbols) are appended to `Proportional` and `Monospace` afterwards, so the copy never had them. Nothing failed: egui just found no face for the character.
+**Fix:** Every bundled fallback goes into `fallback_families()` (`Proportional`, `Monospace`, the strong family). A new family derived from another chain belongs in that list; `strong_family_gets_the_bundled_fallbacks` checks the strong one holds every face of the regular chain.
+**Files:** `src/system_fonts.rs`
+
+---
+
 ### Emoji shortcode expansion must preserve raw source identity
 **Context:** Issue #38 — render recognized GitHub shortcodes such as `:pushpin:` as emoji glyphs.
 **Problem:** Replacing shortcodes in the whole Markdown string changes byte offsets and can mutate code, links, image syntax, and heading identity before pulldown-cmark parses them. Replacing text without retaining raw spelling also breaks search ranges and duplicate-heading keys because `:pushpin:` is 9 source bytes while `📌` is 4 UTF-8 bytes.
