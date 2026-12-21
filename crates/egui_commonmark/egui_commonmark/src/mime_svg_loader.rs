@@ -177,6 +177,15 @@ impl ImageLoader for SvgImageLoader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, size_hint: SizeHint) -> ImageLoadResult {
+        // egui asks for a frame of a GIF or WebP as `picture.webp#0`. Those
+        // are for egui_extras' loaders: reading that name as a file fails and
+        // would end the search for a loader.
+        if egui::decode_animated_image_uri(uri)
+            .is_ok_and(|(uri, _)| has_extension(uri, "gif") || has_extension(uri, "webp"))
+        {
+            return Err(LoadError::NotSupported);
+        }
+
         let svg_path = has_extension(uri, "svg");
 
         let key = (uri.to_owned(), size_hint);
@@ -303,6 +312,16 @@ mod tests {
     ))]
     use super::parse_fontconfig_family;
     use super::{is_svg_mime, trim_svg_cache, SvgCacheEntry, SvgImageLoader};
+
+    #[test]
+    fn animation_frames_are_left_to_their_loaders() {
+        use egui::load::{ImageLoader as _, LoadError, SizeHint};
+        let loader = SvgImageLoader::default();
+        for uri in ["file:///a.webp#0", "file:///a.gif#12"] {
+            let result = loader.load(&egui::Context::default(), uri, SizeHint::default());
+            assert!(matches!(result, Err(LoadError::NotSupported)), "{uri}");
+        }
+    }
 
     #[test]
     fn recognizes_svg_mime_with_optional_parameters() {

@@ -1,13 +1,37 @@
 /// Simple HTML table parser for rendering `<table>` blocks as egui grids.
 /// Handles `<thead>`, `<tbody>`, `<tr>`, `<th>`, `<td>` elements.
 /// No external dependencies — string-based parsing only.
+use crate::html::{parse_fragment, HtmlFragment};
 
 /// Parsed HTML table ready for rendering.
 pub struct HtmlTable {
     /// Header rows (from `<thead>` or rows containing `<th>` cells).
-    pub header: Vec<Vec<String>>,
+    pub header: Vec<Vec<HtmlCell>>,
     /// Body rows (from `<tbody>` or rows containing `<td>` cells).
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<HtmlCell>>,
+}
+
+/// One cell of an [`HtmlTable`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlCell {
+    /// The cell's text, tags stripped.
+    pub text: String,
+    /// Its pictures, links and bold, when it has any.
+    pub rich: Option<HtmlFragment>,
+}
+
+/// Both fields come from the cell's source, so this tells two cells apart.
+impl std::hash::Hash for HtmlCell {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        format!("{:?}", self.rich).hash(state);
+    }
+}
+
+impl PartialEq<&str> for HtmlCell {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
 }
 
 /// Parse an HTML block string into a table structure.
@@ -104,7 +128,7 @@ pub fn parse_html_table(html: &str) -> Option<HtmlTable> {
 }
 
 /// Parse `<tr>` rows from an HTML fragment, extracting cell text from `<td>` and `<th>`.
-fn parse_rows(html: &str) -> Vec<Vec<String>> {
+fn parse_rows(html: &str) -> Vec<Vec<HtmlCell>> {
     let mut result = Vec::new();
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -142,7 +166,7 @@ fn parse_rows(html: &str) -> Vec<Vec<String>> {
 }
 
 /// Extract cell text from `<td>` and `<th>` elements within a `<tr>`.
-fn parse_cells(html: &str) -> Vec<String> {
+fn parse_cells(html: &str) -> Vec<HtmlCell> {
     let mut cells = Vec::new();
     let lower = html.to_ascii_lowercase();
     let mut pos = 0;
@@ -178,7 +202,11 @@ fn parse_cells(html: &str) -> Vec<String> {
         let raw = &html[content_start..content_end];
         let text = strip_html_tags(raw);
         let text = decode_entities(&text);
-        cells.push(text.trim().to_string());
+        let fragment = parse_fragment(raw);
+        cells.push(HtmlCell {
+            text: text.trim().to_string(),
+            rich: fragment.is_rich().then_some(fragment),
+        });
 
         pos = content_end + close_tag.len();
     }

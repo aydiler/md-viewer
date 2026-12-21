@@ -51,7 +51,7 @@ egui_commonmark_extended = { version = "0.36.0", features = [
 ] }
 
 # Image format support
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # File operations
 rfd = "0.17"

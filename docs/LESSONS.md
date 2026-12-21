@@ -125,6 +125,12 @@ egui_commonmark_extended = { features = ["svg", "svg_text", ...] }
 **Testing:** fontdb honours `FONTCONFIG_FILE`, so a fonts.conf with one font directory reproduces font-dependent SVG behaviour without touching the system. A config whose aliases point at installed fonts is a control, not a reproduction: it has nothing to repair.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/mime_svg_loader.rs`, PR #274
 
+### An image loader must pass on what it does not handle, before loading bytes
+**Context:** GIF files showed "No such file or directory".
+**Root cause:** egui asks for a frame of a GIF or WebP as `file.gif#0`. `SvgImageLoader` is asked first and called `try_load_bytes` on every URI, so the file loader looked for a file of that name, and its error ended the search for a loader.
+**Fix:** return `LoadError::NotSupported` for such URIs before loading anything.
+**Files:** `crates/egui_commonmark/egui_commonmark/src/mime_svg_loader.rs`
+
 ### SVG badges with embedded logos don't render
 **Context:** GitHub stars badge shows broken icon, but License MIT badge works
 **Problem:** resvg doesn't fully support `<image>` elements with embedded SVG data URIs (nested SVGs)
