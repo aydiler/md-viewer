@@ -1724,6 +1724,12 @@ pub fn footnote_preview(text: &str) -> String {
 pub struct Image {
     pub uri: String,
     pub alt_text: Vec<RichText>,
+    /// An HTML `<img>`'s `width` and `height`.
+    pub width: Option<crate::html::HtmlLength>,
+    pub height: Option<crate::html::HtmlLength>,
+    /// Where a click goes for an image inside an HTML `<a>`; without one a
+    /// click opens the image viewer.
+    pub link: Option<String>,
 }
 
 impl Image {
@@ -1732,6 +1738,9 @@ impl Image {
         Self {
             uri: resolve_image_uri(uri, options),
             alt_text: Vec::new(),
+            width: None,
+            height: None,
+            link: None,
         }
     }
 
@@ -1754,19 +1763,24 @@ impl Image {
             }
             return;
         }
-        let response = ui.add(
-            egui::Image::from_uri(&self.uri)
+        let image = egui::Image::from_uri(&self.uri).sense(egui::Sense::click());
+        let response = ui.add(match self.sized(ui, options) {
+            Some(size) => image.fit_to_exact_size(size),
+            None => image
                 .fit_to_original_size(1.0)
-                .max_width(options.max_width(ui))
-                .sense(egui::Sense::click()),
-        );
+                .max_width(options.max_width(ui)),
+        });
         cache.observe_image_size(&self.uri, response.rect.size());
 
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if response.clicked() {
+        if let Some(link) = &self.link {
+            if response.clicked() || response.middle_clicked() {
+                follow_link(ui, cache, link);
+            }
+        } else if response.clicked() {
             let load = ui.ctx().try_load_texture(
                 &self.uri,
                 egui::TextureOptions::default(),
@@ -1785,6 +1799,44 @@ impl Image {
                 }
             });
         }
+    }
+
+    /// The size the `width` and `height` attributes ask for, within the
+    /// column. `None` without them, and while a picture with only one of them
+    /// is still loading.
+    fn sized(&self, ui: &Ui, options: &CommonMarkOptions) -> Option<egui::Vec2> {
+        if self.width.is_none() && self.height.is_none() {
+            return None;
+        }
+        let column = options.max_width(ui);
+        let limit = column.min(ui.available_width()).max(1.0);
+        let width = self.width.map(|w| w.points(column));
+        // A percentage of an unknown height means nothing here.
+        let height = match self.height {
+            Some(crate::html::HtmlLength::Points(h)) => Some(h),
+            _ => None,
+        };
+        let size = match (width, height) {
+            (Some(w), Some(h)) => egui::vec2(w, h),
+            _ => {
+                let natural = ui
+                    .ctx()
+                    .try_load_texture(
+                        &self.uri,
+                        egui::TextureOptions::default(),
+                        egui::load::SizeHint::default(),
+                    )
+                    .ok()
+                    .and_then(|poll| poll.size())
+                    .filter(|size| size.x > 0.0 && size.y > 0.0)?;
+                match (width, height) {
+                    (Some(w), _) => egui::vec2(w, w * natural.y / natural.x),
+                    (_, Some(h)) => egui::vec2(h * natural.x / natural.y, h),
+                    _ => return None,
+                }
+            }
+        };
+        Some(size * (limit / size.x).min(1.0))
     }
 }
 

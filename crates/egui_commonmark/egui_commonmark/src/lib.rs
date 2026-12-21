@@ -95,6 +95,7 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 /// to know which source bytes the renderer hides.
 pub use egui_commonmark_backend_extended::details;
 pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
+pub use egui_commonmark_backend_extended::html;
 #[cfg(feature = "better_syntax_highlighting")]
 pub use egui_commonmark_backend_extended::misc::{
     bundled_syntax_themes, parse_syntax_theme, SyntaxTheme,
