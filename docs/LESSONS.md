@@ -2326,3 +2326,9 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** each pane's ScrollArea keeps its own offset in egui memory. Split's offset was in the coordinates of the reader's place, a layout laid out ahead of the measurement. Parking the layout for the mode switch (devlog 230) dropped the place, so when the layout came back, the restored measured layout read that offset as its own, about 3.3 M points past its frontier, and the catch-up measured down to it before the app's anchor came back two frames later.
 
 **Fix:** the parked layout keeps its place. When a layout's coordinate system can change (a place, a shift), whatever is kept with it, or outside it in egui memory, must come back in the same coordinates.
+
+### Theme changes must keep the document's text size
+
+**Context:** Devlog 232 — selecting the light style after setting Huge text changed the body from 24 px to 13 px.
+
+**Fix:** apply text sizes with `Context::all_styles_mut`, as for the shared chrome settings. `global_style_mut` changes only the active light or dark style; the other retains its defaults.

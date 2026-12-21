@@ -205,7 +205,7 @@ const VSCODE_MONO_FAMILIES: &[&str] = &["Droid Sans Mono", "Noto Sans Mono", "De
 /// `TextStyle::Body`.
 fn apply_text_size_class(ctx: &egui::Context, size: TextSizeClass) {
     let base = size.px();
-    ctx.global_style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         use egui::{FontId, TextStyle};
         style
             .text_styles

@@ -60,7 +60,7 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 ![In-document search](screenshots/search.png)
 
 ### View
-- **Dark & Light Themes** - Toggle with Ctrl+D
+- **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
 - **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
 - **Full Width** - On by default; toggle between the full content pane and a reading-width column (Ctrl+Shift+W); prose and tables follow it together
 - **Formula Size** - Scale rendered math from 100% to 150% (View → Formula Size), independent of UI zoom
