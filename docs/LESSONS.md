@@ -166,6 +166,14 @@ CommonMarkViewer::new()
 
 ---
 
+### A font family built by copying a chain misses faces added later
+**Context:** `**Bold 💻**` drew a missing-glyph box (devlog 234).
+**Problem:** `install_strong_font_family` builds `MarkdownStrong` from a copy of the `Proportional` chain; the bundled fallbacks (color emoji, Noto Emoji, UI symbols) are appended to `Proportional` and `Monospace` afterwards, so the copy never had them. Nothing failed: egui just found no face for the character.
+**Fix:** Every bundled fallback goes into `fallback_families()` (`Proportional`, `Monospace`, the strong family). A new family derived from another chain belongs in that list; `strong_family_gets_the_bundled_fallbacks` checks the strong one holds every face of the regular chain.
+**Files:** `src/system_fonts.rs`
+
+---
+
 ### A painted size cached per URI is wrong once one picture has two sizes
 **Context:** Devlog 235. An HTML table with the same picture at `width="300"` and `width="100"` clipped the larger one.
 **Problem:** `observe_image_size` kept one size per URI, and table rows reserve their height from it before painting. Each frame the size last painted won, so both rows got it. Two HTML blocks with the same picture looked right (headless and in the app): a block is sized as it paints, and reads the cache only to centre a row.

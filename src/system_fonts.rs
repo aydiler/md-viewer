@@ -906,6 +906,17 @@ const COLOR_EMOJI_FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", // Debian/Ubuntu (fonts-noto-color-emoji)
 ];
 
+/// The families the bundled fallbacks go into: the regular chains and the
+/// strong one, which `install_strong_font_family` builds from the regular
+/// chain before these faces exist. Without it `**bold 💻**` drew a box.
+fn fallback_families() -> [FontFamily; 3] {
+    [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        FontFamily::Name(STRONG_FONT_FAMILY.into()),
+    ]
+}
+
 /// Install emoji faces into the fallback chains.
 ///
 /// Which face draws a character is decided by its presentation (UTS #51):
@@ -926,7 +937,7 @@ fn install_emoji_fonts(definitions: &mut FontDefinitions, include_color: bool) {
                 definitions
                     .font_data
                     .insert("ColorEmoji".to_owned(), FontData::from_owned(bytes).into());
-                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                for family in fallback_families() {
                     if let Some(chain) = definitions.families.get_mut(&family) {
                         // Insert ahead of epaint's built-in monochrome emoji
                         // faces, which would otherwise claim the glyph first.
@@ -947,7 +958,7 @@ fn install_emoji_fonts(definitions: &mut FontDefinitions, include_color: bool) {
         "NotoEmoji".to_owned(),
         FontData::from_static(EMOJI_FONT_BYTES).into(),
     );
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+    for family in fallback_families() {
         if let Some(chain) = definitions.families.get_mut(&family) {
             chain.push("NotoEmoji".to_owned());
         }
@@ -982,7 +993,7 @@ fn install_bundled_fallbacks(definitions: &mut FontDefinitions, include_color: b
         "UiSymbols".to_owned(),
         FontData::from_static(UI_SYMBOL_FONT_BYTES).into(),
     );
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+    for family in fallback_families() {
         if let Some(chain) = definitions.families.get_mut(&family) {
             chain.push("UiSymbols".to_owned());
         }
@@ -1770,6 +1781,37 @@ mod tests {
                 definitions.families[&family].last().map(String::as_str),
                 Some("NotoEmoji"),
                 "bundled emoji face must be the last fallback in {family:?}"
+            );
+        }
+    }
+
+    /// `**bold 💻**` drew a missing-glyph box: the strong family is built
+    /// from the regular chain before the bundled fallbacks are appended, so
+    /// it had no emoji face. Runs without system fonts.
+    #[test]
+    fn strong_family_gets_the_bundled_fallbacks() {
+        let mut definitions = FontDefinitions::default();
+        let regular = definitions.families[&FontFamily::Proportional].clone();
+        definitions
+            .families
+            .insert(FontFamily::Name(STRONG_FONT_FAMILY.into()), regular);
+        install_bundled_fallbacks(&mut definitions, true);
+        let strong_family = &definitions.families[&FontFamily::Name(STRONG_FONT_FAMILY.into())];
+        for face in &definitions.families[&FontFamily::Proportional] {
+            assert!(
+                strong_family.contains(face),
+                "strong family lacks the regular chain's {face}: {strong_family:?}"
+            );
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        let strong = egui::FontId::new(16.0, FontFamily::Name(STRONG_FONT_FAMILY.into()));
+        for sample in ["💻", "🐛", "✅", "✓", "☾"] {
+            assert!(
+                ctx.fonts_mut(|fonts| fonts.has_glyphs(&strong, sample)),
+                "strong family cannot draw {sample}"
             );
         }
     }
