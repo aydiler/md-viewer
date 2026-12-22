@@ -1,5 +1,5 @@
 use crate::typography::TypographyConfig;
-use egui::{self, epaint, NumExt, RichText, Sense, TextStyle, Ui, Vec2};
+use egui::{self, epaint, RichText, Sense, TextStyle, Ui, Vec2};
 
 /// Add extra vertical spacing based on typography configuration.
 /// Returns the amount of space added.
@@ -81,6 +81,8 @@ pub enum ListMarkerKind {
     Bullet,
     BulletHollow,
     Number(String),
+    /// A task item's checkbox, in the bullet's place.
+    Task(bool),
 }
 
 /// Reserve the horizontal slot for a list marker without painting anything.
@@ -140,6 +142,15 @@ pub fn paint_list_marker(
                 egui::Stroke::new(0.6_f32, color),
             );
         }
+        ListMarkerKind::Task(checked) => {
+            let size = (slot.raw * 0.75).round();
+            let center = egui::pos2(slot.right_x - size * 0.5, optical_centre_y);
+            paint_task_box(
+                ui,
+                egui::Rect::from_center_size(center, Vec2::splat(size)),
+                *checked,
+            );
+        }
         ListMarkerKind::Number(number) => {
             // Ordered markers are glyphs, so they read as aligned when their
             // baseline matches the item text's baseline; anchoring their box
@@ -160,6 +171,64 @@ pub fn paint_list_marker(
             ui.painter().add(epaint::TextShape::new(pos, galley, color));
         }
     }
+}
+
+/// A rounded checkbox: an outline, or filled in the text's colour with the
+/// check in the page's.
+pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
+    let radius = rect.width() * 0.25;
+    let painter = ui.painter();
+    if !checked {
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.3_f32, ui.visuals().weak_text_color()),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+    painter.rect_filled(rect, radius, ui.visuals().text_color());
+    let at = |x: f32, y: f32| rect.min + rect.size() * egui::vec2(x, y);
+    painter.add(egui::Shape::line(
+        vec![at(0.25, 0.53), at(0.43, 0.70), at(0.76, 0.32)],
+        egui::Stroke::new(rect.width() * 0.11, ui.visuals().panel_fill),
+    ));
+}
+
+/// Two sheets, or a check mark once copied.
+fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
+    if !ui.is_rect_visible(button.rect) {
+        return;
+    }
+    let color = if button.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(14.0));
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    let painter = ui.painter();
+    if copied {
+        painter.line(vec![at(2.0, 7.5), at(5.5, 11.0), at(12.0, 3.5)], stroke);
+        return;
+    }
+    painter.rect_stroke(
+        egui::Rect::from_min_max(at(5.0, 5.0), at(13.0, 13.0)),
+        2.0,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line(
+        vec![
+            at(3.5, 9.0),
+            at(1.5, 9.0),
+            at(1.5, 1.5),
+            at(9.0, 1.5),
+            at(9.0, 3.5),
+        ],
+        stroke,
+    );
 }
 
 /// Width of a list marker's slot: four body spaces, as `reserve_list_marker`
@@ -205,6 +274,15 @@ pub fn paint_rtl_list_marker(
                 raw / 6.0,
                 egui::Color32::TRANSPARENT,
                 egui::Stroke::new(0.6_f32, color),
+            );
+        }
+        ListMarkerKind::Task(checked) => {
+            let size = (raw * 0.75).round();
+            let centre = egui::pos2(slot_left + size * 0.5, optical_centre_y);
+            paint_task_box(
+                ui,
+                egui::Rect::from_center_size(centre, Vec2::splat(size)),
+                *checked,
             );
         }
         ListMarkerKind::Number(number) => {
@@ -458,7 +536,7 @@ pub fn code_block_with_line_numbers(
     // All code blocks use the same width with horizontal scrolling
     // for content that exceeds it.
     let frame_response = egui::Frame::new()
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             // Force all code blocks to fill the available width, but never
             // wider than what is visible: the CentralPanel's clip spans the
@@ -501,7 +579,7 @@ pub fn code_block_with_line_numbers(
             frame_rect,
             ui.style().noninteractive().corner_radius,
             ui.visuals().extreme_bg_color,
-            ui.visuals().widgets.noninteractive.bg_stroke,
+            egui::Stroke::NONE,
             egui::StrokeKind::Outside,
         ),
     );
@@ -552,10 +630,15 @@ pub fn code_block_with_line_numbers(
                 .layout(egui::Layout::right_to_left(egui::Align::TOP)),
             |ui| {
                 ui.add(
-                    egui::Button::new(if copied_icon { COPIED_ICON } else { COPY_ICON })
-                        .small()
-                        .frame(false)
-                        .fill(egui::Color32::TRANSPARENT),
+                    // The text sizes and names the button; the icon drawn
+                    // over it does not depend on the fonts installed.
+                    egui::Button::new(
+                        egui::RichText::new(if copied_icon { COPIED_ICON } else { COPY_ICON })
+                            .color(egui::Color32::TRANSPARENT),
+                    )
+                    .small()
+                    .frame(false)
+                    .fill(egui::Color32::TRANSPARENT),
                 )
             },
         )
@@ -565,6 +648,7 @@ pub fn code_block_with_line_numbers(
                 .interact_cursor
                 .unwrap_or(egui::CursorIcon::Default),
         );
+    paint_copy_icon(ui, &copy_button, copied_icon);
     // Update icon state in persistent memory
     if copied_icon && !copy_button.hovered() {
         ui.memory_mut(|m| *m.data.get_temp_mut_or_default(persistent_id) = false);
@@ -579,6 +663,9 @@ pub fn code_block_with_line_numbers(
     }
     frame_response.inner.rect
 }
+
+/// The space after an [`ImmutableCheckbox`]'s box.
+pub const IMMUTABLE_CHECKBOX_GAP: f32 = 4.0;
 
 // Stripped down version of egui's Checkbox. The only difference is that this
 // creates a noninteractive checkbox. ui.add_enabled could have been used instead,
@@ -600,33 +687,20 @@ impl egui::Widget for ImmutableCheckbox<'_> {
         let spacing = &ui.spacing();
         let icon_width = spacing.icon_width;
 
-        let mut desired_size = egui::vec2(icon_width, 0.0);
-        desired_size = desired_size.at_least(Vec2::splat(spacing.interact_size.y));
-        desired_size.y = desired_size.y.max(icon_width);
+        // As wide as the box and its gap, not as egui's touch target: the
+        // text follows it.
+        let desired_size = egui::vec2(
+            icon_width + IMMUTABLE_CHECKBOX_GAP,
+            spacing.interact_size.y.max(icon_width),
+        );
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
 
         if ui.is_rect_visible(rect) {
-            let visuals = ui.style().visuals.noninteractive();
-            let (small_icon_rect, big_icon_rect) = ui.spacing().icon_rectangles(rect);
-            ui.painter().add(epaint::RectShape::new(
-                big_icon_rect.expand(visuals.expansion),
-                visuals.corner_radius,
-                visuals.bg_fill,
-                visuals.bg_stroke,
-                egui::StrokeKind::Inside,
-            ));
-
-            if *checked {
-                // Check mark:
-                ui.painter().add(egui::Shape::line(
-                    vec![
-                        egui::pos2(small_icon_rect.left(), small_icon_rect.center().y),
-                        egui::pos2(small_icon_rect.center().x, small_icon_rect.bottom()),
-                        egui::pos2(small_icon_rect.right(), small_icon_rect.top()),
-                    ],
-                    visuals.fg_stroke,
-                ));
-            }
+            let box_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.center().y - icon_width * 0.5),
+                Vec2::splat(icon_width),
+            );
+            paint_task_box(ui, box_rect, *checked);
         }
 
         response

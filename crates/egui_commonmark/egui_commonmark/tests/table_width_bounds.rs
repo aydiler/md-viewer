@@ -122,8 +122,8 @@ fn frames(bounds: bool, rows: usize) -> (Vec<Frame>, usize) {
     let mut cache = CommonMarkCache::default();
     let shaped_before = table_texts_shaped_for_test();
     let mut frames = Vec::new();
-    let middle = rows as f32 * 12.0;
-    let end = rows as f32 * 24.0;
+    let middle = rows as f32 * 17.0;
+    let end = rows as f32 * 34.0;
     for offset in [None, None, None, None, Some(middle), None, Some(end), None] {
         frames.push(render(&ctx, &mut cache, &md, offset));
     }

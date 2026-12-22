@@ -38,7 +38,7 @@ static GLOBAL_SYNTAX_SET: LazyLock<Arc<SyntaxSet>> =
     LazyLock::new(|| Arc::new(SyntaxSet::load_defaults_newlines()));
 
 #[cfg(feature = "better_syntax_highlighting")]
-const DEFAULT_THEME_LIGHT: &str = "base16-ocean.light";
+const DEFAULT_THEME_LIGHT: &str = "InspiredGitHub";
 #[cfg(feature = "better_syntax_highlighting")]
 const DEFAULT_THEME_DARK: &str = "base16-ocean.dark";
 
@@ -69,6 +69,9 @@ pub struct CommonMarkOptions<'f> {
     /// Opt into using the named strong font family. Callers must register
     /// `STRONG_FONT_FAMILY` in egui before enabling this to avoid lookup panics.
     pub use_strong_font_family: bool,
+    /// Draw headings in [`HEADING_FONT_FAMILY`]. Off by default; the app must
+    /// register that family in egui first, as for `use_strong_font_family`.
+    pub use_heading_font_family: bool,
     /// Measure a large document over several frames in `show_scrollable`
     /// instead of all in the first one (devlog 103). Off by default.
     pub progressive_measure: bool,
@@ -116,6 +119,8 @@ pub struct CommonMarkOptions<'f> {
     /// 189). Off by default. The numbers are painted, not text: selecting the
     /// code or its copy button never includes them.
     pub code_line_numbers: bool,
+    /// Empty space above the document's first block.
+    pub top_padding: f32,
     /// The text colour of inline code (#389). `None` keeps the text's own
     /// colour. Its background is egui's `Visuals::code_bg_color`.
     pub inline_code_color: Option<egui::Color32>,
@@ -144,6 +149,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("mutable", &self.mutable)
             .field("typography", &self.typography)
             .field("use_strong_font_family", &self.use_strong_font_family)
+            .field("use_heading_font_family", &self.use_heading_font_family)
             .field("progressive_measure", &self.progressive_measure)
             .field(
                 "progressive_measure_blocks",
@@ -157,6 +163,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
+            .field("top_padding", &self.top_padding)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
     }
@@ -182,6 +189,7 @@ impl Default for CommonMarkOptions<'_> {
             html_fn: None,
             typography: TypographyConfig::default(),
             use_strong_font_family: false,
+            use_heading_font_family: false,
             progressive_measure: false,
             progressive_measure_blocks: None,
             render_frontmatter: false,
@@ -192,6 +200,7 @@ impl Default for CommonMarkOptions<'_> {
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
+            top_padding: 0.0,
             inline_code_color: None,
         }
     }
@@ -229,6 +238,9 @@ impl CommonMarkOptions<'_> {
 /// Font family name used for Markdown strong text when the app registers a bold face.
 pub const STRONG_FONT_FAMILY: &str = "MarkdownStrong";
 
+/// Font family name used for headings when the app registers one.
+pub const HEADING_FONT_FAMILY: &str = "MarkdownHeading";
+
 /// Prefix of [`header_position_key`].
 const HEADER_POSITION_PREFIX: &str = "heading-source:";
 
@@ -251,6 +263,35 @@ pub fn wikilink_destination(target: &str) -> String {
 /// for any other destination.
 pub fn wikilink_target(destination: &str) -> Option<&str> {
     destination.strip_prefix("[[")?.strip_suffix("]]")
+}
+
+/// Drop the newline that ends the job's text, if any.
+fn trim_final_newline(job: &mut egui::text::LayoutJob) {
+    if !job.text.ends_with('\n') || job.text.len() == 1 {
+        return;
+    }
+    job.text.pop();
+    let end = egui::text::ByteIndex(job.text.len());
+    for section in &mut job.sections {
+        section.byte_range.start = section.byte_range.start.min(end);
+        section.byte_range.end = section.byte_range.end.min(end);
+    }
+    job.sections
+        .retain(|s| s.byte_range.start < s.byte_range.end);
+}
+
+/// The font size of a heading, `level` counted from 0 for H1, against the Body
+/// size: 2x, 1.6x, 1.25x, 1.125x, 1x and 0.875x (a Major Third scale).
+fn heading_font_size(ui: &Ui, level: u8) -> f32 {
+    let base = TextStyle::Body.resolve(ui.style()).size;
+    base * match level {
+        0 => 2.0,
+        1 => 1.6,
+        2 => 1.25,
+        3 => 1.125,
+        4 => 1.0,
+        _ => 0.875,
+    }
 }
 
 #[derive(Default, Clone)]
@@ -282,6 +323,17 @@ impl Style {
             Some(&options.typography),
             options.use_strong_font_family,
         );
+        // A heading in the app's heading face, `**strong**` words included;
+        // code in it stays monospace.
+        let rich_text = match self.heading {
+            Some(level) if options.use_heading_font_family && !self.code => {
+                rich_text.font(egui::FontId::new(
+                    heading_font_size(ui, level),
+                    egui::FontFamily::Name(HEADING_FONT_FAMILY.into()),
+                ))
+            }
+            _ => rich_text,
+        };
         self.with_code_color(rich_text, options)
     }
 
@@ -324,15 +376,10 @@ impl Style {
         if let Some(level) = self.heading {
             // Evidence-based heading scale using Major Third ratio (1.25×)
             // Research: Nielsen Norman Group "layer-cake" scanning pattern requires distinct hierarchy
-            // H1: 2× base (32px), H2: 1.6× (26px), H3: 1.25× (20px), H4: 1.125× (18px)
-            let (size, is_bold) = match level {
-                0 => (base_font_size * 2.0, true),    // H1: 32px (2×)
-                1 => (base_font_size * 1.6, true),    // H2: 26px (1.6×)
-                2 => (base_font_size * 1.25, true),   // H3: 20px (1.25×)
-                3 => (base_font_size * 1.125, true),  // H4: 18px (1.125×)
-                4 => (base_font_size, false),         // H5: 16px (base, no bold)
-                _ => (base_font_size * 0.875, false), // H6: 14px (0.875×, no bold)
-            };
+            // H1: 32px, H2: 26px, H3: 20px, H4: 18px, H5: 16px, H6: 14px at a
+            // 16px body.
+            let size = heading_font_size(ui, level);
+            let is_bold = level <= 3;
 
             rich_text = rich_text.size(size);
             selected_font_size = size;
@@ -1932,6 +1979,10 @@ impl CodeBlock {
                 cache.syntax_layouts.insert(cache_key, job.clone());
                 job
             };
+
+            // The last line's ending is not a line of its own: without this
+            // every block ended in a blank one.
+            trim_final_newline(&mut job);
 
             // Don't wrap code block text - use horizontal scroll instead
             job.wrap.max_width = f32::INFINITY;
@@ -3806,14 +3857,16 @@ impl CodeBlock {
         options: &CommonMarkOptions,
         ui: &mut Ui,
     ) {
+        // The default themes sit on the app's own colour; a theme the reader
+        // chose brings its background.
+        let own_background =
+            [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
         let curr_theme = cache.curr_theme(ui, options);
         let style = ui.style_mut();
 
-        style.visuals.extreme_bg_color = curr_theme
-            .settings
-            .background
-            .map(syntect_color_to_egui)
-            .unwrap_or(style.visuals.extreme_bg_color);
+        if let Some(background) = curr_theme.settings.background.filter(|_| !own_background) {
+            style.visuals.extreme_bg_color = syntect_color_to_egui(background);
+        }
 
         if let Some(color) = curr_theme.settings.selection_foreground {
             style.visuals.selection.bg_fill = syntect_color_to_egui(color);

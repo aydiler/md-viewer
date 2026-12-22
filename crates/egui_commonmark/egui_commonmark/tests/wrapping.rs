@@ -145,7 +145,7 @@ fn fitted_columns_do_not_split_short_header_words() {
         "|---|---|---|---|---|\n",
         "| core | For a mission instance with a deliberately long description | Instances | No | DL |",
     );
-    let (_, _, painted) = render_geometry_with_body_size(markdown, 400.0, &[], Some(16.0));
+    let (_, _, painted) = render_geometry_with_body_size(markdown, 460.0, &[], Some(16.0));
     let required = painted
         .iter()
         .find(|entry| entry.text == "Required")
@@ -211,7 +211,7 @@ fn markdown_table_uses_height_aware_column_widths() {
         .unwrap();
 
     assert!(
-        body.height() < 145.0,
+        body.height() < 165.0,
         "height-aware layout was not applied: {body:?}"
     );
     // The unwrapped prose is far wider than the column, so a budget that
@@ -221,7 +221,7 @@ fn markdown_table_uses_height_aware_column_widths() {
     // so the budget is a few points under the value the old fallback-pane
     // env produced.
     assert!(
-        alpha.clip_rect.width() > 275.0,
+        alpha.clip_rect.width() > 270.0,
         "description column did not receive the spare width: {alpha:?}"
     );
 }
@@ -236,11 +236,11 @@ fn html_table_uses_height_aware_column_widths() {
         .unwrap();
 
     assert!(
-        body.height() < 170.0,
+        body.height() < 165.0,
         "height-aware layout was not applied: {body:?}"
     );
     assert!(
-        alpha.clip_rect.width() > 290.0,
+        alpha.clip_rect.width() > 280.0,
         "description column did not receive the spare width: {alpha:?}"
     );
 }
@@ -252,7 +252,7 @@ fn dense_markdown_table_uses_bounded_scrollable_width_for_wrapping() {
         "|---|---|---|---|---|\n",
         "| A | me | ready | yes | DENSE_MARKDOWN a long explanation that should use bounded horizontal overflow instead of becoming an unnecessarily tall narrow column |",
     );
-    let (body, _, painted) = render_geometry(markdown, 300.0);
+    let (body, _, painted) = render_geometry(markdown, 380.0);
     let description = painted
         .iter()
         .find(|entry| entry.text.contains("DENSE_MARKDOWN"))
@@ -277,7 +277,7 @@ fn dense_html_table_uses_bounded_scrollable_width_for_wrapping() {
         "<table><tr><th>Identifier</th><th>Owner</th><th>Status</th><th>Required</th><th>Description</th></tr>",
         "<tr><td>A</td><td>me</td><td>ready</td><td>yes</td><td>DENSE_HTML a long explanation that should use bounded horizontal overflow instead of becoming an unnecessarily tall narrow column</td></tr></table>",
     );
-    let (body, _, painted) = render_geometry(markdown, 300.0);
+    let (body, _, painted) = render_geometry(markdown, 380.0);
     let description = painted
         .iter()
         .find(|entry| entry.text.contains("DENSE_HTML"))

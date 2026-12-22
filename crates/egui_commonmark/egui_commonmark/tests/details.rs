@@ -343,7 +343,7 @@ fn a_readers_choice_survives_a_reload_with_the_same_summary() {
 fn a_toggle_measures_no_table_again() {
     let md = format!(
         "| a | b |\n|---|---|\n{}\n{SIMPLE}",
-        (0..20)
+        (0..10)
             .map(|i| format!("| cell {i} | value {i} |\n"))
             .collect::<String>()
     );

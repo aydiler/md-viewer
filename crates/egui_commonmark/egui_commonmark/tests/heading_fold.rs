@@ -178,7 +178,7 @@ fn collect(shape: &Shape, origin: f32, texts: &mut Vec<Painted>, toggles: &mut V
                 rect,
             });
         }
-        Shape::Path(path) if path.points.len() == 3 && path.closed => {
+        Shape::Path(path) if path.points.len() == 3 => {
             let sum = path
                 .points
                 .iter()

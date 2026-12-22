@@ -102,7 +102,7 @@ pub use egui_commonmark_backend_extended::misc::{
 };
 pub use egui_commonmark_backend_extended::misc::{
     footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
-    ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, STRONG_FONT_FAMILY,
+    ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
     front_matter_end, parse_with_front_matter, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
@@ -332,6 +332,14 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Draw headings in the font family registered as `HEADING_FONT_FAMILY`.
+    ///
+    /// Callers must register that family with egui before enabling this.
+    pub fn use_heading_font_family(mut self, enable: bool) -> Self {
+        self.options.use_heading_font_family = enable;
+        self
+    }
+
     /// Measure a large document over several frames in
     /// [`show_scrollable`](Self::show_scrollable).
     ///
@@ -364,6 +372,13 @@ impl<'f> CommonMarkViewer<'f> {
     /// one, so the caller can offer to load them.
     pub fn load_remote_images(mut self, enabled: bool) -> Self {
         self.options.load_remote_images = enabled;
+        self
+    }
+
+    /// Empty space above the document's first block, which scrolls away with
+    /// it. None by default.
+    pub fn top_padding(mut self, points: f32) -> Self {
+        self.options.top_padding = points;
         self
     }
 
@@ -958,6 +973,18 @@ impl List {
     /// Nesting depth of the current item: 1 for a top-level list.
     pub fn depth(&self) -> usize {
         self.items.len()
+    }
+
+    /// Turn the item's bullet into a checkbox. `false` for a numbered item, or
+    /// when no marker is outstanding: the box is then drawn beside it.
+    pub fn mark_task(&mut self, checked: bool) -> bool {
+        match self.pending_markers.last_mut() {
+            Some((_, kind @ (ListMarkerKind::Bullet | ListMarkerKind::BulletHollow))) => {
+                *kind = ListMarkerKind::Task(checked);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Paint every reserved list marker that is still outstanding.

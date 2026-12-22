@@ -495,10 +495,10 @@ fn rtl_task_item_mirrors_the_ltr_task_item() {
     let rtl = find(&painted, "שלום");
     let rtl_box = on_row(&boxes, rtl);
     let rtl_mid = rtl.pos.y + rtl.galley.rect.center().y;
-    let marker = bullets
-        .iter()
-        .find(|c| (c.y - rtl_mid).abs() < 12.0)
-        .unwrap_or_else(|| panic!("no bullet on the RTL task's row; bullets {bullets:?}"));
+    assert!(
+        !bullets.iter().any(|c| (c.y - rtl_mid).abs() < 12.0),
+        "a bullet beside the RTL task's checkbox; bullets {bullets:?}"
+    );
     assert!(
         rtl.left() > left + 100.0 && rtl.right() > right - 100.0,
         "RTL task text at {:.1}..{:.1} is not at the right of the column {left:.1}..{right:.1}",
@@ -507,12 +507,10 @@ fn rtl_task_item_mirrors_the_ltr_task_item() {
     );
     let rtl_text_right = first_row_glyphs(rtl).1;
     assert!(
-        rtl_text_right <= rtl_box.left() && rtl_box.right() < marker.x && marker.x <= right,
-        "expected text {rtl_text_right:.1} <= checkbox {:.1}..{:.1} < marker {:.1} <= right \
-         edge {right:.1}",
+        rtl_text_right <= rtl_box.left() && rtl_box.right() <= right,
+        "expected text {rtl_text_right:.1} <= checkbox {:.1}..{:.1} <= right edge {right:.1}",
         rtl_box.left(),
         rtl_box.right(),
-        marker.x
     );
     let rtl_gap = rtl_box.left() - rtl_text_right;
     assert!(
@@ -762,8 +760,8 @@ fn rtl_inline_math_is_painted_over_a_patch_after_its_text() {
 }
 
 /// A formula in a right-to-left table cell is painted over a patch of what
-/// lies under the cell: the page background, and in a striped row the stripe
-/// over it, as egui_extras paints the row (devlog 140).
+/// lies under the cell: the page background, and in the header row its fill
+/// over it (devlogs 140, 237).
 #[cfg(feature = "math")]
 #[test]
 fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
@@ -788,27 +786,22 @@ fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
                 && (r.width() - image.width()).abs() < 1.0)
         })
     };
-    // The header is the table's first row, which egui_extras stripes.
+    // Only the header row is filled.
     let (header_at, header) = images[0];
     let base = patch_with(&header, panel_fill, header_at).expect("the header formula's patch");
     let stripe = patch_with(&header, faint_bg, header_at)
-        .expect("the header formula's patch in the stripe's colour");
-    assert!(base < stripe, "the stripe goes over the background patch");
-    let (body_at, body) = images[1];
-    assert!(
-        patch_with(&body, panel_fill, body_at).is_some(),
-        "the body formula's patch"
-    );
-    assert!(
-        patch_with(&body, faint_bg, body_at).is_none(),
-        "the second row is not striped, so its patch is the page background only"
-    );
-    // The third row is striped again.
-    let (third_at, third) = images[2];
-    assert!(
-        patch_with(&third, faint_bg, third_at).is_some(),
-        "the third row's formula needs the stripe over its patch; steps {steps:#?}"
-    );
+        .expect("the header formula's patch in the header's colour");
+    assert!(base < stripe, "the fill goes over the background patch");
+    for &(at, body) in &images[1..] {
+        assert!(
+            patch_with(&body, panel_fill, at).is_some(),
+            "a body formula's patch"
+        );
+        assert!(
+            patch_with(&body, faint_bg, at).is_none(),
+            "a body row has no fill, so its patch is the page background only"
+        );
+    }
 }
 
 /// Serves `test://` images of `IMAGE_SIZE` texels, so tests need no decoder.

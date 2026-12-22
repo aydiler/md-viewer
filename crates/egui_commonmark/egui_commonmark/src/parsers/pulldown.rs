@@ -1277,8 +1277,17 @@ fn render_rtl_item(
     max_width: f32,
     options: &CommonMarkOptions,
 ) -> (Option<bool>, Option<RtlPlaced>) {
-    use egui_commonmark_backend_extended::elements::paint_rtl_list_marker;
+    use egui_commonmark_backend_extended::elements::{paint_rtl_list_marker, ListMarkerKind};
     let mut block = block;
+    // A bullet's place is the checkbox's, as left to right.
+    let mut task_marker = None;
+    if !options.mutable && matches!(kind, ListMarkerKind::Bullet | ListMarkerKind::BulletHollow) {
+        task_marker = block
+            .task
+            .take()
+            .map(|(done, _)| ListMarkerKind::Task(done));
+    }
+    let kind = task_marker.as_ref().unwrap_or(kind);
     let mut text_right = rtl_item_text_right(ui, options, column_right, depth);
     let slot_left = text_right + RTL_MARKER_GAP;
     let mut toggled = None;
@@ -1291,7 +1300,11 @@ fn render_rtl_item(
         // the marker's gap and the pad falls between square and text. A child
         // ui leaves the parent's cursor alone, so the text still starts the row.
         let icon = ui.spacing().icon_width;
-        let pad = ui.spacing().interact_size.y.max(icon) - icon;
+        let pad = if options.mutable {
+            ui.spacing().interact_size.y.max(icon) - icon
+        } else {
+            egui_commonmark_backend_extended::elements::IMMUTABLE_CHECKBOX_GAP
+        };
         let row_top = ui.cursor().top();
         let area = egui::Rect::from_min_max(
             egui::pos2(ui.max_rect().left(), row_top),
@@ -1380,7 +1393,7 @@ fn cell_visual_lines_with(
     // style. Keep measurement on that exact font-size path.
     let body_font = egui::TextStyle::Body.resolve(ui.style());
     let code_font = egui::FontId::new(body_font.size, egui::FontFamily::Monospace);
-    let wrap_width = (column_width - 8.0).max(1.0);
+    let wrap_width = (column_width - TABLE_CELL_INSET).max(1.0);
     let item_spacing = ui.spacing().item_spacing.x;
     let mut remaining_width = wrap_width;
     let mut completed_lines = 0usize;
@@ -1667,7 +1680,7 @@ fn one_line_cell(
     column_width: f32,
     bounds: &mut TableWidthBounds,
 ) -> bool {
-    let wrap_width = (column_width - 8.0).max(1.0);
+    let wrap_width = (column_width - TABLE_CELL_INSET).max(1.0);
     let item_spacing = ui.spacing().item_spacing.x;
     let mut as_text = 0.0;
     let mut as_labels = 0.0;
@@ -1783,6 +1796,44 @@ fn piece_span(text: &str, piece: &str, span: &Range<usize>) -> Option<Range<usiz
         .then(|| span.start + offset..span.start + offset + piece.len())
 }
 
+const CODE_CHIP_RADIUS: f32 = 4.0;
+
+/// Whether `job` is one piece of inline code, as `emit_text` makes them; its
+/// background is then taken off, so the label does not fill its whole line
+/// box, and [`code_chip_rects`] get a rounded chip as tall as the letters
+/// instead (md-viewer devlog 237). A search highlight has its own background
+/// and stays.
+fn take_code_chip(ui: &Ui, job: &mut egui::text::LayoutJob) -> bool {
+    let [section] = job.sections.as_mut_slice() else {
+        return false;
+    };
+    let code = section.format.background == ui.visuals().code_bg_color
+        && section.format.font_id.family == egui::FontFamily::Monospace;
+    if code {
+        section.format.background = egui::Color32::TRANSPARENT;
+    }
+    code
+}
+
+/// The chip of each of the galley's rows, relative to the galley.
+fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + '_ {
+    galley.rows.iter().filter_map(|row| {
+        row.glyphs
+            .iter()
+            .map(|glyph| {
+                egui::Rect::from_min_size(
+                    egui::pos2(glyph.pos.x, glyph.pos.y - glyph.font_ascent),
+                    egui::vec2(glyph.advance_width, glyph.font_height),
+                )
+            })
+            .reduce(egui::Rect::union)
+            .map(|rect| {
+                rect.expand2(egui::vec2(2.0, 0.0))
+                    .translate(row.pos.to_vec2())
+            })
+    })
+}
+
 /// What `ui.add(egui::Label::new(job))` does (egui 0.37's `Label::ui`),
 /// returning the galley and where it was painted, so a paragraph can record
 /// its wrapped rows (md-viewer devlog 167). Prose labels are never elided,
@@ -1791,7 +1842,24 @@ fn add_prose_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
 ) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
+    let mut job = job;
+    let under = take_code_chip(ui, &mut job).then(|| ui.painter().add(egui::Shape::Noop));
     let (galley_pos, galley, response) = egui::Label::new(job).layout_in_ui(ui);
+    if let Some(under) = under {
+        if ui.is_rect_visible(response.rect) {
+            let color = ui.visuals().code_bg_color;
+            let shapes = code_chip_rects(&galley)
+                .map(|rect| {
+                    egui::Shape::rect_filled(
+                        rect.translate(galley_pos.to_vec2()),
+                        CODE_CHIP_RADIUS,
+                        color,
+                    )
+                })
+                .collect();
+            ui.painter().set(under, egui::Shape::Vec(shapes));
+        }
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
     });
@@ -2071,8 +2139,8 @@ fn single_row_math_cell_height(
     let pieces = math_sizes.len() + usize::from(!text.is_empty());
     let spacing = ui.spacing().item_spacing.x * pieces.saturating_sub(1) as f32;
     let row_width = text_width + math_sizes.iter().map(|size| size.x).sum::<f32>() + spacing;
-    // `wrapped_text_height` leaves the same 8 px of cell inset.
-    if row_width > (column_width - 8.0).max(1.0) {
+    // `wrapped_text_height` leaves the same cell inset.
+    if row_width > (column_width - TABLE_CELL_INSET).max(1.0) {
         return None;
     }
     let tallest_formula = math_sizes.iter().map(|size| size.y).fold(0.0, f32::max);
@@ -2231,7 +2299,7 @@ fn natural_text_width(ui: &Ui, text: &str) -> f32 {
                 .x
         })
         .fold(0.0, f32::max)
-        + 16.0
+        + TABLE_WIDTH_MARGIN
 }
 
 thread_local! {
@@ -2454,19 +2522,24 @@ fn inline_code_width(ui: &Ui, code: &str) -> f32 {
         .layout_no_wrap(code.to_owned(), code_font, egui::Color32::WHITE)
         .size()
         .x
-        + 16.0
+        + TABLE_WIDTH_MARGIN
 }
 
 fn wrapped_text_height(ui: &Ui, text: &str, column_width: f32, line_height: f32) -> f32 {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
-    if let Some(wrapped) = replay_wrap(ui, text, &font_id, (column_width - 8.0).max(1.0)) {
+    if let Some(wrapped) = replay_wrap(
+        ui,
+        text,
+        &font_id,
+        (column_width - TABLE_CELL_INSET).max(1.0),
+    ) {
         return line_height * wrapped.rows as f32;
     }
     let galley = ui.painter().layout(
         text.to_owned(),
         font_id,
         egui::Color32::WHITE,
-        (column_width - 8.0).max(1.0),
+        (column_width - TABLE_CELL_INSET).max(1.0),
     );
     line_height * galley.rows.len().max(1) as f32
 }
@@ -3115,6 +3188,16 @@ fn optimize_fitted_widths_with_cache(
     best_widths
 }
 
+/// Room between a table cell's text and its column's lines, left and right.
+const TABLE_CELL_PAD_X: i8 = 10;
+/// Room above and below a table cell's text.
+const TABLE_CELL_PAD_Y: i8 = 5;
+/// The width a cell's padding takes from its column.
+const TABLE_CELL_INSET: f32 = 2.0 * TABLE_CELL_PAD_X as f32;
+/// The height a cell's padding adds to its row.
+const TABLE_ROW_INSET: f32 = 2.0 * TABLE_CELL_PAD_Y as f32;
+/// What a column gets beyond its widest text: the padding and some slack.
+const TABLE_WIDTH_MARGIN: f32 = TABLE_CELL_INSET + 8.0;
 const TABLE_OVERFLOW_STEP: f32 = 32.0;
 const TABLE_OVERFLOW_MAX: f32 = 160.0;
 const TABLE_OVERFLOW_FRACTION: f32 = 0.30;
@@ -3996,13 +4079,86 @@ fn cached_height_aware_widths(
 /// The group frame contributes padding and a stroke on both sides. Those are
 /// part of the table's visible width, so only the remaining space belongs to
 /// columns and their separators.
+/// The outline around a table. Its margins are half the item spacing, so the
+/// lines between rows and columns, drawn in the middle of that spacing, meet
+/// it.
+fn table_frame_style(ui: &Ui) -> egui::Frame {
+    let spacing = ui.spacing().item_spacing;
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(
+            (spacing.x * 0.5).round() as i8,
+            (spacing.y * 0.5).round() as i8,
+        ))
+        .corner_radius(TABLE_CORNER_RADIUS)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+}
+
+const TABLE_CORNER_RADIUS: u8 = 6;
+
+/// Fill the header rows and draw a line under every row but the last, in the
+/// `under` placeholder below the table's text. `body` is the framed table's
+/// content rect; the columns' lines are egui_extras' own. Only the rows in
+/// view add shapes.
+fn paint_table_grid(
+    ui: &Ui,
+    under: egui::layers::ShapeIdx,
+    body: egui::Rect,
+    heights: &[f32],
+    header_rows: usize,
+) {
+    if !ui.is_visible() {
+        return;
+    }
+    let spacing = ui.spacing().item_spacing;
+    let visuals = ui.visuals();
+    let line = visuals.widgets.noninteractive.bg_stroke;
+    let outer = body.expand2(egui::vec2(
+        (spacing.x * 0.5).round(),
+        (spacing.y * 0.5).round(),
+    ));
+    let clip = ui.clip_rect();
+    let tops = table_row_tops(body.top(), heights, spacing.y);
+    let row_bottom = |row: usize| tops[row] + heights[row] + spacing.y * 0.5;
+    let mut shapes = Vec::new();
+    if let Some(last) = header_rows.min(heights.len()).checked_sub(1) {
+        let bottom = if last + 1 == heights.len() {
+            outer.bottom()
+        } else {
+            row_bottom(last)
+        };
+        let fill = egui::Rect::from_min_max(outer.min, egui::pos2(outer.right(), bottom));
+        if fill.intersects(clip) {
+            shapes.push(egui::Shape::rect_filled(
+                fill,
+                egui::CornerRadius {
+                    nw: TABLE_CORNER_RADIUS,
+                    ne: TABLE_CORNER_RADIUS,
+                    sw: 0,
+                    se: 0,
+                },
+                visuals.faint_bg_color,
+            ));
+        }
+    }
+    for row in 0..heights.len().saturating_sub(1) {
+        let y = row_bottom(row);
+        if y > clip.bottom() {
+            break;
+        }
+        if y >= clip.top() {
+            shapes.push(egui::Shape::hline(outer.x_range(), y, line));
+        }
+    }
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+}
+
 fn framed_table_widths(
     ui: &Ui,
     desired: &[f32],
     minimums: &[f32],
     table_bound: f32,
 ) -> (egui::Frame, Vec<f32>, f32) {
-    let frame = egui::Frame::group(ui.style());
+    let frame = table_frame_style(ui);
     let column_space = ui.spacing().item_spacing.x * desired.len().saturating_sub(1) as f32;
     let frame_width = frame.total_margin().sum().x;
     let column_budget = (table_bound - frame_width - column_space).max(0.0);
@@ -5030,6 +5186,16 @@ fn registered_exact_auto_link(
     .then(|| text.to_owned())
 }
 
+/// The empty row a layout from the document's top starts with
+/// (`CommonMarkOptions::top_padding`).
+fn top_padding(ui: &mut Ui, options: &CommonMarkOptions) {
+    if options.top_padding > 0.0 {
+        ui.set_row_height(options.top_padding);
+        ui.end_row();
+        ui.set_row_height(body_row_height(ui, options));
+    }
+}
+
 /// The height a row of the reading column starts at: the body font's own
 /// height, but never more than the body line height the text is laid out
 /// with (issue #369). egui's `Label` gives a label's first row at least the
@@ -5507,6 +5673,7 @@ impl CommonMarkViewerInternal {
                 let content_origin_y = ui.next_widget_position().y;
                 let content_origin_x = ui.max_rect().left();
                 self.render_origin_y = content_origin_y;
+                top_padding(ui, options);
 
                 // Iterate the cached events by reference and clone them one at a
                 // time; the whole stream used to be copied here with `to_vec`.
@@ -6997,6 +7164,9 @@ impl CommonMarkViewerInternal {
                     } else {
                         body_row_height(ui, options)
                     });
+                    if events_range.1.start == 0 {
+                        top_padding(ui, options);
+                    }
                     // After the spacing: the quote's frame takes its style.
                     if resumes_quote {
                         self.resume_quote(ui);
@@ -7708,7 +7878,12 @@ impl CommonMarkViewerInternal {
                             max_by_bounds(
                                 column_cells(column).flat_map(|cell| short_inline_code(cell)),
                                 header_floor,
-                                |code| width_bounds.code.bound(ui, code).map(|width| width + 16.0),
+                                |code| {
+                                    width_bounds
+                                        .code
+                                        .bound(ui, code)
+                                        .map(|width| width + TABLE_WIDTH_MARGIN)
+                                },
                                 |code| {
                                     count_table_text_shaped();
                                     inline_code_width(ui, code)
@@ -7729,7 +7904,7 @@ impl CommonMarkViewerInternal {
                                         let text = markdown_cell_text(cell);
                                         width_bounds.body.bound(ui, &text).map_or_else(
                                             || natural_text_width(ui, &text),
-                                            |width| width + 16.0,
+                                            |width| width + TABLE_WIDTH_MARGIN,
                                         )
                                     })
                                     .fold(40.0, f32::max);
@@ -7737,7 +7912,12 @@ impl CommonMarkViewerInternal {
                             max_by_bounds(
                                 column_cells(column).map(|cell| markdown_cell_text(cell)),
                                 40.0,
-                                |text| width_bounds.body.bound(ui, text).map(|width| width + 16.0),
+                                |text| {
+                                    width_bounds
+                                        .body
+                                        .bound(ui, text)
+                                        .map(|width| width + TABLE_WIDTH_MARGIN)
+                                },
                                 |text| {
                                     count_table_text_shaped();
                                     natural_text_width(ui, text)
@@ -7890,11 +8070,12 @@ impl CommonMarkViewerInternal {
                                     )
                                 })
                                 .fold(cell_h, f32::max)
+                                + TABLE_ROW_INSET
                         })
                         .collect()
                 },
             );
-            let group_frame = egui::Frame::group(ui.style());
+            let group_frame = table_frame_style(ui);
             let reserved_height = reserved_row_heights.iter().sum::<f32>()
                 + ui.spacing().item_spacing.y * reserved_row_heights.len().saturating_sub(1) as f32
                 + f32::from(group_frame.inner_margin.top)
@@ -7918,10 +8099,13 @@ impl CommonMarkViewerInternal {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 table_frame.show(ui, |ui| {
+                                    let under = ui.painter().add(egui::Shape::Noop);
+ let body_min = ui.cursor().min;
+                                    let mut row_heights = Vec::new();
                                     let reset_column_widths = height_layout_changed || bound_changed;
                                     let mut builder = egui_extras::TableBuilder::new(ui)
                                         .id_salt(id.with("_wrapped"))
-                                        .striped(true)
+                                        .striped(false)
                                         .resizable(true)
                                         .vscroll(false)
                                         // Shrink horizontally to the columns' content so a
@@ -7984,12 +8168,14 @@ impl CommonMarkViewerInternal {
                                                                     )
                                                                 })
                                                                 .fold(cell_h, f32::max)
+ + TABLE_ROW_INSET
                                                         })
                                                         .collect()
                                                 },
                                             )
                                         };
                                         store_table_column_widths(body.ui_mut(), id, &widths);
+                                        row_heights = heights.to_vec();
                                         // Where each row lies, for a scroll
                                         // anchor in the table (devlog 157):
                                         // once per layout, like split points.
@@ -8019,7 +8205,7 @@ impl CommonMarkViewerInternal {
                                         }
                                         // A find-bar match in a row egui_extras
                                         // skips still needs a position: record
-                                        // its row's top. A row that is laid out
+                                        // its text's top. A row that is laid out
                                         // overwrites it with its text's own.
                                         if let Some(row) = cache
                                             .active_search_range()
@@ -8031,7 +8217,7 @@ impl CommonMarkViewerInternal {
                                                 &heights,
                                                 body_ui.spacing().item_spacing.y,
                                                 row,
-                                            );
+                                            ) + TABLE_ROW_INSET * 0.5;
                                             if !self.place_pass {
                                                 record_active_search_content_y(
                                                     cache,
@@ -8046,16 +8232,16 @@ impl CommonMarkViewerInternal {
                                                 last_row_laid_out.set(true);
                                             }
                                             let row = &table_rows[row_ui.index()];
-                                            // egui_extras stripes every other row,
-                                            // starting with the first (`striped(true)`).
-                                            let striped_row = row_ui.index() % 2 == 0;
+                                            // Only the header row is filled
+                                            // (`paint_table_grid`).
+                                            let striped_row = row_ui.index() == 0;
                                                 for col in row {
                                                     row_ui.col(|ui| {
                                                         ui.style_mut().wrap_mode =
                                                             Some(egui::TextWrapMode::Wrap);
                                                         ui.set_width(ui.max_rect().width());
                                                         egui::Frame::NONE
-                                                            .inner_margin(egui::Margin::symmetric(4, 0))
+                                                            .inner_margin(egui::Margin::symmetric(TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y))
                                                             .show(ui, |ui| {
                                                                 let col_w = ui.available_width();
                                                                 ui.set_width(col_w);
@@ -8134,6 +8320,8 @@ impl CommonMarkViewerInternal {
                                                 }
                                         });
                                     });
+                                    let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
+                                    paint_table_grid(ui, under, body, &row_heights, 1);
                                 });
                             });
                         });
@@ -8385,6 +8573,8 @@ impl CommonMarkViewerInternal {
                     });
                 if let Some(block) = rtl_lead {
                     block.task = Some((checkbox, src_span));
+                } else if !options.mutable && self.list.mark_task(checkbox) {
+                    // Drawn in the bullet's place with the item's first text.
                 } else if options.mutable {
                     if ui
                         .add(egui::Checkbox::without_text(&mut checkbox))
@@ -8544,7 +8734,8 @@ impl CommonMarkViewerInternal {
                 egui::FontSelection::Default,
                 self.inline_text_valign(ui),
             );
-            ui.add(egui::Label::new(job).wrap());
+            // Wraps: the cell's ui sets that wrap mode.
+            add_prose_label(ui, job);
         } else {
             // The item's first text decides where its deferred marker paints:
             // mirror exactly the job `ui.label` is about to build (same format,
@@ -9080,7 +9271,7 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                ui.add(egui::Label::new(job));
+                                add_prose_label(ui, job);
                             }
                             for (_, link) in links {
                                 link.end(ui, cache);
@@ -9801,40 +9992,41 @@ impl CommonMarkViewerInternal {
             cache.queue_details_toggle(id, !open);
             ui.ctx().request_repaint();
         }
+        // An open section's toggle is muted until the pointer is on the
+        // heading's row; a folded one always shows in full.
+        let near = !open
+            || response.has_focus()
+            || ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| icon.y_range().contains(pos.y) && ui.clip_rect().contains(pos));
         if ui.is_rect_visible(icon) {
+            let visuals = ui.visuals();
             let color = if hovered {
-                ui.visuals().strong_text_color()
-            } else if open {
-                ui.visuals().weak_text_color()
+                visuals.strong_text_color()
+            } else if !near {
+                visuals
+                    .weak_text_color()
+                    .lerp_to_gamma(visuals.panel_fill, 0.25)
             } else {
-                ui.visuals().text_color()
+                visuals.text_color()
             };
             let center = icon.center();
-            let half = width * 0.35;
+            let half = width * 0.4;
             let points = if open {
-                vec![
-                    center + egui::vec2(-half, -half * 0.6),
-                    center + egui::vec2(half, -half * 0.6),
-                    center + egui::vec2(0.0, half * 0.8),
-                ]
+                [(-1.0, -0.5), (0.0, 0.5), (1.0, -0.5)]
             } else if spot.rtl {
-                vec![
-                    center + egui::vec2(half * 0.6, -half),
-                    center + egui::vec2(-half * 0.8, 0.0),
-                    center + egui::vec2(half * 0.6, half),
-                ]
+                [(0.5, -1.0), (-0.5, 0.0), (0.5, 1.0)]
             } else {
-                vec![
-                    center + egui::vec2(-half * 0.6, -half),
-                    center + egui::vec2(half * 0.8, 0.0),
-                    center + egui::vec2(-half * 0.6, half),
-                ]
+                [(-0.5, -1.0), (0.5, 0.0), (-0.5, 1.0)]
             };
-            ui.painter().add(egui::Shape::convex_polygon(
-                points,
-                color,
-                egui::Stroke::NONE,
-            ));
+            ui.painter().line(
+                points
+                    .iter()
+                    .map(|&(x, y)| center + egui::vec2(x, y) * half)
+                    .collect(),
+                egui::Stroke::new(1.5_f32, color),
+            );
         }
     }
 
@@ -10098,7 +10290,9 @@ impl CommonMarkViewerInternal {
                         let key = html_image(image, options).size_key();
                         used + cache.observed_image_size(&key)?.x + HTML_IMAGE_GAP + spacing
                     }
-                    HtmlPiece::Text { text, .. } => used + natural_text_width(ui, text) - 16.0,
+                    HtmlPiece::Text { text, .. } => {
+                        used + natural_text_width(ui, text) - TABLE_WIDTH_MARGIN
+                    }
                     HtmlPiece::Break => used,
                 })
             });
@@ -10250,11 +10444,15 @@ impl CommonMarkViewerInternal {
                     .iter()
                     .map(|(_, row)| {
                         row.get(column).map_or(0.0, |cell| match &cell.rich {
-                            Some(rich) => {
-                                html_cell_height(ui, cache, options, rich, width - 16.0, line_h)
-                                    + 8.0
-                            }
-                            None => wrapped_text_height(ui, &cell.text, width - 16.0, line_h) + 8.0,
+                            Some(rich) => html_cell_height(
+                                ui,
+                                cache,
+                                options,
+                                rich,
+                                width - TABLE_CELL_INSET,
+                                line_h,
+                            ),
+                            None => wrapped_text_height(ui, &cell.text, width, line_h),
                         })
                     })
                     .collect()
@@ -10306,10 +10504,13 @@ impl CommonMarkViewerInternal {
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             table_frame.show(ui, |ui| {
+                                let under = ui.painter().add(egui::Shape::Noop);
+                                let body_min = ui.cursor().min;
+                                let mut row_heights = Vec::new();
                                 let reset_column_widths = height_layout_changed || bound_changed;
                                 let mut builder = egui_extras::TableBuilder::new(ui)
                                     .id_salt(id.with("_wrapped"))
-                                    .striped(true)
+                                    .striped(false)
                                     .resizable(true)
                                     .vscroll(false)
                                     // Hug columns when narrower than the panel (#47); the
@@ -10336,7 +10537,10 @@ impl CommonMarkViewerInternal {
 
                                 let render_cell_strong = |ui: &mut Ui, cell: &str| {
                                     egui::Frame::NONE
-                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .inner_margin(egui::Margin::symmetric(
+                                            TABLE_CELL_PAD_X,
+                                            TABLE_CELL_PAD_Y,
+                                        ))
                                         .show(ui, |ui| {
                                             ui.strong(cell);
                                         });
@@ -10355,28 +10559,29 @@ impl CommonMarkViewerInternal {
                                                         let width = widths
                                                             .get(column)
                                                             .copied()
-                                                            .unwrap_or(40.0)
-                                                            - 16.0;
+                                                            .unwrap_or(40.0);
                                                         match &cell.rich {
-                                                            Some(rich) => {
-                                                                html_cell_height(
-                                                                    measure_ui, cache, options,
-                                                                    rich, width, line_h,
-                                                                ) + 8.0
-                                                            }
-                                                            None => {
-                                                                wrapped_text_height(
-                                                                    measure_ui, &cell.text, width,
-                                                                    line_h,
-                                                                ) + 8.0
-                                                            }
+                                                            Some(rich) => html_cell_height(
+                                                                measure_ui,
+                                                                cache,
+                                                                options,
+                                                                rich,
+                                                                width - TABLE_CELL_INSET,
+                                                                line_h,
+                                                            ),
+                                                            None => wrapped_text_height(
+                                                                measure_ui, &cell.text, width,
+                                                                line_h,
+                                                            ),
                                                         }
                                                     })
                                                     .fold(cell_h, f32::max)
+                                                    + TABLE_ROW_INSET
                                             })
                                             .collect()
                                     };
                                     store_table_column_widths(body.ui_mut(), id, &widths);
+                                    row_heights = heights.to_vec();
                                     body.heterogeneous_rows(heights.into_iter(), |mut row_ui| {
                                         let (is_header, row) = table_rows[row_ui.index()];
                                         for cell in row {
@@ -10385,7 +10590,10 @@ impl CommonMarkViewerInternal {
                                                     Some(egui::TextWrapMode::Wrap);
                                                 if let Some(rich) = &cell.rich {
                                                     egui::Frame::NONE
-                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            TABLE_CELL_PAD_X,
+                                                            TABLE_CELL_PAD_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             ui.vertical(|ui| {
                                                                 let was_strong =
@@ -10406,7 +10614,10 @@ impl CommonMarkViewerInternal {
                                                     render_cell_strong(ui, &cell.text);
                                                 } else {
                                                     egui::Frame::NONE
-                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            TABLE_CELL_PAD_X,
+                                                            TABLE_CELL_PAD_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             let rich_text = self
                                                                 .text_style
@@ -10420,6 +10631,8 @@ impl CommonMarkViewerInternal {
                                         }
                                     });
                                 });
+                                let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
+                                paint_table_grid(ui, under, body, &row_heights, table.header.len());
                             });
                         });
                     });
@@ -11285,7 +11498,7 @@ pub(crate) mod tests {
             // real mixed-font line does not.
             let body_total = plain_width + code_as_body_width;
             let mixed_total = plain_width + code_width;
-            let column_width = (body_total + mixed_total) * 0.5 + 8.0;
+            let column_width = (body_total + mixed_total) * 0.5 + TABLE_CELL_INSET;
             let cell = vec![
                 (Event::Text(plain.into()), 0..plain.len()),
                 (
@@ -11939,7 +12152,7 @@ pub(crate) mod tests {
                         }
                         if *font_id == body {
                             assert_eq!(
-                                wrapped_text_height(ui, text, wrap_width + 8.0, 20.0),
+                                wrapped_text_height(ui, text, wrap_width + TABLE_CELL_INSET, 20.0),
                                 20.0 * full.rows.max(1) as f32,
                                 "{text:?} at wrap width {wrap_width}"
                             );
