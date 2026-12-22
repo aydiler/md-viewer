@@ -21,7 +21,9 @@ All notable changes to markdown-viewer will be documented in this file.
 ### Fixed
 - **Punctuation stays with its word.** A comma or full stop after bold, crossed-out or code text, a link or a web address could land at the start of the next line.
 - **A link over several lines is one Tab stop**, not one for each line.
-- **A narrow window has room for the text.** With both side panels open in a window under 600 points wide, each was too narrow to read. The one you opened last now shows alone; a wider window shows both again.
+- **A narrow window has room for the text.** With both side panels open in a window under 600 points wide, each was too narrow to read. The one you opened last now shows alone; a wider window shows both again. In a very small window neither shows until you open it.
+- **Lines in wide diagrams no longer vanish.** Straight lines of a flowchart shrunk to the column could disappear.
+- **The copy button on a code block is readable.** Long lines ran through it.
 - **Alerts and quotes are more compact.** The blank line under an alert's title is a small gap, and the bar beside a quote is as long as its text.
 - **A file changed by another program is not missed.** When it changed while you had unsaved edits and you took those back, md-viewer went on showing the older text.
 - **GIF and WebP images show (#430, contributed by [@zvgelo](https://github.com/zvgelo)).** A GIF, animated or not, showed a warning sign and "No such file or directory": md-viewer's SVG loader is asked first and read egui's animation frame address (`picture.gif#0`) as a file name. WebP had no decoder at all. Both formats now show, animated ones playing.

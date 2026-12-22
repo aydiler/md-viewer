@@ -11,7 +11,17 @@ bin="$(realpath "$1")"
 shift
 cd "$(dirname "$0")/.."
 out="$PWD/screenshots"
-display=":${MDV_DISPLAY:-96}"
+# A display nobody uses: this moves windows and types into them.
+in_use() { [ -e "/tmp/.X11-unix/X$1" ] || [ -e "/tmp/.X$1-lock" ]; }
+number="${MDV_DISPLAY:-}"
+if [ -z "$number" ]; then
+    number=180
+    while in_use "$number"; do number=$((number + 1)); done
+elif in_use "$number"; then
+    echo "display :$number is in use; leave MDV_DISPLAY out to have a free one" >&2
+    exit 2
+fi
+display=":$number"
 home="$(mktemp -d)"
 notes="$home/documents/handbook"
 mkdir -p "$home/documents" "$home/data/md-viewer"
@@ -25,6 +35,7 @@ app=""
 stop() { [ -z "$app" ] || kill "$app" 2> /dev/null || true; kill "$server" 2> /dev/null || true; rm -rf "$home"; }
 trap stop EXIT
 sleep 1
+kill -0 "$server" 2> /dev/null || { echo "Xvfb did not start on $display" >&2; exit 2; }
 setxkbmap us
 
 key() { for k in "$@"; do xdotool key "$k"; sleep 0.25; done; }
@@ -63,7 +74,7 @@ RON
 
 search() { key ctrl+f; text tab; key Return; away; }
 view_menu() { click 172 28; }
-next_heading() { key ctrl+Down ctrl+Down ctrl+Down; away; }
+next_heading() { key ctrl+Down ctrl+Down; away; }
 split() { key ctrl+alt+e; sleep 0.5; away; }
 in_place() { key F2; key Down; key ctrl+End; key Return; text /; away; }
 quick_open() { key ctrl+p; text "ar"; away; }

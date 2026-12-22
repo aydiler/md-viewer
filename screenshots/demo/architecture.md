@@ -1,5 +1,7 @@
 # Architecture
 
+A file goes through the parser once. Each kind of block then has its own layout, and the window draws only what is in view, so a long document scrolls as easily as a short one.
+
 ## Pipeline
 
 ```mermaid
@@ -30,6 +32,15 @@ fn parse_headers(content: &str) -> Vec<Header> {
 }
 ```
 
+## Configuration
+
+```yaml
+# Window state
+window:
+  zoom: 1.0
+  look: paper
+```
+
 ## Render loop
 
 ```mermaid
@@ -38,13 +49,4 @@ sequenceDiagram
   App->>App: keep the place
   App->>Renderer: draw what is in view
   Renderer-->>App: where each block lies
-```
-
-## Configuration
-
-```yaml
-# Window state
-window:
-  zoom: 1.0
-  look: paper
 ```

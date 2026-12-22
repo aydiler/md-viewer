@@ -127,15 +127,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== starting Xvfb on :$DISPLAY_NUM =="
-# Kill only an Xvfb on *our* display, never every Xvfb on the machine:
-# this box runs a systemd user unit `xvfb99.service` (Restart=always),
-# and a blanket `pkill -9 Xvfb` takes it down on every guard run — which
-# is both rude and a source of races when two runs overlap. `pgrep -f`
-# is safe here because this pattern cannot match the script's own
-# command line.
-for pid in $(pgrep -f "Xvfb :$DISPLAY_NUM " 2>/dev/null); do
-    kill -9 "$pid" 2>/dev/null
-done
+# Never take over a display that is in use: other programs run on virtual
+# displays too, and this one kills its server and types into its windows.
+if xdpyinfo -display ":$DISPLAY_NUM" >/dev/null 2>&1; then
+    echo "error: display :$DISPLAY_NUM is in use; choose another with MDV_DISPLAY" >&2
+    exit 2
+fi
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
 # Redirect: a backgrounded process that inherits stdout holds the pipe open,
 # so `scripts/visual-regression.sh | tail` would hang forever waiting for EOF.

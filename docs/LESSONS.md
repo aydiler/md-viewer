@@ -606,6 +606,12 @@ let target_path = target_path.canonicalize()?;  // Resolves ../
 
 ## egui MCP / Virtual Display Testing
 
+### Keys sent right after a click can be lost
+**Context:** The typing guard failed on a busy machine with "no save held the typed text" (devlog 243)
+**Gotcha:** Keys that reach the app in the same frame as the click that focuses a text field are dropped, and one frame can take seconds (a 3 MB editor's first one under load). A fixed `sleep` after the click is not enough.
+**Fix:** Type a letter, wait until a save holds it, undo it, then start the test (`editor_ready`).
+**Files:** `scripts/typing-regression.sh`
+
 ### Wayland systems ignore DISPLAY env var
 **Context:** Testing egui apps on virtual X11 display (Xvfb)
 **Problem:** Setting `DISPLAY=:99` doesn't work on Wayland systems - app still opens on real screen

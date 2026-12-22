@@ -159,12 +159,12 @@ export DISPLAY=":$DISPLAY_NUM" WINIT_UNIX_BACKEND=x11 WAYLAND_DISPLAY=
 export XDG_DATA_HOME="$FIXTURE_DIR/data" XDG_CONFIG_HOME="$FIXTURE_DIR/config"
 
 echo "== starting Xvfb on :$DISPLAY_NUM =="
-# Kill only an Xvfb on *our* display, never every Xvfb on the machine (see
-# scroll-regression.sh). `pgrep -f` is safe: the pattern cannot match this
-# script's own command line.
-for pid in $(pgrep -f "Xvfb :$DISPLAY_NUM " 2>/dev/null); do
-    kill -9 "$pid" 2>/dev/null
-done
+# Never take over a display that is in use: other programs run on virtual
+# displays too, and this one kills its server and types into its windows.
+if xdpyinfo -display ":$DISPLAY_NUM" >/dev/null 2>&1; then
+    echo "error: display :$DISPLAY_NUM is in use; choose another with MDV_DISPLAY" >&2
+    exit 2
+fi
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
 # Redirected: a background process holding stdout would keep a pipe reading
 # this script's output open forever.
@@ -260,6 +260,34 @@ sys.exit(1)
 PY
 }
 
+# Click into the editor and wait until it takes keys, leaving the file as it was.
+editor_ready() {
+    local changed=0
+    for _ in $(seq 1 6); do
+        xdotool click 1
+        sleep 1
+        xdotool key x
+        for _ in $(seq 1 20); do
+            xdotool key ctrl+s
+            sleep 0.25
+            cmp -s "$ORIG" "$DOC" || { changed=1; break; }
+        done
+        [ "$changed" -eq 1 ] && break
+    done
+    if [ "$changed" -eq 0 ]; then
+        echo "error: the editor takes no keys after a click" >&2
+        return 2
+    fi
+    xdotool key ctrl+z
+    for _ in $(seq 1 60); do
+        xdotool key ctrl+s
+        sleep 0.25
+        cmp -s "$ORIG" "$DOC" && return 0
+    done
+    echo "error: undoing the test letter did not restore the file" >&2
+    return 2
+}
+
 # One scenario: mode key, cursor place. Prints the lag and sets LAG; returns
 # 0 within the limit, 1 over it or never saved, 3 when the saved text is
 # wrong, 2 on a harness problem.
@@ -271,8 +299,11 @@ run_scenario() {
     xdotool key "$mode_key"
     sleep 4
     # Into the editor: the left half of the content in both modes.
-    xdotool mousemove --sync 420 300 click 1
-    sleep 0.5
+    # Keys that reach the app in the same frame as the click are lost, and on
+    # a busy machine the first frame of a 3 MB editor takes seconds. So type a
+    # letter until a save holds it, take it back, and only then measure.
+    xdotool mousemove --sync 420 300
+    editor_ready || return 2
     if [ "$place" = top ]; then
         # Down moves by wrapped row: the fifth row is the first paragraph.
         xdotool key ctrl+Home

@@ -17,6 +17,8 @@ egui makes every row of a label a widget, so a link over three rows was three Ta
 
 Below `BOTH_SIDEBARS_MIN_WIDTH` (600 pt) both sidebars got about 80 points each. Now one is drawn, the one opened last (`outline_in_front`; the outline at start). Opening the covered one brings it to the front; closing one shows the other. The settings stay as they are, so a wider window shows both again.
 
+Still narrower, a sidebar left no column to read, and Split had three. Below `SIDEBAR_WINDOW_MIN_WIDTH` (500 pt, in Split 700; both sidebars in Split need 900) a sidebar shows only once it is opened in that window (`sidebar_asked`), not because it was on before (`size_up_window`).
+
 ## Alerts and quotes
 
 The blank line under an alert's title is a gap of 6 points, and the bar is as long as the text (`BLOCKQUOTE_BAR_INSET` 5 → 12).
@@ -26,3 +28,16 @@ The blank line under an alert's title is a gap of 6 points, and the bar is as lo
 - The window check depends on the fonts installed. With a small set (DejaVu only) it found the nameless link rows; on Windows a find bar whose "Invalid pattern" left no room for the field. In a narrow window that text is now "!", and "No matches" is "0".
 - To try a small font set: a `fonts.conf` naming one folder, in `FONTCONFIG_FILE`.
 - On Windows a tab holds the canonical path (`\\?\C:\…`), so tests that compare paths must use it.
+
+## From the second design review
+
+- Straight flowchart lines vanished when a wide diagram was shrunk to the column: the texture was sampled without mipmaps, so a thin line could fall between two samples. Diagrams now use them.
+- The copy button had the code running through it. It has an opaque ground.
+- A piece that starts with a space and has no room on its row started the next row with that space (`hide_first_space`).
+- The frame of a block being edited lost its left border in a narrow window: `with_clip_rect` only narrows a clip rect, so the frame has a painter of its own.
+
+## The display guards
+
+- They killed whatever server ran on their display and typed into its windows. They now refuse a display in use, and the README pictures pick a free one.
+- The typing guard failed on a busy machine with "no save held the typed text". Keys that reach the app in the same frame as the click into the editor are lost, and the first editor frame of a 3 MB document can take seconds then. v0.3.22 does the same. The guard now types a letter, waits until a save holds it, and takes it back before it measures.
+- Its limit of 0.8 s is for a machine that is not busy. Under load, compare two builds side by side with `MDV_TYPING_LIMIT=20`.
