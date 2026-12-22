@@ -2308,7 +2308,10 @@ impl CodeBlock {
                     let texture = ui.ctx().load_texture(
                         format!("mermaid_{}", result.hash),
                         rendered.image,
-                        egui::TextureOptions::LINEAR,
+                        // A wide diagram is drawn at a fraction of its size,
+                        // where plain sampling skips whole lines.
+                        egui::TextureOptions::LINEAR
+                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                     );
                     cache.mermaid_states.insert(
                         result.hash,

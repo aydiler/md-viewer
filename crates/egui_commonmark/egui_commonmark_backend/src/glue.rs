@@ -138,9 +138,12 @@ fn wrapped(ui: &Ui, job: &egui::text::LayoutJob, glue: &str) -> Option<(Pos2, Ar
     job.justify = false;
     job.sections[0].leading_space = width - ui.available_size_before_wrap().x;
     let pos = pos2(ui.max_rect().left(), ui.cursor().top());
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
-    if galley.rows.is_empty() {
-        return None;
+    let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+    if galley.rows.first()?.glyphs.is_empty() && job.text.starts_with(' ') {
+        // The space had no room beside the piece before it and would indent
+        // the next row. It stays in the text, too narrow to see.
+        hide_first_space(&mut job);
+        galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
     }
     if glue.is_empty() || job.text.is_empty() || job.text.ends_with(char::is_whitespace) {
         return Some((pos, galley));
@@ -172,6 +175,23 @@ fn wrapped(ui: &Ui, job: &egui::text::LayoutJob, glue: &str) -> Option<(Pos2, Ar
         }
     }
     Some((pos, galley))
+}
+
+/// Give the job's first character, a space, a section with next to no width.
+fn hide_first_space(job: &mut egui::text::LayoutJob) {
+    let first = &mut job.sections[0];
+    let mut space = first.clone();
+    space.format.font_id.size = 1.0;
+    space.format.extra_letter_spacing = 0.0;
+    if first.byte_range.end <= first.byte_range.start + 1 {
+        *first = space;
+        return;
+    }
+    let after = first.byte_range.start + 1;
+    space.byte_range.end = after;
+    first.byte_range.start = after;
+    first.leading_space = 0.0;
+    job.sections.insert(0, space);
 }
 
 #[cfg(test)]

@@ -14,11 +14,17 @@ fn collect(shape: &Shape, out: &mut Vec<(f32, f32, String)>) {
     match shape {
         Shape::Text(t) => {
             for row in &t.galley.rows {
-                if let Some(first) = row.glyphs.first() {
+                // Without the space hidden at a row's start.
+                let glyphs = || {
+                    row.glyphs
+                        .iter()
+                        .filter(|g| g.chr != ' ' || g.advance_width > 1.0)
+                };
+                if let Some(first) = glyphs().next() {
                     out.push((
                         t.pos.y + row.pos.y + first.pos.y,
                         t.pos.x + row.pos.x + first.pos.x,
-                        row.glyphs.iter().map(|g| g.chr).collect(),
+                        glyphs().map(|g| g.chr).collect(),
                     ));
                 }
             }
@@ -74,6 +80,10 @@ fn assert_stays(markdown: &str, plain: &str, run: &str) {
         assert!(
             !rows.iter().any(|row| row.trim_start().starts_with(run)),
             "{run:?} starts a row at {width}: {rows:#?}"
+        );
+        assert!(
+            rows.iter().all(|row| !row.starts_with(' ')),
+            "a row starts with a space at {width}: {rows:#?}"
         );
         let words = |text: &str| text.split_whitespace().collect::<String>();
         assert_eq!(words(&rows.concat()), words(plain), "at {width}");

@@ -241,6 +241,9 @@ fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
     };
     let stroke = egui::Stroke::new(1.3_f32, color);
     let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(14.0));
+    // A long line of code runs under the button: its own ground, the block's.
+    ui.painter()
+        .rect_filled(rect.expand(5.0), 0.0, ui.visuals().extreme_bg_color);
     let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
     let painter = ui.painter();
     if copied {
