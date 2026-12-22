@@ -207,6 +207,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     }),
     ("explorer in front", false, |b| {
         b.app.outline_in_front = false;
+        b.app.sidebar_asked = true;
     }),
     ("sidebars closed", false, |b| {
         b.app.show_explorer = false;

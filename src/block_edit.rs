@@ -784,8 +784,10 @@ impl Tab {
         let accent = ui.visuals().hyperlink_color.gamma_multiply(0.8);
         // In a narrow window the text starts at the pane's edge: the frame
         // reaches into the margin.
-        let clip = ui.clip_rect().expand2(egui::vec2(10.0, 0.0));
-        ui.painter().with_clip_rect(clip).rect_stroke(
+        // (`with_clip_rect` would only ever narrow the clip.)
+        let mut painter = ui.painter().clone();
+        painter.set_clip_rect(ui.clip_rect().expand2(egui::vec2(10.0, 0.0)));
+        painter.rect_stroke(
             gap.expand2(egui::vec2(9.0, 5.0)),
             6.0,
             egui::Stroke::new(1.0, accent),

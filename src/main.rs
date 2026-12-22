@@ -84,6 +84,8 @@ const SIDEBAR_MIN_WIDTH: f32 = 70.0;
 /// A narrower window draws one sidebar at a time: two left each 80 points
 /// (devlog 243).
 const BOTH_SIDEBARS_MIN_WIDTH: f32 = 600.0;
+/// A narrower window draws a sidebar only once the reader opens it there.
+const SIDEBAR_WINDOW_MIN_WIDTH: f32 = 500.0;
 const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 3.0;
 const EXPLORER_RIGHT_RESIZE_GUTTER: i8 = 12;
 const CONTENT_RIGHT_RESIZE_GUTTER: i8 = 10;
@@ -8170,6 +8172,10 @@ struct MarkdownApp {
     outline_in_front: bool,
     /// The window has room for one sidebar only; set each frame.
     one_sidebar: bool,
+    /// The window has no room for any, unless the reader opened one in it
+    /// (`sidebar_asked`); set each frame.
+    no_sidebar: bool,
+    sidebar_asked: bool,
     /// Whether the tab bar is shown (#208). The bar is still shown while the
     /// active tab is in Edit mode, because it holds the Preview|Edit toggle
     /// and the unsaved-changes marker.
@@ -8598,6 +8604,8 @@ impl MarkdownApp {
             show_outline,
             outline_in_front: true,
             one_sidebar: false,
+            no_sidebar: false,
+            sidebar_asked: false,
             show_tab_bar,
             code_line_numbers,
             click_to_edit: persisted.click_to_edit.unwrap_or(true),
@@ -9069,6 +9077,7 @@ impl MarkdownApp {
         self.file_explorer.set_root(path);
         self.show_explorer = true;
         self.outline_in_front = false;
+        self.sidebar_asked = true;
         if self.watch_enabled {
             self.start_watching();
         }
@@ -10808,26 +10817,50 @@ impl MarkdownApp {
         )
     }
 
+    /// How many sidebars a window `width` points wide has room for. Two
+    /// panes need more of it than one.
+    fn size_up_window(&mut self, width: f32) {
+        let split = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.view_mode == ViewMode::Split);
+        let both = if split {
+            900.0
+        } else {
+            BOTH_SIDEBARS_MIN_WIDTH
+        };
+        let any = if split {
+            700.0
+        } else {
+            SIDEBAR_WINDOW_MIN_WIDTH
+        };
+        self.one_sidebar = width < both;
+        self.sidebar_asked &= width < any;
+        self.no_sidebar = width < any && !self.sidebar_asked;
+    }
+
     /// The outline is on, but the explorer has the only room.
     fn outline_covered(&self) -> bool {
-        self.one_sidebar && self.show_explorer && !self.outline_in_front
+        self.no_sidebar || self.one_sidebar && self.show_explorer && !self.outline_in_front
     }
 
     /// The explorer is on, but the outline has the only room.
     fn explorer_covered(&self) -> bool {
-        self.one_sidebar && self.outline_shown() && self.outline_in_front
+        self.no_sidebar || self.one_sidebar && self.outline_shown() && self.outline_in_front
     }
 
     /// Open or close the outline; one the explorer covers comes to the front.
     fn toggle_outline(&mut self) {
         self.show_outline = !self.show_outline || self.outline_covered();
         self.outline_in_front = self.show_outline;
+        self.sidebar_asked = self.show_outline;
     }
 
     /// Open or close the explorer; one the outline covers comes to the front.
     fn toggle_explorer(&mut self) {
         self.show_explorer = !self.show_explorer || self.explorer_covered();
         self.outline_in_front = !self.show_explorer;
+        self.sidebar_asked = self.show_explorer;
     }
 
     /// The widest a sidebar is drawn this frame: `sidebar_cap` for the
@@ -15354,7 +15387,7 @@ impl eframe::App for MarkdownApp {
         // Menu bar
         // One row for the menus, the tabs, the status and the mode toggle; a
         // narrow window has the tabs and the toggle on a second (devlog 237).
-        self.one_sidebar = ctx.content_rect().width() < BOTH_SIDEBARS_MIN_WIDTH;
+        self.size_up_window(ctx.content_rect().width());
         let one_row = ctx.content_rect().width() >= ONE_ROW_MIN_WIDTH;
         let mut tab_to_close: Option<usize> = None;
         let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
@@ -26183,6 +26216,18 @@ mod tests {
         app.toggle_explorer();
         assert_eq!(drawn(&app), (false, true), "closed: the other shows");
         app.toggle_outline();
+        assert_eq!(drawn(&app), (false, false));
+        app.toggle_outline();
+        app.toggle_explorer();
+        app.size_up_window(1000.0);
+        assert_eq!(drawn(&app), (true, true));
+        app.size_up_window(420.0);
+        assert_eq!(drawn(&app), (false, false), "the document comes first");
+        app.toggle_outline();
+        app.size_up_window(420.0);
+        assert_eq!(drawn(&app), (false, true), "opened there");
+        app.toggle_outline();
+        app.size_up_window(420.0);
         assert_eq!(drawn(&app), (false, false));
     }
 
