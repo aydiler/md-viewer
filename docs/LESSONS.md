@@ -62,6 +62,16 @@ cache.add_link_hook("#section");
 - notify-debouncer-mini reports every change as `DebouncedEventKind::Any`: a create, a write and a remove look the same. To tell whether a file came or went, compare its existence now with what you listed (`FolderNotes::changed_by`). And the Explorer watches only the root and expanded folders, so nothing is reported from inside a collapsed folder. Reports that arrive while a background walk runs have no list to compare with yet: keep them and judge them when the walk lands (`PendingNoteWalk::changed`), or an agent saving the open note marks every walk stale.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/wikilinks.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/main.rs`, `docs/devlog/149-wikilinks.md`
 
+### Inline code keeps the body's font size
+**Context:** Monospace faces look larger than prose at the same size, so 0.92 em is tempting.
+**Problem:** The smaller label's baseline sits 1 pt above the words beside it (#46 again); `tests/inline_alignment.rs` fails.
+**Fix:** Keep `.code().size(selected_font_size)`; change the chip around it instead (devlog 237).
+
+### `with_layout` with a centred cross axis takes all the height left
+**Context:** A right-to-left row of buttons in a vertical panel.
+**Problem:** `ui.with_layout(Layout::right_to_left(Align::Center), ..)` centres the row in the rest of the panel and leaves no room below it.
+**Fix:** `ui.allocate_ui_with_layout(vec2(ui.available_width(), row_height), ..)`, or put it inside `ui.horizontal` (devlog 237).
+
 ### Line height not exposed by default
 **Context:** Wanted to set 1.5x line height for readability
 **Problem:** egui_commonmark doesn't expose `line_height` configuration despite egui's `TextFormat.line_height` existing

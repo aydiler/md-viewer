@@ -4,6 +4,9 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **A new look.** md-viewer now has one top bar, with the menus, the tabs, the document's folder and the Preview / Edit / Split switch in one row, calm neutral colours in light and dark, and its own icons in place of symbols and emoji. Documents read better: serif headings, tables with thin lines and a tinted header, checkboxes in place of the bullet beside them, rounded inline code and more air around the text. The find bar is a small card in the corner and no longer pushes the page down. A new install shows documents in a centred reading column; an existing one keeps the full width, and Ctrl+Shift+W switches. The default light code theme is now InspiredGitHub, which is easier to read; the old one, base16-ocean.light, is still under View → Code Theme.
+
 ### Fixed
 - **GIF and WebP images show (#430, contributed by [@zvgelo](https://github.com/zvgelo)).** A GIF, animated or not, showed a warning sign and "No such file or directory": md-viewer's SVG loader is asked first and read egui's animation frame address (`picture.gif#0`) as a file name. WebP had no decoder at all. Both formats now show, animated ones playing.
 - **Emoji in bold text show.** `**Done ✅**` drew a box where the emoji belongs, in paragraphs and table cells, while the same emoji in regular or italic text showed. The bold font was set up before the emoji fonts were added and never got them; it now has the same emoji and symbol fallbacks as regular text.
