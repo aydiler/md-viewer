@@ -16,7 +16,7 @@ md-viewer drew egui's default grey widgets around the document: three stacked ba
 - **Reading column**: 672 pt, the default for a new install. An existing one keeps Full Width (Ctrl+Shift+W switches). The editor uses the same column.
 - **Headings** in Source Serif 4 (a bundled subset, OFL), unless the reader picked a font family or another preset.
 - **Tables**: a rounded frame, thin lines, a tinted header, no stripes. **Task items**: the checkbox takes the bullet's place. **Inline code**: a rounded chip. **Code blocks**: more padding, no border.
-- **Find bar**: a card over the document's corner instead of a row that pushed everything down.
+- **Find bar**: a card over the document's corner instead of a row across the window. Where it reaches over the text column the document starts `FIND_BAR_ROOM` lower, since its first lines cannot be scrolled clear (`find_bar_covers_text`).
 - **Alerts**: drawn icons, and accents lightened on a dark page.
 - **Default light code theme**: InspiredGitHub instead of base16-ocean.light, whose colours are too pale on a light block.
 

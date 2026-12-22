@@ -167,6 +167,21 @@ const CONTENT_LEFT_MARGIN: i8 = 20;
 /// Empty space above a document, which scrolls away with it.
 const DOCUMENT_TOP_PADDING: f32 = 24.0;
 
+/// Room the document leaves above itself for a find bar that covers its column.
+const FIND_BAR_ROOM: f32 = 36.0;
+
+/// The find bar's inner width over a document area `document` points wide.
+fn find_bar_width(document: f32) -> f32 {
+    (document - 48.0).clamp(280.0, 430.0)
+}
+
+/// Whether the find bar, at the right edge of a pane `pane` points wide,
+/// reaches over the text column (`full`: the text fills the pane).
+fn find_bar_covers_text(pane: f32, full: bool) -> bool {
+    let (left, width) = editor_column(pane, full);
+    left + width > pane - find_bar_width(pane) - 20.0
+}
+
 /// The editor's left margin and text width in a pane `pane` points wide: the
 /// reading column's, or with `full` the pane's.
 fn editor_column(pane: f32, full: bool) -> (f32, f32) {
@@ -9871,7 +9886,7 @@ impl MarkdownApp {
         } else {
             ctx.content_rect()
         };
-        let width = (document.width() - 48.0).clamp(280.0, 430.0);
+        let width = find_bar_width(document.width());
         egui::Area::new(egui::Id::unique("search_bar"))
             .order(egui::Order::Middle)
             .pivot(egui::Align2::RIGHT_TOP)
@@ -11470,6 +11485,16 @@ impl MarkdownApp {
                 ..Default::default()
             })
             .show(ui, |ui| {
+                // Keep the document's first lines clear of the find bar where it
+                // reaches over them: at the top they cannot be scrolled away.
+                if self.search.is_open
+                    && find_bar_covers_text(
+                        ui.available_width(),
+                        self.full_width_content || tab.view_mode == ViewMode::Split,
+                    )
+                {
+                    ui.add_space(FIND_BAR_ROOM);
+                }
                 let content_rect = ui.available_rect_before_wrap();
 
                 // The renderer owns the ScrollArea now (via show_scrollable),
@@ -21228,6 +21253,14 @@ mod tests {
             eframe::get_value(&old_storage, APP_KEY).expect("pre-#208 state decodes");
         assert_eq!(old.show_tab_bar, None);
         assert!(old.show_tab_bar.unwrap_or(true));
+    }
+
+    #[test]
+    fn the_find_bar_takes_room_only_over_the_text() {
+        assert!(find_bar_covers_text(1000.0, false));
+        assert!(find_bar_covers_text(420.0, false));
+        assert!(!find_bar_covers_text(1700.0, false));
+        assert!(find_bar_covers_text(1700.0, true));
     }
 
     #[test]
