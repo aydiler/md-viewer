@@ -12,7 +12,7 @@ use crate::List;
 use egui_commonmark_backend_extended::elements::{
     blockquote, blockquote_frame, footnote_number, footnote_reference, heading_end_spacing,
     heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule,
-    ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
+    task_box_clicked, ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
 };
 use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece};
 use egui_commonmark_backend_extended::html_table::HtmlCell;
@@ -1277,15 +1277,18 @@ fn render_rtl_item(
     max_width: f32,
     options: &CommonMarkOptions,
 ) -> (Option<bool>, Option<RtlPlaced>) {
-    use egui_commonmark_backend_extended::elements::{paint_rtl_list_marker, ListMarkerKind};
+    use egui_commonmark_backend_extended::elements::{
+        paint_rtl_list_marker, task_box_clicked, ListMarkerKind,
+    };
     let mut block = block;
     // A bullet's place is the checkbox's, as left to right.
     let mut task_marker = None;
+    let mut task_source = None;
     if !options.mutable && matches!(kind, ListMarkerKind::Bullet | ListMarkerKind::BulletHollow) {
-        task_marker = block
-            .task
-            .take()
-            .map(|(done, _)| ListMarkerKind::Task(done));
+        task_marker = block.task.take().map(|(done, span)| {
+            task_source = Some((span.start, done));
+            ListMarkerKind::Task(done)
+        });
     }
     let kind = task_marker.as_ref().unwrap_or(kind);
     let mut text_right = rtl_item_text_right(ui, options, column_right, depth);
@@ -1349,7 +1352,14 @@ fn render_rtl_item(
         .first()
         .and_then(|row| row.glyphs.first())
         .map_or(0.0, |glyph| glyph.uv_rect.size.y);
-    paint_rtl_list_marker(ui, slot_left, kind, baseline_y, x_height, font);
+    let task_box = paint_rtl_list_marker(ui, slot_left, kind, baseline_y, x_height, font);
+    if let (true, Some(rect), Some((source, done))) =
+        (options.clickable_tasks, task_box, task_source)
+    {
+        if task_box_clicked(ui, rect, source, done) {
+            cache.click_task(source);
+        }
+    }
     (toggled, Some(placed))
 }
 
@@ -8573,7 +8583,11 @@ impl CommonMarkViewerInternal {
                     });
                 if let Some(block) = rtl_lead {
                     block.task = Some((checkbox, src_span));
-                } else if !options.mutable && self.list.mark_task(checkbox) {
+                } else if !options.mutable
+                    && self
+                        .list
+                        .mark_task(checkbox, options.clickable_tasks.then_some(src_span.start))
+                {
                     // Drawn in the bullet's place with the item's first text.
                 } else if options.mutable {
                     if ui
@@ -8586,7 +8600,18 @@ impl CommonMarkViewerInternal {
                         });
                     }
                 } else {
-                    ui.add(ImmutableCheckbox::without_text(&mut checkbox));
+                    let response = ui.add(ImmutableCheckbox::without_text(&mut checkbox));
+                    let mut rect = response.rect;
+                    rect.set_width(ui.spacing().icon_width);
+                    let rect = egui::Rect::from_center_size(
+                        rect.center(),
+                        egui::Vec2::splat(rect.width()),
+                    );
+                    if options.clickable_tasks
+                        && task_box_clicked(ui, rect, src_span.start, checkbox)
+                    {
+                        cache.click_task(src_span.start);
+                    }
                 }
             }
             pulldown_cmark::Event::InlineMath(tex) => {
@@ -8749,6 +8774,7 @@ impl CommonMarkViewerInternal {
                 self.inline_text_valign(ui),
             );
             let format = job.sections.first().map(|section| section.format.clone());
+            // A click on its checkbox is passed on at the item's end.
             self.list.flush_pending_markers(ui, format);
             // Pin the wrap width to the reading column explicitly instead of
             // trusting the ambient ui width: prose may never overflow the
@@ -9380,6 +9406,9 @@ impl CommonMarkViewerInternal {
                 // deferred marker with whatever line the content produced
                 // rather than leaving the reserved slot empty.
                 self.list.flush_pending_markers(ui, None);
+                if let Some(source) = self.list.take_clicked_task() {
+                    cache.click_task(source);
+                }
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
                 self.in_footnote = false;

@@ -122,7 +122,7 @@ pub fn paint_list_marker(
     slot: &ListMarkerSlot,
     kind: &ListMarkerKind,
     format: Option<&egui::TextFormat>,
-) {
+) -> Option<egui::Rect> {
     let (baseline_y, x_height) = first_line_baseline(ui, slot, format);
     let optical_centre_y = baseline_y - x_height / 2.0;
     let color = ui.visuals().strong_text_color();
@@ -145,11 +145,9 @@ pub fn paint_list_marker(
         ListMarkerKind::Task(checked) => {
             let size = (slot.raw * 0.75).round();
             let center = egui::pos2(slot.right_x - size * 0.5, optical_centre_y);
-            paint_task_box(
-                ui,
-                egui::Rect::from_center_size(center, Vec2::splat(size)),
-                *checked,
-            );
+            let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
+            paint_task_box(ui, rect, *checked);
+            return Some(rect);
         }
         ListMarkerKind::Number(number) => {
             // Ordered markers are glyphs, so they read as aligned when their
@@ -160,17 +158,41 @@ pub fn paint_list_marker(
                 .map(|f| f.font_id.clone())
                 .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
             let galley = ui.painter().layout_no_wrap(numbered, font, color);
-            let Some(row) = galley.rows.first() else {
-                return;
-            };
-            let Some(glyph) = row.glyphs.first() else {
-                return;
-            };
+            let row = galley.rows.first()?;
+            let glyph = row.glyphs.first()?;
             let baseline_offset = row.pos.y + glyph.pos.y;
             let pos = egui::pos2(slot.right_x - galley.size().x, baseline_y - baseline_offset);
             ui.painter().add(epaint::TextShape::new(pos, galley, color));
         }
     }
+    None
+}
+
+/// Let the checkbox painted at `rect` take clicks: `source` is where its
+/// marker starts in the text. Returns whether it was clicked.
+pub fn task_box_clicked(ui: &Ui, rect: egui::Rect, source: usize, checked: bool) -> bool {
+    // Measuring passes are invisible but still hit-tested.
+    if !ui.is_visible() {
+        return false;
+    }
+    let id = ui.scope_id().with(("task", source));
+    let response = ui.interact(rect.expand(4.0), id, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, "Task")
+    });
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.hovered() || response.has_focus() {
+        // On its own edge: the text is too near for a ring around it.
+        ui.painter().rect_stroke(
+            rect,
+            rect.width() * 0.25,
+            egui::Stroke::new(2.0_f32, ui.visuals().hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.clicked()
 }
 
 /// A rounded checkbox: an outline, or filled in the text's colour with the
@@ -258,7 +280,7 @@ pub fn paint_rtl_list_marker(
     baseline_y: f32,
     x_height: f32,
     font: egui::FontId,
-) {
+) -> Option<egui::Rect> {
     let raw = height_body(ui);
     let color = ui.visuals().strong_text_color();
     let centre_x = slot_left + list_marker_width(ui) / 2.0;
@@ -279,27 +301,22 @@ pub fn paint_rtl_list_marker(
         ListMarkerKind::Task(checked) => {
             let size = (raw * 0.75).round();
             let centre = egui::pos2(slot_left + size * 0.5, optical_centre_y);
-            paint_task_box(
-                ui,
-                egui::Rect::from_center_size(centre, Vec2::splat(size)),
-                *checked,
-            );
+            let rect = egui::Rect::from_center_size(centre, Vec2::splat(size));
+            paint_task_box(ui, rect, *checked);
+            return Some(rect);
         }
         ListMarkerKind::Number(number) => {
             let galley = ui
                 .painter()
                 .layout_no_wrap(format!(".{number}"), font, color);
-            let Some(row) = galley.rows.first() else {
-                return;
-            };
-            let Some(glyph) = row.glyphs.first() else {
-                return;
-            };
+            let row = galley.rows.first()?;
+            let glyph = row.glyphs.first()?;
             let baseline_offset = row.pos.y + glyph.pos.y;
             let pos = egui::pos2(slot_left, baseline_y - baseline_offset);
             ui.painter().add(epaint::TextShape::new(pos, galley, color));
         }
     }
+    None
 }
 
 /// Where the item text's first line will paint its baseline, and how tall a

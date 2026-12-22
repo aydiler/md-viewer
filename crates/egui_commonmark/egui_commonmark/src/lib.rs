@@ -83,7 +83,7 @@
 
 use egui::{self, Id};
 use egui_commonmark_backend_extended::elements::{
-    paint_list_marker, reserve_list_marker, ListMarkerKind, ListMarkerSlot,
+    paint_list_marker, reserve_list_marker, task_box_clicked, ListMarkerKind, ListMarkerSlot,
 };
 
 #[cfg(feature = "svg")]
@@ -379,6 +379,14 @@ impl<'f> CommonMarkViewer<'f> {
     /// it. None by default.
     pub fn top_padding(mut self, points: f32) -> Self {
         self.options.top_padding = points;
+        self
+    }
+
+    /// Let the checkboxes of task items take clicks. Off by default. The
+    /// viewer does not change the text: read the clicked marker's place from
+    /// [`CommonMarkCache::take_clicked_task`] after the pass, and change it.
+    pub fn clickable_tasks(mut self, enabled: bool) -> Self {
+        self.options.clickable_tasks = enabled;
         self
     }
 
@@ -813,6 +821,9 @@ pub(crate) struct List {
     /// Marker slots reserved by `start_item` but not painted yet, waiting for
     /// the item's first line to be laid out.
     pending_markers: Vec<(ListMarkerSlot, ListMarkerKind)>,
+    /// The source start of the pending checkbox, when it takes clicks.
+    pending_task: Option<usize>,
+    clicked_task: Option<usize>,
 }
 
 std::thread_local! {
@@ -836,6 +847,8 @@ impl List {
             items: vec![ListLevel { current_number }],
             has_list_begun: false,
             pending_markers: Vec::new(),
+            pending_task: None,
+            clicked_task: None,
         }
     }
 
@@ -854,6 +867,8 @@ impl List {
             ],
             has_list_begun: false,
             pending_markers: Vec::new(),
+            pending_task: None,
+            clicked_task: None,
         }
     }
 
@@ -977,10 +992,12 @@ impl List {
 
     /// Turn the item's bullet into a checkbox. `false` for a numbered item, or
     /// when no marker is outstanding: the box is then drawn beside it.
-    pub fn mark_task(&mut self, checked: bool) -> bool {
+    /// `source`, where the task's marker starts, makes the box take clicks.
+    pub fn mark_task(&mut self, checked: bool, source: Option<usize>) -> bool {
         match self.pending_markers.last_mut() {
             Some((_, kind @ (ListMarkerKind::Bullet | ListMarkerKind::BulletHollow))) => {
                 *kind = ListMarkerKind::Task(checked);
+                self.pending_task = source;
                 true
             }
             _ => false,
@@ -998,8 +1015,20 @@ impl List {
             return;
         }
         for (slot, kind) in self.pending_markers.drain(..) {
-            paint_list_marker(ui, &slot, &kind, format.as_ref());
+            let task = paint_list_marker(ui, &slot, &kind, format.as_ref());
+            if let (Some(rect), ListMarkerKind::Task(checked)) = (task, kind) {
+                if let Some(source) = self.pending_task.take() {
+                    if task_box_clicked(ui, rect, source, checked) {
+                        self.clicked_task = Some(source);
+                    }
+                }
+            }
         }
+    }
+
+    /// The marker of the task whose box was clicked, once.
+    pub fn take_clicked_task(&mut self) -> Option<usize> {
+        self.clicked_task.take()
     }
 
     pub fn end_level(&mut self, ui: &mut egui::Ui, insert_newline: bool) {

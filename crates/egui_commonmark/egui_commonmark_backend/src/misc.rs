@@ -119,6 +119,10 @@ pub struct CommonMarkOptions<'f> {
     /// 189). Off by default. The numbers are painted, not text: selecting the
     /// code or its copy button never includes them.
     pub code_line_numbers: bool,
+    /// Task items' checkboxes take clicks (devlog 239): the app reads the
+    /// clicked one from `CommonMarkCache::take_clicked_task` and changes the
+    /// text. Off by default.
+    pub clickable_tasks: bool,
     /// Empty space above the document's first block.
     pub top_padding: f32,
     /// The text colour of inline code (#389). `None` keeps the text's own
@@ -163,6 +167,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
+            .field("clickable_tasks", &self.clickable_tasks)
             .field("top_padding", &self.top_padding)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
@@ -200,6 +205,7 @@ impl Default for CommonMarkOptions<'_> {
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
+            clickable_tasks: false,
             top_padding: 0.0,
             inline_code_color: None,
         }
@@ -4019,6 +4025,9 @@ pub struct CommonMarkCache {
     /// Set when a footnote reference or a definition's number is clicked:
     /// the source byte to bring into view. Taken by the caller.
     footnote_jump: Option<usize>,
+    /// The source start of the task marker (`[ ]`) clicked, until the app
+    /// takes it.
+    clicked_task: Option<usize>,
     /// The hooked link the pointer was on, recorded while it is drawn and
     /// taken by the caller ([`CommonMarkCache::take_hovered_link`]).
     hovered_link: Option<String>,
@@ -4211,6 +4220,7 @@ impl Default for CommonMarkCache {
             footnotes: Default::default(),
             footnote_refs_used: HashMap::new(),
             footnote_jump: None,
+            clicked_task: None,
             hovered_link: None,
             link_preview: None,
             details_toggles: Vec::new(),
@@ -5030,6 +5040,18 @@ impl CommonMarkCache {
     /// `Some` once per click.
     pub fn take_footnote_jump(&mut self) -> Option<usize> {
         self.footnote_jump.take()
+    }
+
+    /// The task marker (`[ ]` or `[x]`) that starts at `source` was clicked.
+    #[doc(hidden)]
+    pub fn click_task(&mut self, source: usize) {
+        self.clicked_task = Some(source);
+    }
+
+    /// The source byte where the marker of the task item clicked starts,
+    /// with `clickable_tasks`. Returns `Some` once per click.
+    pub fn take_clicked_task(&mut self) -> Option<usize> {
+        self.clicked_task.take()
     }
 
     /// Record that the pointer is on the hooked link `destination`.
