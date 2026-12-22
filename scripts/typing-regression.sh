@@ -300,6 +300,8 @@ run_scenario() {
     t2=$(date +%s.%N)
     if [ "$saved" -ne 1 ]; then
         echo "    typed in $(elapsed "$t0" "$t1") s; no save held the typed text ${SAVE_TIMEOUT} s after the last key"
+        # Told apart: a lost key, or an app that took none.
+        content_ok | sed 's/^/    the file: /'
         kill_app
         return 1
     fi
