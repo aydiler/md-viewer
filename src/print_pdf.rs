@@ -224,6 +224,48 @@ pub fn export_pdf(
     export_pdf_via(input, out, browser, timeout, &std::env::temp_dir())
 }
 
+/// The regions whose standard paper is US Letter, as in glibc's locales.
+const LETTER_REGIONS: [&str; 16] = [
+    "US", "CA", "MX", "PH", "PR", "CL", "CO", "CR", "DO", "GT", "HN", "NI", "PA", "SV", "VE", "BZ",
+];
+
+/// The paper of the user's region as a CSS page size, from the locale
+/// variables `var` reads. Headless Chromium goes by the language alone, so an
+/// English desktop in Germany got US Letter: the settings that say where
+/// someone is come before `LANG`. `None` where no variable names a region
+/// (Windows, macOS): the browser's choice stays.
+fn paper_size(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let names = [
+        "LC_ALL",
+        "LC_PAPER",
+        "LC_MEASUREMENT",
+        "LC_MONETARY",
+        "LC_TIME",
+        "LANG",
+    ];
+    names.iter().find_map(|name| {
+        let locale = var(name)?;
+        let (_, region) = locale.split(['.', '@']).next()?.split_once('_')?;
+        Some(if LETTER_REGIONS.contains(&region) {
+            "letter"
+        } else {
+            "A4"
+        })
+    })
+}
+
+/// `page` with its paper size set.
+fn on_paper(page: String, paper: Option<&str>) -> String {
+    match paper {
+        Some(paper) => page.replacen(
+            "</style>",
+            &format!("@page {{ size: {paper}; }}\n</style>"),
+            1,
+        ),
+        None => page,
+    }
+}
+
 /// `export_pdf` with its temp files in `temp_dir`.
 fn export_pdf_via(
     input: &ExportInput,
@@ -234,8 +276,12 @@ fn export_pdf_via(
 ) -> Result<PathBuf, String> {
     let browser = browser.ok_or_else(|| NO_BROWSER_MESSAGE.to_owned())?;
     let page = TempPath(temp_path(temp_dir, "pdf", ".html"));
-    fs::write(&page.0, export_page(input, PageTarget::Pdf))
-        .map_err(|error| format!("Could not write {}: {error}", page.0.display()))?;
+    let paper = paper_size(|name| std::env::var(name).ok());
+    fs::write(
+        &page.0,
+        on_paper(export_page(input, PageTarget::Pdf), paper),
+    )
+    .map_err(|error| format!("Could not write {}: {error}", page.0.display()))?;
     let profile = TempPath(temp_path(temp_dir, "pdf-profile", ""));
     let pdf = TempPath(temp_path(temp_dir, "pdf", ".pdf"));
     run_browser(
@@ -625,6 +671,37 @@ mod tests {
         remove_old_print_pages(&dir, Duration::ZERO);
         assert!(!old.exists());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn the_paper_is_the_one_of_the_region() {
+        let paper = |vars: &[(&str, &str)]| {
+            paper_size(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert_eq!(paper(&[("LANG", "en_US.UTF-8")]), Some("letter"));
+        assert_eq!(paper(&[("LANG", "de_DE.UTF-8")]), Some("A4"));
+        assert_eq!(paper(&[("LANG", "de_DE@euro")]), Some("A4"));
+        // English menus, German formats.
+        let mixed = [("LANG", "en_US.UTF-8"), ("LC_TIME", "de_DE.UTF-8")];
+        assert_eq!(paper(&mixed), Some("A4"));
+        let chosen = [("LC_PAPER", "en_US.UTF-8"), ("LC_TIME", "de_DE.UTF-8")];
+        assert_eq!(paper(&chosen), Some("letter"));
+        // No region: the next setting decides, or the browser.
+        let plain = [("LC_ALL", "C.UTF-8"), ("LANG", "fr_FR.UTF-8")];
+        assert_eq!(paper(&plain), Some("A4"));
+        assert_eq!(paper(&[("LANG", "C")]), None);
+        assert_eq!(paper(&[]), None);
+
+        let page = "<style>\n</style><p></style>".to_owned();
+        assert_eq!(on_paper(page.clone(), None), page);
+        assert_eq!(
+            on_paper(page, Some("A4")),
+            "<style>\n@page { size: A4; }\n</style><p></style>"
+        );
     }
 
     #[test]

@@ -41,3 +41,7 @@ The blank line under an alert's title is a gap of 6 points, and the bar is as lo
 - They killed whatever server ran on their display and typed into its windows. They now refuse a display in use, and the README pictures pick a free one.
 - The typing guard failed on a busy machine with "no save held the typed text". Keys that reach the app in the same frame as the click into the editor are lost, and the first editor frame of a 3 MB document can take seconds then. v0.3.22 does the same. The guard now types a letter, waits until a save holds it, and takes it back before it measures.
 - Its limit of 0.8 s is for a machine that is not busy. Under load, compare two builds side by side with `MDV_TYPING_LIMIT=20`.
+
+## Paper size of a PDF
+
+Headless Chromium goes by the language alone, so an English desktop with German formats got US Letter. `paper_size` reads the region from `LC_ALL`, `LC_PAPER`, `LC_MEASUREMENT`, `LC_MONETARY`, `LC_TIME`, then `LANG`. Without a region the browser decides, as before. Print leaves the paper to the print dialog, which `@page` would lock.
