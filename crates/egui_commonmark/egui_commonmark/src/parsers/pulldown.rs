@@ -7832,8 +7832,20 @@ impl CommonMarkViewerInternal {
         }
         let left = ui.cursor().left();
         let width = (self.column_right - left).max(0.0);
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(width, gap.height), egui::Sense::hover());
+        let size = egui::vec2(width, gap.height);
+        let rect = if heading {
+            // In a child of its own, as `end_tag` draws a heading: egui
+            // centres such a child's row on the cursor's, which moves it up.
+            let place = ui.available_rect_before_wrap();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+                let at = ui.cursor().min;
+                ui.allocate_rect(egui::Rect::from_min_size(at, size), egui::Sense::hover())
+                    .rect
+            })
+            .inner
+        } else {
+            ui.allocate_exact_size(size, egui::Sense::hover()).0
+        };
         if ui.is_visible() {
             cache.set_block_gap_rect(Some(rect));
         }

@@ -162,6 +162,24 @@ fn a_gap_as_tall_as_its_paragraph_moves_nothing() {
 }
 
 #[test]
+fn a_gap_as_tall_as_a_heading_moves_nothing() {
+    let doc = "# Title\n\nFirst.\n\n## Part\n\nLast.\n";
+    let (_, _, all) = settled(doc, None);
+    for (source, text) in [(0, "Title"), (doc.find("##").unwrap(), "Part")] {
+        let was = find(&all, text);
+        let gap = BlockGap {
+            source,
+            height: was.height(),
+        };
+        let (_, cache, left) = settled(doc, Some(gap));
+        let rect = cache.block_gap_rect().unwrap();
+        assert!((rect.top() - was.top()).abs() < 1.0, "{rect:?} {was:?}");
+        let (was, is) = (find(&all, "Last"), find(&left, "Last"));
+        assert!((was.top() - is.top()).abs() < 1.0, "{was:?} {is:?}");
+    }
+}
+
+#[test]
 fn a_gap_that_opens_grows_and_closes_ends_as_a_fresh_layout_does() {
     let (ctx, mut cache, before) = settled(DOC, None);
     let source = DOC.find("- one").unwrap();
