@@ -764,18 +764,18 @@ fn rows_list(
                 // "All N" beside "Link" when the note has more mentions.
                 let all_label = (link.link.is_some() && !link.others.is_empty())
                     .then(|| format!("All {}", link.others.len() + 1));
-                let all_width = all_label.as_ref().map_or(0.0, |label| {
-                    ui.fonts_mut(|fonts| {
-                        fonts
-                            .layout_no_wrap(
-                                label.clone(),
-                                egui::TextStyle::Button.resolve(ui.style()),
-                                egui::Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x
-                    }) + 2.0 * ui.spacing().button_padding.x
-                });
+                let button_width = |label: &str| {
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let color = egui::Color32::PLACEHOLDER;
+                    let text = ui.fonts_mut(|fonts| {
+                        let galley = fonts.layout_no_wrap(label.to_owned(), font, color);
+                        galley.size().x
+                    });
+                    // Rounded up: a hair too little breaks the label.
+                    (text + 2.0 * ui.spacing().button_padding.x).ceil() + 1.0
+                };
+                let all_width = all_label.as_deref().map_or(0.0, button_width);
+                let link_width = button_width("Link").max(ui.spacing().interact_size.x);
                 // Only the buttons the row has room for, "All N" given up
                 // first (devlog 205); a row without them still opens the note.
                 // The row's first line also holds the button's padding and
@@ -792,7 +792,7 @@ fn rows_list(
                 });
                 let (show_link, show_all) = row_buttons(
                     ui.available_width() - 2.0 * ui.spacing().button_padding.x - line_width,
-                    ui.spacing().interact_size.x,
+                    link_width,
                     all_label.as_ref().map(|_| all_width),
                 );
                 let show_link = show_link && link.link.is_some();
@@ -800,7 +800,7 @@ fn rows_list(
                 // The room the buttons take at the end of the row's first
                 // line, which the note's name stops short of (devlog 204).
                 let reserved = if show_link {
-                    ui.spacing().interact_size.x
+                    link_width
                         + LINK_BUTTON_INSET
                         + BUTTON_GAP
                         + all_label.as_ref().map_or(0.0, |_| all_width + BUTTON_GAP)
@@ -810,7 +810,8 @@ fn rows_list(
                 let response = ui
                     .add(
                         egui::Button::selectable(false, row_job(ui, link, reserved))
-                            .wrap_mode(egui::TextWrapMode::Wrap),
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .min_size(egui::vec2(ui.available_width(), 0.0)),
                     )
                     .on_hover_text(format!("{}:{}", link.shown, link.line_number));
                 if response.clicked() {
@@ -821,17 +822,14 @@ fn rows_list(
                     }));
                 }
                 if let Some(mention) = link.link.as_ref().filter(|_| show_link) {
-                    // At the list's right edge on the row's first line, put
-                    // after the row so it takes the click there.
+                    // At the row's right end on its first line, put after
+                    // the row so it takes the click there.
                     let button = egui::Button::new("Link").small();
-                    let size = egui::vec2(
-                        ui.spacing().interact_size.x,
-                        ui.text_style_height(&egui::TextStyle::Button) + 2.0,
-                    );
+                    let size = egui::vec2(link_width, BUTTON_HEIGHT);
                     let rect = egui::Rect::from_min_size(
                         egui::pos2(
-                            ui.max_rect().right() - size.x - LINK_BUTTON_INSET,
-                            response.rect.top(),
+                            response.rect.right() - size.x - LINK_BUTTON_INSET,
+                            response.rect.top() + ui.spacing().button_padding.y,
                         ),
                         size,
                     );
@@ -874,8 +872,10 @@ fn rows_list(
     clicked
 }
 
-/// How far "Link" sits from the list's right edge.
+/// How far "Link" sits from the row's right edge.
 const LINK_BUTTON_INSET: f32 = 6.0;
+/// The height of the row's buttons, and of its first line beside them.
+const BUTTON_HEIGHT: f32 = 24.0;
 /// The space between the row's buttons, and before the first of them.
 const BUTTON_GAP: f32 = 4.0;
 
@@ -945,12 +945,14 @@ fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJ
         Cow::Borrowed(link.name.as_str())
     };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&name, 0.0, format(&body, visuals.text_color()));
-    job.append(
-        &format!("{line}\n"),
-        0.0,
-        format(&body, visuals.weak_text_color()),
-    );
+    // As high as the buttons beside it.
+    let first = |color| egui::TextFormat {
+        line_height: (reserved > 0.0).then_some(BUTTON_HEIGHT),
+        valign: egui::Align::Center,
+        ..format(&body, color)
+    };
+    job.append(&name, 0.0, first(visuals.text_color()));
+    job.append(&format!("{line}\n"), 0.0, first(visuals.weak_text_color()));
     let mark = link.mark.clone();
     job.append(
         &link.excerpt[..mark.start],

@@ -14419,6 +14419,14 @@ fn dialog(
             });
         });
         ui.add_space(4.0);
+        // A colour picker or menu open in it takes Esc first. A modal
+        // dialog answers Esc itself.
+        if !modal
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            *open = false;
+        }
         add_contents(ui);
     });
 }
@@ -26547,6 +26555,21 @@ mod tests {
             assert_eq!(tab.edit_top.map(|(byte, _)| byte), Some(0), "{mode:?}");
             let _ = fs::remove_dir_all(document.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn esc_closes_the_fonts_and_the_colors_dialog() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, _) = editing_app("esc-dialogs", "Text\n");
+        app.show_font_dialog = true;
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.show_font_dialog);
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(!app.show_font_dialog);
+        app.show_color_settings_dialog = true;
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(!app.show_color_settings_dialog);
     }
 
     #[test]

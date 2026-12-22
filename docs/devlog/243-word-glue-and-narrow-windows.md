@@ -45,3 +45,12 @@ The blank line under an alert's title is a gap of 6 points, and the bar is as lo
 ## Paper size of a PDF
 
 Headless Chromium goes by the language alone, so an English desktop with German formats got US Letter. `paper_size` reads the region from `LC_ALL`, `LC_PAPER`, `LC_MEASUREMENT`, `LC_MONETARY`, `LC_TIME`, then `LANG`. Without a region the browser decides, as before. Print leaves the paper to the print dialog, which `@page` would lock.
+
+## Trying every feature by hand
+
+The features the tests only cover in pieces were used in a real window: on X11, and on Wayland in weston inside an Xvfb, with a private D-Bus session and a stand-in portal (file dialogs, light or dark). Found:
+
+- "Link" beside a mention had `interact_size.x` as its width, less than its text since the redesign's padding. It is measured now, 24 pt high and inside its row; the window check has a "mentions" screen.
+- Esc did not close Fonts and Colors.
+- **Dropping a file does nothing on Wayland.** winit 0.30 handles drops on X11, Windows and macOS only. Not new; the README says so now.
+- Chromium aborts when its temp folder's path is too long for a socket (about 100 characters), so a PDF export under such a `TMPDIR` fails with an error.

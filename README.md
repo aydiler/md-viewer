@@ -108,7 +108,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 ![Split mode](screenshots/split.png)
 
 ### Usability
-- **Drag and Drop** - Drop markdown files onto the window to open
+- **Drag and Drop** - Drop markdown files onto the window to open (not in a Wayland session yet)
 - **Native Dialogs** - System file and folder picker integration
 - **Welcome Page & Recent Files** - Open files or folders from the idle screen and reopen recent documents
 - **Session Persistence** - Remembers open tabs, theme, zoom, and sidebar state

@@ -62,7 +62,11 @@ impl Bench {
             .unwrap();
         fs::write(folder.join("list.md"), "# Checklist\n\nSee [[plan]].\n").unwrap();
         fs::write(folder.join(format!("{LONG}.md")), "# Long\n\nopen\n").unwrap();
-        fs::write(folder.join("archive/old.md"), "# Old\n\nopen\n").unwrap();
+        fs::write(
+            folder.join("archive/old.md"),
+            "# Old\n\nAfter the spring launch, open. Spring launch!\n",
+        )
+        .unwrap();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -209,6 +213,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.app.outline_in_front = false;
         b.app.sidebar_asked = true;
     }),
+    ("mentions", false, |b| b.click("Unlinked mentions (1)")),
     ("sidebars closed", false, |b| {
         b.app.show_explorer = false;
         b.app.show_outline = false;

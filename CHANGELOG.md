@@ -20,6 +20,8 @@ All notable changes to markdown-viewer will be documented in this file.
 
 ### Fixed
 - **Punctuation stays with its word.** A comma or full stop after bold, crossed-out or code text, a link or a web address could land at the start of the next line.
+- **The Link button beside an unlinked mention is readable.** Its text broke into "Lin" and "k".
+- **Esc closes the Fonts and Colors windows.**
 - **A PDF gets the paper of your region.** With English menus and German formats, Export as PDF made US Letter pages; it is A4 now.
 - **A link over several lines is one Tab stop**, not one for each line.
 - **A narrow window has room for the text.** With both side panels open in a window under 600 points wide, each was too narrow to read. The one you opened last now shows alone; a wider window shows both again. In a very small window neither shows until you open it.
