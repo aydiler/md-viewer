@@ -690,14 +690,18 @@ impl BacklinksState {
         let mut clicked = None;
         egui::CollapsingHeader::new(header_text(ui, title))
             .id_salt("backlinks")
+            .icon(crate::icons::disclosure)
             .default_open(true)
             .show(ui, |ui| {
                 let Some(results) = results else {
-                    ui.weak("Searching…");
+                    ui.weak(egui::RichText::new("Searching…").text_style(egui::TextStyle::Button));
                     return;
                 };
                 if results.links.is_empty() {
-                    ui.weak("No notes link here");
+                    ui.weak(
+                        egui::RichText::new("No notes link here")
+                            .text_style(egui::TextStyle::Button),
+                    );
                     return;
                 }
                 clicked = rows_list(ui, "backlinks_list", &results.links, false);
@@ -709,6 +713,7 @@ impl BacklinksState {
                 ui,
                 format!("Unlinked mentions ({})", results.mentions.len()),
             ))
+            .icon(crate::icons::disclosure)
             .id_salt("unlinked_mentions")
             .default_open(false)
             .show(ui, |ui| {
@@ -779,7 +784,7 @@ fn rows_list(
                     fonts
                         .layout_no_wrap(
                             format!("  {}", link.line_number),
-                            egui::TextStyle::Body.resolve(ui.style()),
+                            egui::TextStyle::Button.resolve(ui.style()),
                             egui::Color32::PLACEHOLDER,
                         )
                         .size()
@@ -916,7 +921,7 @@ fn fit_name<'a>(name: &'a str, max_width: f32, width_of: impl Fn(&str) -> f32) -
 fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJob {
     let style = ui.style();
     let visuals = ui.visuals();
-    let body = egui::TextStyle::Body.resolve(style);
+    let body = egui::TextStyle::Button.resolve(style);
     let small = egui::TextStyle::Small.resolve(style);
     let format = |font_id: &egui::FontId, color| egui::TextFormat {
         font_id: font_id.clone(),

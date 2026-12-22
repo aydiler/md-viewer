@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use egui::{FontData, FontDefinitions, FontFamily};
-use egui_commonmark_extended::STRONG_FONT_FAMILY;
+use egui_commonmark_extended::{HEADING_FONT_FAMILY, STRONG_FONT_FAMILY};
 use fontique::{
     Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily,
     Script, SourceCache, SourceKind,
@@ -984,6 +984,43 @@ fn install_emoji_fonts(definitions: &mut FontDefinitions, include_color: bool) {
 /// (ttf-dejavu 2.37). License in `THIRD_PARTY_NOTICES`.
 const UI_SYMBOL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-UiSymbols.ttf");
 
+/// Source Serif 4 at weight 440 and optical size 32, for headings: Latin,
+/// Greek and Cyrillic with common punctuation. Made from Google Fonts'
+/// variable font with:
+///
+/// ```text
+/// fonttools varLib.instancer SourceSerif4[opsz,wght].ttf wght=440 opsz=32 -o inst.ttf
+/// pyftsubset inst.ttf --no-hinting --layout-features=kern,mark,mkmk,ccmp,locl \
+///   --output-file=assets/fonts/SourceSerif4-Headings.ttf \
+///   --unicodes=U+0020-007E,U+00A0-024F,U+0300-036F,U+0370-03FF,U+0400-052F,\
+///   U+1E00-1EFF,U+2010-2027,U+2030-203A,U+20AC,U+2122,U+2212,U+2248,U+2260,U+2264,U+2265
+/// ```
+///
+/// License in `THIRD_PARTY_NOTICES`.
+const HEADING_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Headings.ttf");
+
+/// Register the headings' family: the bundled serif ahead of the document's
+/// own chain, or that chain alone when the user picked a family or a preset
+/// that emulates another viewer (devlog 237). Registered always, since egui
+/// panics on an unknown family.
+fn install_heading_font_family(definitions: &mut FontDefinitions, serif: bool) {
+    let mut chain = definitions
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if serif {
+        definitions.font_data.insert(
+            "HeadingSerif".to_owned(),
+            FontData::from_static(HEADING_FONT_BYTES).into(),
+        );
+        chain.insert(0, "HeadingSerif".to_owned());
+    }
+    definitions
+        .families
+        .insert(FontFamily::Name(HEADING_FONT_FAMILY.into()), chain);
+}
+
 /// Install the faces md-viewer bundles as last-resort fallbacks: the emoji
 /// faces, then the UI symbol face. Appended last, so any installed font and
 /// the bundled emoji face still draw a character they have.
@@ -1079,6 +1116,10 @@ impl FontLoader {
             )
         };
         install_bundled_fallbacks(&mut definitions, full);
+        install_heading_font_family(
+            &mut definitions,
+            preferred_family.is_none() && preset == FontPreset::Current,
+        );
         if installed.is_empty() {
             log::warn!("No suitable system font fallbacks found; using egui defaults.");
         } else {
@@ -1313,6 +1354,7 @@ mod tests {
             install_preset_mono_font(&mut collection, &mut source_cache, &mut definitions, mono);
         }
         install_bundled_fallbacks(&mut definitions, true);
+        install_heading_font_family(&mut definitions, preset == FontPreset::Current);
         definitions
     }
 
@@ -1332,6 +1374,7 @@ mod tests {
                 FontFamily::Proportional,
                 FontFamily::Monospace,
                 FontFamily::Name(STRONG_FONT_FAMILY.into()),
+                FontFamily::Name(HEADING_FONT_FAMILY.into()),
             ] {
                 assert_eq!(
                     full.families.get(&family),
@@ -1933,7 +1976,7 @@ mod tests {
         symbols.sort_unstable();
         symbols.dedup();
         assert!(
-            symbols.contains(&'\u{229E}'),
+            symbols.contains(&'\u{2713}'),
             "scan found no UI symbols: {symbols:?}"
         );
 

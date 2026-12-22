@@ -20,6 +20,7 @@ use egui_commonmark_extended::{
     header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
     ScrollAnchor, ScrollAnchorStatus,
 };
+use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
 use regex::Regex;
@@ -34,11 +35,13 @@ mod export_html;
 mod fold_memory;
 mod folder_search;
 mod heading_slug;
+mod icons;
 mod link_preview;
 mod print_pdf;
 mod reload_diff;
 mod system_fonts;
 mod system_theme;
+mod theme;
 mod url_fetch;
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
@@ -46,7 +49,7 @@ use system_fonts::{
 };
 
 #[cfg(feature = "mcp")]
-use egui_mcp_bridge::{McpBridge, McpUiExt};
+use egui_mcp_bridge::McpBridge;
 
 const APP_KEY: &str = "md-viewer-state";
 
@@ -63,12 +66,12 @@ fn next_watcher_retry(current: u32) -> Option<u32> {
 }
 
 // Optimal widths for initial window sizing (based on typography research)
-// Content: 600px optimal for 55-75 CPL readability
+// Content: 672px, about 80 characters a line at the 16px body size
 // Explorer: 200px default with 16px inner margins
 // Outline: 200px default with 8px inner margins
 // Plus ~16px for panel separators
-const CONTENT_OPTIMAL_WIDTH: f32 = 600.0;
-const EXPLORER_DEFAULT_WIDTH: f32 = 216.0; // 200 + 16 margins
+const CONTENT_OPTIMAL_WIDTH: f32 = 672.0;
+const EXPLORER_DEFAULT_WIDTH: f32 = 208.0;
 const OUTLINE_DEFAULT_WIDTH: f32 = 208.0; // 200 + 8 margins
 const PANEL_SEPARATORS: f32 = 16.0;
 const OPTIMAL_WINDOW_HEIGHT: f32 = 750.0;
@@ -158,6 +161,74 @@ fn content_default_width(full_width_content: bool) -> Option<usize> {
     }
 }
 
+/// The document's left margin; a heading's fold toggle fits in it.
+const CONTENT_LEFT_MARGIN: i8 = 20;
+
+/// Empty space above a document, which scrolls away with it.
+const DOCUMENT_TOP_PADDING: f32 = 24.0;
+
+/// The editor's left margin and text width in a pane `pane` points wide: the
+/// reading column's, or with `full` the pane's.
+fn editor_column(pane: f32, full: bool) -> (f32, f32) {
+    /// Keeps the text clear of the scrollbar.
+    const RIGHT: f32 = 16.0;
+    let room = (pane - RIGHT).max(1.0);
+    let column = content_default_width(full).map_or(f32::INFINITY, |width| width as f32);
+    let width = room.min(column);
+    (((pane - width) * 0.5).clamp(0.0, room - width), width)
+}
+
+/// `path` with leading folders replaced by "…" until `fits` takes it; its last
+/// part always stays.
+fn shorten_path_start(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    let separator = |c: char| c == '/' || c == '\\';
+    if fits(path) {
+        return path.to_owned();
+    }
+    let mut rest = path;
+    while let Some(at) = rest.char_indices().skip(1).find(|&(_, c)| separator(c)) {
+        rest = &rest[at.0..];
+        let short = format!("…{rest}");
+        if fits(&short) || !rest.chars().skip(1).any(separator) {
+            return short;
+        }
+    }
+    rest.to_owned()
+}
+
+/// A row of Quick Open or Search in Folder. The selected one is what Enter
+/// opens, so it takes the selection's colour, not the quiet fill of a tab.
+fn palette_row(ui: &egui::Ui, selected: bool, job: egui::text::LayoutJob) -> egui::Button<'static> {
+    let row = egui::Button::selectable(selected, job);
+    if selected {
+        row.fill(ui.visuals().selection.bg_fill)
+    } else {
+        row
+    }
+}
+
+/// A path in the top bar, small and quiet, shortened from its start to
+/// `max_width`; the whole of it on hover.
+fn path_label(ui: &mut egui::Ui, path: &str, full: &str, max_width: f32) -> egui::Response {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let shown = shorten_path_start(path, |text| width(text) <= max_width);
+    let text = egui::RichText::new(shown)
+        .small()
+        .color(ui.visuals().weak_text_color());
+    ui.scope(|ui| {
+        ui.set_max_width(max_width);
+        ui.add(egui::Label::new(text).truncate())
+    })
+    .inner
+    .on_hover_text(full)
+}
+
 /// Points scrolled per mouse-wheel line: 2x egui's native default, the
 /// per-click distance md-viewer has always had (see `MarkdownApp::new`).
 const WHEEL_LINE_SCROLL_SPEED: f32 = 80.0;
@@ -180,6 +251,15 @@ impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for ChromeButto
         let mut style: egui::widget_style::ButtonStyle =
             egui::theme::StyleProvider::style(&mut self.0, args);
         style.atom_layout.text_style.font_id = egui::TextStyle::Button.resolve(args.style);
+        // A selected tab, row or toggle is a neutral fill, not the colour of
+        // selected text (devlog 237).
+        if args.has_class(&egui::Button::CLASS_SELECTED) {
+            style.atom_layout.frame.fill = theme::selected_fill(&args.style.visuals);
+        }
+        // Under the pointer the fill changes; the outline is a divider's.
+        if args.state == egui::widget_style::WidgetState::Hovered {
+            style.atom_layout.frame.stroke.color = egui::Color32::TRANSPARENT;
+        }
         style
     }
 }
@@ -244,85 +324,6 @@ fn explorer_row_height(ui: &egui::Ui) -> f32 {
     let body = ui.text_style_height(&egui::TextStyle::Body);
     let button = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * spacing.button_padding.y;
     spacing.interact_size.y.max(body).max(button)
-}
-
-/// Draw a small vector "document" icon (page with folded corner) for file
-/// rows in the explorer. Pure painter drawing — no font or emoji involved.
-fn paint_file_icon(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let stroke = egui::Stroke::new(1.2_f32, ui.visuals().weak_text_color());
-    let body = egui::Rect::from_min_max(
-        rect.left_top() + egui::vec2(2.0, 1.0),
-        rect.right_bottom() - egui::vec2(2.0, 1.0),
-    );
-    let fold = body.width() * 0.3;
-    // Page outline: top edge stops at the fold, then a diagonal to the right.
-    painter.line_segment(
-        [
-            egui::pos2(body.right_top().x - fold, body.top()),
-            body.left_top(),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(body.right_top().x - fold, body.top()),
-            body.right_top() + egui::vec2(0.0, fold),
-        ],
-        stroke,
-    );
-    painter.line_segment([body.left_top(), body.left_bottom()], stroke);
-    painter.line_segment([body.left_bottom(), body.right_bottom()], stroke);
-    painter.line_segment(
-        [
-            body.right_bottom(),
-            body.right_top() + egui::vec2(0.0, fold),
-        ],
-        stroke,
-    );
-}
-
-/// Draw a small vector folder icon for directory rows in the explorer.
-/// An expanded folder is drawn slightly open (raised tab, lighter fill).
-fn paint_folder_icon(ui: &mut egui::Ui, size: f32, expanded: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let visuals = ui.visuals();
-    let stroke = egui::Stroke::new(1.2_f32, visuals.weak_text_color());
-    let fill = if expanded {
-        visuals.extreme_bg_color
-    } else {
-        visuals.faint_bg_color
-    };
-    let tab_w = rect.width() * 0.5;
-    let tab_h = rect.height() * 0.25;
-    let body_top = rect.top() + tab_h;
-    // Tab (only spans the left half, like a real folder).
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            rect.left_top() + egui::vec2(1.0, 1.0),
-            egui::pos2(rect.left() + tab_w, body_top + 1.0),
-        ),
-        2.0,
-        fill,
-    );
-    painter.rect_stroke(
-        egui::Rect::from_min_max(
-            rect.left_top() + egui::vec2(1.0, 1.0),
-            egui::pos2(rect.left() + tab_w, body_top + 1.0),
-        ),
-        2.0,
-        stroke,
-        egui::StrokeKind::Middle,
-    );
-    // Body.
-    let body = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0, body_top),
-        rect.right_bottom() - egui::vec2(1.0, 1.0),
-    );
-    painter.rect_filled(body, 2.0, fill);
-    painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
 }
 
 /// Check whether the desktop portal exposes the interface used by rfd's
@@ -958,9 +959,97 @@ fn format_relative_time(epoch_secs: u64, now: u64) -> String {
     }
 }
 
+/// Below this window width the tabs have a row of their own (devlog 237).
+const ONE_ROW_MIN_WIDTH: f32 = 1000.0;
+
+/// A tab in the strip: its label, the dot of a reload it has not shown yet
+/// and its close button. Returns the tab's response and the close button's.
+fn tab_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    changed: bool,
+) -> (egui::Response, egui::Response) {
+    const HEIGHT: f32 = 26.0;
+    const PAD: f32 = 10.0;
+    const CLOSE: f32 = 18.0;
+    const DOT: f32 = 10.0;
+    const MAX_TEXT: f32 = 220.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(MAX_TEXT);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let dot = if changed { DOT } else { 0.0 };
+    let width = PAD + galley.size().x + dot + 4.0 + CLOSE + 4.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::click());
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 4.0 - CLOSE * 0.5, rect.center().y),
+        egui::Vec2::splat(CLOSE),
+    );
+    // After the tab, so it takes the click there.
+    let close = ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {label}"))
+    });
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let hovered = response.hovered() || close.hovered();
+        if active {
+            ui.painter()
+                .rect_filled(rect, 6.0, theme::selected_fill(visuals));
+        } else if hovered {
+            ui.painter()
+                .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        let text_pos = egui::pos2(rect.left() + PAD, rect.center().y - galley.size().y * 0.5);
+        let text_end = text_pos.x + galley.size().x;
+        let color = if active || hovered {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        ui.painter().galley(text_pos, galley, color);
+        if changed {
+            ui.painter().circle_filled(
+                egui::pos2(text_end + DOT * 0.5 + 1.0, rect.center().y),
+                3.0,
+                change_dot_color(visuals),
+            );
+        }
+        if active || hovered || close.has_focus() {
+            if close.hovered() {
+                ui.painter()
+                    .rect_filled(close_rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+            }
+            icons::paint(
+                ui.painter(),
+                close_rect.shrink(2.0),
+                Icon::Close,
+                if close.hovered() {
+                    visuals.strong_text_color()
+                } else {
+                    visuals.weak_text_color()
+                },
+            );
+        }
+        if response.has_focus() {
+            icons::paint_focus_ring(ui, rect);
+        } else if close.has_focus() {
+            icons::paint_focus_ring(ui, close_rect);
+        }
+    }
+    (response, close)
+}
+
 /// The tab bar shows when the user has not hidden it (#208), and always while
-/// the active tab is in Edit mode: the bar carries the Preview|Edit toggle,
-/// the unsaved-changes marker and the save confirmation.
+/// the active tab is in Edit mode: in a narrow window the bar carries the
+/// Preview|Edit toggle, the unsaved-changes marker and the save confirmation.
+/// A window with one row for all has them there either way (devlog 237).
 fn tab_bar_visible(show_tab_bar: bool, active_tab_editing: bool) -> bool {
     show_tab_bar || active_tab_editing
 }
@@ -978,7 +1067,7 @@ struct PersistedState {
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
     /// The code colour theme in dark and light mode (devlog 197): a bundled
-    /// syntect theme or a `.tmTheme` file's stem. `None` is base16-ocean.
+    /// syntect theme or a `.tmTheme` file's stem. `None` is the default.
     code_theme_dark: Option<String>,
     code_theme_light: Option<String>,
     full_width_content: Option<bool>,
@@ -3787,7 +3876,7 @@ fn toggled_view_mode(current: ViewMode, mode: ViewMode) -> ViewMode {
 
 /// The gap between Split mode's panes, with the divider in its middle. The
 /// whole gap is the divider's handle (devlog 216).
-const SPLIT_PANE_GAP: f32 = 16.0;
+const SPLIT_PANE_GAP: f32 = 24.0;
 
 /// The editor's share of Split mode's panes until the divider is dragged,
 /// and after a double-click on it (devlog 216).
@@ -8064,8 +8153,10 @@ struct MarkdownApp {
     /// Whether the last explorer watch set was cut to the budget, so the
     /// warning is logged once when it starts rather than on every reconcile.
     explorer_watches_cut: bool,
-    // Tab being hovered for close button
-    hovered_tab: Option<usize>,
+    /// The Explorer lists a folder, so its rows have a chevron column.
+    explorer_has_folders: bool,
+    /// The tab last scrolled into view in the tab strip.
+    revealed_tab: Option<egui::Id>,
     // File explorer state
     file_explorer: FileExplorer,
     show_explorer: bool,
@@ -8191,7 +8282,11 @@ impl MarkdownApp {
             // both builds produce an identical state map across x, so this
             // removes the oscillation rather than moving it out of view.
             // `scripts/hover-stability.sh` is that measurement.
+            style.spacing.scroll.bar_width = 6.0;
             style.spacing.scroll.floating_width = style.spacing.scroll.bar_width;
+            // A quiet handle, stronger under the pointer (devlog 237).
+            style.spacing.scroll.active_handle_opacity = 0.25;
+            style.spacing.scroll.interact_handle_opacity = 0.6;
             style.url_in_tooltip = true;
             use egui::{FontId, TextStyle};
             style
@@ -8215,10 +8310,11 @@ impl MarkdownApp {
             style.interaction.resize_grab_radius_side = SIDEBAR_RESIZE_GRAB_RADIUS;
 
             // egui 0.37 enlarged the default button padding (4,1 -> 8,2) and
-            // widget height (18 -> 20). Keep 0.33's compact chrome
-            // (devlog 089).
-            style.spacing.button_padding = egui::vec2(4.0, 1.0);
-            style.spacing.interact_size.y = 18.0;
+            // widget height (18 -> 20). Devlog 089 kept 0.33's sizes; since
+            // the redesign (devlog 237) rows and buttons have more room.
+            style.spacing.button_padding = egui::vec2(8.0, 3.0);
+            style.spacing.interact_size.y = 24.0;
+            style.spacing.menu_margin = egui::Margin::same(6);
         });
         cc.egui_ctx
             .replace_widget_theme(ChromeButtonStyle(egui::theme::DefaultStyle));
@@ -8240,7 +8336,11 @@ impl MarkdownApp {
         );
         // A custom theme chosen last time is read before code needs it.
         code_themes.rescan();
-        let full_width_content = persisted.full_width_content.unwrap_or(true);
+        // The reading column, except for an install that has used Full
+        // Width, the default until devlog 237.
+        let full_width_content = persisted
+            .full_width_content
+            .unwrap_or(persisted.dark_mode.is_some());
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
             .highlight_color
@@ -8428,7 +8528,8 @@ impl MarkdownApp {
             watched_paths: HashSet::new(),
             watched_explorer_dirs: HashSet::new(),
             explorer_watches_cut: false,
-            hovered_tab: None,
+            explorer_has_folders: false,
+            revealed_tab: None,
             file_explorer,
             show_explorer,
             explorer_width,
@@ -9749,7 +9850,7 @@ impl MarkdownApp {
     }
 
     /// Outcome of rendering the find bar (consumed after panel renders, before global input handler runs)
-    fn render_search_bar(&mut self, ui: &mut egui::Ui) -> SearchBarOutcome {
+    fn render_search_bar(&mut self, ctx: &egui::Context) -> SearchBarOutcome {
         let mut outcome = SearchBarOutcome::default();
         if !self.search.is_open {
             return outcome;
@@ -9763,130 +9864,170 @@ impl MarkdownApp {
             .unwrap_or(0);
         let active_idx = self.search.active_match_index;
 
-        egui::Panel::top("search_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut text_edit = egui::TextEdit::singleline(&mut self.search.query)
-                    .id(input_id)
-                    .hint_text("Find in document")
-                    .desired_width(280.0);
-                if self.search.pattern_error.is_some() {
-                    text_edit = text_edit.text_color(ui.visuals().error_fg_color);
-                }
-                let response = ui.add(text_edit);
+        // A card over the document's top right corner: opening it moves
+        // nothing (devlog 237).
+        let document = if self.document_rect.is_positive() {
+            self.document_rect
+        } else {
+            ctx.content_rect()
+        };
+        let width = (document.width() - 48.0).clamp(280.0, 430.0);
+        egui::Area::new(egui::Id::unique("search_bar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(document.right_top() + egui::vec2(-20.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // From the right, so the field takes the room left.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = icons::button(ui, Icon::Close, "Close")
+                                .on_hover_text("Close (Esc)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Close",
+                                "button",
+                                &close_btn,
+                                None,
+                            );
+                            if close_btn.clicked() {
+                                outcome.close_requested = true;
+                            }
 
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Input", "textbox", &response, None);
+                            let next_btn = ui
+                                .add_enabled_ui(total_matches > 0, |ui| {
+                                    icons::button(ui, Icon::Down, "Next match")
+                                })
+                                .inner
+                                .on_hover_text("Next match (Enter / ↓)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Next",
+                                "button",
+                                &next_btn,
+                                None,
+                            );
+                            if next_btn.clicked() {
+                                outcome.next_clicked = true;
+                            }
 
-                if self.search.focus_requested {
-                    response.request_focus();
-                    self.search.focus_requested = false;
-                }
+                            let prev_btn = ui
+                                .add_enabled_ui(total_matches > 0, |ui| {
+                                    icons::button(ui, Icon::Up, "Previous match")
+                                })
+                                .inner
+                                .on_hover_text("Previous match (Shift+Enter / ↑)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Previous",
+                                "button",
+                                &prev_btn,
+                                None,
+                            );
+                            if prev_btn.clicked() {
+                                outcome.prev_clicked = true;
+                            }
 
-                ui.add_space(8.0);
+                            let label_text = if self.search.query.is_empty() {
+                                String::new()
+                            } else if self.search.pattern_error.is_some() {
+                                "Invalid pattern".to_string()
+                            } else if total_matches == 0 {
+                                "No matches".to_string()
+                            } else {
+                                format!("{} / {}", active_idx + 1, total_matches)
+                            };
+                            let label_color = if self.search.pattern_error.is_some() {
+                                ui.visuals().error_fg_color
+                            } else if total_matches == 0 {
+                                ui.visuals().warn_fg_color
+                            } else {
+                                ui.style().visuals.weak_text_color()
+                            };
+                            let mut label_response = ui
+                                .label(egui::RichText::new(&label_text).color(label_color).small());
+                            if let Some(error) = &self.search.pattern_error {
+                                label_response = label_response.on_hover_text(error);
+                            }
 
-                // Match case, whole word, regex (devlog 187).
-                for (on, label, hover, name) in [
-                    (
-                        &mut self.search.case_sensitive,
-                        "Aa",
-                        "Match case (Alt+C)",
-                        "Search: Match Case",
-                    ),
-                    (
-                        &mut self.search.whole_word,
-                        "ab",
-                        "Whole word (Alt+W)",
-                        "Search: Whole Word",
-                    ),
-                    (
-                        &mut self.search.regex,
-                        ".*",
-                        "Regular expression (Alt+R)",
-                        "Search: Regex",
-                    ),
-                ] {
-                    let toggle = ui
-                        .selectable_label(*on, egui::RichText::new(label).monospace())
-                        .on_hover_text(hover);
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        name,
-                        "checkbox",
-                        &toggle,
-                        Some(if *on { "checked" } else { "unchecked" }),
-                    );
-                    #[cfg(not(feature = "mcp"))]
-                    let _ = name;
-                    if toggle.clicked() {
-                        *on = !*on;
-                    }
-                }
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Match Count",
+                                "label",
+                                &label_response,
+                                Some(&label_text),
+                            );
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = label_response;
 
-                ui.add_space(8.0);
+                            ui.add_space(4.0);
+                            // Match case, whole word, regex (devlog 187).
+                            for (on, label, hover, name) in [
+                                (
+                                    &mut self.search.regex,
+                                    ".*",
+                                    "Regular expression (Alt+R)",
+                                    "Search: Regex",
+                                ),
+                                (
+                                    &mut self.search.whole_word,
+                                    "ab",
+                                    "Whole word (Alt+W)",
+                                    "Search: Whole Word",
+                                ),
+                                (
+                                    &mut self.search.case_sensitive,
+                                    "Aa",
+                                    "Match case (Alt+C)",
+                                    "Search: Match Case",
+                                ),
+                            ] {
+                                let toggle = ui
+                                    .selectable_label(*on, egui::RichText::new(label).monospace())
+                                    .on_hover_text(hover);
+                                #[cfg(feature = "mcp")]
+                                self.mcp_bridge.register_widget(
+                                    name,
+                                    "checkbox",
+                                    &toggle,
+                                    Some(if *on { "checked" } else { "unchecked" }),
+                                );
+                                #[cfg(not(feature = "mcp"))]
+                                let _ = name;
+                                if toggle.clicked() {
+                                    *on = !*on;
+                                }
+                            }
 
-                let label_text = if self.search.query.is_empty() {
-                    String::new()
-                } else if self.search.pattern_error.is_some() {
-                    "Invalid pattern".to_string()
-                } else if total_matches == 0 {
-                    "0 matches".to_string()
-                } else {
-                    format!("{} / {}", active_idx + 1, total_matches)
-                };
-                let label_color = if self.search.pattern_error.is_some() {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.style().visuals.weak_text_color()
-                };
-                let mut label_response =
-                    ui.label(egui::RichText::new(&label_text).color(label_color).small());
-                if let Some(error) = &self.search.pattern_error {
-                    label_response = label_response.on_hover_text(error);
-                }
+                            ui.add_space(4.0);
+                            let mut text_edit = egui::TextEdit::singleline(&mut self.search.query)
+                                .id(input_id)
+                                .hint_text("Find in document")
+                                .frame(egui::Frame::NONE)
+                                .desired_width(ui.available_width() - 6.0);
+                            if self.search.pattern_error.is_some() {
+                                text_edit = text_edit.text_color(ui.visuals().error_fg_color);
+                            }
+                            let response = ui.add(text_edit);
 
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge.register_widget(
-                    "Search: Match Count",
-                    "label",
-                    &label_response,
-                    Some(&label_text),
-                );
-                #[cfg(not(feature = "mcp"))]
-                let _ = label_response;
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Input",
+                                "textbox",
+                                &response,
+                                None,
+                            );
 
-                ui.add_space(4.0);
-                let prev_btn = ui
-                    .add_enabled(total_matches > 0, egui::Button::new("↑").small())
-                    .on_hover_text("Previous match (Shift+Enter / ↑)");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Previous", "button", &prev_btn, None);
-                if prev_btn.clicked() {
-                    outcome.prev_clicked = true;
-                }
-
-                let next_btn = ui
-                    .add_enabled(total_matches > 0, egui::Button::new("↓").small())
-                    .on_hover_text("Next match (Enter / ↓)");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Next", "button", &next_btn, None);
-                if next_btn.clicked() {
-                    outcome.next_clicked = true;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close_btn = ui.small_button("✕").on_hover_text("Close (Esc)");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge
-                        .register_widget("Search: Close", "button", &close_btn, None);
-                    if close_btn.clicked() {
-                        outcome.close_requested = true;
-                    }
+                            if self.search.focus_requested {
+                                response.request_focus();
+                                self.search.focus_requested = false;
+                            }
+                        });
+                    });
                 });
             });
-        });
 
         outcome
     }
@@ -10155,6 +10296,101 @@ impl MarkdownApp {
             .map(|tab| tab.path.clone())
     }
 
+    /// The active tab's mode, Preview | Edit | Split, its unsaved-changes dot
+    /// and the save confirmation, for a right-to-left row. Standard input and
+    /// web documents are read-only, so they have none.
+    fn render_mode_toggle(&mut self, ui: &mut egui::Ui) {
+        // Collect widget data for MCP registration (name, widget_type, rect, value)
+        #[cfg(feature = "mcp")]
+        let mut widget_data: Vec<(String, &'static str, egui::Rect, Option<String>)> = Vec::new();
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .filter(|tab| !tab.is_virtual())
+        else {
+            return;
+        };
+        let mut switch_mode: Option<ViewMode> = None;
+        egui::Frame::NONE
+            .fill(theme::track_fill(ui.visuals()))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 1.0);
+                    // Added in Split, Edit, Preview order so the
+                    // right-to-left layout renders
+                    // [Preview|Edit|Split] (devlog 213).
+                    for (label, mode, hint) in [
+                        (
+                            "Split",
+                            ViewMode::Split,
+                            "Edit beside the preview (Ctrl+Alt+E)",
+                        ),
+                        ("Edit", ViewMode::Edit, "Edit the Markdown (Ctrl+E)"),
+                        ("Preview", ViewMode::Preview, "Read the document"),
+                    ] {
+                        let active = tab.view_mode == mode;
+                        let text_color = if active {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let mut button =
+                            egui::Button::new(egui::RichText::new(label).small().color(text_color))
+                                .corner_radius(5);
+                        if active {
+                            button = button.fill(theme::raised_fill(ui.visuals()));
+                        }
+                        let response = ui.add(button).on_hover_text(hint);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, label)
+                        });
+                        #[cfg(feature = "mcp")]
+                        widget_data.push((
+                            format!("View Mode: {label}"),
+                            "button",
+                            response.rect,
+                            Some(if active { "active" } else { "inactive" }.to_string()),
+                        ));
+                        if response.clicked() && !active {
+                            switch_mode = Some(mode);
+                        }
+                    }
+                });
+            });
+        if let Some(mode) = switch_mode {
+            tab.set_view_mode(mode);
+        }
+        if tab.has_unsaved_edits() {
+            ui.label(
+                egui::RichText::new("●")
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            )
+            .on_hover_text("Unsaved changes — press Ctrl+S to save");
+        }
+        if let Some((ok, at)) = tab.save_flash {
+            if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
+                let (label, color) = if ok {
+                    ("Saved ✓", change_dot_color(ui.visuals()))
+                } else {
+                    ("Save failed", ui.visuals().error_fg_color)
+                };
+                ui.label(egui::RichText::new(label).small().color(color));
+            } else {
+                tab.save_flash = None;
+            }
+        }
+        #[cfg(feature = "mcp")]
+        for (name, widget_type, rect, value) in widget_data {
+            self.mcp_bridge
+                .register_widget_rect(&name, widget_type, rect, value.as_deref());
+        }
+    }
+
     /// Render the custom tab bar
     fn render_tab_bar(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let mut tab_to_close: Option<usize> = None;
@@ -10199,50 +10435,42 @@ impl MarkdownApp {
             .collect();
 
         let tab_count = tab_info.len();
-        let hovered_tab = self.hovered_tab;
 
         // Collect widget data for MCP registration (name, widget_type, rect, value)
         #[cfg(feature = "mcp")]
         let mut widget_data: Vec<(String, &'static str, egui::Rect, Option<String>)> = Vec::new();
 
+        // A tab that became the active one is scrolled into view.
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let reveal = active_id != self.revealed_tab;
+        self.revealed_tab = active_id;
+
         ui.horizontal(|ui| {
-            // Scrollable tab area
+            // Scrollable tab area, less the room of the + button.
             egui::ScrollArea::horizontal()
-                .max_width(ui.available_width() - 30.0)
+                .id_salt("tabs")
+                .max_width((ui.available_width() - icons::BUTTON_SIZE - 8.0).max(0.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
                         for (idx, (title, is_active, changed)) in tab_info.iter().enumerate() {
-                            let is_hovered = hovered_tab == Some(idx);
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = title;
+                            let hover = if *changed {
+                                format!("{}\nChanged since you last looked", paths[idx])
+                            } else {
+                                paths[idx].clone()
+                            };
+                            let (response, close_btn) =
+                                tab_button(ui, &labels[idx], *is_active, *changed);
+                            let response = response.on_hover_text(hover);
+                            if *is_active && reveal {
+                                response.scroll_to_me(None);
+                            }
 
-                            // Tab frame
-                            let tab_response = ui.horizontal(|ui| {
-                                // Tab button
-                                let text = egui::RichText::new(&labels[idx]);
-                                let text = if *is_active { text.strong() } else { text };
-
-                                let mut response = ui.selectable_label(*is_active, text);
-                                if labels[idx] != *title {
-                                    response = response.on_hover_text(&paths[idx]);
-                                }
-
-                                // A reload changed it while another tab was
-                                // shown (devlog 170).
-                                if *changed {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(6.0, response.rect.height()),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        dot.center(),
-                                        3.0,
-                                        change_dot_color(ui.visuals()),
-                                    );
-                                    response =
-                                        response.on_hover_text("Changed since you last looked");
-                                }
-
-                                // Collect tab widget data for MCP
-                                #[cfg(feature = "mcp")]
+                            // Collect tab widget data for MCP
+                            #[cfg(feature = "mcp")]
+                            {
                                 widget_data.push((
                                     format!("Tab: {}", title),
                                     "tab",
@@ -10255,95 +10483,72 @@ impl MarkdownApp {
                                         "".to_string()
                                     }),
                                 ));
-
-                                if response.clicked() {
-                                    new_active = Some(idx);
-                                }
-
-                                // Middle-click to close
-                                if response.middle_clicked() {
-                                    tab_to_close = Some(idx);
-                                }
-
-                                // Close button (show on hover or active)
-                                if *is_active || is_hovered {
-                                    let close_btn = ui.small_button("×");
-
-                                    // Collect close button widget data for MCP
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        format!("Close Tab: {}", title),
-                                        "button",
-                                        close_btn.rect,
-                                        None,
-                                    ));
-
-                                    if close_btn.clicked() {
-                                        tab_to_close = Some(idx);
-                                    }
-                                }
-
-                                // Context menu
-                                response.context_menu(|ui| {
-                                    if ui.button("Close").clicked() {
-                                        tab_to_close = Some(idx);
-                                        ui.close();
-                                    }
-                                    if tab_count > 1 && ui.button("Close Others").clicked() {
-                                        close_others = Some(idx);
-                                        ui.close();
-                                    }
-                                    // Only while the menu is open, so the
-                                    // file is looked up then, not each frame.
-                                    if let Some(path) =
-                                        files[idx].as_ref().filter(|path| path.exists())
-                                    {
-                                        ui.separator();
-                                        if ui.button("Copy Path").clicked() {
-                                            ui.ctx().copy_text(path.display().to_string());
-                                            ui.close();
-                                        }
-                                        if ui.button("Copy File URI").clicked() {
-                                            ui.ctx().copy_text(desktop_launch::file_uri(path));
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Open in Editor").clicked() {
-                                            path_action =
-                                                Some((TabPathAction::OpenInEditor, path.clone()));
-                                            ui.close();
-                                        }
-                                        if ui.button("Reveal in Folder").clicked() {
-                                            path_action =
-                                                Some((TabPathAction::RevealInFolder, path.clone()));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-
-                                response
-                            });
-
-                            // Track hover state
-                            if tab_response.response.hovered() {
-                                self.hovered_tab = Some(idx);
+                                widget_data.push((
+                                    format!("Close Tab: {}", title),
+                                    "button",
+                                    close_btn.rect,
+                                    None,
+                                ));
                             }
 
-                            ui.separator();
+                            if response.clicked() {
+                                new_active = Some(idx);
+                            }
+                            // The × or a middle click closes it.
+                            if close_btn.clicked()
+                                || response.middle_clicked()
+                                || close_btn.middle_clicked()
+                            {
+                                tab_to_close = Some(idx);
+                            }
+
+                            // Context menu
+                            response.context_menu(|ui| {
+                                if ui.button("Close").clicked() {
+                                    tab_to_close = Some(idx);
+                                    ui.close();
+                                }
+                                if tab_count > 1 && ui.button("Close Others").clicked() {
+                                    close_others = Some(idx);
+                                    ui.close();
+                                }
+                                // Only while the menu is open, so the
+                                // file is looked up then, not each frame.
+                                if let Some(path) = files[idx].as_ref().filter(|path| path.exists())
+                                {
+                                    ui.separator();
+                                    if ui.button("Copy Path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy File URI").clicked() {
+                                        ui.ctx().copy_text(desktop_launch::file_uri(path));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open in Editor").clicked() {
+                                        path_action =
+                                            Some((TabPathAction::OpenInEditor, path.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Reveal in Folder").clicked() {
+                                        path_action =
+                                            Some((TabPathAction::RevealInFolder, path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     });
                 });
 
             // Placeholder hint when no document is open (the welcome page is showing)
             if tab_count == 0 {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("No file open").weak());
-                ui.add_space(4.0);
+                ui.label(egui::RichText::new("No file open").small().weak());
             }
 
             // Opening a file is what creates a new tab; there is no empty-tab state.
-            let new_tab_btn = ui
-                .button("+")
+            let new_tab_btn = icons::button(ui, Icon::Plus, "Open File in New Tab")
                 .on_hover_text("Open File in New Tab... (Ctrl+T)");
 
             // Collect the open-file action for MCP.
@@ -10357,93 +10562,6 @@ impl MarkdownApp {
 
             if new_tab_btn.clicked() {
                 self.open_file_dialog();
-            }
-
-            // Preview|Edit segmented toggle for the active tab, right-aligned
-            // in the tab bar (DSH-better-sidebar editor-header placement).
-            // Borderless on purpose: the tab bar strip already carries a
-            // border, so only the filled active segment provides the frame.
-            // Standard input and web documents are read-only, so they have
-            // no toggle.
-            if let Some(tab) = self
-                .tabs
-                .get_mut(self.active_tab)
-                .filter(|tab| !tab.is_virtual())
-            {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut switch_mode: Option<ViewMode> = None;
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.set_min_height(ui.text_style_height(&egui::TextStyle::Small));
-                            ui.horizontal(|ui| {
-                                // Added in Split, Edit, Preview order so the
-                                // right-to-left layout renders
-                                // [Preview|Edit|Split] (devlog 213).
-                                for (label, mode) in [
-                                    ("Split", ViewMode::Split),
-                                    ("Edit", ViewMode::Edit),
-                                    ("Preview", ViewMode::Preview),
-                                ] {
-                                    let active = tab.view_mode == mode;
-                                    let text_color = if active {
-                                        ui.visuals().text_color()
-                                    } else {
-                                        ui.visuals().weak_text_color()
-                                    };
-                                    let response = ui.add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label).small().color(text_color),
-                                        )
-                                        .fill(if active {
-                                            ui.visuals().widgets.inactive.weak_bg_fill
-                                        } else {
-                                            egui::Color32::TRANSPARENT
-                                        })
-                                        .corner_radius(egui::CornerRadius::same(4)),
-                                    );
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        format!("View Mode: {label}"),
-                                        "button",
-                                        response.rect,
-                                        Some(
-                                            if active { "active" } else { "inactive" }.to_string(),
-                                        ),
-                                    ));
-                                    if response.clicked() && !active {
-                                        switch_mode = Some(mode);
-                                    }
-                                }
-                            });
-                        });
-                    if let Some(mode) = switch_mode {
-                        tab.set_view_mode(mode);
-                    }
-                    if tab.content != tab.saved_content {
-                        ui.label(
-                            egui::RichText::new("●")
-                                .small()
-                                .color(ui.visuals().warn_fg_color),
-                        )
-                        .on_hover_text("Unsaved changes — press Ctrl+S to save");
-                    }
-                    if let Some((ok, at)) = tab.save_flash {
-                        if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
-                            let (label, color) = if ok {
-                                ("Saved ✓", egui::Color32::from_rgb(90, 200, 120))
-                            } else {
-                                ("Save failed", ui.visuals().error_fg_color)
-                            };
-                            ui.label(egui::RichText::new(label).small().color(color));
-                        } else {
-                            tab.save_flash = None;
-                        }
-                    }
-                });
             }
         });
 
@@ -10572,12 +10690,14 @@ impl MarkdownApp {
         let panel = sizing
             .size(egui::Panel::right("outline").resizable(true))
             .frame(
-                egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
-                    left: 8,
-                    right: 0,
-                    top: 8,
-                    bottom: 0,
-                }),
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(theme::side_fill(&ctx.global_style().visuals))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 8,
+                        bottom: 0,
+                    }),
             )
             .show(ui, |ui| {
                 // No headings: the panel holds "Linked from" alone, from the
@@ -10599,6 +10719,7 @@ impl MarkdownApp {
                 if !bookmark_labels.is_empty() {
                     egui::CollapsingHeader::new(format!("Bookmarks ({})", bookmark_labels.len()))
                         .id_salt("outline-bookmarks")
+                        .icon(icons::disclosure)
                         .default_open(true)
                         .show(ui, |ui| {
                             for (index, label) in bookmark_labels.iter().enumerate() {
@@ -10625,50 +10746,74 @@ impl MarkdownApp {
                         });
                     ui.separator();
                 }
-                // Expand/Collapse All buttons (only if there are nested headers)
+                // The title and, when headings nest, Expand and Collapse All:
+                // in one row, or below the title and wrapped where a capped
+                // outline is narrower than that. A right panel's overflowing
+                // content shifts its rect into the document, which then
+                // covers it (devlog 148).
                 let has_nested = any_header_has_children(&tab.outline_headers);
-                if has_nested {
-                    // Wrapped: a capped outline can be narrower than the row,
-                    // and a right panel's overflowing content shifts its rect
-                    // into the document, which then covers it (devlog 148).
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(6.0);
-                        let expand_btn = ui.small_button("Expand All");
-
-                        // Collect Expand All button for MCP
-                        #[cfg(feature = "mcp")]
-                        widget_data.push((
-                            "Outline: Expand All".to_string(),
-                            "button",
-                            expand_btn.rect,
-                            None,
-                        ));
-
-                        if expand_btn.clicked() {
-                            tab.collapsed_headers.clear();
-                        }
-
-                        let collapse_btn = ui.small_button("Collapse All");
-
-                        // Collect Collapse All button for MCP
-                        #[cfg(feature = "mcp")]
-                        widget_data.push((
-                            "Outline: Collapse All".to_string(),
-                            "button",
-                            collapse_btn.rect,
-                            None,
-                        ));
-
-                        if collapse_btn.clicked() {
-                            for i in 0..tab.outline_headers.len() {
-                                if header_has_children(&tab.outline_headers, i) {
-                                    tab.collapsed_headers.insert(i);
-                                }
+                let title = egui::RichText::new("Outline")
+                    .text_style(egui::TextStyle::Button)
+                    .strong();
+                let title = egui::Label::new(title).truncate().selectable(false);
+                let mut fold_buttons = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if !has_nested {
+                        return;
+                    }
+                    let collapse_btn =
+                        icons::button(ui, Icon::CollapseAll, "Collapse all headings")
+                            .on_hover_text("Collapse all");
+                    #[cfg(feature = "mcp")]
+                    widget_data.push((
+                        "Outline: Collapse All".to_string(),
+                        "button",
+                        collapse_btn.rect,
+                        None,
+                    ));
+                    if collapse_btn.clicked() {
+                        for i in 0..tab.outline_headers.len() {
+                            if header_has_children(&tab.outline_headers, i) {
+                                tab.collapsed_headers.insert(i);
                             }
                         }
+                    }
+                    let expand_btn = icons::button(ui, Icon::ExpandAll, "Expand all headings")
+                        .on_hover_text("Expand all");
+                    #[cfg(feature = "mcp")]
+                    widget_data.push((
+                        "Outline: Expand All".to_string(),
+                        "button",
+                        expand_btn.rect,
+                        None,
+                    ));
+                    if expand_btn.clicked() {
+                        tab.collapsed_headers.clear();
+                    }
+                };
+                if ui.available_width() >= 2.0 * icons::BUTTON_SIZE + 56.0 {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(icons::BUTTON_SIZE);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            fold_buttons(ui);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(title);
+                                },
+                            );
+                        });
                     });
-                    ui.separator();
+                } else {
+                    ui.add(title);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            fold_buttons(ui)
+                        });
+                    });
                 }
+                ui.add_space(4.0);
                 // Pre-compute the visible header indices (skip those hidden
                 // by collapsed ancestors). This lets us virtualize via
                 // show_rows, paying O(visible-on-screen) instead of
@@ -10678,11 +10823,9 @@ impl MarkdownApp {
                 let visible_indices =
                     visible_header_indices(&tab.outline_headers, &tab.collapsed_headers);
                 let show_fold_indicators = any_header_has_children(&tab.outline_headers);
-                // Row height: fold indicator is 20px tall, fold-indicator-less
-                // rows fall back to the standard interact_size which is
-                // typically 18–20px anyway. A small fudge keeps neighboring
-                // rows from clipping into each other.
-                let row_height = ui.spacing().interact_size.y.max(20.0);
+                // Every row is drawn exactly this tall, as `show_rows` needs.
+                let row_height = explorer_row_height(ui);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 // The row of the active heading, or of the collapsed ancestor
                 // hiding it (devlog 145). Positions belong to the preview, so
                 // Edit mode highlights nothing.
@@ -10786,131 +10929,101 @@ impl MarkdownApp {
                             // Indent based on header level (h2 = 0, h3 = 1 indent, etc.)
                             let indent = (header.level.saturating_sub(2) as usize) * 12;
 
-                            ui.horizontal(|ui| {
-                                // Add base indent
-                                if indent > 0 {
-                                    ui.add_space(indent as f32);
-                                }
-
-                                // Fold indicator (fixed width area for alignment)
-                                // Only allocate space if any header has children
-                                if show_fold_indicators {
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 20.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if has_children {
-                                        let indicator = if is_collapsed { "+" } else { "-" };
-                                        let text_color = if response.hovered() {
-                                            ui.visuals().strong_text_color()
-                                        } else {
-                                            ui.visuals().text_color()
-                                        };
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            indicator,
-                                            egui::FontId::monospace(16.0),
-                                            text_color,
-                                        );
-
-                                        // Collect fold indicator for MCP
-                                        #[cfg(feature = "mcp")]
-                                        widget_data.push((
-                                            format!("Toggle: {}", header.title),
-                                            "button",
-                                            rect,
-                                            Some(if is_collapsed {
-                                                "collapsed".to_string()
-                                            } else {
-                                                "expanded".to_string()
-                                            }),
-                                        ));
-
-                                        if !is_dragging && response.clicked() {
-                                            toggle_index = Some(idx);
-                                        }
-                                    }
-                                }
-
-                                let response = ui.add(
-                                    egui::Button::selectable(
-                                        active_index == Some(idx),
-                                        &header.title,
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                                let changed = changed_rows.contains(&idx);
-                                if changed {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(8.0, response.rect.height()),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(dot.center(), 3.0, change_dot);
-                                }
-
-                                // Collect header for MCP
+                            let changed = changed_rows.contains(&idx);
+                            let SideRowResponse {
+                                row: response,
+                                chevron,
+                            } = SideRow {
+                                text: &header.title,
+                                indent: indent as f32,
+                                height: row_height,
+                                selected: active_index == Some(idx),
+                                // The column only if any header has children.
+                                chevron: show_fold_indicators
+                                    .then_some(has_children.then_some(!is_collapsed)),
+                                icon: None,
+                                dot: changed.then_some(change_dot),
+                            }
+                            .show(ui);
+                            if let Some(chevron) = chevron {
+                                // Collect fold indicator for MCP
                                 #[cfg(feature = "mcp")]
                                 widget_data.push((
-                                    format!("Header: {}", header.title),
-                                    "header",
-                                    response.rect,
-                                    Some(format!(
-                                        "h{}{}{}",
-                                        header.level,
-                                        if active_index == Some(idx) {
-                                            " active"
-                                        } else {
-                                            ""
-                                        },
-                                        if changed { " changed" } else { "" }
-                                    )),
+                                    format!("Toggle: {}", header.title),
+                                    "button",
+                                    chevron.rect,
+                                    Some(if is_collapsed {
+                                        "collapsed".to_string()
+                                    } else {
+                                        "expanded".to_string()
+                                    }),
                                 ));
-
-                                if !is_dragging && response.clicked() {
-                                    clicked_header_index = Some(idx);
+                                if !is_dragging && chevron.clicked() {
+                                    toggle_index = Some(idx);
                                 }
+                            }
 
-                                response.context_menu(|ui| {
-                                    let copy = ui.button("Copy Section as Markdown");
+                            // Collect header for MCP
+                            #[cfg(feature = "mcp")]
+                            widget_data.push((
+                                format!("Header: {}", header.title),
+                                "header",
+                                response.rect,
+                                Some(format!(
+                                    "h{}{}{}",
+                                    header.level,
+                                    if active_index == Some(idx) {
+                                        " active"
+                                    } else {
+                                        ""
+                                    },
+                                    if changed { " changed" } else { "" }
+                                )),
+                            ));
+
+                            if !is_dragging && response.clicked() {
+                                clicked_header_index = Some(idx);
+                            }
+
+                            response.context_menu(|ui| {
+                                let copy = ui.button("Copy Section as Markdown");
+                                #[cfg(feature = "mcp")]
+                                widget_data.push((
+                                    "Outline: Copy Section as Markdown".to_string(),
+                                    "button",
+                                    copy.rect,
+                                    None,
+                                ));
+                                if copy.clicked() {
+                                    copy_section_index = Some(idx);
+                                    ui.close();
+                                }
+                                let link = ui.button("Copy Link to Heading");
+                                #[cfg(feature = "mcp")]
+                                widget_data.push((
+                                    "Outline: Copy Link to Heading".to_string(),
+                                    "button",
+                                    link.rect,
+                                    None,
+                                ));
+                                if link.clicked() {
+                                    copy_link = Some((idx, false));
+                                    ui.close();
+                                }
+                                if link_with_file {
+                                    let with_file = ui.button("Copy Link with File");
                                     #[cfg(feature = "mcp")]
                                     widget_data.push((
-                                        "Outline: Copy Section as Markdown".to_string(),
+                                        "Outline: Copy Link with File".to_string(),
                                         "button",
-                                        copy.rect,
+                                        with_file.rect,
                                         None,
                                     ));
-                                    if copy.clicked() {
-                                        copy_section_index = Some(idx);
+                                    if with_file.clicked() {
+                                        copy_link = Some((idx, true));
                                         ui.close();
                                     }
-                                    let link = ui.button("Copy Link to Heading");
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        "Outline: Copy Link to Heading".to_string(),
-                                        "button",
-                                        link.rect,
-                                        None,
-                                    ));
-                                    if link.clicked() {
-                                        copy_link = Some((idx, false));
-                                        ui.close();
-                                    }
-                                    if link_with_file {
-                                        let with_file = ui.button("Copy Link with File");
-                                        #[cfg(feature = "mcp")]
-                                        widget_data.push((
-                                            "Outline: Copy Link with File".to_string(),
-                                            "button",
-                                            with_file.rect,
-                                            None,
-                                        ));
-                                        if with_file.clicked() {
-                                            copy_link = Some((idx, true));
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                                }
                             });
                         }
                         // Apply toggle after iteration to avoid borrow issues
@@ -11153,9 +11266,13 @@ impl MarkdownApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let remove_button = ui
-                                            .small_button("✕")
-                                            .on_hover_text("Remove from history");
+                                        let remove_button = icons::sized_button(
+                                            ui,
+                                            Icon::Close,
+                                            "Remove from history",
+                                            20.0,
+                                        )
+                                        .on_hover_text("Remove from history");
                                         #[cfg(feature = "mcp")]
                                         self.mcp_bridge.register_widget(
                                             &format!("Remove Recent File: {name}"),
@@ -11348,7 +11465,7 @@ impl MarkdownApp {
         // Left margin for breathing room, right margin prevents scrollbar/resize-handle overlap jitter
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: 8,
+                left: CONTENT_LEFT_MARGIN,
                 right: CONTENT_RIGHT_RESIZE_GUTTER,
                 ..Default::default()
             })
@@ -11443,18 +11560,24 @@ impl MarkdownApp {
                         .max_width(content_rect.width())
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                let frame = egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(4_i8, 2_i8));
-                                frame
-                                    .show(ui, |ui| {
-                                        egui::TextEdit::multiline(&mut tab.content)
-                                            .id_salt(ui.scope_id().with("edit"))
-                                            .desired_width(content_rect.width() - 8.0)
-                                            .desired_rows(24)
-                                            .frame(egui::Frame::NONE)
-                                            .show(ui)
-                                    })
-                                    .inner
+                                // The text's top and column match the
+                                // preview's (devlog 237).
+                                let (side, width) = editor_column(
+                                    content_rect.width(),
+                                    self.full_width_content || split,
+                                );
+                                ui.add_space(DOCUMENT_TOP_PADDING);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(side);
+                                    egui::TextEdit::multiline(&mut tab.content)
+                                        .id_salt(ui.scope_id().with("edit"))
+                                        .desired_width(width)
+                                        .desired_rows(24)
+                                        .frame(egui::Frame::NONE)
+                                        .show(ui)
+                                })
+                                .inner
                             })
                             .inner
                         });
@@ -11569,6 +11692,7 @@ impl MarkdownApp {
                             .table_max_width(Some(content_width))
                             .indentation_spaces(2)
                             .use_strong_font_family(true)
+                            .use_heading_font_family(true)
                             // Large documents: lay out the first screens in the
                             // first frame and measure the rest over the next
                             // frames, instead of all of it before the first
@@ -11583,6 +11707,7 @@ impl MarkdownApp {
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
+                            .top_padding(DOCUMENT_TOP_PADDING)
                             .inline_code_color(self.code_text_color)
                             .show_alt_text_on_hover(true)
                             .syntax_theme_dark(code_theme_dark)
@@ -11852,8 +11977,68 @@ impl MarkdownApp {
         open_in_new_tab
     }
 
-    /// Render the file explorer sidebar
-    /// Returns actions for files to open or close
+    /// The Explorer's sort order, refresh, collapse and expand buttons, in the
+    /// order a right-to-left row takes them.
+    fn explorer_buttons(&mut self, ui: &mut egui::Ui) {
+        let order_label = self.file_explorer.sort_order.label();
+        let sort_btn = icons::button(ui, Icon::Sort, "Sort order")
+            .on_hover_text(format!("Sort: {order_label}"));
+        egui::Popup::menu(&sort_btn).show(|ui| {
+            for order in [
+                SortOrder::NameAsc,
+                SortOrder::NameDesc,
+                SortOrder::DateAsc,
+                SortOrder::DateDesc,
+            ] {
+                let is_selected = self.file_explorer.sort_order == order;
+                if ui.selectable_label(is_selected, order.label()).clicked() {
+                    self.file_explorer.set_sort_order(order);
+                    ui.close();
+                }
+            }
+        });
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge.register_widget(
+            "Explorer: Sort Order",
+            "combobox",
+            &sort_btn,
+            Some(order_label),
+        );
+
+        let refresh_btn = icons::button(ui, Icon::Refresh, "Refresh").on_hover_text("Refresh");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Refresh", "button", &refresh_btn, None);
+        if refresh_btn.clicked() {
+            self.file_explorer.refresh();
+        }
+
+        let collapse_btn = icons::button(ui, Icon::CollapseAll, "Collapse all directories")
+            .on_hover_text("Collapse all directories");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Collapse All", "button", &collapse_btn, None);
+        if collapse_btn.clicked() {
+            self.file_explorer.collapse_all();
+            self.reconcile_explorer_watches();
+        }
+
+        let can_expand =
+            self.file_explorer.root.is_some() && self.file_explorer.pending_scan.is_none();
+        let expand_btn = ui
+            .add_enabled_ui(can_expand, |ui| {
+                icons::button(ui, Icon::ExpandAll, "Expand all directories")
+            })
+            .inner
+            .on_hover_text("Expand all directories");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Expand All", "button", &expand_btn, None);
+        if expand_btn.clicked() && !self.file_explorer.expand_all() {
+            self.error_message = Some("Unable to start expanding directories.".into());
+        }
+    }
+
     fn render_empty_explorer(&mut self, ui: &mut egui::Ui) {
         ui.strong("No folder open");
         if ui.button("Open Folder…").clicked() {
@@ -11902,7 +12087,8 @@ impl MarkdownApp {
                         |ui| {
                             // Reserve the remove button's actual width before laying out the name.
                             let remove_button =
-                                ui.small_button("✕").on_hover_text("Remove from history");
+                                icons::sized_button(ui, Icon::Close, "Remove from history", 20.0)
+                                    .on_hover_text("Remove from history");
                             #[cfg(feature = "mcp")]
                             self.mcp_bridge.register_widget(
                                 &format!("Remove Recent Folder: {name}"),
@@ -11949,6 +12135,8 @@ impl MarkdownApp {
         }
     }
 
+    /// Render the file explorer sidebar
+    /// Returns actions for files to open or close
     fn render_file_explorer(&mut self, ui: &mut egui::Ui) -> ExplorerAction {
         // egui 0.37: panels are shown in the root `Ui`, not on the `Context`.
         let ctx_owned = ui.ctx().clone();
@@ -11969,99 +12157,58 @@ impl MarkdownApp {
         let panel = sizing
             .size(egui::Panel::left("file_explorer").resizable(true))
             .frame(
-                egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
-                    left: 8,
-                    right: EXPLORER_RIGHT_RESIZE_GUTTER,
-                    top: 8,
-                    bottom: 8,
-                }),
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(theme::side_fill(&ctx.global_style().visuals))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: EXPLORER_RIGHT_RESIZE_GUTTER,
+                        top: 8,
+                        bottom: 8,
+                    }),
             )
             .show(ui, |ui| {
-                // Header with folder name - OUTSIDE ScrollArea
-                if let Some(root) = &self.file_explorer.root {
-                    let folder_name = root
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| root.display().to_string());
-                    ui.strong(&folder_name);
-                } else {
+                // The folder's name and the buttons - OUTSIDE ScrollArea
+                let Some(root) = &self.file_explorer.root else {
                     self.render_empty_explorer(ui);
                     return;
-                }
-
-                // Expand/collapse/refresh buttons - OUTSIDE ScrollArea
-                ui.horizontal(|ui| {
-                    let expand_btn = ui
-                        .add_enabled(
-                            self.file_explorer.root.is_some()
-                                && self.file_explorer.pending_scan.is_none(),
-                            egui::Button::new("⊞").small(),
-                        )
-                        .on_hover_text("Expand all directories");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Expand All",
-                        "button",
-                        &expand_btn,
-                        None,
-                    );
-                    if expand_btn.clicked() && !self.file_explorer.expand_all() {
-                        self.error_message = Some("Unable to start expanding directories.".into());
-                    }
-
-                    let collapse_btn = ui
-                        .small_button("⊟")
-                        .on_hover_text("Collapse all directories");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Collapse All",
-                        "button",
-                        &collapse_btn,
-                        None,
-                    );
-                    if collapse_btn.clicked() {
-                        self.file_explorer.collapse_all();
-                        self.reconcile_explorer_watches();
-                    }
-
-                    if ui.small_button("↻").on_hover_text("Refresh").clicked() {
-                        self.file_explorer.refresh();
-                    }
-                });
-
-                // Sort order dropdown, wrapped below its label when a capped
-                // Explorer is narrower than the row (devlog 148).
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Sort:");
-                    #[allow(unused_variables)]
-                    let current_label = self.file_explorer.sort_order.label();
-                    let combo_response = egui::ComboBox::from_id_salt("explorer_sort")
-                        .selected_text(self.file_explorer.sort_order.label())
-                        .show_ui(ui, |ui| {
-                            for order in [
-                                SortOrder::NameAsc,
-                                SortOrder::NameDesc,
-                                SortOrder::DateAsc,
-                                SortOrder::DateDesc,
-                            ] {
-                                let is_selected = self.file_explorer.sort_order == order;
-                                if ui.selectable_label(is_selected, order.label()).clicked() {
-                                    self.file_explorer.set_sort_order(order);
-                                }
-                            }
+                };
+                let folder_name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| root.display().to_string());
+                let title = egui::RichText::new(folder_name)
+                    .text_style(egui::TextStyle::Button)
+                    .strong();
+                let title = egui::Label::new(title).truncate().selectable(false);
+                // An Explorer too narrow for both puts the buttons below the
+                // name, wrapped (devlog 148).
+                if ui.available_width() >= 4.0 * icons::BUTTON_SIZE + 48.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.explorer_buttons(ui);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(title);
+                                },
+                            );
                         });
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Sort Order",
-                        "combobox",
-                        &combo_response.response,
-                        Some(current_label),
+                    });
+                } else {
+                    ui.add(title);
+                    // The same order as in one row.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), icons::BUTTON_SIZE),
+                        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            self.explorer_buttons(ui);
+                        },
                     );
-                    #[cfg(not(feature = "mcp"))]
-                    let _ = combo_response;
-                });
-
-                ui.separator();
+                }
+                ui.add_space(4.0);
 
                 // Take the tree so its rows can be borrowed while `self`
                 // renders them, then put it back.
@@ -12077,7 +12224,11 @@ impl MarkdownApp {
                     &mut rows,
                     &mut unloaded,
                 );
+                self.explorer_has_folders = tree
+                    .iter()
+                    .any(|node| matches!(node, FileTreeNode::Directory { .. }));
                 let row_height = explorer_row_height(ui);
+                ui.spacing_mut().item_spacing.y = 1.0;
 
                 // Lay out only the rows in view: an expanded tree can list
                 // thousands, and laying them all out every frame cost most
@@ -12169,62 +12320,55 @@ impl MarkdownApp {
                 let flash_intensity = self.get_flash_intensity(path);
                 let dark_mode = self.dark_mode;
 
-                // Render file row and get its rect
-                let row_response = ui.horizontal(|ui| {
-                    ui.set_min_height(row_height);
-                    ui.add_space(indent as f32);
-
-                    // File icon (vector-drawn — no emoji in app chrome)
-                    paint_file_icon(ui, 14.0);
-
-                    // Highlight if file is open in a tab
-                    let is_open = open_paths.contains(path);
-                    let text = if is_open {
-                        egui::RichText::new(name.as_str()).strong()
-                    } else {
-                        egui::RichText::new(name.as_str())
-                    };
-
-                    let response = ui.add(
-                        egui::Button::selectable(is_open, text)
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                // Highlight if file is open in a tab
+                let is_open = open_paths.contains(path);
+                let response = SideRow {
+                    text: name.as_str(),
+                    indent: indent as f32,
+                    height: row_height,
+                    selected: is_open,
+                    // The folders' chevron column, so names line up.
+                    chevron: (depth > 0 || self.explorer_has_folders).then_some(None),
+                    icon: Some(Icon::File),
+                    dot: None,
+                }
+                .show(ui)
+                .row;
+                #[cfg(feature = "mcp")]
+                {
+                    let state_value = if is_open { "open" } else { "" };
+                    self.mcp_bridge.register_widget(
+                        &format!("File: {}", name),
+                        "button",
+                        &response,
+                        Some(state_value),
                     );
-                    #[cfg(feature = "mcp")]
-                    {
-                        let state_value = if is_open { "open" } else { "" };
-                        self.mcp_bridge.register_widget(
-                            &format!("File: {}", name),
-                            "button",
-                            &response,
-                            Some(state_value),
-                        );
-                    }
+                }
 
-                    if response.clicked() {
-                        action.file_to_open = Some(path.clone());
-                    }
-                    // Middle-click to close tab (only if file is open)
-                    if response.middle_clicked() && is_open {
-                        action.file_to_close = Some(path.clone());
-                    }
+                if response.clicked() {
+                    action.file_to_open = Some(path.clone());
+                }
+                // Middle-click to close tab (only if file is open)
+                if response.middle_clicked() && is_open {
+                    action.file_to_close = Some(path.clone());
+                }
 
-                    // Context menu for file actions
-                    response.context_menu(|ui| {
-                        if ui.button("Copy Contents").clicked() {
-                            if let Ok(contents) = fs::read_to_string(path) {
-                                ui.ctx().copy_text(contents);
-                            }
-                            ui.close();
+                // Context menu for file actions
+                response.context_menu(|ui| {
+                    if ui.button("Copy Contents").clicked() {
+                        if let Ok(contents) = fs::read_to_string(path) {
+                            ui.ctx().copy_text(contents);
                         }
-                        if ui.button("Copy Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
-                            ui.close();
-                        }
-                        if ui.button("Copy File URI").clicked() {
-                            ui.ctx().copy_text(desktop_launch::file_uri(path));
-                            ui.close();
-                        }
-                    });
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                        ui.close();
+                    }
+                    if ui.button("Copy File URI").clicked() {
+                        ui.ctx().copy_text(desktop_launch::file_uri(path));
+                        ui.close();
+                    }
                 });
 
                 // Paint flash overlay on top using the row rect
@@ -12235,7 +12379,7 @@ impl MarkdownApp {
                     } else {
                         egui::Color32::from_rgba_unmultiplied(80, 200, 80, alpha)
                     };
-                    let rect = row_response.response.rect;
+                    let rect = response.rect;
                     // Use debug_painter which draws on top of everything
                     ui.ctx().debug_painter().rect_filled(rect, 4.0, flash_color);
                 }
@@ -12251,48 +12395,45 @@ impl MarkdownApp {
                 // Get current expansion state
                 let is_expanded = self.file_explorer.is_expanded(path);
 
-                // Render directory row
-                let row_response = ui.horizontal(|ui| {
-                    ui.set_min_height(row_height);
-                    ui.add_space(indent as f32);
-
-                    // Expand/collapse indicator
-                    let indicator = if is_expanded { "v" } else { ">" };
-
+                let SideRowResponse {
+                    row: response,
+                    chevron,
+                } = SideRow {
+                    text: name.as_str(),
+                    indent: indent as f32,
+                    height: row_height,
+                    selected: false,
+                    chevron: Some(Some(is_expanded)),
+                    icon: Some(Icon::Folder),
+                    dot: None,
+                }
+                .show(ui);
+                if let Some(chevron) = chevron {
                     #[cfg(feature = "mcp")]
-                    let expand_btn = ui.mcp_small_button(format!("Toggle: {}", name), indicator);
-                    #[cfg(not(feature = "mcp"))]
-                    let expand_btn = ui.small_button(indicator);
-
-                    if expand_btn.clicked() {
-                        should_toggle = true;
-                    }
-
-                    // Vector folder icon; expanded state shows in the fill.
-                    paint_folder_icon(ui, 14.0, is_expanded);
-
-                    let response = ui.add(
-                        egui::Label::new(name.as_str())
-                            .extend()
-                            .selectable(false)
-                            .sense(egui::Sense::click()),
+                    self.mcp_bridge.register_widget(
+                        &format!("Toggle: {}", name),
+                        "button",
+                        &chevron,
+                        None,
                     );
-                    #[cfg(feature = "mcp")]
-                    {
-                        let state_value = if is_expanded { "expanded" } else { "collapsed" };
-                        self.mcp_bridge.register_widget(
-                            &format!("Directory: {}", name),
-                            "button",
-                            &response,
-                            Some(state_value),
-                        );
-                    }
-
-                    // Click directory name to toggle expansion
-                    if response.clicked() {
+                    if chevron.clicked() {
                         should_toggle = true;
                     }
-                });
+                }
+                #[cfg(feature = "mcp")]
+                {
+                    let state_value = if is_expanded { "expanded" } else { "collapsed" };
+                    self.mcp_bridge.register_widget(
+                        &format!("Directory: {}", name),
+                        "button",
+                        &response,
+                        Some(state_value),
+                    );
+                }
+                // Click directory name to toggle expansion
+                if response.clicked() {
+                    should_toggle = true;
+                }
 
                 // Defer toggle to after tree is restored (avoids clone)
                 if should_toggle {
@@ -12307,7 +12448,7 @@ impl MarkdownApp {
                     } else {
                         egui::Color32::from_rgba_unmultiplied(80, 200, 80, alpha)
                     };
-                    let rect = row_response.response.rect;
+                    let rect = response.rect;
                     // Use debug_painter which draws on top of everything
                     ui.ctx().debug_painter().rect_filled(rect, 4.0, flash_color);
                 }
@@ -12620,6 +12761,7 @@ impl MarkdownApp {
                     let pattern_error = self.folder_search.results.pattern_error.clone();
                     ui.horizontal(|ui| {
                         let mut field = egui::TextEdit::singleline(&mut self.folder_search.query)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                             .hint_text("Search the folder's notes")
                             .desired_width(ui.available_width() - 110.0);
                         if pattern_error.is_some() {
@@ -12767,7 +12909,7 @@ impl MarkdownApp {
                                         if selected { selected_mark } else { mark },
                                     );
                                     let response = ui.add(
-                                        egui::Button::selectable(selected, job)
+                                        palette_row(ui, selected, job)
                                             .min_size(egui::vec2(ui.available_width(), 0.0)),
                                     );
                                     #[cfg(feature = "mcp")]
@@ -13009,6 +13151,7 @@ impl MarkdownApp {
                     ui.set_width(width);
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_open.query)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                             .hint_text("Go to a file by name, or # and a heading")
                             .desired_width(f32::INFINITY),
                     );
@@ -13092,7 +13235,7 @@ impl MarkdownApp {
                                     );
                                 }
                                 let response = ui.add(
-                                    egui::Button::selectable(selected, job)
+                                    palette_row(ui, selected, job)
                                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                                 );
                                 #[cfg(feature = "mcp")]
@@ -13737,6 +13880,28 @@ fn edit_scrollbar_strip(inner_rect: egui::Rect, scroll: &egui::style::ScrollStyl
     )
 }
 
+/// The style of the top bar: a menu bar's, with roomier buttons.
+fn top_bar_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.button_padding = egui::vec2(8.0, 3.0);
+    style.spacing.item_spacing.x = 2.0;
+    // The tabs' height, so everything in the row has one centre line.
+    style.spacing.interact_size.y = 26.0;
+}
+
+/// "Live" with a dot: the open files are watched.
+fn live_label(ui: &mut egui::Ui) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new("Live").small().weak());
+        let (dot, _) = ui.allocate_exact_size(egui::Vec2::splat(7.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot.center(), 3.5, change_dot_color(ui.visuals()));
+    })
+    .response
+    .on_hover_text("The open files are watched and reload when they change (F5)");
+}
+
 /// Frame milestones for the `MDV_SELFTEST` harness: scroll injection and
 /// the scroll-walk start at [`SELFTEST_SETTLE_FRAME`]; the geometry dump
 /// begins (and the walk ends) at [`SELFTEST_DUMP_FRAME`]; the app exits at
@@ -14043,21 +14208,7 @@ impl eframe::App for MarkdownApp {
             self.last_applied_highlight_color = self.highlight_color;
             self.last_applied_link_color = self.link_color;
             self.last_applied_code_bg_color = self.code_bg_color;
-            let mut visuals = if self.dark_mode {
-                let mut v = egui::Visuals::dark();
-                v.panel_fill = egui::Color32::from_rgb(0x12, 0x12, 0x12);
-                v.window_fill = egui::Color32::from_rgb(0x12, 0x12, 0x12);
-                v.extreme_bg_color = egui::Color32::from_rgb(0x1E, 0x1E, 0x1E);
-                v.override_text_color = Some(egui::Color32::from_rgb(0xE0, 0xE0, 0xE0));
-                v
-            } else {
-                let mut v = egui::Visuals::light();
-                v.panel_fill = egui::Color32::from_rgb(0xF8, 0xF8, 0xF8);
-                v.window_fill = egui::Color32::from_rgb(0xF8, 0xF8, 0xF8);
-                v.extreme_bg_color = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
-                v.override_text_color = Some(egui::Color32::from_rgb(0x33, 0x33, 0x33));
-                v
-            };
+            let mut visuals = theme::visuals(self.dark_mode);
             if let Some(color) = self.highlight_color {
                 visuals.selection.bg_fill = color;
             }
@@ -14655,8 +14806,26 @@ impl eframe::App for MarkdownApp {
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
         // Menu bar
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
+        // One row for the menus, the tabs, the status and the mode toggle; a
+        // narrow window has the tabs and the toggle on a second (devlog 237).
+        let one_row = ctx.content_rect().width() >= ONE_ROW_MIN_WIDTH;
+        let mut tab_to_close: Option<usize> = None;
+        let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
+            .inner_margin(egui::Margin::symmetric(8, 5));
+        egui::Panel::top("menu_bar").frame(top_frame).show(ui, |ui| {
+            egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
+                let explorer_btn = icons::button(ui, Icon::Explorer, "Toggle file explorer")
+                    .on_hover_text("File explorer (Ctrl+Shift+E)");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge.register_widget(
+                    "Toggle: Explorer",
+                    "button",
+                    &explorer_btn,
+                    Some(if self.show_explorer { "shown" } else { "hidden" }),
+                );
+                if explorer_btn.clicked() {
+                    self.show_explorer = !self.show_explorer;
+                }
                 ui.menu_button("File", |ui| {
                     if ui
                         .add(egui::Button::new("Open File in New Tab...").shortcut_text("Ctrl+T"))
@@ -14811,7 +14980,7 @@ impl eframe::App for MarkdownApp {
                         .map(|t| t.can_go_back())
                         .unwrap_or(false);
                     if ui
-                        .add_enabled(can_back, egui::Button::new("← Back").shortcut_text("Alt+←"))
+                        .add_enabled(can_back, egui::Button::new("Back").shortcut_text("Alt+←"))
                         .clicked()
                     {
                         self.navigate_active_history(true);
@@ -14826,7 +14995,7 @@ impl eframe::App for MarkdownApp {
                     if ui
                         .add_enabled(
                             can_forward,
-                            egui::Button::new("→ Forward").shortcut_text("Alt+→"),
+                            egui::Button::new("Forward").shortcut_text("Alt+→"),
                         )
                         .clicked()
                     {
@@ -15311,13 +15480,15 @@ impl eframe::App for MarkdownApp {
                     .register_widget("Menu: View", "button", &view_menu.response, None);
 
                 // Navigation buttons (visible arrows for back/forward)
-                ui.separator();
+                ui.add_space(4.0);
                 let can_back = self
                     .tabs
                     .get(self.active_tab)
                     .map(|t| t.can_go_back())
                     .unwrap_or(false);
-                let back_btn = ui.add_enabled(can_back, egui::Button::new("◀").small());
+                let back_btn = ui
+ .add_enabled_ui(can_back, |ui| icons::button(ui, Icon::Back, "Back"))
+ .inner;
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Back", "button", &back_btn, None);
@@ -15330,7 +15501,9 @@ impl eframe::App for MarkdownApp {
                     .get(self.active_tab)
                     .map(|t| t.can_go_forward())
                     .unwrap_or(false);
-                let forward_btn = ui.add_enabled(can_forward, egui::Button::new("▶").small());
+                let forward_btn = ui
+ .add_enabled_ui(can_forward, |ui| icons::button(ui, Icon::Forward, "Forward"))
+ .inner;
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Forward", "button", &forward_btn, None);
@@ -15340,6 +15513,23 @@ impl eframe::App for MarkdownApp {
 
                 // Show status on the right
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let outline_btn = icons::button(ui, Icon::Outline, "Toggle outline")
+                        .on_hover_text("Outline (Ctrl+Shift+O)");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Toggle: Outline",
+                        "button",
+                        &outline_btn,
+                        Some(if self.show_outline { "shown" } else { "hidden" }),
+                    );
+                    if outline_btn.clicked() {
+                        self.show_outline = !self.show_outline;
+                    }
+                    if one_row {
+                        self.render_mode_toggle(ui);
+                    }
+
                     // Show zoom level if not at 100%
                     if (self.zoom_level - 1.0).abs() > 0.01 {
                         ui.label(
@@ -15350,7 +15540,6 @@ impl eframe::App for MarkdownApp {
                             .small()
                             .color(ui.visuals().weak_text_color()),
                         );
-                        ui.separator();
                     }
 
                     // A web document being read (devlog 212).
@@ -15369,7 +15558,6 @@ impl eframe::App for MarkdownApp {
                         );
                         #[cfg(not(feature = "mcp"))]
                         let _ = label;
-                        ui.separator();
                     }
 
                     // An export in flight, or the one just finished.
@@ -15379,7 +15567,6 @@ impl eframe::App for MarkdownApp {
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.separator();
                     } else if let Some((kind, path, _)) = &self.export_done {
                         let name = path
                             .file_name()
@@ -15391,7 +15578,6 @@ impl eframe::App for MarkdownApp {
                                 .color(ui.visuals().weak_text_color()),
                         )
                         .on_hover_text(path.display().to_string());
-                        ui.separator();
                     }
 
                     // How many places the last reload changed; a click goes
@@ -15420,15 +15606,10 @@ impl eframe::App for MarkdownApp {
                         if button.clicked() {
                             self.jump_to_change(true, ui.ctx());
                         }
-                        ui.separator();
                     }
 
                     if self.watcher.is_some() {
-                        ui.label(
-                            egui::RichText::new("● LIVE")
-                                .color(egui::Color32::from_rgb(100, 200, 100)),
-                        );
-                        ui.separator();
+                        live_label(ui);
                     }
 
                     // How long the document is (devlog 179).
@@ -15458,21 +15639,39 @@ impl eframe::App for MarkdownApp {
                             );
                             #[cfg(not(feature = "mcp"))]
                             let _ = label;
-                            ui.separator();
-                        }
+                            }
                     }
 
+                    // The tabs take the room left, with the document's folder
+                    // beside them; hidden, the active file's path does.
+                    if one_row && self.show_tab_bar {
+                        if let Some(tab) = self.tabs.get(self.active_tab) {
+                            let location = tab.location();
+                            let folder = if tab.source_url().is_some() {
+                                Some(location.clone())
+                            } else {
+                                tab.path
+                                    .parent()
+                                    .filter(|_| tab.path.exists())
+                                    .map(|folder| folder.display().to_string())
+                            };
+                            if let Some(folder) = folder {
+                                let room = (ui.ctx().content_rect().width() * 0.16).min(280.0);
+                                path_label(ui, &folder, &location, room);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            tab_to_close = self.render_tab_bar(ui);
+                        });
+                        return;
+                    }
                     // Show current file path from active tab
                     if let Some(tab) = self.tabs.get(self.active_tab) {
                         if tab.source_url().is_some() || tab.path.exists() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(tab.location())
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .truncate(),
-                            );
+                            let location = tab.location();
+                            let room = ui.available_width();
+                            path_label(ui, &location, &location, room);
                         }
                     }
                 });
@@ -15492,13 +15691,9 @@ impl eframe::App for MarkdownApp {
         if let Some(error) = &self.error_message {
             egui::Panel::top("error_bar").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("⚠").color(egui::Color32::from_rgb(255, 200, 100)),
-                    );
-                    ui.label(
-                        egui::RichText::new(error).color(egui::Color32::from_rgb(255, 200, 100)),
-                    );
-                    if ui.small_button("✕").clicked() {
+                    ui.label(egui::RichText::new("⚠").color(ui.visuals().warn_fg_color));
+                    ui.label(egui::RichText::new(error).color(ui.visuals().warn_fg_color));
+                    if icons::sized_button(ui, Icon::Close, "Dismiss", 20.0).clicked() {
                         clear_error = true;
                     }
                 });
@@ -15509,7 +15704,7 @@ impl eframe::App for MarkdownApp {
         }
 
         // Find bar (conditional, between error bar and tab bar)
-        let search_outcome = self.render_search_bar(ui);
+        let search_outcome = self.render_search_bar(ui.ctx());
         // Rebuild matches if query or tab changed (TextEdit may have mutated the query)
         self.maybe_rebuild_search();
         if search_outcome.close_requested {
@@ -15523,15 +15718,21 @@ impl eframe::App for MarkdownApp {
         }
 
         // Tab bar
-        let mut tab_to_close: Option<usize> = None;
-        if tab_bar_visible(
-            self.show_tab_bar,
-            self.tabs
-                .get(self.active_tab)
-                .is_some_and(|tab| tab.is_editing()),
-        ) {
-            egui::Panel::top("tab_bar").show(ui, |ui| {
-                tab_to_close = self.render_tab_bar(ui);
+        let editing = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.is_editing());
+        if !one_row && tab_bar_visible(self.show_tab_bar, editing) {
+            egui::Panel::top("tab_bar").frame(top_frame).show(ui, |ui| {
+                ui.scope(|ui| {
+                    top_bar_style(ui.style_mut());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_mode_toggle(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            tab_to_close = self.render_tab_bar(ui);
+                        });
+                    });
+                });
             });
         }
 
@@ -15574,7 +15775,13 @@ impl eframe::App for MarkdownApp {
             .show(ui, |ui| {
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
             });
-        self.document_rect = central.response.rect;
+        if self.document_rect != central.response.rect {
+            self.document_rect = central.response.rect;
+            // The find bar was placed by last frame's.
+            if self.search.is_open {
+                ctx.request_repaint();
+            }
+        }
         if let Some(id) = save_tab {
             // Nothing to write unless the editor changed the text.
             self.save_tab_edits(id, ctx);
@@ -16809,7 +17016,7 @@ mod tests {
 
     #[test]
     fn capped_content_width_uses_optimal_width() {
-        assert_eq!(content_default_width(false), Some(600));
+        assert_eq!(content_default_width(false), Some(672));
     }
 
     #[test]
@@ -16819,7 +17026,7 @@ mod tests {
 
     #[test]
     fn capped_content_applies_the_same_limit_to_tables() {
-        assert_eq!(content_width_limit(false, 900.0), 600);
+        assert_eq!(content_width_limit(false, 900.0), 672);
         assert_eq!(content_width_limit(false, 480.0), 480);
     }
 
@@ -21024,6 +21231,29 @@ mod tests {
     }
 
     #[test]
+    fn a_long_path_keeps_its_end() {
+        let shorten =
+            |path: &str, cap: usize| shorten_path_start(path, |text| text.chars().count() <= cap);
+        assert_eq!(shorten("/home/me/notes", 20), "/home/me/notes");
+        assert_eq!(shorten("/home/me/notes", 12), "…/me/notes");
+        assert_eq!(shorten("/home/me/notes", 7), "…/notes");
+        // The last part stays however long it is.
+        assert_eq!(shorten("/home/me/notes", 2), "…/notes");
+        assert_eq!(shorten("C:\\Users\\me", 5), "…\\me");
+        assert_eq!(shorten("notes", 2), "notes");
+        assert_eq!(shorten("/", 0), "/");
+    }
+
+    #[test]
+    fn the_editors_column_is_the_reading_column() {
+        let (side, width) = editor_column(1032.0, false);
+        assert_eq!((side, width), (180.0, CONTENT_OPTIMAL_WIDTH));
+        assert_eq!(editor_column(1032.0, true), (0.0, 1016.0));
+        assert_eq!(editor_column(432.0, false), (0.0, 416.0));
+        assert!(editor_column(0.0, false).1 >= 1.0);
+    }
+
+    #[test]
     fn persisted_sidebar_widths_are_sanitized() {
         assert_eq!(restored_sidebar_width(Some(320.0), 200.0), 320.0);
         assert_eq!(restored_sidebar_width(Some(20.0), 200.0), SIDEBAR_MIN_WIDTH);
@@ -21036,14 +21266,14 @@ mod tests {
     fn sidebars_are_capped_so_the_document_keeps_its_room() {
         // The default widths fit the default window (1040 pt): nothing changes.
         let cap = sidebar_cap(1040.0, 2);
-        assert_eq!(cap, 220.0);
+        assert!((cap - 208.0).abs() < 1e-3);
         assert!(EXPLORER_DEFAULT_WIDTH.max(OUTLINE_DEFAULT_WIDTH) <= cap);
 
         // A 1440 px portrait monitor at 122 % zoom: 404/458 pt sidebars left
-        // the document about 320 pt. Capped, it keeps 600.
+        // the document about 320 pt. Capped, it keeps its column.
         let window = 1180.0;
         let cap = sidebar_cap(window, 2);
-        assert_eq!(cap, 290.0);
+        assert_eq!(cap, 254.0);
         let (explorer, outline) = (404.0_f32.min(cap), 458.0_f32.min(cap));
         assert_eq!(window - explorer - outline, CONTENT_OPTIMAL_WIDTH);
 
@@ -21196,7 +21426,7 @@ mod tests {
                     text.galley.text().to_owned(),
                     text.galley.rect.translate(text.pos.to_vec2()),
                 )),
-                egui::Shape::Path(path) if path.points.len() == 3 && path.closed => {
+                egui::Shape::Path(path) if path.points.len() == 3 => {
                     let sum = path
                         .points
                         .iter()
@@ -23183,7 +23413,7 @@ mod tests {
 
     #[test]
     fn split_panes_halve_the_area_and_find_the_pointer() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
         let (editor, preview) = split_pane_rects(area, SPLIT_RATIO_DEFAULT);
         assert_eq!(editor.width(), 400.0);
         assert_eq!(preview.width(), 400.0);
@@ -23209,8 +23439,8 @@ mod tests {
 
     #[test]
     fn split_panes_share_the_area_at_the_dividers_ratio() {
-        // 816 points less the 16-point gap leave 800 to share.
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        // 824 points less the 24-point gap leave 800 to share.
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
         for (ratio, editor_width) in [(0.2, 160.0), (0.5, 400.0), (0.8, 640.0)] {
             let (editor, preview) = split_pane_rects(area, ratio);
             assert_eq!(editor.width(), editor_width, "editor at {ratio}");
@@ -23231,7 +23461,7 @@ mod tests {
 
     #[test]
     fn the_divider_follows_the_pointer_between_its_stops() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
         // The divider's middle under the pointer: the panes either side of it.
         for ratio in [0.2, 0.35, 0.5, 0.8] {
             let (editor, preview) = split_pane_rects(area, ratio);
@@ -23241,7 +23471,7 @@ mod tests {
                 "{ratio}"
             );
         }
-        assert_eq!(split_ratio_at(area, 10.0 + 8.0 + 400.0), 0.5);
+        assert_eq!(split_ratio_at(area, 10.0 + 12.0 + 400.0), 0.5);
         // Past the stops, and off the area, the divider stays at a stop.
         assert_eq!(split_ratio_at(area, 30.0), SPLIT_RATIO_MIN);
         assert_eq!(split_ratio_at(area, -500.0), SPLIT_RATIO_MIN);

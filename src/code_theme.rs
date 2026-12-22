@@ -19,7 +19,7 @@ use egui_commonmark_extended::{
 /// The theme code is drawn in by default, and whenever the chosen one is
 /// not available.
 pub(crate) const DEFAULT_CODE_THEME_DARK: &str = "base16-ocean.dark";
-pub(crate) const DEFAULT_CODE_THEME_LIGHT: &str = "base16-ocean.light";
+pub(crate) const DEFAULT_CODE_THEME_LIGHT: &str = "InspiredGitHub";
 
 /// The file extension syntect's theme files use.
 const THEME_EXTENSION: &str = "tmTheme";
