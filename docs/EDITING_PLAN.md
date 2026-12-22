@@ -52,7 +52,7 @@ It adds rounded, padded inline code (`CodeVisuals`) and a hanging indent (`Layou
 
 ## Proposed order
 
-1. **Look variants.** Three to choose from, for example serif or sans headings and different accents. The redesign offered only one.
+1. **Look variants.** Done: three looks under View → Theme (devlog 238).
 2. **Text commands:** bold, italic, link, code, list continuation, indent; clickable checkboxes in the preview; a `/` menu. Each is one text edit through the `TextEdit`'s undo.
 3. **Markdown colouring in the editor,** with our own layouter. It must pass `scripts/typing-regression.sh` on the 3 MB document.
 4. **Editing a block in place** in the preview: the clicked block opens as Markdown, and only its source range is replaced.
@@ -67,4 +67,4 @@ Taken from research on web front ends (December 2026). Its tools (browser checks
 - Everything reachable with the keyboard; what opens takes the focus, what closes gives it back.
 - Look at the tight cases: 1280 × 650 with both sidebars open, 760 pt, long names, empty, loading and error states.
 - Offer several directions and let the user choose. A reviewer who gets only the pictures and the brief finds the faults.
-- Serif headings with hairlines are on the research's list of machine-made looks. Ours follow Claude Docs, but it is a reason to compare variants.
+- Serif headings with hairlines are on the research's list of machine-made looks. Our Paper look has them, after Claude Docs; the default, Slate, does not.

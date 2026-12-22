@@ -1112,6 +1112,8 @@ struct PersistedState {
     font_preset: Option<FontPreset>,
     /// Shared text-size class; `None` keeps the Normal default.
     text_size_class: Option<TextSizeClass>,
+    /// View → Theme's look; `None` is the default one.
+    look: Option<theme::Look>,
     open_tabs: Option<Vec<PathBuf>>,
     active_tab: Option<usize>,
     // File explorer state
@@ -8109,7 +8111,7 @@ struct MarkdownApp {
     font_families: FontFamilyList,
     // Mirrors the font setup inputs (picked family, preset, size class): only
     // reload fonts when this tuple changes.
-    last_applied_font_config: Option<(Option<String>, FontPreset, TextSizeClass)>,
+    last_applied_font_config: Option<FontConfig>,
     // Full font set (every script and emoji fallback) being built off the UI
     // thread after a startup that only needed the base set (devlog 100). The
     // config is the one it was built for; a result for an older config is
@@ -8128,6 +8130,9 @@ struct MarkdownApp {
     font_preset: FontPreset,
     // Shared text-size class across all presets.
     text_size_class: TextSizeClass,
+    /// Colours and heading face (View → Theme, devlog 238).
+    look: theme::Look,
+    last_applied_look: Option<theme::Look>,
     watch_enabled: bool,
     error_message: Option<String>,
     /// An action that would lose unsaved edits, waiting for the reader's
@@ -8236,7 +8241,7 @@ struct MarkdownApp {
 }
 
 /// The inputs of a font setup: picked family, preset, size class.
-type FontConfig = (Option<String>, FontPreset, TextSizeClass);
+type FontConfig = (Option<String>, FontPreset, TextSizeClass, theme::Look);
 
 impl MarkdownApp {
     fn new(cc: &eframe::CreationContext<'_>, target: StartupTarget, watch: bool) -> Self {
@@ -8249,6 +8254,7 @@ impl MarkdownApp {
         let selected_font_family = persisted.selected_font_family;
         let font_preset = persisted.font_preset.unwrap_or_default();
         let text_size_class = persisted.text_size_class.unwrap_or_default();
+        let look = persisted.look.unwrap_or_default();
 
         // Install the base font set: the user's picked family (font picker)
         // or the preset's emulated stack, with its bold and mono faces. The
@@ -8259,6 +8265,7 @@ impl MarkdownApp {
         let base_fonts = font_loader.definitions(
             selected_font_family.as_deref(),
             font_preset,
+            look,
             FontScope::Base,
         );
         install_fonts(&cc.egui_ctx, base_fonts.clone(), text_size_class);
@@ -8516,6 +8523,7 @@ impl MarkdownApp {
                 selected_font_family.clone(),
                 font_preset,
                 text_size_class,
+                look,
             )),
             selected_font_family,
             font_families: FontFamilyList::default(),
@@ -8526,6 +8534,8 @@ impl MarkdownApp {
             remote_images,
             font_preset,
             text_size_class,
+            look,
+            last_applied_look: None,
             watch_enabled: watch,
             error_message: startup_error,
             unsaved_prompt: None,
@@ -8655,6 +8665,7 @@ impl MarkdownApp {
             self.selected_font_family.clone(),
             self.font_preset,
             self.text_size_class,
+            self.look,
         );
         let covered = {
             let texts = self.startup_texts();
@@ -8662,7 +8673,8 @@ impl MarkdownApp {
         };
         if !covered {
             log::info!("Startup text needs fallback fonts; installing the full set now");
-            let full = font_loader.definitions(config.0.as_deref(), config.1, FontScope::Full);
+            let full =
+                font_loader.definitions(config.0.as_deref(), config.1, config.3, FontScope::Full);
             install_fonts(ctx, full, config.2);
             return;
         }
@@ -8674,8 +8686,12 @@ impl MarkdownApp {
         let spawned = std::thread::Builder::new()
             .name("font-fallbacks".to_owned())
             .spawn(move || {
-                let full =
-                    FontLoader::new().definitions(config.0.as_deref(), config.1, FontScope::Full);
+                let full = FontLoader::new().definitions(
+                    config.0.as_deref(),
+                    config.1,
+                    config.3,
+                    FontScope::Full,
+                );
                 let _ = tx.send((config, full));
             })
             .is_ok();
@@ -8686,6 +8702,7 @@ impl MarkdownApp {
             let full = FontLoader::new().definitions(
                 self.selected_font_family.as_deref(),
                 self.font_preset,
+                self.look,
                 FontScope::Full,
             );
             install_fonts(ctx, full, self.text_size_class);
@@ -14086,6 +14103,7 @@ impl eframe::App for MarkdownApp {
             remote_images: Some(self.remote_images),
             font_preset: Some(self.font_preset),
             text_size_class: Some(self.text_size_class),
+            look: Some(self.look),
             open_tabs: Some(self.get_open_tab_paths()),
             // Counted among the saved tabs: a stdin tab or a deleted file is
             // left out, and would otherwise shift the restored selection.
@@ -14223,17 +14241,19 @@ impl eframe::App for MarkdownApp {
             .system_theme
             .apply(ctx, self.follow_system_theme, self.dark_mode);
 
-        // Apply theme settings when dark_mode or a color override changes
+        // Apply theme settings when dark_mode, the look or a color override changes
         if self.last_applied_dark_mode != Some(self.dark_mode)
+            || self.last_applied_look != Some(self.look)
             || self.last_applied_highlight_color != self.highlight_color
             || self.last_applied_link_color != self.link_color
             || self.last_applied_code_bg_color != self.code_bg_color
         {
             self.last_applied_dark_mode = Some(self.dark_mode);
+            self.last_applied_look = Some(self.look);
             self.last_applied_highlight_color = self.highlight_color;
             self.last_applied_link_color = self.link_color;
             self.last_applied_code_bg_color = self.code_bg_color;
-            let mut visuals = theme::visuals(self.dark_mode);
+            let mut visuals = theme::visuals(self.look, self.dark_mode);
             if let Some(color) = self.highlight_color {
                 visuals.selection.bg_fill = color;
             }
@@ -14285,6 +14305,7 @@ impl eframe::App for MarkdownApp {
             self.selected_font_family.clone(),
             self.font_preset,
             self.text_size_class,
+            self.look,
         );
         if self.last_applied_font_config.as_ref() != Some(&font_config) {
             self.last_applied_font_config = Some(font_config.clone());
@@ -14293,6 +14314,7 @@ impl eframe::App for MarkdownApp {
                 self.selected_font_family.as_deref(),
                 self.font_preset,
                 self.text_size_class,
+                self.look,
             );
         }
 
@@ -15218,6 +15240,29 @@ impl eframe::App for MarkdownApp {
                                 ui.close();
                             }
                         }
+                        ui.separator();
+                        for look in theme::Look::ALL {
+                            let label = look.label();
+                            let chosen = self.look == look;
+                            let text = if chosen {
+                                format!("✓ {label}")
+                            } else {
+                                label.to_owned()
+                            };
+                            let response = ui.button(text).on_hover_text(look.description());
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                &format!("Menu: View → Theme → {label}"),
+                                "button",
+                                &response,
+                                Some(if chosen { "on" } else { "off" }),
+                            );
+                            if response.clicked() {
+                                self.look = look;
+                                ctx.request_repaint();
+                                ui.close();
+                            }
+                        }
                     });
 
                     let explorer_text = if self.show_explorer {
@@ -16124,6 +16169,7 @@ mod tests {
         let app_state = PersistedState {
             font_preset: Some(FontPreset::Vscode),
             text_size_class: Some(TextSizeClass::Large),
+            look: Some(theme::Look::Forest),
             ..PersistedState::default()
         };
         eframe::set_value(&mut storage, APP_KEY, &app_state);
@@ -16132,6 +16178,7 @@ mod tests {
 
         assert_eq!(restored.font_preset, Some(FontPreset::Vscode));
         assert_eq!(restored.text_size_class, Some(TextSizeClass::Large));
+        assert_eq!(restored.look, Some(theme::Look::Forest));
 
         // Absent field (older state files) falls back to the default preset.
         let legacy: PersistedState = eframe::get_value(
@@ -16145,6 +16192,7 @@ mod tests {
         assert_eq!(legacy.font_preset, None);
         assert_eq!(legacy.font_preset.unwrap_or_default(), FontPreset::Current);
         assert_eq!(legacy.text_size_class, None);
+        assert_eq!(legacy.look.unwrap_or_default(), theme::Look::Slate);
         assert_eq!(
             legacy.text_size_class.unwrap_or_default(),
             TextSizeClass::Normal

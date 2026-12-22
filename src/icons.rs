@@ -285,6 +285,13 @@ impl SideRow<'_> {
             if self.selected {
                 ui.painter()
                     .rect_filled(rect, 6.0, crate::theme::selected_fill(visuals));
+                if let Some(marker) = crate::theme::row_marker(visuals) {
+                    let bar = Rect::from_min_size(
+                        pos2(rect.left(), rect.top() + 5.0),
+                        vec2(3.0, rect.height() - 10.0),
+                    );
+                    ui.painter().rect_filled(bar, 1.5, marker);
+                }
             } else if hovered {
                 ui.painter()
                     .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);

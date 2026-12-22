@@ -57,7 +57,7 @@ It must be part of the scrolled content, in the measuring pass and in the slice 
 ## Future Improvements
 
 - [ ] Overlay the side panels in a narrow window; at 760 pt they leave the document about 450 pt
-- [ ] Offer variants of the look to choose from; this one was the only direction shown
+- [x] Offer variants of the look to choose from (devlog 238: this one is now Paper, and Slate is the default)
 - [ ] The fold arrow stands left of a heading in a wide pane and after it in a narrow one; one place would be easier to find
 - [ ] Submenu arrows and the arrow keys shown in menus are still font glyphs
 - [ ] More room between a checkbox and its text; paler-than-ideal comments in code blocks

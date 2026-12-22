@@ -2,10 +2,44 @@
 //!
 //! Three neutral layers: the page (`Visuals::panel_fill`, which the renderer
 //! also uses as the page background), the side panels (`side_fill`) and
-//! menus and dialogs (`Visuals::window_fill`). Blue is kept for links and
-//! selected text.
+//! menus and dialogs (`Visuals::window_fill`). The accent is kept for links,
+//! selected text and the selected row's marker.
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use serde::{Deserialize, Serialize};
+
+/// The colours and heading face md-viewer is drawn in, in light and in dark
+/// (View → Theme, devlog 238).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Look {
+    /// Cool greys and teal, bold headings.
+    #[default]
+    Slate,
+    /// Warm greys and blue, serif headings.
+    Paper,
+    /// Green-tinted panels, plain headings.
+    Forest,
+}
+
+impl Look {
+    pub(crate) const ALL: [Look; 3] = [Look::Slate, Look::Paper, Look::Forest];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Look::Slate => "Slate",
+            Look::Paper => "Paper",
+            Look::Forest => "Forest",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Look::Slate => "Cool greys and teal, bold headings",
+            Look::Paper => "Warm greys and blue, serif headings",
+            Look::Forest => "Green panels, plain headings",
+        }
+    }
+}
 
 const fn rgb(value: u32) -> Color32 {
     Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
@@ -34,9 +68,13 @@ struct Palette {
     warn: Color32,
     error: Color32,
     shadow: Color32,
+    /// The chosen segment of a segmented control.
+    raised: Color32,
+    /// A bar at the start of the selected explorer or outline row.
+    marker: Option<Color32>,
 }
 
-const LIGHT: Palette = Palette {
+const PAPER_LIGHT: Palette = Palette {
     page: rgb(0xFFFFFF),
     side: rgb(0xFAFAF9),
     menu: rgb(0xFFFFFF),
@@ -55,9 +93,11 @@ const LIGHT: Palette = Palette {
     warn: rgb(0x8F5A00),
     error: rgb(0xB3261E),
     shadow: Color32::from_black_alpha(28),
+    raised: rgb(0xFFFFFF),
+    marker: None,
 };
 
-const DARK: Palette = Palette {
+const PAPER_DARK: Palette = Palette {
     page: rgb(0x111110),
     side: rgb(0x171716),
     menu: rgb(0x20201F),
@@ -76,43 +116,152 @@ const DARK: Palette = Palette {
     warn: rgb(0xF0B95B),
     error: rgb(0xF2857B),
     shadow: Color32::from_black_alpha(110),
+    raised: rgb(0x4A4A46),
+    marker: None,
 };
 
-fn palette(dark: bool) -> &'static Palette {
-    if dark {
-        &DARK
-    } else {
-        &LIGHT
+const SLATE_LIGHT: Palette = Palette {
+    page: rgb(0xFFFFFF),
+    side: rgb(0xF4F6F8),
+    menu: rgb(0xFFFFFF),
+    well: rgb(0xF5F7F9),
+    tint: rgb(0xF1F4F7),
+    chip: rgb(0xE9EDF2),
+    border: rgb(0xD9DFE6),
+    text: rgb(0x1F2933),
+    strong: rgb(0x0B1520),
+    weak: rgb(0x566270),
+    button: rgb(0xECF0F4),
+    hover: rgb(0xE8EDF2),
+    active: rgb(0xDCE5EE),
+    link: rgb(0x0A6A7C),
+    selection: rgb(0xBFE3EC),
+    warn: rgb(0x8A5600),
+    error: rgb(0xB3261E),
+    shadow: Color32::from_black_alpha(28),
+    raised: rgb(0xFFFFFF),
+    marker: Some(rgb(0x0A6A7C)),
+};
+
+const SLATE_DARK: Palette = Palette {
+    page: rgb(0x12161B),
+    side: rgb(0x181D23),
+    menu: rgb(0x20262E),
+    well: rgb(0x1A2027),
+    tint: rgb(0x1C222A),
+    chip: rgb(0x28303A),
+    border: rgb(0x2F3843),
+    text: rgb(0xD8DEE6),
+    strong: rgb(0xF3F6FA),
+    weak: rgb(0x97A3B1),
+    button: rgb(0x28303A),
+    hover: rgb(0x242C35),
+    active: rgb(0x313C49),
+    link: rgb(0x5CC3D6),
+    selection: rgb(0x1F5563),
+    warn: rgb(0xF0B95B),
+    error: rgb(0xF2857B),
+    shadow: Color32::from_black_alpha(110),
+    raised: rgb(0x45525F),
+    marker: Some(rgb(0x5CC3D6)),
+};
+
+const FOREST_LIGHT: Palette = Palette {
+    page: rgb(0xFFFFFF),
+    side: rgb(0xEDF3EE),
+    menu: rgb(0xFFFFFF),
+    well: rgb(0xF3F7F3),
+    tint: rgb(0xEAF2EC),
+    chip: rgb(0xE4EDE6),
+    border: rgb(0xD3DFD6),
+    text: rgb(0x24302A),
+    strong: rgb(0x12392A),
+    weak: rgb(0x55645B),
+    button: rgb(0xE6EEE8),
+    hover: rgb(0xE1EBE4),
+    active: rgb(0xCFE0D5),
+    link: rgb(0x1B6E4B),
+    selection: rgb(0xBFE5CF),
+    warn: rgb(0x855000),
+    error: rgb(0xB3261E),
+    shadow: Color32::from_black_alpha(28),
+    raised: rgb(0xFFFFFF),
+    marker: None,
+};
+
+const FOREST_DARK: Palette = Palette {
+    page: rgb(0x101512),
+    side: rgb(0x16201A),
+    menu: rgb(0x1D2822),
+    well: rgb(0x17201B),
+    tint: rgb(0x1A251F),
+    chip: rgb(0x25332B),
+    border: rgb(0x2C3B33),
+    text: rgb(0xD7E0DA),
+    strong: rgb(0xE9F7EE),
+    weak: rgb(0x94A59B),
+    button: rgb(0x25332B),
+    hover: rgb(0x213028),
+    active: rgb(0x2F4337),
+    link: rgb(0x7CCFA3),
+    selection: rgb(0x235B41),
+    warn: rgb(0xF0B95B),
+    error: rgb(0xF2857B),
+    shadow: Color32::from_black_alpha(110),
+    raised: rgb(0x40574A),
+    marker: None,
+};
+
+fn palette(look: Look, dark: bool) -> &'static Palette {
+    match (look, dark) {
+        (Look::Slate, false) => &SLATE_LIGHT,
+        (Look::Slate, true) => &SLATE_DARK,
+        (Look::Paper, false) => &PAPER_LIGHT,
+        (Look::Paper, true) => &PAPER_DARK,
+        (Look::Forest, false) => &FOREST_LIGHT,
+        (Look::Forest, true) => &FOREST_DARK,
     }
+}
+
+/// The palette `visuals` was made from. Found by its border colour, which
+/// each palette has to itself and none of the user's own colours replace, so
+/// the painting code needs only the `Visuals` it has at hand.
+fn palette_of(visuals: &egui::Visuals) -> &'static Palette {
+    Look::ALL
+        .into_iter()
+        .map(|look| palette(look, visuals.dark_mode))
+        .find(|p| p.border == visuals.window_stroke.color)
+        .unwrap_or_else(|| palette(Look::default(), visuals.dark_mode))
 }
 
 /// The background of the explorer and the outline.
 pub(crate) fn side_fill(visuals: &egui::Visuals) -> Color32 {
-    palette(visuals.dark_mode).side
+    palette_of(visuals).side
 }
 
 /// The fill of a selected tab, row or toggle.
 pub(crate) fn selected_fill(visuals: &egui::Visuals) -> Color32 {
-    palette(visuals.dark_mode).active
+    palette_of(visuals).active
 }
 
 /// The track of a segmented control.
 pub(crate) fn track_fill(visuals: &egui::Visuals) -> Color32 {
-    palette(visuals.dark_mode).chip
+    palette_of(visuals).chip
 }
 
 /// The chosen segment, raised off its track.
 pub(crate) fn raised_fill(visuals: &egui::Visuals) -> Color32 {
-    if visuals.dark_mode {
-        rgb(0x4A4A46)
-    } else {
-        palette(false).page
-    }
+    palette_of(visuals).raised
+}
+
+/// The bar at the start of a selected row, in a look that has one.
+pub(crate) fn row_marker(visuals: &egui::Visuals) -> Option<Color32> {
+    palette_of(visuals).marker
 }
 
 /// egui's visuals in md-viewer's colours, before the user's own.
-pub(crate) fn visuals(dark: bool) -> egui::Visuals {
-    let p = palette(dark);
+pub(crate) fn visuals(look: Look, dark: bool) -> egui::Visuals {
+    let p = palette(look, dark);
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -200,10 +349,33 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    fn all_palettes() -> impl Iterator<Item = &'static Palette> {
+        Look::ALL
+            .into_iter()
+            .flat_map(|look| [palette(look, false), palette(look, true)])
+    }
+
+    #[test]
+    fn visuals_lead_back_to_their_palette() {
+        for look in Look::ALL {
+            for dark in [false, true] {
+                let mut v = visuals(look, dark);
+                // The user's own colours do not hide it.
+                v.selection.bg_fill = Color32::RED;
+                v.hyperlink_color = Color32::RED;
+                v.code_bg_color = Color32::RED;
+                assert!(
+                    std::ptr::eq(palette_of(&v), palette(look, dark)),
+                    "{look:?}, dark {dark}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn text_reads_on_every_layer() {
         // WCAG AA for body text: 4.5:1.
-        for p in [&LIGHT, &DARK] {
+        for p in all_palettes() {
             for (name, text) in [
                 ("text", p.text),
                 ("strong", p.strong),
