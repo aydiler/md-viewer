@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![GitHub stars](https://img.shields.io/github/stars/aydiler/md-viewer)](https://github.com/aydiler/md-viewer/stargazers)
 
-A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too, written in Rust with egui. Designed for distraction-free reading with excellent typography, syntax highlighting, and LaTeX math — from quick notes to scientific papers.
+A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS builds too, written in Rust with egui. Designed for distraction-free reading and writing with excellent typography, syntax highlighting, and LaTeX math — from quick notes to scientific papers.
 
 ![md-viewer rendering a document with LaTeX math, a table and a figure](screenshots/math-rendering.png)
 
@@ -30,11 +30,11 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 
 ![Syntax highlighting and a mermaid sequence diagram](screenshots/syntax-highlighting.png)
 
-*Tables use the full width of the pane: wide tables wrap their cell text, small ones stretch, and both re-fit as you resize the window or the sidebars*
+*Tables use the full width of the column: wide tables wrap their cell text, small ones stretch, and both re-fit as you resize the window or the sidebars*
 
-![Tables filling the document pane](screenshots/tables.png)
+![Tables filling the text column](screenshots/tables.png)
 
-*A leading `---` block renders as a key/value table rather than raw text; nested items and folded scalars keep their source spelling*
+*A leading `---` block renders as a key/value table rather than raw text*
 
 ![YAML frontmatter rendered as a key/value table](screenshots/frontmatter.png)
 
@@ -54,6 +54,10 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 - **Per-Tab History** - Independent back/forward navigation within each tab (Alt+Left/Right)
 - **Internal Links** - Navigate between markdown files with relative links
 - **Wikilinks** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` link notes as in Obsidian and Foam; the note is looked up next to the document, then anywhere in the folder opened in the Explorer
+
+*Quick Open finds a file by a few letters of its name*
+
+![Quick Open](screenshots/quick-open.png)
 
 *Find bar with inline highlights and a match counter; Enter and Shift+Enter cycle*
 
@@ -76,14 +80,32 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 
 ![The View menu](screenshots/view-menu.png)
 
-*The same document on both themes — a mermaid flowchart, highlighted code and both sidebars*
+*Slate, the default look, in dark and light*
 
 | Dark | Light |
 |---|---|
 | ![Dark mode](screenshots/dark-mode.png) | ![Light mode](screenshots/light-mode.png) |
 
+*The two other looks*
+
+| Paper | Forest |
+|---|---|
+| ![Paper, light](screenshots/look-paper.png) | ![Forest, dark](screenshots/look-forest.png) |
+
 ### Editing
-- **Edit Mode** - Switch the active tab between Preview and Edit (Ctrl+E or the Preview/Edit toggle) and save with Ctrl+S
+- **Edit in the Preview** - Click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes. View → Click to Edit turns it off
+- **Edit Mode** - The whole file as text (Ctrl+E), with headings, bold, links and code shown as such; save with Ctrl+S
+- **Split Mode** - The editor beside the live preview, scrolling together (Ctrl+Alt+E); drag the divider to give one more room
+- **Quick Formatting** - Ctrl+B, Ctrl+I, Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of blocks
+- **Checkboxes** - A click on a task in the preview ticks it in the file
+
+*A click opens a block for editing where it stands; `/` offers what to insert*
+
+![A paragraph being edited in the preview, with the insert menu](screenshots/edit-in-place.png)
+
+*Split mode: the Markdown on the left, the result on the right*
+
+![Split mode](screenshots/split.png)
 
 ### Usability
 - **Drag and Drop** - Drop markdown files onto the window to open
