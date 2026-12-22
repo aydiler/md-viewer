@@ -26,8 +26,10 @@ pub fn alert_ui(alert: &Alert, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) 
         }
         ui.add_space(6.0);
         ui.colored_label(accent, &alert.identifier_rendered);
-        // end line
-        newline(ui);
+        // Makes the title's row a few points taller, downwards: the gap to
+        // the content, whose own line break ends this row.
+        let row = ui.cursor().height();
+        ui.allocate_exact_size(egui::vec2(1.0, row + 6.0), egui::Sense::hover());
         add_contents(ui);
     })
 }

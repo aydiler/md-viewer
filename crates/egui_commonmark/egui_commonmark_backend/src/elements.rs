@@ -762,7 +762,7 @@ pub fn blockquote(ui: &mut Ui, accent: egui::Color32, add_contents: impl FnOnce(
 }
 
 /// How far the bar stays inside the quote's top and bottom edges.
-pub const BLOCKQUOTE_BAR_INSET: f32 = 5.0;
+pub const BLOCKQUOTE_BAR_INSET: f32 = 12.0;
 
 /// The frame a blockquote's content is laid out in.
 pub fn blockquote_frame() -> egui::Frame {
