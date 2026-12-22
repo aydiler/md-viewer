@@ -432,7 +432,9 @@ const BLOCKS: [Block; 10] = [
 ];
 
 /// The menu's entries for what was typed after the `/`: those whose name it
-/// starts first, then those it finds by another word.
+/// starts first, then those it finds by another word (`h2`, `todo`). Under
+/// three letters that word must be whole: `ta` would list Checkbox, for
+/// "task", which looks like a mistake.
 fn blocks_for(query: &str) -> Vec<&'static Block> {
     let query = query.to_lowercase();
     let named = |block: &Block| {
@@ -442,10 +444,12 @@ fn blocks_for(query: &str) -> Vec<&'static Block> {
             || name.split(' ').any(|word| word.starts_with(&query))
     };
     let (mut found, others): (Vec<_>, Vec<_>) = BLOCKS.iter().partition(|block| named(block));
+    let long = query.chars().count() >= 3;
+    let other_word = |word: &str| word == query || long && word.starts_with(&query);
     found.extend(
         others
             .into_iter()
-            .filter(|block| block.words.split(' ').any(|word| word.starts_with(&query))),
+            .filter(|block| block.words.split(' ').any(other_word)),
     );
     found
 }
@@ -1149,7 +1153,8 @@ mod tests {
         };
         assert_eq!(pick("/|"), "# |");
         assert_eq!(pick("/h2|"), "## |");
-        assert!(blocks_for("ta")[0].name == "Table", "a name before a word");
+        assert_eq!(blocks_for("ta").len(), 1, "only Table, not a task");
+        assert_eq!(blocks_for("tas")[0].name, "Checkbox");
         assert_eq!(pick("- a\n- /todo|"), "- a\n- [ ] |");
         assert_eq!(pick("/code|\nnext"), "```\n|\n```\nnext");
         assert_eq!(pick("> /code|"), "> ```\n> |\n> ```");

@@ -5394,6 +5394,7 @@ impl Tab {
                 self.content.replace_range(marker, &before);
                 return Err(format!("Unable to save {}: {error}", self.path.display()));
             }
+            self.save_flash = Some((true, Instant::now()));
         }
         // The marker keeps its length, so every offset kept into the text
         // still fits it.
@@ -25573,6 +25574,7 @@ mod tests {
         let ticked = text.replace("[ ] one", "[x] one");
         assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
         assert!(!tab.has_unsaved_edits());
+        assert!(matches!(tab.save_flash, Some((true, _))));
 
         // With the editor open it is one more unsaved edit.
         tab.set_view_mode(ViewMode::Split);
