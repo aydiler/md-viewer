@@ -578,6 +578,13 @@ pub(crate) struct EditorAssist {
 }
 
 impl EditorAssist {
+    /// Whether the `/` menu shows blocks to pick.
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| !blocks_for(&menu.query).is_empty())
+    }
+
     /// Before the `TextEdit` `id` is shown: take the keys meant for the menu,
     /// the shortcuts and lists. Returns whether `text` changed.
     pub(crate) fn before(&mut self, ui: &egui::Ui, id: egui::Id, text: &mut String) -> bool {

@@ -28,6 +28,7 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod backlinks;
+mod block_edit;
 mod bookmarks;
 mod code_theme;
 mod desktop_launch;
@@ -1083,6 +1084,8 @@ struct PersistedState {
     /// Line numbers beside code blocks (devlog 189). `None` (older state
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
+    /// `None` (state written before devlog 241) is on.
+    click_to_edit: Option<bool>,
     /// The code colour theme in dark and light mode (devlog 197): a bundled
     /// syntect theme or a `.tmTheme` file's stem. `None` is the default.
     code_theme_dark: Option<String>,
@@ -4256,6 +4259,8 @@ struct Tab {
     edit_focus: EditorFocus,
     /// The editor's Markdown keys and `/` menu (devlog 239).
     edit_assist: md_edit::EditorAssist,
+    /// The block edited in place in Preview (devlog 241).
+    in_place: block_edit::InPlace,
     /// View-mode content height captured when entering edit mode; converts
     /// the edit scroll ratio back to an absolute offset when leaving edit.
     pre_edit_view_content_height: f32,
@@ -4564,6 +4569,7 @@ impl Tab {
             pending_edit_offset: None,
             edit_focus: EditorFocus::default(),
             edit_assist: md_edit::EditorAssist::default(),
+            in_place: block_edit::InPlace::default(),
             pre_edit_view_content_height: 0.0,
             pending_edit_target: None,
             edit_top: None,
@@ -4623,6 +4629,7 @@ impl Tab {
         if from == to || (to.is_editing() && self.is_virtual()) {
             return;
         }
+        self.close_block();
         self.reload_anchor = None;
         self.change_marks.clear();
         self.changed_headers.clear();
@@ -5400,6 +5407,7 @@ impl Tab {
             }
         }
         let before = self.content[marker.clone()].to_owned();
+        let fits = egui::util::hash(&self.content);
         self.content.replace_range(marker.clone(), text);
         if write {
             if let Err(error) = self.save_to_disk() {
@@ -5407,6 +5415,15 @@ impl Tab {
                 return Err(format!("Unable to save {}: {error}", self.path.display()));
             }
             self.save_flash = Some((true, Instant::now()));
+        }
+        if self.view_mode == ViewMode::Preview {
+            // Ctrl+Z takes a tick back too.
+            let change = block_edit::Change {
+                start: marker.start,
+                before,
+                after: text.to_owned(),
+            };
+            self.record_step(fits, change);
         }
         // The marker keeps its length, so every offset kept into the text
         // still fits it.
@@ -5589,6 +5606,7 @@ impl Tab {
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
+        self.forget_in_place();
         // The preview shows the new text, and its first pass tells whether
         // Split mode can follow each keystroke on it (devlog 215).
         self.split_preview = None;
@@ -8144,6 +8162,9 @@ struct MarkdownApp {
     show_tab_bar: bool,
     /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
     code_line_numbers: bool,
+    /// A click on a block in Preview opens it for editing in place (devlog
+    /// 241).
+    click_to_edit: bool,
     /// The code colour themes and the ones to choose from (devlog 197).
     code_themes: code_theme::CodeThemes,
     full_width_content: bool,
@@ -8561,6 +8582,7 @@ impl MarkdownApp {
             show_outline,
             show_tab_bar,
             code_line_numbers,
+            click_to_edit: persisted.click_to_edit.unwrap_or(true),
             code_themes,
             full_width_content,
             math_scale,
@@ -9356,6 +9378,7 @@ impl MarkdownApp {
     /// Run `action` now when it loses no unsaved edits, else hold it behind
     /// the Save / Don't Save / Cancel question (devlog 214).
     fn request_unsaved_action(&mut self, action: AfterPrompt) {
+        self.tabs.iter_mut().for_each(Tab::close_block);
         if unsaved_tabs_for(&self.tabs, action).is_empty() {
             self.perform_unsaved_action(action);
         } else {
@@ -9508,24 +9531,47 @@ impl MarkdownApp {
         }
     }
 
+    /// F2: edit the block at the top of the window in place.
+    fn edit_top_block(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            // The first text that starts in view, not one cut off above.
+            let view = tab.scroll_offset..tab.scroll_offset + tab.last_viewport_height;
+            let top = tab
+                .cache
+                .measured_units(tab.id, view)
+                .into_iter()
+                .find(|unit| unit.top >= tab.scroll_offset)
+                .map_or_else(
+                    || tab.preview_top().map_or(0, |(source, _)| source),
+                    |unit| unit.source.start,
+                );
+            tab.open_block(
+                top,
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start,
+            );
+        }
+    }
+
     fn close_active_tab(&mut self) {
         self.close_tab(self.active_tab);
     }
 
-    /// Ctrl+S: writes the edit buffer of the tab `id` when it is in Edit or
-    /// Split mode with unsaved changes. The flash label in the edit toolbar
-    /// reports the outcome; that toolbar is drawn before the document, so
-    /// the next frame is asked for.
+    /// Ctrl+S: writes the edit buffer of the tab `id` when it has unsaved
+    /// changes, in Preview from an edit in place (devlog 241). The flash label in the
+    /// edit toolbar reports the outcome; that toolbar is drawn before the
+    /// document, so the next frame is asked for.
     fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if !tab.is_editing() || tab.content == tab.saved_content {
+        if !tab.has_unsaved_edits() {
             return;
         }
         match tab.save_to_disk() {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
+                tab.saved_in_place();
                 tab.save_flash = Some((true, Instant::now()));
             }
             Err(error) => {
@@ -9897,9 +9943,19 @@ impl MarkdownApp {
             // A note added or removed under the root: the next wikilink not
             // found walks the folder again (devlog 149).
             self.file_explorer.watched_path_changed(&path);
-            // Trigger flash effect for the changed file (use canonical path for consistent lookup)
+            // Trigger flash effect for the changed file (use canonical path for consistent lookup),
+            // but not for a save of ours: the top bar says "Saved" already.
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            self.flashing_paths.insert(canonical, now);
+            let ours = self.tabs.iter().any(|tab| {
+                matches!(tab.save_flash, Some((true, _)))
+                    && tab
+                        .path
+                        .canonicalize()
+                        .is_ok_and(|shown| shown == canonical)
+            });
+            if !ours {
+                self.flashing_paths.insert(canonical, now);
+            }
 
             // Also flash parent directories up to the explorer root
             if let Some(root) = &self.file_explorer.root {
@@ -9910,7 +9966,7 @@ impl MarkdownApp {
                     }
                 }
 
-                let mut current = path.parent();
+                let mut current = path.parent().filter(|_| !ours);
                 while let Some(parent) = current {
                     if parent.starts_with(root) || parent == root {
                         self.flashing_paths.insert(
@@ -10458,7 +10514,7 @@ impl MarkdownApp {
         }
         if tab.has_unsaved_edits() {
             ui.label(
-                egui::RichText::new("●")
+                egui::RichText::new("● Unsaved")
                     .small()
                     .color(ui.visuals().warn_fg_color),
             )
@@ -11474,9 +11530,30 @@ impl MarkdownApp {
         if !self
             .tabs
             .get(self.active_tab)
-            .is_some_and(|tab| tab.view_mode.is_editing())
+            .is_some_and(|tab| tab.view_mode.is_editing() || tab.edits_block())
         {
             self.editor_text = edit_text::EditorText::default();
+        }
+
+        // Another tab is shown: what was edited in place there is kept.
+        let active_tab = self.active_tab;
+        let mut missed = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != active_tab {
+                tab.close_block();
+            }
+            if tab.take_missed_reload() {
+                missed.push(tab.path.clone());
+            }
+            if let Some(error) = tab.settle_in_place(ui.ctx()) {
+                self.error_message = Some(error);
+            }
+        }
+        for path in missed {
+            let failed = reload_tabs_showing(&mut self.tabs, active_tab, &mut self.search, &path);
+            if failed.is_some() {
+                self.error_message = failed;
+            }
         }
 
         // No document open → render the welcome / idle page instead.
@@ -11824,6 +11901,13 @@ impl MarkdownApp {
                     // while a custom theme is not read yet.
                     let (code_theme_dark, code_theme_light) =
                         self.code_themes.prepare(&mut tab.cache);
+                    // A block edited in place leaves a gap (devlog 241).
+                    let in_place = mode == ViewMode::Preview && !tab.is_virtual();
+                    if in_place {
+                        tab.watch_presses(ui.ctx());
+                    }
+                    let column = editor_column(content_rect.width(), self.full_width_content).1;
+                    let block_gap = tab.block_gap(ui, &mut self.editor_text, column);
                     // In Split mode on a document slow to lay out, the text
                     // as of the last pause in typing (devlog 215).
                     let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
@@ -11858,6 +11942,8 @@ impl MarkdownApp {
                             // A click changes the text (devlog 239), which
                             // stdin and web documents have nowhere to keep.
                             .clickable_tasks(!tab.is_virtual())
+                            .text_clicks(in_place && self.click_to_edit)
+                            .block_gap(block_gap)
                             .top_padding(DOCUMENT_TOP_PADDING)
                             .inline_code_color(self.code_text_color)
                             .show_alt_text_on_hover(true)
@@ -11888,6 +11974,20 @@ impl MarkdownApp {
                         // new active heading on the next frame.
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
+                        }
+                        if in_place {
+                            let pane = so.inner_rect;
+                            tab.block_edit_pass(
+                                ui,
+                                &mut self.editor_text,
+                                pane,
+                                self.click_to_edit,
+                            );
+                            #[cfg(feature = "mcp")]
+                            for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
+                                let name = format!("Insert: {name}");
+                                self.mcp_bridge.register_widget(&name, "button", &row, None);
+                            }
                         }
                     }
                 }
@@ -14064,7 +14164,7 @@ const SELFTEST_DUMP_FRAME: usize = 120;
 const SELFTEST_EXIT_FRAME: usize = 140;
 
 /// Reload every tab of `tabs` that shows `path`; returns the error of a reload
-/// that failed. A tab with unsaved Edit-mode edits is left alone
+/// that failed. A tab with unsaved edits is left alone
 /// (dirty-reload suppression, mirroring the dsh-better-sidebar editor), and
 /// identical content, such as our own save echoing back through the watcher,
 /// is not reloaded at all (`Tab::reload`). With the find bar open, the active
@@ -14092,8 +14192,9 @@ fn reload_tabs_showing(
         if tab.path != path {
             continue;
         }
-        if tab.is_editing() && tab.content != tab.saved_content {
+        if tab.has_unsaved_edits() {
             log::info!("Skipping reload of dirty edit tab: {:?}", path);
+            tab.in_place.missed_reload = true;
             continue;
         }
         let searched = search.is_open && index == active_tab;
@@ -14199,6 +14300,7 @@ impl eframe::App for MarkdownApp {
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
+            click_to_edit: Some(self.click_to_edit),
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
             full_width_content: Some(self.full_width_content),
@@ -14258,10 +14360,11 @@ impl eframe::App for MarkdownApp {
 
         // The window's close button (and any other close request): with
         // unsaved edits it waits for the reader's answer (devlog 214).
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quit_confirmed
-            && self.tabs.iter().any(Tab::has_unsaved_edits)
-        {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing {
+            self.tabs.iter_mut().for_each(Tab::close_block);
+        }
+        if closing && !self.quit_confirmed && self.tabs.iter().any(Tab::has_unsaved_edits) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.unsaved_prompt = Some(AfterPrompt::Quit);
         }
@@ -14487,10 +14590,13 @@ impl eframe::App for MarkdownApp {
         // A focused text field (the find bar, the editor) keeps Space,
         // Home, End and Ctrl+↑/↓ for itself (devlog 178).
         let typing = ctx.text_edit_focused();
+        let editing_block = self.tabs.get(self.active_tab).is_some_and(Tab::edits_block);
         let mut save_request = false;
         let mut open_quick_open = false;
         let mut print_request = false;
         let mut add_bookmark = false;
+        let mut edit_block = false;
+        let mut undo_in_place: Option<bool> = None;
         let mut quick_open_move = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
@@ -14595,6 +14701,19 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+B: bookmark the line at the top (devlog 211)
                 if chord(egui::Key::B, |m| m.ctrl && !m.shift) && !typing {
                     add_bookmark = true;
+                }
+                // F2: edit the block at the top of the window in place, and
+                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241).
+                if !typing {
+                    if chord(egui::Key::F2, |m| m.is_none()) {
+                        edit_block = true;
+                    }
+                    if chord(egui::Key::Z, |m| m.ctrl && !m.alt) {
+                        undo_in_place = Some(chord(egui::Key::Z, |m| m.ctrl && m.shift));
+                    }
+                    if chord(egui::Key::Y, |m| m.ctrl && !m.shift && !m.alt) {
+                        undo_in_place = Some(true);
+                    }
                 }
                 // Ctrl+Shift+P: print (devlog 196)
                 if chord(egui::Key::P, |m| m.ctrl && m.shift) {
@@ -14708,7 +14827,9 @@ impl eframe::App for MarkdownApp {
                 // While the find bar is open, intercept Enter / Shift+Enter / ↑↓ / Esc.
                 // Up/Down are safe to bind even when the singleline TextEdit has focus
                 // because it doesn't use vertical arrows for cursor movement.
-                if self.search.is_open {
+                // Not while a block edited in place has the keyboard: its
+                // Enter, arrows and Esc are its own (devlog 241).
+                if self.search.is_open && !editing_block {
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         if m.shift {
                             prev_match = true;
@@ -14848,6 +14969,16 @@ impl eframe::App for MarkdownApp {
                 tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
             }
         }
+        if edit_block {
+            self.edit_top_block();
+            ctx.request_repaint();
+        }
+        if let Some(redo) = undo_in_place {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.undo_in_place(redo);
+                ctx.request_repaint();
+            }
+        }
         if quit_app {
             self.request_quit();
         }
@@ -14905,7 +15036,7 @@ impl eframe::App for MarkdownApp {
             if let Some(tab) = self
                 .tabs
                 .get_mut(self.active_tab)
-                .filter(|tab| !(typing && tab.view_mode == ViewMode::Split))
+                .filter(|tab| !(typing && (tab.view_mode == ViewMode::Split || tab.edits_block())))
             {
                 if tab.view_mode == ViewMode::Split {
                     // The preview scrolls: it leads the sync.
@@ -15486,6 +15617,42 @@ impl eframe::App for MarkdownApp {
                             }
                             ui.close();
                         }
+                    }
+
+                    // Editing a block in place (devlog 241).
+                    let edit_block_btn = ui.add_enabled(
+                        can_edit && current_mode == Some(ViewMode::Preview),
+                        egui::Button::new("Edit Top Block").shortcut_text("F2"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Edit Top Block",
+                        "button",
+                        &edit_block_btn,
+                        None,
+                    );
+                    if edit_block_btn.clicked() {
+                        self.edit_top_block();
+                        ui.close();
+                    }
+                    let click_to_edit_text = if self.click_to_edit {
+                        "✓ Click to Edit"
+                    } else {
+                        "Click to Edit"
+                    };
+                    let click_to_edit_btn = ui
+                        .add(egui::Button::new(click_to_edit_text))
+                        .on_hover_text("Click a block in the preview to change it there");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Click to Edit",
+                        "button",
+                        &click_to_edit_btn,
+                        Some(if self.click_to_edit { "on" } else { "off" }),
+                    );
+                    if click_to_edit_btn.clicked() {
+                        self.click_to_edit = !self.click_to_edit;
+                        ui.close();
                     }
 
                     let full_width_text = if self.full_width_content {
@@ -25461,6 +25628,405 @@ mod tests {
         let mut frame = eframe::Frame::_new_kittest();
         let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
         out.textures_delta.clear();
+    }
+
+    /// An app showing `text` from a file in Preview, laid out.
+    fn in_place_app(name: &str, text: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.show_outline = false;
+        app.show_explorer = false;
+        // Past the window's own first frames, whose clicks do not count.
+        for _ in 0..30 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        (document, ctx, app)
+    }
+
+    /// Where the unit holding byte `at` of the preview's text is, at its
+    /// column's left edge or its far right.
+    fn in_place_spot(app: &MarkdownApp, at: usize, right: bool) -> egui::Pos2 {
+        let tab = &app.tabs[app.active_tab];
+        let view = tab.scroll_offset..tab.scroll_offset + tab.last_viewport_height;
+        let unit = tab
+            .cache
+            .measured_units(tab.id, view)
+            .into_iter()
+            .find(|unit| unit.source.contains(&at))
+            .expect("the byte is on screen");
+        let rect = app.document_rect;
+        let y = rect.top() + unit.top + 10.0 - tab.scroll_offset;
+        let x = if right {
+            rect.right() - 60.0
+        } else {
+            rect.left() + 20.0
+        };
+        egui::pos2(x, y)
+    }
+
+    fn in_place_click(ctx: &egui::Context, app: &mut MarkdownApp, at: egui::Pos2) {
+        for pressed in [true, false] {
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            app_frame(ctx, app, events);
+        }
+        app_frame(ctx, app, vec![]);
+    }
+
+    fn in_place_key(ctx: &egui::Context, app: &mut MarkdownApp, key: egui::Key, ctrl: bool) {
+        let modifiers = if ctrl {
+            egui::Modifiers::COMMAND | egui::Modifiers::CTRL
+        } else {
+            egui::Modifiers::NONE
+        };
+        for pressed in [true, false] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            app_frame(ctx, app, vec![event]);
+        }
+    }
+
+    const IN_PLACE: &str = "# Title\n\nFirst one.  \n\n\nSecond one.\n\n- [ ] task\n- b\n\nEnd.\n";
+
+    #[test]
+    fn a_click_edits_a_block_in_place_and_leaves_the_rest_alone() {
+        let (document, ctx, mut app) = in_place_app("in-place", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        // The draft is the tab's text, not yet the file's.
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(app.tabs[0].content, edited);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].content, edited);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.tabs[0].preview_text(), edited);
+
+        // Ctrl+Z takes it back, in the file too, and Ctrl+Y redoes it.
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        in_place_key(&ctx, &mut app, egui::Key::Y, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.error_message, None);
+    }
+
+    #[test]
+    fn a_click_on_another_block_closes_one_and_opens_the_other() {
+        let (document, ctx, mut app) = in_place_app("in-place-next", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        let at = in_place_spot(&app, IN_PLACE.find("End").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("xy"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let edited = edited.replace("End.", "End.xy");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    #[test]
+    fn f2_and_the_arrows_go_from_block_to_block() {
+        let (document, ctx, mut app) = in_place_app("in-place-arrows", IN_PLACE);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::ArrowDown, false);
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, typed_keys("y"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            IN_PLACE
+                .replace("Second", "xSecond")
+                .replace("First one.", "First one.y")
+        );
+        assert_eq!(app.tabs[0].scroll_offset, 0.0, "the keys do not scroll");
+    }
+
+    #[test]
+    fn a_checkbox_clicked_while_a_block_is_edited_ticks_its_own_task() {
+        let (document, ctx, mut app) = in_place_app("in-place-task", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        // As a click on the box reports it, in the text the preview shows.
+        let marker = IN_PLACE.find("[ ]").unwrap();
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        app.tabs[0].cache.click_task(marker);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let edited = IN_PLACE
+            .replace("First one.", "First one.abc")
+            .replace("[ ]", "[x]");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_file_changed_on_disk_meanwhile_is_not_overwritten() {
+        let (document, ctx, mut app) = in_place_app("in-place-disk", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        fs::write(&document, "Someone else's.\n").unwrap();
+        // The watcher's event leaves the draft alone.
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert!(app.error_message.as_deref().unwrap().contains("Ctrl+S"));
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        assert!(app.tabs[0].content.contains("First one.abc"));
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn clicks_that_end_a_selection_or_with_the_option_off_edit_nothing() {
+        let (_, ctx, mut app) = in_place_app("in-place-off", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        app.click_to_edit = false;
+        in_place_click(&ctx, &mut app, at);
+        assert!(!app.tabs[0].edits_block());
+        app.click_to_edit = true;
+        app_frame(&ctx, &mut app, vec![]);
+        // A drag over the text selects it, and the click after only ends that.
+        let over = |x: f32| at - egui::vec2(x, 0.0);
+        let button = |pos, pressed| {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                },
+            ]
+        };
+        let column = editor_column(app.document_rect.width(), false).1;
+        let text = egui::pos2(app.document_rect.center().x - column / 2.0 + 10.0, at.y);
+        app_frame(&ctx, &mut app, button(text, true));
+        for x in [600.0, 500.0, 400.0] {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(over(x))]);
+        }
+        app_frame(&ctx, &mut app, button(over(400.0), false));
+        app_frame(&ctx, &mut app, vec![]);
+        let selected = ctx.with_plugin(|state: &mut egui::text_selection::LabelSelectionState| {
+            state.has_selection()
+        });
+        assert_eq!(selected, Some(true));
+        in_place_click(&ctx, &mut app, at);
+        assert!(!app.tabs[0].edits_block());
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        // Another mode, and nothing typed: nothing to save.
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        assert!(!app.tabs[0].edits_block());
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    /// Open the block holding `what`, type `keys` at its end.
+    fn in_place_type(ctx: &egui::Context, app: &mut MarkdownApp, what: &str, keys: &str) {
+        let at = app.tabs[0].content.find(what).unwrap();
+        let at = in_place_spot(app, at, true);
+        in_place_click(ctx, app, at);
+        assert!(app.tabs[0].edits_block(), "{what}");
+        app_frame(ctx, app, typed_keys(keys));
+        app_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn ctrl_z_does_not_touch_a_text_edited_elsewhere_since() {
+        let (document, ctx, mut app) = in_place_app("in-place-undo", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let without = IN_PLACE.replace("First one.  \n\n\n", "");
+        assert_eq!(fs::read_to_string(&document).unwrap(), without);
+        // Edited in Edit mode and saved.
+        let edited = format!("Hello {without}");
+        app.tabs[0].content = edited.clone();
+        app.tabs[0].save_to_disk().unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.tabs[0].content, edited);
+    }
+
+    #[test]
+    fn a_block_closed_after_ctrl_s_still_writes_what_changed() {
+        let (document, ctx, mut app) = in_place_app("in-place-save", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(fs::read_to_string(&document).unwrap().contains("abc"));
+        for _ in 0..3 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_reload_skipped_for_a_draft_is_made_up_for() {
+        let (document, ctx, mut app) = in_place_app("in-place-missed", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "a");
+        fs::write(&document, "Someone else's.\n").unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, "Someone else's.\n");
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_not_edited_in_place() {
+        let (document, ctx, mut app) = in_place_app("in-place-latin", IN_PLACE);
+        let bytes = b"Caf\xe9 one.\n\nTwo.\n";
+        fs::write(&document, bytes).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(!app.tabs[0].edits_block());
+        assert!(app.error_message.as_deref().unwrap().contains("UTF-8"));
+        assert_eq!(fs::read(&document).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_find_bar_leaves_a_blocks_keys_alone() {
+        let (document, ctx, mut app) = in_place_app("in-place-find", IN_PLACE);
+        app.search.is_open = true;
+        app.search.query = "one".to_owned();
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        let active = app.search.active_match_index;
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.search.active_match_index, active);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block());
+        assert!(app.search.is_open);
+        assert!(fs::read_to_string(&document).unwrap().contains("abc"));
+    }
+
+    #[test]
+    fn a_neighbour_merged_by_the_edit_still_opens() {
+        let text = "Para\n\n- x\n";
+        let (document, ctx, mut app) = in_place_app("in-place-merged", text);
+        let at = in_place_spot(&app, 0, true);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        app_frame(&ctx, &mut app, typed_keys("- p"));
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::ArrowDown, false);
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("z"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "- p\n\nz- x\n");
+    }
+
+    #[test]
+    fn opening_a_quote_or_a_table_moves_nothing_below() {
+        let text = "Top.\n\n> Quote.\n\n| a | b |\n| - | - |\n| c | d |\n\nEnd.\n";
+        let (_, ctx, mut app) = in_place_app("in-place-height", text);
+        let end = text.find("End").unwrap();
+        let was = in_place_spot(&app, end, false).y;
+        for what in ["Quote", "c |", "Top"] {
+            let at = in_place_spot(&app, text.find(what).unwrap(), true);
+            in_place_click(&ctx, &mut app, at);
+            assert!(app.tabs[0].edits_block(), "{what}");
+            app_frame(&ctx, &mut app, vec![]);
+            let is = in_place_spot(&app, end, false).y;
+            assert!((is - was).abs() < 1.5, "{what}: {was} {is}");
+        }
+    }
+
+    /// What typing in a block of a 3 MB document costs. Run in release:
+    /// `cargo test --release in_place_typing_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn in_place_typing_cost() {
+        let mut text = String::from("# Big\n\n");
+        for i in 0..30_000 {
+            text.push_str(&format!(
+                "Paragraph {i} has some **bold** words and a [link](a{}.md) and goes on.\n\n",
+                i % 20
+            ));
+        }
+        let (_, ctx, mut app) = in_place_app("in-place-cost", &text);
+        for _ in 0..400 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        for _ in 0..3 {
+            let started = Instant::now();
+            app_frame(&ctx, &mut app, vec![]);
+            eprintln!("idle {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut worst = 0.0_f64;
+        for letter in ["a", "b", "c", "d", "e"] {
+            let started = Instant::now();
+            app_frame(&ctx, &mut app, typed_keys(letter));
+            worst = worst.max(started.elapsed().as_secs_f64());
+            eprintln!("letter {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        }
+        let started = Instant::now();
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let enter = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        eprintln!(
+            "{} MB: a letter {:.1} ms at most, Enter {:.1} ms, closing {:.1} ms",
+            text.len() / 1_000_000,
+            worst * 1e3,
+            enter * 1e3,
+            started.elapsed().as_secs_f64() * 1e3
+        );
     }
 
     #[test]

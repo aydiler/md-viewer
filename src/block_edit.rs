@@ -1,0 +1,929 @@
+//! Editing one block in place in the preview (devlog 241).
+//!
+//! A click on a paragraph, list or other top-level block opens it as its
+//! Markdown, where it stands: the renderer leaves a gap as tall as the text
+//! (`BlockGap`) and the editor is drawn there. `Tab::content` holds the draft
+//! at every moment, so unsaved-edit prompts, saving and exporting see it; the
+//! preview goes on showing the text from before (`Tab::split_preview`) until
+//! the block closes. Closing writes the file at once when nothing else in it
+//! was unsaved, as ticking a checkbox does.
+
+use std::fs;
+use std::ops::Range;
+use std::time::Instant;
+
+use eframe::egui::{self, text_selection::LabelSelectionState};
+use egui_commonmark_extended::{BlockGap, BlockPick, ScrollAnchor};
+
+use crate::{edit_text::EditorText, md_edit, ReloadAnchor, Tab, ViewMode};
+
+/// Undo steps kept per document.
+const UNDO_CAP: usize = 100;
+/// A click that brings the window to the front is not one on the text.
+const FOCUS_GRACE: f64 = 0.3;
+/// Room kept between the caret and the pane's top or bottom edge.
+const CARET_MARGIN: f32 = 12.0;
+/// How many frames a block opened out of view is waited for.
+const SEEK_FRAMES: u8 = 20;
+
+/// Where the caret goes when a block opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Caret {
+    /// At a byte of the document.
+    At(usize),
+    Start,
+    End,
+}
+
+/// The block open in place.
+pub(crate) struct BlockEdit {
+    /// The block's source start in the text the preview shows.
+    gap: usize,
+    /// The hash of the text it was opened in.
+    opened_on: u64,
+    /// Where its text ended there.
+    end: usize,
+    /// The draft's bytes in `Tab::content`.
+    range: Range<usize>,
+    draft: String,
+    /// The block as it was opened.
+    original: String,
+    /// The file held the document's text when the block opened.
+    clean: bool,
+    id: egui::Id,
+    /// The caret's byte in the draft, until it is placed.
+    caret: Option<usize>,
+    had_focus: bool,
+    /// The caret was on the text's first or last row last frame, so Up or
+    /// Down there leads to the block above or below.
+    first_row: bool,
+    last_row: bool,
+    /// The gap's size.
+    width: f32,
+    height: f32,
+    /// What the text is short of the block's height as it was drawn: a
+    /// quote's or a table's padding. The text around stays put.
+    slack: f32,
+    /// How far below this block the next one started, and that one's source
+    /// start, until `slack` is known.
+    was: Option<(usize, f32)>,
+    /// Frames since it opened without the gap in view; `None` once seen.
+    seeking: Option<u8>,
+}
+
+/// One change made in place: `before` was replaced by `after` at `start`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Change {
+    pub(crate) start: usize,
+    pub(crate) before: String,
+    pub(crate) after: String,
+}
+
+impl Change {
+    fn apply(&self, text: &mut String) -> bool {
+        let range = self.start..self.start + self.before.len();
+        let fits = text.get(range.clone()) == Some(self.before.as_str());
+        if fits {
+            text.replace_range(range, &self.after);
+        }
+        fits
+    }
+
+    fn reversed(&self) -> Self {
+        Self {
+            start: self.start,
+            before: self.after.clone(),
+            after: self.before.clone(),
+        }
+    }
+
+    /// Where byte `at` of the text before is after the change.
+    fn map(&self, at: usize) -> usize {
+        if at >= self.start + self.before.len() {
+            at - self.before.len() + self.after.len()
+        } else {
+            at.min(self.start + self.after.len())
+        }
+    }
+}
+
+/// What a tab keeps for editing in place.
+#[derive(Default)]
+pub(crate) struct InPlace {
+    pub(crate) block: Option<BlockEdit>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    /// The hash of the text the steps fit: `content` after the last one.
+    /// Any other edit since, and they are dropped.
+    steps_fit: u64,
+    /// The file changed on disk while the tab held unsaved edits, so it was
+    /// not reloaded. Once nothing is unsaved it is (`take_missed_reload`).
+    pub(crate) missed_reload: bool,
+    /// The outline, links and word count wait for a parse of the new text.
+    parse_wanted: bool,
+    /// Blocks opened so far: each gets its own `TextEdit` state.
+    opened: u64,
+    /// What went wrong saving, for the error bar.
+    error: Option<String>,
+    /// Last frame showed an open menu.
+    busy: bool,
+    /// The last press selected text: it was dragged, or a double click. A
+    /// plain click leaves an empty selection behind.
+    selected: bool,
+    /// The press now down only dismissed something.
+    ignore_click: bool,
+    window_focused: bool,
+    window_focused_at: f64,
+}
+
+/// The bytes of the block at `span` that the editor shows: whole lines
+/// (an indented code block's span starts after its indentation) without the
+/// line breaks that end it.
+fn text_range(text: &str, span: Range<usize>) -> Range<usize> {
+    let line = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
+    let start = if text[line..span.start].trim().is_empty() {
+        line
+    } else {
+        span.start
+    };
+    let len = text[start..span.end].trim_end().len();
+    start..start + len
+}
+
+/// Whether the line `next`, right below `block`, starts a block of its own
+/// there, as after a heading, and does not go on with `block`'s text.
+fn stands_apart(block: &str, next: &str) -> bool {
+    use pulldown_cmark::{Event, Options, Parser};
+    let text = format!("{block}\n{next}\n");
+    let mut depth = 0_usize;
+    Parser::new_ext(&text, Options::all())
+        .into_offset_iter()
+        .any(|(event, span)| {
+            let top = depth == 0;
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => {
+                    depth -= 1;
+                    return false;
+                }
+                _ => {}
+            }
+            top && span.start > block.len()
+        })
+}
+
+/// What closing a block makes of its draft: the change to `text`, in which
+/// the draft is at `range`. Blank lines at its end go. An emptied block goes
+/// with the blank lines after it. A next line that stood apart from the block
+/// and would now go on with its text (a heading made a paragraph) is kept
+/// apart by a blank line.
+fn closing_change(text: &str, range: Range<usize>, original: &str) -> Change {
+    let draft = &text[range.clone()];
+    let rest = &text[range.end..];
+    let kept = draft.trim_end();
+    if kept.is_empty() {
+        // Blank lines, not the indentation of the text after them.
+        let blank = rest.len() - rest.trim_start().len();
+        let next = if blank == rest.len() {
+            blank
+        } else {
+            rest[..blank].rfind('\n').map_or(0, |at| at + 1)
+        };
+        let (start, end) = if next == rest.len() && range.start > 0 {
+            // The last block: the text before it ends the file.
+            let before = text[..range.start].trim_end_matches(['\n', '\r']).len();
+            let line_break = if text[before..].starts_with("\r\n") {
+                2
+            } else {
+                1
+            };
+            ((before + line_break).min(range.start), text.len())
+        } else {
+            (range.start, range.end + next)
+        };
+        return Change {
+            start,
+            before: text[start..end].to_owned(),
+            after: String::new(),
+        };
+    }
+    let mut after = kept.to_owned();
+    let below = rest.trim_start_matches([' ', '\t']);
+    let line_break = if below.starts_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let next = below
+        .strip_prefix(line_break)
+        .and_then(|below| below.lines().next())
+        .filter(|next| !next.trim().is_empty());
+    if next.is_some_and(|next| stands_apart(original, next) && !stands_apart(kept, next)) {
+        after.push_str(line_break);
+    }
+    Change {
+        start: range.start,
+        before: draft.to_owned(),
+        after,
+    }
+}
+
+fn plain_key(ui: &egui::Ui, key: egui::Key) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+                if *k == key && modifiers.is_none())
+        })
+    })
+}
+
+impl Tab {
+    /// The gap the preview leaves for the block being edited, as tall as
+    /// its text. Called before the preview's pass.
+    pub(crate) fn block_gap(
+        &mut self,
+        ui: &egui::Ui,
+        editor_text: &mut EditorText,
+        column: f32,
+    ) -> Option<BlockGap> {
+        let block = self.in_place.block.as_mut()?;
+        if block.width <= 0.0 {
+            block.width = column;
+        }
+        editor_text.preview_headings = true;
+        let text = editor_text.layout(ui, &block.draft, block.width).size().y;
+        block.height = text + block.slack;
+        Some(BlockGap {
+            source: block.gap,
+            height: block.height,
+        })
+    }
+
+    /// Open the top-level block `pick` finds from byte `source` of the
+    /// document. Returns whether one did.
+    pub(crate) fn open_block(&mut self, source: usize, pick: BlockPick, caret: Caret) -> bool {
+        if self.view_mode != ViewMode::Preview || self.is_virtual() {
+            return false;
+        }
+        self.close_block();
+        let Some(span) = self.cache.top_level_block(self.id, source, pick) else {
+            return false;
+        };
+        let next = self.next_block_below(&span);
+        self.open_span(span, caret, next)
+    }
+
+    /// The block after `block` and how far below it it starts,
+    /// as last laid out.
+    fn next_block_below(&mut self, block: &Range<usize>) -> Option<(usize, f32)> {
+        let next = self.cache.top_level_block(
+            self.id,
+            block.end.max(block.start + 1),
+            BlockPick::After,
+        )?;
+        let top = |at| self.cache.measured_block_top(self.id, at);
+        Some((next.start, top(next.start)? - top(block.start)?))
+    }
+
+    /// Open the block at `span` of `content`, which the preview shows, or
+    /// will at its next pass.
+    fn open_span(&mut self, span: Range<usize>, caret: Caret, was: Option<(usize, f32)>) -> bool {
+        if self.content.get(span.clone()).is_none() {
+            return false;
+        }
+        // Shown with a stand-in for the bytes that are not UTF-8 text:
+        // saving it would write those over them.
+        if self.saved_content.contains('\u{fffd}')
+            && fs::read(&self.path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err())
+        {
+            self.in_place.error = Some(format!(
+                "{} is not UTF-8 text, so it cannot be edited here",
+                self.path.display()
+            ));
+            return false;
+        }
+        let gap = span.start;
+        let range = text_range(&self.content, span);
+        let draft = self.content[range.clone()].to_owned();
+        let at = match caret {
+            Caret::At(at) => at.clamp(range.start, range.end) - range.start,
+            Caret::Start => 0,
+            Caret::End => draft.len(),
+        };
+        let at = (0..=at).rev().find(|&at| draft.is_char_boundary(at));
+        self.in_place.opened += 1;
+        self.in_place.block = Some(BlockEdit {
+            gap,
+            original: draft.clone(),
+            opened_on: egui::util::hash(&self.content),
+            end: range.end,
+            range,
+            clean: !self.has_unsaved_edits(),
+            id: self.id.with(("block-edit", self.in_place.opened)),
+            caret: at,
+            draft,
+            had_focus: false,
+            first_row: false,
+            last_row: false,
+            width: 0.0,
+            height: 0.0,
+            slack: 0.0,
+            was,
+            seeking: Some(0),
+        });
+        self.edit_assist = md_edit::EditorAssist::default();
+        self.split_preview = Some(self.content.clone());
+        true
+    }
+
+    /// End editing in place and keep what was typed: the preview shows it,
+    /// and the file is written unless something else in it was unsaved.
+    pub(crate) fn close_block(&mut self) {
+        self.close_block_with();
+    }
+
+    pub(crate) fn edits_block(&self) -> bool {
+        self.in_place.block.is_some()
+    }
+
+    /// [`Self::close_block`], giving the change from the text the preview
+    /// showed.
+    fn close_block_with(&mut self) -> Option<Change> {
+        let block = self.in_place.block.take()?;
+        self.split_preview = None;
+        if block.draft == block.original {
+            let none = Change {
+                start: block.gap,
+                before: String::new(),
+                after: String::new(),
+            };
+            self.anchor_below(block.gap, &none);
+            // Saved with a change that was taken back since.
+            self.write_in_place(block.clean);
+            return None;
+        }
+        // The draft is in `content` already: what is left is its end.
+        let closing = closing_change(&self.content, block.range.clone(), &block.original);
+        closing.apply(&mut self.content);
+        // The whole change, from the text before the block was opened.
+        let lead = block.range.start - closing.start;
+        let draft_end = closing.start + closing.before.len();
+        let trail = &closing.before[closing.before.len() - (draft_end - block.range.end)..];
+        let whole = Change {
+            start: closing.start,
+            before: format!("{}{}{trail}", &closing.before[..lead], block.original),
+            after: closing.after.clone(),
+        };
+        // The reader's text stays put when what is above it changed height.
+        self.anchor_below(block.gap, &whole);
+        self.preview_takes_content();
+        self.outline_stale = true;
+        self.in_place.parse_wanted = true;
+        if whole.before != whole.after {
+            self.record_step(block.opened_on, whole.clone());
+        }
+        self.map_marks(&whole);
+        self.write_in_place(block.clean);
+        Some(whole)
+    }
+
+    /// Keep `change`, made to the text with the hash `before`, for Ctrl+Z.
+    pub(crate) fn record_step(&mut self, before: u64, change: Change) {
+        if self.in_place.steps_fit != before {
+            self.in_place.undo.clear();
+        }
+        self.in_place.redo.clear();
+        self.in_place.undo.push(change);
+        if self.in_place.undo.len() > UNDO_CAP {
+            self.in_place.undo.remove(0);
+        }
+        self.in_place.steps_fit = egui::util::hash(&self.content);
+    }
+
+    /// The bars of the last live reload stay at their text.
+    fn map_marks(&mut self, change: &Change) {
+        for mark in &mut self.change_marks {
+            *mark = change.map(mark.start)..change.map(mark.end).max(change.map(mark.start));
+        }
+        self.change_cursor = self.change_cursor.map(|at| change.map(at));
+        self.cache.set_change_marks(self.change_marks.clone());
+    }
+
+    /// Ctrl+S wrote the file: what is typed from here on is all there is to
+    /// write when the block closes.
+    pub(crate) fn saved_in_place(&mut self) {
+        if let Some(block) = self.in_place.block.as_mut() {
+            block.clean = true;
+        }
+    }
+
+    /// Whether to reload the file now: it changed while edits were unsaved,
+    /// and none are any more.
+    pub(crate) fn take_missed_reload(&mut self) -> bool {
+        !self.edits_block()
+            && !self.has_unsaved_edits()
+            && std::mem::take(&mut self.in_place.missed_reload)
+    }
+
+    /// Keep the preview's top text in place when it is below the block at
+    /// `changed`, whose height changes.
+    fn anchor_below(&mut self, changed: usize, change: &Change) {
+        if self.reload_anchor.is_some() || self.scroll_offset <= 0.0 {
+            return;
+        }
+        if let Some((source, delta)) = self.preview_top().filter(|(at, _)| *at > changed) {
+            self.reload_anchor = Some(ReloadAnchor {
+                anchor: ScrollAnchor::Source {
+                    source: change.map(source),
+                    delta,
+                },
+                base: None,
+            });
+        }
+    }
+
+    /// Write the file after a change made in place, when `clean`: it held
+    /// the text from before, and still does.
+    fn write_in_place(&mut self, clean: bool) {
+        if !clean || !self.has_unsaved_edits() {
+            return;
+        }
+        let path = self.path.display().to_string();
+        let failed = match fs::read(&self.path) {
+            Ok(on_disk) if on_disk != self.saved_content.as_bytes() => Some(format!(
+                "{path} changed on disk; your edit is not saved (Ctrl+S overwrites the file)"
+            )),
+            Ok(_) => self
+                .save_to_disk()
+                .err()
+                .map(|error| format!("Unable to save {path}: {error}")),
+            Err(error) => Some(format!("Unable to read {path}: {error}")),
+        };
+        self.save_flash = Some((failed.is_none(), Instant::now()));
+        if failed.is_some() {
+            self.in_place.error = failed;
+        }
+    }
+
+    /// Undo (or, with `redo`, redo) the last change made in place. Returns
+    /// whether there was one.
+    pub(crate) fn undo_in_place(&mut self, redo: bool) -> bool {
+        if self.view_mode != ViewMode::Preview {
+            return false;
+        }
+        self.close_block();
+        if self.in_place.steps_fit != egui::util::hash(&self.content) {
+            self.forget_in_place();
+            return false;
+        }
+        let from = if redo {
+            &mut self.in_place.redo
+        } else {
+            &mut self.in_place.undo
+        };
+        let Some(change) = from.pop() else {
+            return false;
+        };
+        let clean = !self.has_unsaved_edits();
+        let step = if redo {
+            change.clone()
+        } else {
+            change.reversed()
+        };
+        if !step.apply(&mut self.content) {
+            self.forget_in_place();
+            return false;
+        }
+        if redo {
+            self.in_place.undo.push(change);
+        } else {
+            self.in_place.redo.push(change);
+        }
+        self.in_place.steps_fit = egui::util::hash(&self.content);
+        self.map_marks(&step);
+        self.preview_takes_content();
+        self.outline_stale = true;
+        self.in_place.parse_wanted = true;
+        let view = self.scroll_offset..self.scroll_offset + self.last_viewport_height;
+        let on_screen = self.cache.measured_units(self.id, view);
+        if !on_screen
+            .iter()
+            .any(|unit| unit.source.contains(&step.start))
+        {
+            self.jump_to_source(step.start.min(self.content.len()));
+        }
+        self.write_in_place(clean);
+        true
+    }
+
+    /// Another text was loaded: drop the open block and the undo steps.
+    pub(crate) fn forget_in_place(&mut self) {
+        self.in_place.block = None;
+        self.in_place.undo.clear();
+        self.in_place.redo.clear();
+    }
+
+    /// Start the parse a change made in place waits for, and take a save's
+    /// error for the error bar.
+    pub(crate) fn settle_in_place(&mut self, ctx: &egui::Context) -> Option<String> {
+        if self.in_place.parse_wanted && self.pending_split_parse.is_none() {
+            self.in_place.parse_wanted = false;
+            self.start_split_parse(ctx);
+        }
+        self.in_place.error.take()
+    }
+
+    /// After the preview's pass over `pane`: draw the open block's editor in
+    /// its gap, and open or close one for a click, with `click_to_edit`.
+    pub(crate) fn block_edit_pass(
+        &mut self,
+        ui: &mut egui::Ui,
+        editor_text: &mut EditorText,
+        pane: egui::Rect,
+        click_to_edit: bool,
+    ) {
+        self.follow_merged_block();
+        let leave = self.draw_block(ui, editor_text, pane);
+        let click = self
+            .cache
+            .take_text_click()
+            .filter(|_| click_to_edit && self.click_counts(ui.ctx()));
+        let task = self.cache.take_clicked_task();
+        let released = !ui.input(|i| i.pointer.any_down());
+        let open = self.in_place.block.is_some();
+        // The block to open, found in the text the preview showed.
+        let mut target = None;
+        if let Some(at) = click {
+            if let Some(block) = self
+                .in_place
+                .block
+                .as_ref()
+                .filter(|block| (block.gap..=block.end).contains(&at))
+            {
+                // Beside its text: the block keeps the keyboard.
+                ui.memory_mut(|m| m.request_focus(block.id));
+                self.in_place.block.as_mut().expect("open").had_focus = true;
+            } else {
+                target = self
+                    .cache
+                    .top_level_block(self.id, at, BlockPick::At)
+                    .map(|span| (span, Caret::At(at)));
+                if target.is_none() && !open && self.content.trim().is_empty() {
+                    self.set_view_mode(ViewMode::Edit);
+                    return;
+                }
+            }
+        } else if let Some(Leave::To(pick, caret)) = leave {
+            let from = self.in_place.block.as_ref().map(|block| match pick {
+                BlockPick::After => block.end.max(block.gap + 1),
+                _ => block.gap,
+            });
+            target = from
+                .and_then(|from| self.cache.top_level_block(self.id, from, pick))
+                .map(|span| (span, caret));
+        }
+        let lost_focus = self.in_place.block.as_ref().is_some_and(|block| {
+            block.had_focus && released && !ui.memory(|m| m.has_focus(block.id))
+        });
+        let close = lost_focus || target.is_some() || matches!(leave, Some(Leave::Close));
+        if !close {
+            if let Some(source) = task {
+                self.cache.click_task(source);
+            }
+            return;
+        }
+        let next = target
+            .as_ref()
+            .and_then(|(span, _)| self.next_block_below(span));
+        if let Some(block) = &self.in_place.block {
+            ui.memory_mut(|m| m.surrender_focus(block.id));
+        }
+        let change = if open { self.close_block_with() } else { None };
+        let map = |at: usize| change.as_ref().map_or(at, |change| change.map(at));
+        if let Some(source) = task {
+            self.cache.click_task(map(source));
+        }
+        if let Some((span, caret)) = target {
+            let caret = match caret {
+                Caret::At(at) => Caret::At(map(at)),
+                caret => caret,
+            };
+            let next = next.map(|(at, below)| (map(at), below));
+            self.open_span(map(span.start)..map(span.end), caret, next);
+            // The label under the pointer is gone, and its selection.
+            ui.ctx()
+                .with_plugin(|state: &mut LabelSelectionState| state.clear_selection());
+        }
+        // This pass showed the block as it was: lay it out again.
+        ui.ctx().request_discard("a block opened or closed");
+        ui.ctx().request_repaint();
+    }
+
+    /// The block going to be opened may have become part of another when the
+    /// one before it closed (`- p` typed above `- x`): open that one.
+    fn follow_merged_block(&mut self) {
+        let Some(block) = self.in_place.block.as_ref() else {
+            return;
+        };
+        if block.seeking.is_none_or(|frames| frames == 0) {
+            return;
+        }
+        let (gap, at) = (block.gap, block.range.start);
+        let caret = block.caret.map_or(at, |caret| at + caret);
+        match self.cache.top_level_block(self.id, gap, BlockPick::At) {
+            Some(span) if span.start != gap => {
+                self.in_place.block = None;
+                self.open_span(span, Caret::At(caret), None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a click reported now is meant for the text: one that ended a
+    /// selection, closed a menu or brought the window to the front is not,
+    /// nor one with a key held.
+    fn click_counts(&mut self, ctx: &egui::Context) -> bool {
+        let counts = !self.in_place.ignore_click && ctx.input(|i| i.modifiers.is_none());
+        if !counts {
+            // Or the caret the click left would count as a selection.
+            ctx.with_plugin(|state: &mut LabelSelectionState| state.clear_selection());
+        }
+        counts
+    }
+
+    /// Before the preview's pass: note what a press lands on.
+    pub(crate) fn watch_presses(&mut self, ctx: &egui::Context) {
+        let (pressed, focused, now) = ctx.input(|i| (i.pointer.any_pressed(), i.focused, i.time));
+        if focused && !self.in_place.window_focused {
+            self.in_place.window_focused_at = now;
+        }
+        self.in_place.window_focused = focused;
+        let selecting = self.in_place.selected
+            && ctx
+                .with_plugin(|state: &mut LabelSelectionState| state.has_selection())
+                .unwrap_or(false);
+        if pressed {
+            let fresh = now > FOCUS_GRACE && now - self.in_place.window_focused_at < FOCUS_GRACE;
+            self.in_place.ignore_click = self.in_place.busy || selecting || fresh;
+        }
+        self.in_place.busy = egui::Popup::is_any_open(ctx);
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.in_place.selected = ctx.input(|i| {
+                !i.pointer.primary_clicked()
+                    || i.pointer
+                        .button_double_clicked(egui::PointerButton::Primary)
+                    || i.pointer
+                        .button_triple_clicked(egui::PointerButton::Primary)
+            });
+        }
+    }
+
+    fn draw_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        editor_text: &mut EditorText,
+        pane: egui::Rect,
+    ) -> Option<Leave> {
+        let gap = self.cache.block_gap_rect();
+        let block = self.in_place.block.as_mut()?;
+        let Some(gap) = gap.filter(|gap| gap.intersects(pane)) else {
+            // Out of view: just opened there, or scrolled away.
+            let Some(frames) = block.seeking.as_mut() else {
+                return Some(Leave::Close);
+            };
+            *frames += 1;
+            if *frames > SEEK_FRAMES {
+                return Some(Leave::Close);
+            }
+            if *frames == 1 {
+                self.pending_scroll_offset = None;
+                self.reload_anchor = Some(ReloadAnchor {
+                    anchor: ScrollAnchor::Source {
+                        source: block.gap,
+                        delta: -pane.height() / 3.0,
+                    },
+                    base: None,
+                });
+            }
+            ui.ctx().request_repaint();
+            return None;
+        };
+        block.seeking = None;
+        if let Some((next, below)) = block.was {
+            let top = |at| self.cache.measured_block_top(self.id, at);
+            if let (Some(this), Some(next)) = (top(block.gap), top(next)) {
+                block.was = None;
+                block.slack = (below - (next - this)).max(0.0);
+                if block.slack > 0.5 {
+                    ui.ctx().request_discard("the edited block's height");
+                }
+            }
+        }
+        if (block.width - gap.width()).abs() > 0.5 {
+            // The first pass took a guess at the column.
+            block.width = gap.width();
+            ui.ctx().request_discard("the edited block's width");
+        }
+
+        let mut leave = None;
+        // A quote's padding goes above and below its text.
+        let inner = gap.with_min_y(gap.top() + (block.slack / 2.0).round());
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(block.id).max_rect(inner));
+        child.set_clip_rect(pane.intersect(ui.clip_rect()));
+        let ui = &mut child;
+        let accent = ui.visuals().hyperlink_color.gamma_multiply(0.8);
+        ui.painter().rect_stroke(
+            gap.expand2(egui::vec2(9.0, 5.0)),
+            6.0,
+            egui::Stroke::new(1.0, accent),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(caret) = block.caret.take() {
+            let index = crate::byte_to_char_index(&block.draft, caret);
+            let mut state = egui::TextEdit::load_state(ui.ctx(), block.id).unwrap_or_default();
+            let cursor = egui::text::CCursor::new(index);
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ui.ctx(), block.id);
+            ui.memory_mut(|m| m.request_focus(block.id));
+        }
+        // Esc took the keyboard away before this frame's typing arrived.
+        if block.had_focus
+            && !ui.memory(|m| m.has_focus(block.id))
+            && plain_key(ui, egui::Key::Escape)
+        {
+            ui.memory_mut(|m| m.request_focus(block.id));
+            leave = Some(Leave::Close);
+        }
+        // Up on the first row and Down on the last lead out of the block.
+        if block.had_focus && !self.edit_assist.menu_open() {
+            for (key, at_edge, pick, caret) in [
+                (
+                    egui::Key::ArrowUp,
+                    block.first_row,
+                    BlockPick::Before,
+                    Caret::End,
+                ),
+                (
+                    egui::Key::ArrowDown,
+                    block.last_row,
+                    BlockPick::After,
+                    Caret::Start,
+                ),
+            ] {
+                if at_edge && plain_key(ui, key) {
+                    leave = Some(Leave::To(pick, caret));
+                }
+            }
+        }
+        let before = block.draft.len();
+        let assisted = self.edit_assist.before(ui, block.id, &mut block.draft);
+        let code_shape = ui.painter().add(egui::Shape::Noop);
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+            editor_text.layout(ui, text.as_str(), width)
+        };
+        let editor = egui::TextEdit::multiline(&mut block.draft)
+            .id(block.id)
+            .layouter(&mut layouter)
+            .desired_width(gap.width())
+            .desired_rows(1)
+            .frame(egui::Frame::NONE)
+            .show(ui);
+        let text = egui::Rect::from_min_size(
+            editor.galley_pos,
+            egui::vec2(gap.width(), editor.galley.size().y),
+        );
+        ui.painter()
+            .set(code_shape, editor_text.code_backgrounds(ui, text));
+        let changed = self.edit_assist.after(
+            ui,
+            &md_edit::EditorPass {
+                id: block.id,
+                galley: &editor.galley,
+                galley_pos: editor.galley_pos,
+            },
+            &mut block.draft,
+        ) | assisted
+            | editor.response.response.changed();
+        if changed || before != block.draft.len() {
+            self.content
+                .replace_range(block.range.clone(), &block.draft);
+            block.range.end = block.range.start + block.draft.len();
+            self.outline_stale = true;
+            let text = editor_text.layout(ui, &block.draft, gap.width()).size().y;
+            let height = text + block.slack;
+            if (height - block.height).abs() > 0.5 {
+                // The rest of the document moves in the same frame.
+                ui.ctx().request_discard("the edited block's height");
+            }
+            ui.ctx().request_repaint();
+        }
+        let focused = ui.memory(|m| m.has_focus(block.id));
+        block.had_focus |= focused;
+        if let Some(cursor) = editor.cursor_range.filter(|_| focused) {
+            let rect = editor.galley.pos_from_cursor(cursor.primary);
+            block.first_row = rect.center().y <= first_row_bottom(&editor.galley);
+            block.last_row = rect.center().y >= last_row_top(&editor.galley);
+            // Follow the caret, but not against the wheel.
+            let moved = changed || ui.input(|i| i.events.iter().any(is_key_press));
+            if moved && leave.is_none() {
+                let rect = rect.translate(editor.galley_pos.to_vec2());
+                let by = if rect.top() < pane.top() + CARET_MARGIN {
+                    rect.top() - pane.top() - CARET_MARGIN
+                } else {
+                    (rect.bottom() - pane.bottom() + CARET_MARGIN).max(0.0)
+                };
+                if by != 0.0 {
+                    self.pending_scroll_offset = Some((self.scroll_offset + by).max(0.0));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        leave
+    }
+}
+
+fn is_key_press(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { pressed: true, .. })
+}
+
+fn first_row_bottom(galley: &egui::Galley) -> f32 {
+    galley.rows.first().map_or(0.0, |row| row.rect().bottom())
+}
+
+fn last_row_top(galley: &egui::Galley) -> f32 {
+    galley.rows.last().map_or(0.0, |row| row.rect().top())
+}
+
+/// How the open block is left.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Close,
+    /// To the block before or after.
+    To(BlockPick, Caret),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `text` with `original` edited into `draft`, closed.
+    fn closed(text: &str, original: &str, draft: &str) -> String {
+        let start = text.find(original).unwrap();
+        let mut now = text.replacen(original, draft, 1);
+        closing_change(&now.clone(), start..start + draft.len(), original).apply(&mut now);
+        now
+    }
+
+    #[test]
+    fn closing_keeps_the_text_around_the_block() {
+        let text = "# T\n\nOne.\n\n\nTwo.\n";
+        assert_eq!(closed(text, "One.", "Uno."), "# T\n\nUno.\n\n\nTwo.\n");
+        assert_eq!(closed(text, "One.", "Uno.\n\n"), "# T\n\nUno.\n\n\nTwo.\n");
+        // Emptied: gone with the blank lines after it.
+        assert_eq!(closed(text, "One.", ""), "# T\n\nTwo.\n");
+        assert_eq!(closed(text, "Two.", " \n"), "# T\n\nOne.\n");
+        assert_eq!(closed("Only.\n", "Only.", ""), "");
+    }
+
+    #[test]
+    fn text_after_a_heading_does_not_run_into_the_next_line() {
+        let text = "# T\nBody.\n";
+        assert_eq!(closed(text, "# T", "# U"), "# U\nBody.\n");
+        assert_eq!(closed(text, "# T", "# T\n\nNew."), "# T\n\nNew.\n\nBody.\n");
+        assert_eq!(
+            closed("Title\n===\nBody\n", "Title\n===", "Title"),
+            "Title\n\nBody\n"
+        );
+        assert_eq!(closed("* * *\nBody\n", "* * *", "x"), "x\n\nBody\n");
+        assert_eq!(closed("# T  \nBody\n", "# T", "T"), "T\n  \nBody\n");
+        assert_eq!(closed("# T\nBody\n", "# T", "#tag"), "#tag\n\nBody\n");
+        assert_eq!(closed("# T\r\nBody\r\n", "# T", "T"), "T\r\n\r\nBody\r\n");
+        // A paragraph's next line was its own business before.
+        assert_eq!(closed("a:\n- b\n", "a:", "c:"), "c:\n- b\n");
+    }
+
+    #[test]
+    fn the_text_range_is_whole_lines() {
+        let text = "a\n\n    code\n    more\n\nb\n";
+        assert_eq!(text_range(text, 7..21), 3..20);
+        assert_eq!(text_range("a\n\n", 0..2), 0..1);
+    }
+
+    #[test]
+    fn a_change_maps_and_reverses() {
+        let change = Change {
+            start: 4,
+            before: "abc".into(),
+            after: "x".into(),
+        };
+        let mut text = String::from("0123abc789");
+        assert!(change.apply(&mut text));
+        assert_eq!(text, "0123x789");
+        assert_eq!((change.map(2), change.map(5), change.map(8)), (2, 5, 6));
+        assert!(change.reversed().apply(&mut text));
+        assert_eq!(text, "0123abc789");
+        assert!(!change.reversed().apply(&mut text));
+    }
+}

@@ -42,6 +42,18 @@ In Edit and Split mode, with the keyboard in the editor:
 
 Click a checkbox in the preview to tick it. In Preview the file is saved at once; in Split mode the change waits for Ctrl+S like any other edit.
 
+## Editing in the Preview
+
+Click a paragraph, heading, list or other block to edit its Markdown where it stands (View → Click to Edit turns this off). The keys above work there too.
+
+| Shortcut | Action |
+|----------|--------|
+| F2 | Edit the first block in view |
+| Esc or a click elsewhere | Close the block and save the file |
+| ↑ on the first row / ↓ on the last | Go on to the block above / below |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open: undo / redo the last edit made in the preview |
+| Ctrl+S | Save an edit that could not be saved by itself |
+
 ## Quick Open
 
 | Shortcut | Action |

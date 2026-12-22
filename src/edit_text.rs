@@ -282,12 +282,14 @@ struct Look {
     weak: Color32,
     link: Color32,
     chip: Color32,
+    /// Headings as large as the preview's: a block edited in place.
+    preview_headings: bool,
     width: f32,
     pixels_per_point: f32,
 }
 
 impl Look {
-    fn of(ui: &egui::Ui, width: f32) -> Self {
+    fn of(ui: &egui::Ui, width: f32, preview_headings: bool) -> Self {
         let visuals = ui.visuals();
         let font = egui::TextStyle::Body.resolve(ui.style());
         Self {
@@ -302,6 +304,7 @@ impl Look {
             weak: visuals.weak_text_color(),
             link: visuals.hyperlink_color,
             chip: visuals.code_bg_color,
+            preview_headings,
             // As egui's layout cache rounds it.
             width: width.round(),
             pixels_per_point: ui.ctx().pixels_per_point(),
@@ -309,8 +312,21 @@ impl Look {
     }
 
     /// How much larger than the text a heading is. Less than in the preview:
-    /// the outline of the text should show, the lines not jump.
-    fn heading_scale(level: u8) -> f32 {
+    /// the outline of the text should show, the lines not jump. A block
+    /// edited in place stands among the preview's own.
+    fn heading_scale(&self, level: u8) -> f32 {
+        if self.preview_headings {
+            // The renderer's `heading_font_size`.
+            return match level {
+                0 => 1.0,
+                1 => 2.0,
+                2 => 1.6,
+                3 => 1.25,
+                4 => 1.125,
+                5 => 1.0,
+                _ => 0.875,
+            };
+        }
         match level {
             1 => 1.5,
             2 => 1.3,
@@ -320,7 +336,7 @@ impl Look {
     }
 
     fn format(&self, style: Style) -> TextFormat {
-        let scale = Self::heading_scale(style.heading);
+        let scale = self.heading_scale(style.heading);
         let font_id = if style.mono {
             FontId::new(self.mono.size * scale, self.mono.family.clone())
         } else {
@@ -352,7 +368,15 @@ impl Look {
             color,
             // A background is as high as its text's line: the code font's own
             // height fits around the code. The ticks beside it keep the row's.
-            line_height: (!style.chip).then(|| (self.line_height * scale).round()),
+            line_height: (!style.chip).then(|| {
+                // The preview sets its headings' lines tighter, at 1.3.
+                let tighter = if self.preview_headings && style.heading > 0 {
+                    1.3 / 1.5
+                } else {
+                    1.0
+                };
+                (self.line_height * scale * tighter).round()
+            }),
             expand_bg: 2.0,
             italics: style.italic && !style.dim,
             background: if style.chip {
@@ -437,6 +461,8 @@ struct Laid {
 #[derive(Default)]
 pub(crate) struct EditorText {
     laid: Option<Laid>,
+    /// For a block edited in place (devlog 241).
+    pub(crate) preview_headings: bool,
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -473,7 +499,7 @@ fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 impl EditorText {
     /// The galley of `text` wrapped at `width`, for `TextEdit::layouter`.
     pub(crate) fn layout(&mut self, ui: &egui::Ui, text: &str, width: f32) -> Arc<Galley> {
-        let look = Look::of(ui, width);
+        let look = Look::of(ui, width, self.preview_headings);
         let probe = ui.fonts_mut(|fonts| {
             fonts.layout_no_wrap("Markdown".to_owned(), look.font.clone(), look.text)
         });
@@ -817,7 +843,7 @@ mod tests {
         ] {
             in_ui(&ctx, |ui| {
                 let ours = EditorText::default().layout(ui, text, 90.0);
-                let look = Look::of(ui, 90.0);
+                let look = Look::of(ui, 90.0, false);
                 let sections = vec![look.section(0..text.len(), Style::default())];
                 let job = look.job(text.to_owned(), sections);
                 let egui = ui.fonts_mut(|fonts| fonts.layout_job(job));

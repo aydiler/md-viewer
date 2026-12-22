@@ -2,7 +2,7 @@
 
 Written 2026-12-22, after the visual redesign (devlog 237). The aim: read and edit Markdown with the comfort of Claude Docs, while the file on disk stays plain Markdown.
 
-**Status:** steps 1 to 3 are done (devlogs 238 to 240), with no library added; the rest is proposed.
+**Status:** steps 1 to 4 are done (devlogs 238 to 241), with no library added; the rest is proposed.
 
 ## What Claude Docs does differently
 
@@ -12,7 +12,7 @@ Its technical design is not published, as far as a search on 2026-12-22 showed. 
 |---|---|---|
 | Runs as | native Rust program (egui, glow) | web app |
 | The document is | a plain `.md` file on disk | blocks with ids on a server; Markdown for import and export |
-| Editing | the raw text in one `TextEdit` | blocks, in place |
+| Editing | the raw text in one `TextEdit`; since devlog 241 also a block in place | blocks, in place |
 | Several people | no; reloads when the file changes | live, with comments and suggestions |
 | History | none | numbered revisions that can be restored |
 
@@ -57,7 +57,7 @@ It adds rounded, padded inline code (`CodeVisuals`) and a hanging indent (`Layou
 1. **Look variants.** Done: three looks under View → Theme (devlog 238).
 2. **Text commands:** done (devlog 239).
 3. **Markdown colouring in the editor:** done, with our own layouter (devlog 240); a key in a 3 MB document takes about half the time it did.
-4. **Editing a block in place** in the preview: the clicked block opens as Markdown, and only its source range is replaced.
+4. **Editing a block in place:** done (devlog 241). The clicked block opens as Markdown in the preview, and only its source range is replaced.
 5. Later: local version history, then comments.
 
 ## Design rules to follow

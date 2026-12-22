@@ -21,4 +21,4 @@ Tracked in issue #4, in this order; all three are done:
 
 Issue #4 is closed: all three of its asks are done.
 
-Proposed next: comfortable editing (editing a block in place), see `docs/EDITING_PLAN.md`.
+The editing steps 1 to 4 of `docs/EDITING_PLAN.md` are done (devlogs 238 to 241); it also lists what could follow.
