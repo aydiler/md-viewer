@@ -1509,13 +1509,14 @@ pub struct Link {
 
 impl Link {
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache) {
-        self.end_before(ui, cache, "");
+        self.end_before(ui, cache, Some(""));
     }
 
     /// [`Self::end`], keeping its last word on a row with `glue`, the text
-    /// that follows without a space (md-viewer devlog 243).
+    /// that follows without a space (md-viewer devlog 243). `None` in a table
+    /// cell, see [`crate::glue::layout_label`].
     #[doc(hidden)]
-    pub fn end_before(self, ui: &mut Ui, cache: &mut CommonMarkCache, glue: &str) {
+    pub fn end_before(self, ui: &mut Ui, cache: &mut CommonMarkCache, glue: Option<&str>) {
         let Self { destination, text } = self;
 
         // Top-aligned. A link has no extra line height (removed below), and

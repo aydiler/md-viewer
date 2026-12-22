@@ -1910,7 +1910,7 @@ fn glue_after_piece<'a>(text: &'a str, piece: &str, after: &'a str) -> &'a str {
 fn add_prose_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
-    glue: &str,
+    glue: Option<&str>,
 ) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
     let mut job = job;
     let under = take_code_chip(ui, &mut job).then(|| ui.painter().add(egui::Shape::Noop));
@@ -9102,7 +9102,7 @@ impl CommonMarkViewerInternal {
             );
             // Wraps: the cell's ui sets that wrap mode.
             // Its row height was measured without glue.
-            let (response, pos, galley) = add_prose_label(ui, job, "");
+            let (response, pos, galley) = add_prose_label(ui, job, None);
             note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
@@ -9123,7 +9123,7 @@ impl CommonMarkViewerInternal {
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            let (response, galley_pos, galley) = add_prose_label(ui, job, glue);
+            let (response, galley_pos, galley) = add_prose_label(ui, job, Some(glue));
             note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
@@ -9203,11 +9203,7 @@ impl CommonMarkViewerInternal {
         } else if let Some(block) = self.rtl_paragraph.as_mut() {
             block.links.push((block.texts.len(), link));
         } else {
-            let glue = if self.is_table {
-                ""
-            } else {
-                self.glue.as_str()
-            };
+            let glue = (!self.is_table).then_some(self.glue.as_str());
             link.end_before(ui, cache, glue);
         }
     }
@@ -9672,7 +9668,7 @@ impl CommonMarkViewerInternal {
                                 let rt = match piece {
                                     HeadingPiece::Text(text) => text,
                                     HeadingPiece::Link(link) => {
-                                        link.end_before(ui, cache, glue);
+                                        link.end_before(ui, cache, Some(glue));
                                         continue;
                                     }
                                 };
@@ -9686,7 +9682,7 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                let (response, pos, galley) = add_prose_label(ui, job, glue);
+                                let (response, pos, galley) = add_prose_label(ui, job, Some(glue));
                                 note_text_click(ui, &response, pos, &galley, None);
                             }
                             // The end of the heading's last row.

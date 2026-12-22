@@ -33,7 +33,7 @@ The blank line under an alert's title is a gap of 6 points, and the bar is as lo
 
 - Straight flowchart lines vanished when a wide diagram was shrunk to the column: the texture was sampled without mipmaps, so a thin line could fall between two samples. Diagrams now use them.
 - The copy button had the code running through it. It has an opaque ground.
-- A piece that starts with a space and has no room on its row started the next row with that space (`hide_first_space`).
+- A piece that starts with a space and has no room on its row started the next row with that space (`hide_first_space`). Not in table cells (`glue` is `None` there): their heights are measured with egui's own layout, and the hidden space made a cell's text reach past its edge. Only the tests with the `math` feature showed it: run the renderer suite with CI's `RENDERER_FEATURES`.
 - The frame of a block being edited lost its left border in a narrow window: `with_clip_rect` only narrows a clip rect, so the frame has a painter of its own.
 
 ## The display guards

@@ -75,12 +75,15 @@ pub fn glue_index(
 /// Only the first row of a label that takes clicks takes the keyboard: egui
 /// makes every row a widget, so a link over two rows was two Tab stops, the
 /// second without a name.
+///
+/// `glue` is `None` in a table cell: its height was measured with egui's own
+/// layout, so it is laid out like that.
 pub fn layout_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
     sense: Option<Sense>,
     selectable: bool,
-    glue: &str,
+    glue: Option<&str>,
 ) -> (Pos2, Arc<egui::Galley>, egui::Response) {
     if let Some((pos, galley)) = wrapped(ui, &job, glue) {
         // From here on what the wrapping branch of `Label::layout_in_ui` does.
@@ -120,7 +123,11 @@ pub fn layout_label(
 
 /// The label's layout after what its row holds so far, narrower if the glue
 /// needs it and that helps. `None` where labels do not wrap that way.
-fn wrapped(ui: &Ui, job: &egui::text::LayoutJob, glue: &str) -> Option<(Pos2, Arc<egui::Galley>)> {
+fn wrapped(
+    ui: &Ui,
+    job: &egui::text::LayoutJob,
+    glue: Option<&str>,
+) -> Option<(Pos2, Arc<egui::Galley>)> {
     let layout = ui.layout();
     let width = ui.available_width();
     if job.sections.is_empty()
@@ -139,6 +146,9 @@ fn wrapped(ui: &Ui, job: &egui::text::LayoutJob, glue: &str) -> Option<(Pos2, Ar
     job.sections[0].leading_space = width - ui.available_size_before_wrap().x;
     let pos = pos2(ui.max_rect().left(), ui.cursor().top());
     let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+    let Some(glue) = glue else {
+        return Some((pos, galley));
+    };
     if galley.rows.first()?.glyphs.is_empty() && job.text.starts_with(' ') {
         // The space had no room beside the piece before it and would indent
         // the next row. It stays in the text, too narrow to see.
