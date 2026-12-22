@@ -57,4 +57,9 @@ It must be part of the scrolled content, in the measuring pass and in the slice 
 ## Future Improvements
 
 - [ ] Overlay the side panels in a narrow window; at 760 pt they leave the document about 450 pt
-- [ ] Clickable checkboxes, formatting shortcuts, a `/` menu and a coloured editor
+- [ ] Offer variants of the look to choose from; this one was the only direction shown
+- [ ] The fold arrow stands left of a heading in a wide pane and after it in a narrow one; one place would be easier to find
+- [ ] Submenu arrows and the arrow keys shown in menus are still font glyphs
+- [ ] More room between a checkbox and its text; paler-than-ideal comments in code blocks
+- [ ] Take the README's screenshots again once the look is settled; they show the old one
+- [ ] Editing: see `docs/EDITING_PLAN.md`

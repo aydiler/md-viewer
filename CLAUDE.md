@@ -73,6 +73,8 @@ This is a **bare repository** setup. The git database lives in `.bare/` and all 
 - @docs/KEYBOARD_SHORTCUTS.md - All keyboard shortcuts
 - @docs/TARGET_METRICS.md - Performance targets and planned features
 
+**Read when working on the editor:** `docs/EDITING_PLAN.md` - libraries looked at, proposed order
+
 **Searched, not imported** (too large to auto-load; an `@` import is truncated past 150k chars):
 - `docs/LESSONS.md` - **Check before debugging** - reusable fixes and gotchas: `grep -i "keyword" docs/LESSONS.md`
 

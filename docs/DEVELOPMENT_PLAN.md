@@ -2,6 +2,8 @@
 
 A Rust-based markdown viewer using egui and egui_commonmark.
 
+> The original plan, kept for the record: its phases are done, and its versions and sizes are old. Current: `docs/ARCHITECTURE.md`, `docs/TARGET_METRICS.md`, and `docs/EDITING_PLAN.md` for what is proposed next.
+
 ## Project Overview
 
 **Goal:** Build a fast, lightweight markdown viewer with live reload, syntax highlighting, and cross-platform support.

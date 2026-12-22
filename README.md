@@ -62,7 +62,7 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 ### View
 - **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
 - **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
-- **Full Width** - On by default; toggle between the full content pane and a reading-width column (Ctrl+Shift+W); prose and tables follow it together
+- **Reading Column or Full Width** - A centred reading column by default in a new install; Ctrl+Shift+W switches to the full pane and back, and prose and tables follow it together. An existing install keeps the setting it had
 - **Formula Size** - Scale rendered math from 100% to 150% (View → Formula Size), independent of UI zoom
 - **Tab Bar** - Hide it with View → Show Tab Bar; it comes back while a tab is in Edit mode
 - **Keyboard Scrolling** - Scroll documents with ↑/↓ by line or Page Up/Page Down by page when the find bar is closed

@@ -20,3 +20,5 @@ Tracked in issue #4, in this order; all three are done:
 3. ~~**Resizable table columns**~~ — shipped in v0.1.5: markdown and HTML tables render through `egui_extras::TableBuilder` instead of `egui::Grid`, and the divider between two columns can be dragged (devlog 021). Since #201 and #211 columns also re-fit when the pane width changes, and a dragged column keeps its width.
 
 Issue #4 is closed: all three of its asks are done.
+
+Proposed next: comfortable editing (formatting shortcuts, clickable checkboxes, a coloured editor, editing in place), see `docs/EDITING_PLAN.md`.
