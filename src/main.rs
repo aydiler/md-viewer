@@ -175,6 +175,10 @@ const DOCUMENT_TOP_PADDING: f32 = 24.0;
 /// Room the document leaves above itself for a find bar that covers its column.
 const FIND_BAR_ROOM: f32 = 36.0;
 
+/// What the find bar's field and its three toggles need beside the match
+/// count.
+const FIND_FIELD_ROOM: f32 = 200.0;
+
 /// The find bar's inner width over a document area `document` points wide.
 fn find_bar_width(document: f32) -> f32 {
     (document - 48.0).clamp(280.0, 430.0)
@@ -10094,6 +10098,20 @@ impl MarkdownApp {
                                 "No matches".to_string()
                             } else {
                                 format!("{} / {}", active_idx + 1, total_matches)
+                            };
+                            let size = egui::TextStyle::Small.resolve(ui.style());
+                            let label_width = ui
+                                .painter()
+                                .layout_no_wrap(label_text.clone(), size, egui::Color32::WHITE)
+                                .size()
+                                .x;
+                            // The field and the three toggles come first: in a
+                            // narrow window a short sign says the same.
+                            let room = ui.available_width() - label_width;
+                            let label_text = match label_text.as_str() {
+                                "Invalid pattern" if room < FIND_FIELD_ROOM => "!".to_owned(),
+                                "No matches" if room < FIND_FIELD_ROOM => "0".to_owned(),
+                                _ => label_text,
                             };
                             let label_color = if self.search.pattern_error.is_some() {
                                 ui.visuals().error_fg_color
@@ -25806,6 +25824,8 @@ mod tests {
     fn in_place_app(name: &str, text: &str) -> (PathBuf, egui::Context, MarkdownApp) {
         let document = reload_test_folder(name);
         fs::write(&document, text).unwrap();
+        // As the tab holds it: Windows has a longer form of the same path.
+        let document = document.canonicalize().unwrap();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
