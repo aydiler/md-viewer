@@ -21,4 +21,4 @@ Tracked in issue #4, in this order; all three are done:
 
 Issue #4 is closed: all three of its asks are done.
 
-Proposed next: comfortable editing (formatting shortcuts, clickable checkboxes, a coloured editor, editing in place), see `docs/EDITING_PLAN.md`.
+Proposed next: comfortable editing (a coloured editor, editing in place), see `docs/EDITING_PLAN.md`.

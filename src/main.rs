@@ -37,6 +37,7 @@ mod folder_search;
 mod heading_slug;
 mod icons;
 mod link_preview;
+mod md_edit;
 mod print_pdf;
 mod reload_diff;
 mod system_fonts;
@@ -4252,6 +4253,8 @@ struct Tab {
     pending_edit_offset: Option<f32>,
     /// The editor's focus and selection, kept through a scrollbar press (#258).
     edit_focus: EditorFocus,
+    /// The editor's Markdown keys and `/` menu (devlog 239).
+    edit_assist: md_edit::EditorAssist,
     /// View-mode content height captured when entering edit mode; converts
     /// the edit scroll ratio back to an absolute offset when leaving edit.
     pre_edit_view_content_height: f32,
@@ -4559,6 +4562,7 @@ impl Tab {
             pending_edit_scroll: None,
             pending_edit_offset: None,
             edit_focus: EditorFocus::default(),
+            edit_assist: md_edit::EditorAssist::default(),
             pre_edit_view_content_height: 0.0,
             pending_edit_target: None,
             edit_top: None,
@@ -5346,17 +5350,57 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        let tmp = PathBuf::from(format!(
-            "{}.mdv-tmp-{}",
-            self.path.display(),
-            std::process::id()
-        ));
+        // Through a symbolic link, or the rename would put a file in its place.
+        let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
         fs::write(&tmp, &self.content)?;
-        if let Err(error) = fs::rename(&tmp, &self.path) {
+        if let Ok(metadata) = fs::metadata(&path) {
+            let _ = fs::set_permissions(&tmp, metadata.permissions());
+        }
+        if let Err(error) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(error);
         }
         self.saved_content = self.content.clone();
+        Ok(())
+    }
+
+    /// Tick or clear the task whose marker starts at `source` (devlog 239).
+    /// In Preview with nothing unsaved the file is written at once: there is
+    /// no Save to press there. Otherwise it is one more unsaved edit.
+    fn toggle_task(&mut self, source: usize, now: f64) -> Result<(), String> {
+        // Split's preview may still show an older text (devlog 215).
+        if self.split_preview.is_some() && self.preview_text() != self.content {
+            return Ok(());
+        }
+        let Some((marker, text)) = md_edit::toggled_task(&self.content, source) else {
+            return Ok(());
+        };
+        let write = self.view_mode == ViewMode::Preview && !self.has_unsaved_edits();
+        if write {
+            let on_disk = fs::read(&self.path)
+                .map_err(|error| format!("Unable to read {}: {error}", self.path.display()))?;
+            if on_disk != self.content.as_bytes() {
+                return Err(format!(
+                    "{} changed on disk; the checkbox was left as it was",
+                    self.path.display()
+                ));
+            }
+        }
+        let before = self.content[marker.clone()].to_owned();
+        self.content.replace_range(marker.clone(), text);
+        if write {
+            if let Err(error) = self.save_to_disk() {
+                self.content.replace_range(marker, &before);
+                return Err(format!("Unable to save {}: {error}", self.path.display()));
+            }
+        }
+        // The marker keeps its length, so every offset kept into the text
+        // still fits it.
+        self.content_version = self.content_version.wrapping_add(1);
+        if self.is_editing() {
+            self.words_edited(now);
+        }
         Ok(())
     }
 
@@ -11597,6 +11641,7 @@ impl MarkdownApp {
                     if let Some(offset) = tab.pending_edit_offset.take() {
                         edit_area = edit_area.vertical_scroll_offset(offset);
                     }
+                    let mut assisted = false;
                     let edit_out = edit_area
                         .auto_shrink(false)
                         .max_width(content_rect.width())
@@ -11612,10 +11657,19 @@ impl MarkdownApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.add_space(side);
+                                    // As `TextEdit::id_salt` makes it: the keys
+                                    // are taken before it is shown.
+                                    let id = ui.make_persistent_id(ui.scope_id().with("edit"));
+                                    assisted = tab.edit_assist.before(ui, id, &mut tab.content);
                                     egui::TextEdit::multiline(&mut tab.content)
-                                        .id_salt(ui.scope_id().with("edit"))
+                                        .id(id)
                                         .desired_width(width)
                                         .desired_rows(24)
+                                        // A click below a short text lands in it.
+                                        .min_size(egui::vec2(
+                                            0.0,
+                                            content_rect.height() - DOCUMENT_TOP_PADDING,
+                                        ))
                                         .frame(egui::Frame::NONE)
                                         .show(ui)
                                 })
@@ -11636,7 +11690,21 @@ impl MarkdownApp {
                         ui.ctx().request_repaint();
                     }
                     let edit_response = &editor.response.response;
-                    if edit_response.changed() {
+                    assisted |= tab.edit_assist.after(
+                        ui,
+                        &md_edit::EditorPass {
+                            id: edit_response.id,
+                            galley: &editor.galley,
+                            galley_pos: editor.galley_pos,
+                        },
+                        &mut tab.content,
+                    );
+                    #[cfg(feature = "mcp")]
+                    for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
+                        let name = format!("Insert: {name}");
+                        self.mcp_bridge.register_widget(&name, "button", &row, None);
+                    }
+                    if assisted || edit_response.changed() {
                         let now = ui.input(|i| i.time);
                         tab.outline_stale = true;
                         tab.words_edited(now);
@@ -11749,6 +11817,9 @@ impl MarkdownApp {
                             .math_scale(self.math_scale)
                             .load_remote_images(load_remote_images)
                             .code_line_numbers(self.code_line_numbers)
+                            // A click changes the text (devlog 239), which
+                            // stdin and web documents have nowhere to keep.
+                            .clickable_tasks(!tab.is_virtual())
                             .top_padding(DOCUMENT_TOP_PADDING)
                             .inline_code_color(self.code_text_color)
                             .show_alt_text_on_hover(true)
@@ -15894,6 +15965,14 @@ impl eframe::App for MarkdownApp {
                     base_size,
                     self.lightbox_open_count,
                 ));
+            }
+            // A task item's checkbox was clicked.
+            if let Some(source) = tab.cache.take_clicked_task() {
+                let now = ctx.input(|i| i.time);
+                if let Err(error) = tab.toggle_task(source, now) {
+                    self.error_message = Some(error);
+                }
+                ctx.request_repaint();
             }
             // A footnote reference or a definition's number was clicked.
             if let Some(target) = tab.cache.take_footnote_jump() {
@@ -25369,6 +25448,165 @@ mod tests {
         assert_eq!(tab.content, saved);
         assert_eq!(tab.saved_content, saved);
         assert!(matches!(tab.save_flash, Some((true, _))));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The app on `text` in Edit mode, the caret at its end.
+    fn editing_app(name: &str, text: &str) -> (egui::Context, MarkdownApp, PathBuf) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.tabs[app.active_tab].set_view_mode(ViewMode::Edit);
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        // Far below the text.
+        let at = egui::pos2(600.0, 760.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        app_frame(&ctx, &mut app, vec![button(false)]);
+        assert!(ctx.text_edit_focused(), "the editor has the keyboard");
+        app_frame(
+            &ctx,
+            &mut app,
+            press(egui::Key::End, egui::Modifiers::COMMAND),
+        );
+        (ctx, app, document)
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn the_editor_continues_lists_and_undoes_a_command_in_one_step() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, document) = editing_app("editor-lists", "- [x] one");
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let text = |app: &MarkdownApp| app.tabs[app.active_tab].content.clone();
+
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "- [x] one\n- [ ] ");
+        // A slow frame takes typing, Enter and more typing together.
+        let mut burst = typed_keys("two");
+        burst.extend(press(Key::Enter, Modifiers::NONE));
+        burst.extend(typed_keys("three"));
+        app_frame(&ctx, &mut app, burst);
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+        app_frame(&ctx, &mut app, press(Key::Tab, Modifiers::NONE));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n  - [ ] three");
+        app_frame(&ctx, &mut app, press(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+        assert!(ctx.text_edit_focused(), "Tab kept the focus");
+
+        app_frame(&ctx, &mut app, press(Key::B, ctrl));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] **three**");
+        assert!(app.bookmarks.get(&document).is_empty(), "no bookmark");
+        app_frame(&ctx, &mut app, press(Key::Z, ctrl));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+
+        // Enter twice ends the list.
+        for _ in 0..2 {
+            app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        }
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three\n");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_slash_menu_takes_the_keys_while_it_is_open() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, document) = editing_app("slash-menu", "Text\n\n");
+        let text = |app: &MarkdownApp| app.tabs[app.active_tab].content.clone();
+        let slash = || vec![egui::Event::Text("/".to_owned())];
+
+        app_frame(&ctx, &mut app, slash());
+        app_frame(&ctx, &mut app, press(Key::ArrowDown, Modifiers::NONE));
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## ");
+        app_frame(&ctx, &mut app, typed_keys("title"));
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## title\n");
+
+        // Esc closes it and leaves the text and the focus; Enter is Enter.
+        app_frame(&ctx, &mut app, slash());
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(ctx.text_edit_focused(), "Esc closed only the menu");
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## title\n/\n");
+
+        // Typed and chosen within one slow frame.
+        let mut burst = slash();
+        burst.extend(typed_keys("todo"));
+        burst.extend(press(Key::Enter, Modifiers::NONE));
+        app_frame(&ctx, &mut app, burst);
+        assert_eq!(text(&app), "Text\n\n## title\n/\n- [ ] ");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_checkbox_click_writes_the_file_only_when_that_is_safe() {
+        let document = reload_test_folder("task-click");
+        let text = "# List\n\n- [ ] one\n- [x] two\n";
+        fs::write(&document, text).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let one = text.find("[ ]").unwrap();
+        tab.toggle_task(one, 0.0).unwrap();
+        let ticked = text.replace("[ ] one", "[x] one");
+        assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
+        assert!(!tab.has_unsaved_edits());
+
+        // With the editor open it is one more unsaved edit.
+        tab.set_view_mode(ViewMode::Split);
+        tab.toggle_task(one, 0.0).unwrap();
+        assert_eq!(tab.content, text);
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
+
+        // Someone else's change is not overwritten.
+        tab.content.clone_from(&tab.saved_content);
+        tab.set_view_mode(ViewMode::Preview);
+        fs::write(&document, "other\n").unwrap();
+        assert!(tab.toggle_task(one, 0.0).is_err());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "other\n");
+        assert!(!tab.has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_symbolic_link_and_the_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let document = reload_test_folder("save-link");
+        fs::write(&document, "a\n").unwrap();
+        fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = document.with_file_name("link.md");
+        std::os::unix::fs::symlink(&document, &link).unwrap();
+        let mut tab = Tab::new(link.clone()).unwrap();
+        tab.content.push_str("b\n");
+        tab.save_to_disk().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "a\nb\n");
+        let mode = fs::metadata(&document).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 

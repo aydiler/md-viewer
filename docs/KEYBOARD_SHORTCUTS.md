@@ -26,6 +26,22 @@
 
 In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor. Drag the divider between the panes to widen one (double-click it to split in the middle again).
 
+## Writing Markdown
+
+In Edit and Split mode, with the keyboard in the editor:
+
+| Shortcut | Action |
+|----------|--------|
+| Ctrl+B | Bold: the selection or the word at the caret; again to undo it (in Preview, Ctrl+B adds a bookmark) |
+| Ctrl+I | Italic |
+| Ctrl+` | Inline code |
+| Ctrl+K | Link: the address is selected, ready to type or paste over; a selected web address becomes the link's target |
+| Enter in a list or quote | Starts the next item (numbers count on, a task starts unticked); on an empty item, ends the list |
+| Tab / Shift+Tab in a list | Indents the item, or takes the indent back |
+| / at the start of a line | Opens a menu of blocks: headings, lists, checkbox, quote, code, table, divider. Type to filter, ↑ / ↓ and Enter to pick, Esc to close |
+
+Click a checkbox in the preview to tick it. In Preview the file is saved at once; in Split mode the change waits for Ctrl+S like any other edit.
+
 ## Quick Open
 
 | Shortcut | Action |
@@ -52,7 +68,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+Click link | Open link in new tab (a link to a web `.md` / `.markdown` file too, read from the web) |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
-| Ctrl+B | Bookmark the line at the top of the window (Navigate → Bookmarks and the outline list them) |
+| Ctrl+B | Bookmark the line at the top of the window, in Preview (Navigate → Bookmarks and the outline list them) |
 
 Navigate → Fold All Sections folds every heading's section (the top headings stay, the one you were reading under near the top); Navigate → Unfold All Sections opens them again.
 

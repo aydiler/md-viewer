@@ -5,6 +5,10 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **Write Markdown faster.** In Edit and Split mode Ctrl+B, Ctrl+I and `` Ctrl+` `` make the selection or the word at the caret bold, italic or code (again to undo it), and Ctrl+K makes it a link. Enter continues a list, a checklist or a quote and ends it on an empty item; Tab and Shift+Tab indent list items. A `/` at the start of a line opens a menu of headings, lists, checkbox, quote, code block, table and divider. In Preview, Ctrl+B still adds a bookmark.
+- **Tick checkboxes in the preview.** A click on a task's checkbox changes the file: at once in Preview, and as an unsaved edit in Split mode. A file that changed on disk in the meantime is left alone.
+- **A click below a short text puts the caret in the editor.** The empty space under the last lines took no click.
+- **Saving keeps symbolic links and permissions.** Saving a document opened through a symbolic link replaced the link with a file, and a saved file got default permissions.
 - **A new look.** md-viewer now has one top bar, with the menus, the tabs, the document's folder and the Preview / Edit / Split switch in one row, calm colours in light and dark, and its own icons in place of symbols and emoji. View → Theme offers three looks, each in light and dark: Slate, the default, with cool greys, teal and bold headings; Paper, with warm greys, blue and serif headings; and Forest, with green panels and plain headings. Documents read better: tables with thin lines and a tinted header, checkboxes in place of the bullet beside them, rounded inline code and more air around the text. The find bar is a small card in the corner of the document, and the side panels stay where they are when it opens. A new install shows documents in a centred reading column; an existing one keeps the full width, and Ctrl+Shift+W switches. The default light code theme is now InspiredGitHub, which is easier to read; the old one, base16-ocean.light, is still under View → Code Theme.
 
 ### Fixed

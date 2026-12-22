@@ -2,7 +2,7 @@
 
 Written 2026-12-22, after the visual redesign (devlog 237). The aim: read and edit Markdown with the comfort of Claude Docs, while the file on disk stays plain Markdown.
 
-**Status:** proposed. Nothing here is built, and no library has been added.
+**Status:** steps 1 and 2 are done (devlogs 238, 239), with no library added; the rest is proposed.
 
 ## What Claude Docs does differently
 
@@ -24,7 +24,7 @@ READMEs and parts of the source were read. None of them was built or measured he
 
 | Library | Licence | egui | What it is | Verdict |
 |---|---|---|---|---|
-| [alumina-markdown](https://github.com/sapphire-turtle/alumina) 0.2.0 | MIT / Apache-2.0 | 0.37 | `TextEdit` with a Markdown layouter, shortcuts, list keys, toolbar | use its `command`, `indent` and `newline` |
+| [alumina-markdown](https://github.com/sapphire-turtle/alumina) 0.2.0 | MIT / Apache-2.0 | 0.37 | `TextEdit` with a Markdown layouter, shortcuts, list keys, toolbar | looked at its `command`, `indent` and `newline`; ours are our own (devlog 239) |
 | alumina-markdown 0.2.1 and later | same | 0.38 | the same | only after an egui upgrade |
 | [Vellum](https://github.com/k5njm/vellum) 0.2 (an app) | MIT | 0.31 | one `TextEdit` per block, tables edited in their cells | ideas only, see below |
 | [egui_richedit](https://crates.io/crates/egui_richedit) 0.18 | MIT | 0.37 | one caret and selection across paragraphs the app draws itself | keep in mind for editing in place |
@@ -34,13 +34,15 @@ READMEs and parts of the source were read. None of them was built or measured he
 | [egui-pop](https://github.com/quazardous/egui-pop), [shadcn-egui](https://github.com/oetiker/shadcn-egui) | permissive | 0.37 / 0.38 | component libraries with a look of their own | we have ours (`theme.rs`, `icons.rs`) |
 | [markdown-engine-native](https://github.com/markdown-engine-native/markdown-engine-native) | MIT / Apache-2.0 | none | live preview as in Obsidian | macOS, Android and web only |
 
-### alumina: take the commands, not the editor
+### alumina: the commands would fit, the editor would not
+
+In the end `src/md_edit.rs` does the same without the dependency: it needs three small functions, whose known gaps below would have had to be worked around.
 
 - `command(text, selection, Command)`, `indent` and `newline` return an `Edit` and touch no widget, so they work with our own `TextEdit`.
 - Its layouter handles the whole document on each change. Its authors report 7.3 ms per changed frame for 10,010 lines ([issue 19](https://github.com/sapphire-turtle/alumina/issues/19)), and that test text is about 165 KB. If the time grows with the size, a 3 MB file costs more than 100 ms per key. That is an estimate, not a measurement.
 - First published 2026-11-04, no stars yet: pin the exact version.
 - Known gaps ([issue 20](https://github.com/sapphire-turtle/alumina/issues/20)): `snake_case` and `don't` count as two words, the numbers below a new item in an ordered list are not renumbered, link titles.
-- It binds Ctrl+E to inline code and Ctrl+B to bold. Here Ctrl+E switches Edit mode and Ctrl+B adds a bookmark, so both need a decision.
+- It binds Ctrl+E to inline code and Ctrl+B to bold. Here Ctrl+E switches Edit mode and Ctrl+B adds a bookmark, so here Ctrl+E stays, inline code is `` Ctrl+` ``, and Ctrl+B is bold only in the editor.
 
 ### Vellum: do not write the file from a parsed model
 
@@ -53,7 +55,7 @@ It adds rounded, padded inline code (`CodeVisuals`) and a hanging indent (`Layou
 ## Proposed order
 
 1. **Look variants.** Done: three looks under View → Theme (devlog 238).
-2. **Text commands:** bold, italic, link, code, list continuation, indent; clickable checkboxes in the preview; a `/` menu. Each is one text edit through the `TextEdit`'s undo.
+2. **Text commands:** done (devlog 239).
 3. **Markdown colouring in the editor,** with our own layouter. It must pass `scripts/typing-regression.sh` on the 3 MB document.
 4. **Editing a block in place** in the preview: the clicked block opens as Markdown, and only its source range is replaced.
 5. Later: local version history, then comments.
