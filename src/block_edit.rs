@@ -732,7 +732,10 @@ impl Tab {
         child.set_clip_rect(pane.intersect(ui.clip_rect()));
         let ui = &mut child;
         let accent = ui.visuals().hyperlink_color.gamma_multiply(0.8);
-        ui.painter().rect_stroke(
+        // In a narrow window the text starts at the pane's edge: the frame
+        // reaches into the margin.
+        let clip = ui.clip_rect().expand2(egui::vec2(10.0, 0.0));
+        ui.painter().with_clip_rect(clip).rect_stroke(
             gap.expand2(egui::vec2(9.0, 5.0)),
             6.0,
             egui::Stroke::new(1.0, accent),
@@ -790,6 +793,11 @@ impl Tab {
             .desired_rows(1)
             .frame(egui::Frame::NONE)
             .show(ui);
+        editor
+            .response
+            .response
+            .clone()
+            .accessible_name("Markdown of this block");
         let text = egui::Rect::from_min_size(
             editor.galley_pos,
             egui::vec2(gap.width(), editor.galley.size().y),

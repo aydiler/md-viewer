@@ -212,8 +212,8 @@ pub(crate) fn sized_button(
     response
 }
 
-/// One row of the explorer or the outline: as wide as the list, or as its
-/// text when that is wider.
+/// One row of the explorer or the outline, as wide as the list. A text that
+/// does not fit ends in "…" and shows whole on hover.
 pub(crate) struct SideRow<'a> {
     pub(crate) text: &'a str,
     pub(crate) indent: f32,
@@ -240,10 +240,8 @@ impl SideRow<'_> {
         const ICON: f32 = 14.0;
         const ICON_GAP: f32 = 6.0;
         const DOT: f32 = 12.0;
+        const SHORTEST: f32 = 40.0;
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let galley = ui
-            .painter()
-            .layout_no_wrap(self.text.to_owned(), font, Color32::PLACEHOLDER);
         let chevron_width = if self.chevron.is_some() { CHEVRON } else { 0.0 };
         let icon_width = if self.icon.is_some() {
             ICON + ICON_GAP
@@ -252,8 +250,18 @@ impl SideRow<'_> {
         };
         let lead = PAD + self.indent;
         let dot_width = if self.dot.is_some() { DOT } else { 0.0 };
-        let needed = lead + chevron_width + icon_width + galley.size().x + dot_width + PAD;
-        let width = needed.max(ui.available_width());
+        let around = lead + chevron_width + icon_width + dot_width + PAD;
+        // Deep in a tree some of the name still shows; the list scrolls there.
+        let room = (ui.available_width() - around).max(SHORTEST);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            self.text.to_owned(),
+            font,
+            Color32::PLACEHOLDER,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let galley = ui.painter().layout_job(job);
+        let elided = galley.elided;
+        let width = (around + room).max(ui.available_width());
         let (rect, row) = ui.allocate_exact_size(vec2(width, self.height), egui::Sense::click());
         let enabled = ui.is_enabled();
         row.widget_info(|| {
@@ -343,6 +351,11 @@ impl SideRow<'_> {
                 paint_focus_ring(ui, response.rect);
             }
         }
+        let row = if elided {
+            row.on_hover_text(self.text)
+        } else {
+            row
+        };
         SideRowResponse {
             row,
             chevron: chevron.map(|(_, response)| response),

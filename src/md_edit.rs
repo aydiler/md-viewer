@@ -935,7 +935,11 @@ impl EditorAssist {
                             egui::Align2::RIGHT_CENTER,
                             block.hint,
                             egui::TextStyle::Monospace.resolve(ui.style()),
-                            visuals.weak_text_color(),
+                            if selected {
+                                visuals.strong_text_color()
+                            } else {
+                                visuals.weak_text_color()
+                            },
                         );
                         if response.clicked() {
                             out.clicked = Some(index);

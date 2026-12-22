@@ -65,7 +65,7 @@ It adds rounded, padded inline code (`CodeVisuals`) and a hanging indent (`Layou
 Taken from research on web front ends (December 2026). Its tools (browser checks, Figma, shadcn/ui) do not work on egui, but the method carries over:
 
 - Colours by role, never raw values (`src/theme.rs` does this).
-- Text contrast at least 4.5:1 (tested); edges of fields and icons that carry meaning 3:1 (not tested yet).
+- Text contrast at least 4.5:1 (tested); edges of fields and icons that carry meaning 3:1 (tested in every screen and look by `scripts/ui-check.sh`, devlog 242).
 - Everything reachable with the keyboard; what opens takes the focus, what closes gives it back.
 - Look at the tight cases: 1280 × 650 with both sidebars open, 760 pt, long names, empty, loading and error states.
 - Offer several directions and let the user choose. A reviewer who gets only the pictures and the brief finds the faults.
