@@ -33,13 +33,24 @@ pub fn alert_ui(alert: &Alert, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) 
 }
 
 /// The accent as it shows on the page: the bundled ones are dark, chosen for
-/// a white page, so on a dark one they are lightened.
+/// a white page, so on a dark one they are lightened. On a light one they are
+/// darkened until the title reads: 4.5:1, WCAG's measure for text.
 fn accent_on_page(ui: &Ui, accent: egui::Color32) -> egui::Color32 {
     if ui.visuals().dark_mode {
         accent.lerp_to_gamma(egui::Color32::WHITE, 0.4)
     } else {
-        accent
+        let page = luminance(ui.visuals().panel_fill);
+        (0..=10)
+            .map(|step| accent.lerp_to_gamma(egui::Color32::BLACK, step as f32 * 0.05))
+            .find(|color| (page + 0.05) / (luminance(*color) + 0.05) >= 4.6)
+            .unwrap_or(accent)
     }
+}
+
+/// Relative luminance (WCAG 2).
+fn luminance(color: egui::Color32) -> f32 {
+    let linear = egui::Rgba::from(color);
+    0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
 }
 
 /// The alerts whose icon is drawn. An alert given another icon shows that

@@ -218,6 +218,18 @@ pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
 }
 
 /// Two sheets, or a check mark once copied.
+/// The ring around something in the document that has the keyboard.
+pub fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            4.0,
+            egui::Stroke::new(1.5_f32, ui.visuals().hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
     if !ui.is_rect_visible(button.rect) {
         return;
@@ -424,7 +436,8 @@ pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response 
         .layout_no_wrap(format!("{text}."), font, egui::Color32::PLACEHOLDER);
     // Four spaces, or wider for a long label, which would otherwise be
     // drawn left of the column.
-    let width = (width_body_space(ui) * 4.0).max(galley.size().x);
+    let gap = width_body_space(ui) * 1.5;
+    let width = (width_body_space(ui) * 4.0).max(galley.size().x + gap);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width, height_body(ui)),
         if linked {
@@ -438,7 +451,20 @@ pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response 
     } else {
         ui.visuals().strong_text_color()
     };
-    let at = rect.right_top() - egui::vec2(galley.size().x, 0.0);
+    // On the baseline of the text, with a space before it.
+    let baseline = |galley: &egui::Galley| {
+        let glyph = galley.rows.first().and_then(|row| row.glyphs.first());
+        glyph.map_or(0.0, |glyph| glyph.pos.y)
+    };
+    let body = TextStyle::Body.resolve(ui.style());
+    let body = ui
+        .painter()
+        .layout_no_wrap("1".to_owned(), body, egui::Color32::PLACEHOLDER);
+    let at = rect.right_top()
+        + egui::vec2(
+            -galley.size().x - gap,
+            baseline(&body) - baseline(&galley),
+        );
     ui.painter().galley(at, galley, color);
     if linked {
         response
@@ -665,6 +691,11 @@ pub fn code_block_with_line_numbers(
                 .interact_cursor
                 .unwrap_or(egui::CursorIcon::Default),
         );
+    let copy_button = copy_button.accessible_name(if copied_icon {
+        "Copied"
+    } else {
+        "Copy code"
+    });
     paint_copy_icon(ui, &copy_button, copied_icon);
     // Update icon state in persistent memory
     if copied_icon && !copy_button.hovered() {

@@ -35,12 +35,12 @@ impl HighlightKind {
         match self {
             HighlightKind::None => None,
             HighlightKind::Match => Some(if dark {
-                egui::Color32::from_rgb(102, 92, 46)
+                egui::Color32::from_rgb(76, 70, 38)
             } else {
                 egui::Color32::from_rgb(255, 229, 127)
             }),
             HighlightKind::Active => Some(if dark {
-                egui::Color32::from_rgb(156, 107, 26)
+                egui::Color32::from_rgb(128, 84, 16)
             } else {
                 egui::Color32::from_rgb(255, 167, 38)
             }),
@@ -8830,6 +8830,7 @@ impl CommonMarkViewerInternal {
                 let footnotes = cache.footnotes();
                 let definition = footnotes.definitions.get(footnote.as_ref());
                 let response = footnote_reference(ui, &footnote, definition.is_some());
+                egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
                 if let Some(definition) = definition {
                     let response = response.on_hover_ui(|ui| {
                         ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
@@ -10313,6 +10314,7 @@ impl CommonMarkViewerInternal {
         });
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+        egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
         let hovered = response.hovered();
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -1543,6 +1543,8 @@ impl Link {
                 .sense(egui::Sense::click()),
         );
 
+        crate::elements::paint_focus_ring(ui, &response);
+
         let is_hook = cache.link_hooks().contains_key(&destination);
 
         // Right-click copies the destination (issue #169). Clicking a link
@@ -1847,6 +1849,14 @@ impl Image {
                 .max_width(options.max_width(ui)),
         });
         cache.observe_image_size(&size_key, response.rect.size());
+        crate::elements::paint_focus_ring(ui, &response);
+        // egui names a picture only once it is loaded, by its address.
+        let name = if self.alt_text.is_empty() {
+            "Image".to_owned()
+        } else {
+            self.alt_text.iter().map(|text| text.text()).collect()
+        };
+        let response = response.accessible_name(name);
 
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2349,7 +2359,9 @@ impl CodeBlock {
                         .fit_to_original_size(1.0)
                         .max_width(options.max_width(ui).min(max_width))
                         .sense(egui::Sense::click()),
-                );
+                )
+                .accessible_name("Diagram");
+                crate::elements::paint_focus_ring(ui, &response);
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
