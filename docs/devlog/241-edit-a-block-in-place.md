@@ -49,6 +49,10 @@ If the draft is taken back, the tab is clean but shows the file from before. `In
 ## Future Improvements
 
 - [ ] Syntax colours in a code block while it is edited
-- [ ] Keys taken in the same slow frame as the ↑ or ↓ that leaves a block are typed into the block left
+- [x] Keys taken in the same slow frame as the ↑ or ↓ that leaves a block go to the block it leads to (`hand_over_keys`)
 - [ ] A selection across blocks
 - [ ] Editing a table by its cells
+
+## Code blocks (added 2026-12-22)
+
+A fenced code block opened as plain dimmed text and two rows taller. `EditorText::layout_block` now lays it out with the preview's own job (`CommonMarkCache::code_job`: colours, font, row height) at the preview's 14 px indent, and its two fence lines take 10 px each, the block's padding above and below the code, so nothing moves. Only a long line wraps, where the preview scrolls. Code over 100 KB is not coloured.

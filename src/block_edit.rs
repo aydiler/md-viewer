@@ -15,7 +15,10 @@ use std::time::Instant;
 use eframe::egui::{self, text_selection::LabelSelectionState};
 use egui_commonmark_extended::{BlockGap, BlockPick, ScrollAnchor};
 
-use crate::{edit_text::EditorText, md_edit, ReloadAnchor, Tab, ViewMode};
+use crate::{
+    edit_text::{block_indent, CodeStyle, EditorText},
+    md_edit, ReloadAnchor, Tab, ViewMode,
+};
 
 /// Undo steps kept per document.
 const UNDO_CAP: usize = 100;
@@ -121,6 +124,9 @@ pub(crate) struct InPlace {
     pub(crate) missed_reload: bool,
     /// The outline, links and word count wait for a parse of the new text.
     parse_wanted: bool,
+    /// Keys pressed after an ↑ or ↓ that left a block, in the same frame:
+    /// they belong to the block it leads to, once that has the keyboard.
+    held: Vec<egui::Event>,
     /// Blocks opened so far: each gets its own `TextEdit` state.
     opened: u64,
     /// What went wrong saving, for the error bar.
@@ -229,12 +235,27 @@ fn closing_change(text: &str, range: Range<usize>, original: &str) -> Change {
 }
 
 fn plain_key(ui: &egui::Ui, key: egui::Key) -> bool {
-    ui.input(|i| {
-        i.events.iter().any(|event| {
-            matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. }
-                if *k == key && modifiers.is_none())
-        })
-    })
+    ui.input(|i| i.events.iter().any(|event| is_plain(event, key)))
+}
+
+fn is_plain(event: &egui::Event, key: egui::Key) -> bool {
+    matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+        if *k == key && modifiers.is_none())
+}
+
+/// Take what types or moves the caret out of `events` from `from` on. Chords
+/// stay: the app's shortcuts have seen them already.
+fn take_typing(events: &mut Vec<egui::Event>, from: usize) -> Vec<egui::Event> {
+    let (typing, others): (Vec<_>, Vec<_>) = events
+        .split_off(from.min(events.len()))
+        .into_iter()
+        .partition(|event| match event {
+            egui::Event::Key { modifiers, .. } => !modifiers.any() || modifiers.shift_only(),
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
+            _ => false,
+        });
+    events.extend(others);
+    typing
 }
 
 impl Tab {
@@ -245,13 +266,14 @@ impl Tab {
         ui: &egui::Ui,
         editor_text: &mut EditorText,
         column: f32,
+        code: &CodeStyle,
     ) -> Option<BlockGap> {
         let block = self.in_place.block.as_mut()?;
         if block.width <= 0.0 {
             block.width = column;
         }
-        editor_text.preview_headings = true;
-        let text = editor_text.layout(ui, &block.draft, block.width).size().y;
+        let text = editor_text.layout_block(ui, &block.draft, block.width, code, &self.cache);
+        let text = text.size().y;
         block.height = text + block.slack;
         Some(BlockGap {
             source: block.gap,
@@ -541,9 +563,11 @@ impl Tab {
         editor_text: &mut EditorText,
         pane: egui::Rect,
         click_to_edit: bool,
+        code: &CodeStyle,
     ) {
         self.follow_merged_block();
-        let leave = self.draw_block(ui, editor_text, pane);
+        self.hand_over_keys(ui);
+        let leave = self.draw_block(ui, editor_text, pane, code);
         let click = self
             .cache
             .take_text_click()
@@ -678,11 +702,34 @@ impl Tab {
         }
     }
 
+    /// Give the open block the keys held for it, before any newer ones; while
+    /// it has no keyboard yet, hold those too.
+    fn hand_over_keys(&mut self, ui: &egui::Ui) {
+        if self.in_place.held.is_empty() {
+            return;
+        }
+        let Some(block) = &self.in_place.block else {
+            self.in_place.held.clear();
+            return;
+        };
+        let held = &mut self.in_place.held;
+        if block.had_focus {
+            ui.input_mut(|i| {
+                held.append(&mut i.events);
+                std::mem::swap(held, &mut i.events);
+            });
+        } else {
+            ui.input_mut(|i| held.extend(take_typing(&mut i.events, 0)));
+        }
+        ui.ctx().request_repaint();
+    }
+
     fn draw_block(
         &mut self,
         ui: &mut egui::Ui,
         editor_text: &mut EditorText,
         pane: egui::Rect,
+        code: &CodeStyle,
     ) -> Option<Leave> {
         let gap = self.cache.block_gap_rect();
         let block = self.in_place.block.as_mut()?;
@@ -727,7 +774,10 @@ impl Tab {
 
         let mut leave = None;
         // A quote's padding goes above and below its text.
-        let inner = gap.with_min_y(gap.top() + (block.slack / 2.0).round());
+        let inner = gap
+            .with_min_y(gap.top() + (block.slack / 2.0).round())
+            .shrink2(egui::vec2(block_indent(&block.draft), 0.0));
+        let cache = &self.cache;
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(block.id).max_rect(inner));
         child.set_clip_rect(pane.intersect(ui.clip_rect()));
         let ui = &mut child;
@@ -775,21 +825,29 @@ impl Tab {
                     Caret::Start,
                 ),
             ] {
-                if at_edge && plain_key(ui, key) {
+                if leave.is_none() && at_edge && plain_key(ui, key) {
                     leave = Some(Leave::To(pick, caret));
+                    // What follows the key is typed there, not here.
+                    self.in_place.held = ui.input_mut(|i| {
+                        let after = i.events.iter().position(|event| is_plain(event, key));
+                        take_typing(&mut i.events, after.map_or(0, |at| at + 1))
+                    });
+                    if !self.in_place.held.is_empty() {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         }
         let before = block.draft.len();
         let assisted = self.edit_assist.before(ui, block.id, &mut block.draft);
         let code_shape = ui.painter().add(egui::Shape::Noop);
-        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
-            editor_text.layout(ui, text.as_str(), width)
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+            editor_text.layout_block(ui, text.as_str(), gap.width(), code, cache)
         };
         let editor = egui::TextEdit::multiline(&mut block.draft)
             .id(block.id)
             .layouter(&mut layouter)
-            .desired_width(gap.width())
+            .desired_width(inner.width())
             .desired_rows(1)
             .frame(egui::Frame::NONE)
             .show(ui);
@@ -802,8 +860,14 @@ impl Tab {
             editor.galley_pos,
             egui::vec2(gap.width(), editor.galley.size().y),
         );
-        ui.painter()
-            .set(code_shape, editor_text.code_backgrounds(ui, text));
+        let ground = if editor_text.block_is_code() {
+            let fill = cache.code_background(&code.theme);
+            let fill = fill.unwrap_or(ui.visuals().extreme_bg_color);
+            egui::Shape::rect_filled(gap.expand2(egui::vec2(8.0, 4.0)), 5.0, fill)
+        } else {
+            editor_text.code_backgrounds(ui, text)
+        };
+        ui.painter().set(code_shape, ground);
         let changed = self.edit_assist.after(
             ui,
             &md_edit::EditorPass {
@@ -819,8 +883,8 @@ impl Tab {
                 .replace_range(block.range.clone(), &block.draft);
             block.range.end = block.range.start + block.draft.len();
             self.outline_stale = true;
-            let text = editor_text.layout(ui, &block.draft, gap.width()).size().y;
-            let height = text + block.slack;
+            let text = editor_text.layout_block(ui, &block.draft, gap.width(), code, cache);
+            let height = text.size().y + block.slack;
             if (height - block.height).abs() > 0.5 {
                 // The rest of the document moves in the same frame.
                 ui.ctx().request_discard("the edited block's height");

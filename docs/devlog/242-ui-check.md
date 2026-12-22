@@ -38,3 +38,7 @@ An independent review of the pictures, after the check found nothing, still list
 
 - In a 420 px wide window with both sidebars open, their names and the document are very narrow.
 - Each run of styled text is a label of its own, so a comma after struck-through text can start the next line.
+
+## The exported page
+
+`ui-check`, the check for web pages, ran on an exported page (`write_a_sample_page` writes one with everything in it, light and dark). Both code themes were in the page, the dark one under `prefers-color-scheme: dark` and the light one always, so in dark mode rules only the light theme has stayed in force: `fn` was dark red on dark grey, 1.87:1. Each theme now has its own media query. Also new: links are underlined, focus is visible, code blocks and formulas that scroll can be reached by keyboard, checkboxes have a name and no bullet. The page still has no `lang`: md-viewer does not know the document's language, and a wrong one is worse than none.

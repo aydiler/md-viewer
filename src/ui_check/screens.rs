@@ -291,6 +291,12 @@ const ACCEPTED: &[(Kind, &str, &str, &str)] = &[
         "the colours of the code theme, which the reader chooses",
     ),
     (
+        Kind::TextContrast,
+        "",
+        "block code",
+        "the same colours, in the code being edited",
+    ),
+    (
         Kind::CutOff,
         "a_very_long_name_in_one_p",
         "420x420",

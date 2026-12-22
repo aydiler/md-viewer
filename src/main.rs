@@ -11941,7 +11941,17 @@ impl MarkdownApp {
                         tab.watch_presses(ui.ctx());
                     }
                     let column = editor_column(content_rect.width(), self.full_width_content).1;
-                    let block_gap = tab.block_gap(ui, &mut self.editor_text, column);
+                    let code_theme = if ui.visuals().dark_mode {
+                        &code_theme_dark
+                    } else {
+                        &code_theme_light
+                    };
+                    let code_style = edit_text::CodeStyle {
+                        theme: code_theme.to_string(),
+                        line_height: ui.text_style_height(&egui::TextStyle::Monospace)
+                            * preset_code_line_height,
+                    };
+                    let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
                     // In Split mode on a document slow to lay out, the text
                     // as of the last pause in typing (devlog 215).
                     let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
@@ -12016,6 +12026,7 @@ impl MarkdownApp {
                                 &mut self.editor_text,
                                 pane,
                                 self.click_to_edit,
+                                &code_style,
                             );
                             #[cfg(feature = "mcp")]
                             for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
@@ -26022,6 +26033,61 @@ mod tests {
         app.tabs[0].set_view_mode(ViewMode::Edit);
         assert!(!app.tabs[0].edits_block());
         assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn keys_after_an_arrow_in_the_same_frame_go_to_the_next_block() {
+        let text = "First.\n\nSecond.\n\nThird.\n";
+        let (document, ctx, mut app) = in_place_app("in-place-fast", text);
+        assert!(app.tabs[0].open_block(
+            0,
+            egui_commonmark_extended::BlockPick::At,
+            block_edit::Caret::Start
+        ));
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        let down = |pressed| egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = typed_keys("a");
+        for word in ["b", "c"] {
+            events.extend([down(true), down(false)]);
+            events.extend(typed_keys(word));
+        }
+        // On the last block the arrow leads nowhere, the keys stay in it.
+        events.extend([down(true), down(false)]);
+        events.extend(typed_keys("d"));
+        app_frame(&ctx, &mut app, events);
+        for _ in 0..8 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let saved = fs::read_to_string(&document).unwrap();
+        assert_eq!(saved, "aFirst.\n\nbSecond.\n\ncThird.d\n");
+    }
+
+    #[test]
+    fn a_code_block_stays_as_it_is_while_edited() {
+        let text = "Before.\n\n```rust\nfn main() {\n    let a = 1;\n}\n```\n\nAfter.\n";
+        let (_, ctx, mut app) = in_place_app("in-place-code", text);
+        let after = text.find("After").unwrap();
+        let top = |app: &MarkdownApp| app.tabs[0].cache.measured_block_top(app.tabs[0].id, after);
+        let before = top(&app).unwrap();
+        let code = text.find("```").unwrap();
+        assert!(app.tabs[0].open_block(
+            code,
+            egui_commonmark_extended::BlockPick::At,
+            block_edit::Caret::Start
+        ));
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let now = top(&app).unwrap();
+        assert!((now - before).abs() < 1.0, "{before} -> {now}");
     }
 
     #[test]

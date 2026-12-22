@@ -15,7 +15,7 @@ use eframe::egui::{
     text::{ByteIndex, LayoutJob, LayoutSection, TextFormat},
     Color32, FontFamily, FontId, Galley, Stroke,
 };
-use egui_commonmark_extended::{HEADING_FONT_FAMILY, STRONG_FONT_FAMILY};
+use egui_commonmark_extended::{CommonMarkCache, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::md_edit::{self, Fence};
@@ -463,6 +463,50 @@ pub(crate) struct EditorText {
     laid: Option<Laid>,
     /// For a block edited in place (devlog 241).
     pub(crate) preview_headings: bool,
+    /// The code block edited in place: what it was made of, and its job.
+    code: Option<(u64, LayoutJob)>,
+}
+
+/// How the preview draws code blocks, for one edited in place.
+pub(crate) struct CodeStyle {
+    pub(crate) theme: String,
+    pub(crate) line_height: f32,
+}
+
+/// Room left and right of the code in its block, as in the preview.
+const CODE_INDENT: f32 = 14.0;
+/// The lines with the fences take the place of the block's padding above and
+/// below its code, so the code stays where it was.
+const FENCE_ROW: f32 = 10.0;
+const FENCE_FONT: f32 = 11.0;
+/// Longer code is not coloured again at each key.
+const MAX_COLOURED_CODE: usize = 100_000;
+
+/// The language, the end of the first line and the start of the closing
+/// fence, for a text that is one fenced code block and nothing else.
+fn code_block_parts(text: &str) -> Option<(&str, usize, usize)> {
+    let first = text.find('\n').map_or(text.len(), |at| at + 1);
+    let opening = &text[..first];
+    if !opening.starts_with(['`', '~']) {
+        return None;
+    }
+    let fence = Fence::after(None, opening.trim_end())?;
+    let info = opening.trim_start_matches(['`', '~']).trim();
+    let lang = info.split([' ', ',', '{']).next().unwrap_or_default();
+    let mut at = first;
+    for line in text[first..].split_inclusive('\n') {
+        if Fence::after(Some(fence), line.trim_end()).is_none() {
+            let rest = &text[at + line.len()..];
+            return rest.trim().is_empty().then_some((lang, first, at));
+        }
+        at += line.len();
+    }
+    Some((lang, first, text.len()))
+}
+
+/// How far a block's text is in from the sides of the block.
+pub(crate) fn block_indent(text: &str) -> f32 {
+    code_block_parts(text).map_or(0.0, |_| CODE_INDENT)
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -513,6 +557,72 @@ impl EditorText {
             laid => laid.insert(Laid::new(ui, look, probe, text)),
         };
         Arc::clone(&laid.galley)
+    }
+
+    /// The galley of a block edited in place, `width` wide with its indent:
+    /// a code block in the colours and rows of the preview.
+    pub(crate) fn layout_block(
+        &mut self,
+        ui: &egui::Ui,
+        text: &str,
+        width: f32,
+        style: &CodeStyle,
+        cache: &CommonMarkCache,
+    ) -> Arc<Galley> {
+        self.preview_headings = true;
+        let Some((lang, code, end)) = code_block_parts(text) else {
+            self.code = None;
+            return self.layout(ui, text, width);
+        };
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        let width = (width - 2.0 * CODE_INDENT).round().max(1.0);
+        let weak = ui.visuals().weak_text_color();
+        let key = egui::util::hash((
+            text,
+            &style.theme,
+            style.line_height.to_bits(),
+            mono.size.to_bits(),
+            width.to_bits(),
+            weak,
+        ));
+        if self.code.as_ref().is_none_or(|(of, _)| *of != key) {
+            let fence = TextFormat {
+                line_height: Some(FENCE_ROW),
+                valign: egui::Align::Center,
+                ..TextFormat::simple(FontId::monospace(FENCE_FONT), weak)
+            };
+            let mut job = LayoutJob {
+                keep_trailing_whitespace: true,
+                ..Default::default()
+            };
+            job.wrap.max_width = width;
+            job.append(&text[..code], 0.0, fence.clone());
+            if code < end {
+                let lang = if end - code > MAX_COLOURED_CODE {
+                    ""
+                } else {
+                    lang
+                };
+                let coloured =
+                    cache.code_job(ui, &style.theme, lang, &text[code..end], style.line_height);
+                for section in coloured.sections {
+                    let bytes = section.byte_range.start.0..section.byte_range.end.0;
+                    job.append(&coloured.text[bytes], 0.0, section.format);
+                }
+            }
+            if end < text.len() {
+                job.append(&text[end..], 0.0, fence);
+            }
+            debug_assert_eq!(job.text, text);
+            self.code = Some((key, job));
+        }
+        let job = self.code.as_ref().expect("made above").1.clone();
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    /// Whether the block laid out last was a code block.
+    pub(crate) fn block_is_code(&self) -> bool {
+        self.code.is_some()
     }
 
     /// The background of the code blocks in view, for a shape reserved under

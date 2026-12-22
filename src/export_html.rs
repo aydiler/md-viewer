@@ -77,6 +77,25 @@ impl CodeColours {
     }
 }
 
+/// The default dark code theme sits on the page's own colour, as in the
+/// viewer, where its words are easier to read; a chosen one brings its
+/// ground.
+fn default_code_ground(colours: Option<&CodeColours>) -> &'static str {
+    let default = match colours.map(|colours| &colours.dark) {
+        None => true,
+        Some(ThemeSource::Bundled(name)) => {
+            name == DEFAULT_CODE_THEME_DARK
+                || egui_commonmark_extended::export::bundled_syntax_theme(name).is_none()
+        }
+        Some(ThemeSource::Custom(_)) => false,
+    };
+    if default {
+        "@media screen and (prefers-color-scheme: dark) { pre.hl-code { background: var(--code-bg); } }\n"
+    } else {
+        ""
+    }
+}
+
 /// Where a page goes, which decides how it links to other files.
 #[derive(Clone, Copy, Debug)]
 pub enum PageTarget<'a> {
@@ -141,6 +160,7 @@ pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
         "@media screen and (prefers-color-scheme: dark)",
         1,
     ));
+    page.push_str(default_code_ground(input.code_colours.as_ref()));
     page.push_str("</style>\n</head>\n<body>\n<main>\n");
     page.push_str(&body);
     page.push_str("</main>\n");
@@ -294,6 +314,18 @@ fn rewrite_events<'a>(
             Event::End(TagEnd::BlockQuote(Some(_))) => {
                 out.push(Event::Html("</blockquote>\n".into()));
             }
+            Event::TaskListMarker(done) => {
+                // Named, so that a screen reader says more than "checkbox".
+                let (checked, name) = if done {
+                    (" checked", "Done")
+                } else {
+                    ("", "Open")
+                };
+                out.push(Event::InlineHtml(
+                    format!("<input type=\"checkbox\" disabled aria-label=\"{name}\"{checked}>")
+                        .into(),
+                ));
+            }
             Event::FootnoteReference(label) => {
                 let number = footnote_number(&mut footnote_numbers, &label);
                 let seen = references_seen.entry(label.to_string()).or_insert(0);
@@ -436,7 +468,7 @@ fn code_block_html(lang: &str, text: &str) -> String {
         .unwrap_or_else(|| escape_text(text));
     // `hl-code` is the class of the code theme's own rule (`highlight_css_for`):
     // its text colour and background, as the viewer draws every code block.
-    format!("<pre class=\"code hl-code\"><code{class}>{inner}</code></pre>\n")
+    format!("<pre class=\"code hl-code\" tabindex=\"0\"><code{class}>{inner}</code></pre>\n")
 }
 
 /// A formula as inline SVG in the text's colour, an inline one lowered so its
@@ -453,7 +485,9 @@ fn math_html(latex: &str, inline: bool) -> String {
             let below = height * (1.0 - baseline) - INLINE_MATH_PAD_BOTTOM;
             format!("<span class=\"math math-inline\" style=\"vertical-align: -{below:.2}pt\">{svg}</span>")
         }
-        Some((svg, _, _)) => format!("<div class=\"math math-display\">{svg}</div>\n"),
+        Some((svg, _, _)) => {
+            format!("<div class=\"math math-display\" tabindex=\"0\">{svg}</div>\n")
+        }
         None if inline => format!(
             "<code class=\"math-source\">${}$</code>",
             escape_text(latex)
@@ -631,8 +665,9 @@ h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.5em 0 0.5em; }
 h1 { font-size: 2em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
 h2 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
 h3 { font-size: 1.25em; }
-a { color: var(--link); text-decoration: none; }
-a:hover { text-decoration: underline; }
+a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 img { max-width: 100%; }
 hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
 code { font-family: ui-monospace, "SFMono-Regular", "DejaVu Sans Mono", Menlo, Consolas, monospace; font-size: 0.9em;
@@ -660,6 +695,8 @@ th { font-weight: 600; }
 tr:nth-child(2n) td { background: var(--code-bg); }
 li > p { margin: 0.25em 0; }
 input[type="checkbox"] { margin-right: 0.4em; }
+li:has(> input[type="checkbox"]), li:has(> p:first-child > input[type="checkbox"]) { list-style: none; }
+li:has(> input[type="checkbox"]) > input { margin-left: -1.4em; }
 .math-inline svg { display: inline; margin: -6pt 0 -9pt; }
 .math-display { text-align: center; overflow-x: auto; margin: 1em 0; }
 .math svg { overflow: visible; }
@@ -668,7 +705,7 @@ figure.mermaid img { background: #ffffff; border-radius: 6px; padding: 0.5em; }
 .footnote-definition { font-size: 0.9em; margin-top: 0.5em; }
 .footnote-definition p { display: inline; }
 .footnote-definition-label { margin-right: 0.4em; }
-.footnote-backref { margin-left: 0.3em; }
+.footnote-reference a, .footnote-backref { text-decoration: none; padding: 0.2em 0.4em; }
 details { margin: 1em 0; }
 summary { cursor: pointer; }
 @media print {
@@ -679,7 +716,6 @@ summary { cursor: pointer; }
   table, .math-display { overflow: visible; }
   pre, table, img, figure, .math-display, .markdown-alert { break-inside: avoid; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
-  a:hover { text-decoration: none; }
 }
 "#;
 
@@ -705,6 +741,98 @@ mod tests {
             code_colours: None,
         }
     }
+
+    /// Not a test: writes a page with everything in it, for `ui-check`.
+    ///
+    /// `MDV_EXPORT_SAMPLE=<folder> cargo test --bin md-viewer sample_page -- --ignored`,
+    /// then `ui-check <folder>/light.html <folder>/dark.html`.
+    #[test]
+    #[ignore = "writes files for a check by hand"]
+    fn write_a_sample_page() {
+        let dir = PathBuf::from(std::env::var_os("MDV_EXPORT_SAMPLE").expect("a folder"));
+        image::RgbaImage::from_pixel(240, 120, image::Rgba([200, 60, 60, 255]))
+            .save(dir.join("dot.png"))
+            .unwrap();
+        let mut sample = input(SAMPLE, &dir);
+        sample.title = "Spring launch".to_owned();
+        let page = export_html(&sample, &dir);
+        // The browser of the check prefers light: one page always dark.
+        let dark = page
+            .replace("screen and (prefers-color-scheme: dark)", "screen")
+            .replace("(prefers-color-scheme: light)", "not all")
+            .replace("color-scheme: light dark", "color-scheme: dark");
+        assert_ne!(page, dark);
+        std::fs::write(dir.join("light.html"), page).unwrap();
+        std::fs::write(dir.join("dark.html"), dark).unwrap();
+    }
+
+    const SAMPLE: &str = r#"# Spring launch
+
+We open the **new shop** on Monday. The [checklist](list.md) has everything that is *still open*, ~~not this~~, and `make deploy` puts the site live.[^1]
+
+![A red square](dot.png)
+
+## What is left
+
+- [ ] Photos for the front page
+- [x] Prices
+- Ask Ana
+  - and its size
+
+1. First
+2. Second
+
+> Keep the old shop running for one more week.
+
+> [!NOTE]
+> A note with a [link](https://example.com).
+
+> [!TIP]
+> A tip.
+
+> [!IMPORTANT]
+> Important.
+
+> [!WARNING]
+> Not on a Friday.
+
+> [!CAUTION]
+> Never both at once.
+
+| Item | Owner | A column with a longer name | Another one | And a last one |
+| --- | --- | :-: | --: | --- |
+| Banner | Ana | yes | 12 | a_very_long_name_in_one_piece_that_nobody_would_want_to_type_twice |
+| Prices | Ben | `code` | 3 | [link](list.md) |
+
+```rust
+// opens the shop
+#[derive(Debug)]
+fn main() {
+    let count: usize = 42;
+    println!("open {count}"); // a_very_long_name_in_one_piece_that_nobody_would_want_to_type_twice
+}
+```
+
+### a_very_long_name_in_one_piece_that_nobody_would_want_to_type_twice_2026_12
+
+<details>
+<summary>More</summary>
+
+Hidden text.
+
+</details>
+
+Inline $a^2 + b^2 = c^2$ here, and alone:
+
+$$\int_0^1 x^2 \, dx = \frac{1}{3} + \sum_{k=1}^{n} \frac{k^2 + 2k + 1}{k^3 + 4} + \prod_{j=1}^{m} \left( 1 + \frac{1}{j^2} \right) + \sqrt{a + b + c + d}$$
+
+```mermaid
+flowchart LR
+  A[Plan] --> B[Build] --> C[Check]
+```
+
+[^1]: The note at the end.
+"#;
 
     #[test]
     fn headings_get_github_ids_and_repeats_are_numbered() {
@@ -847,7 +975,8 @@ mod tests {
         let html = export_html(&page, &dir);
         // Every code block, with a language or without, as in the viewer.
         assert_eq!(
-            html.matches("<pre class=\"code hl-code\">").count(),
+            html.matches("<pre class=\"code hl-code\" tabindex=\"0\">")
+                .count(),
             2,
             "{html}"
         );
@@ -882,7 +1011,7 @@ mod tests {
         );
         assert!(html.contains("<span class=\"math math-inline\""), "{html}");
         assert!(
-            html.contains("<div class=\"math math-display\"><svg"),
+            html.contains("<div class=\"math math-display\" tabindex=\"0\"><svg"),
             "{html}"
         );
         assert!(html.contains("currentColor"), "ink follows the text colour");
