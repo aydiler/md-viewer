@@ -2119,11 +2119,14 @@ pub fn highlight_css() -> String {
 /// `light`, and `dark` under `prefers-color-scheme: dark`.
 #[cfg(feature = "better_syntax_highlighting")]
 pub fn highlight_css_for(light: &SyntaxTheme, dark: &SyntaxTheme) -> String {
+    // Each theme alone: a rule only the light one has would show in dark mode
+    // too, light mode's dark words on a dark ground.
     let css = |theme: &SyntaxTheme| {
         syntect::html::css_for_theme_with_class_style(theme, EXPORT_CLASS_STYLE).unwrap_or_default()
     };
     format!(
-        "{}\n@media (prefers-color-scheme: dark) {{\n{}\n}}\n",
+        "@media print, (prefers-color-scheme: light) {{\n{}\n}}\n\
+         @media (prefers-color-scheme: dark) {{\n{}\n}}\n",
         css(light),
         css(dark)
     )
@@ -3911,36 +3914,59 @@ impl CodeBlock {
         text: &str,
         code_line_height: Option<f32>,
     ) -> egui::text::LayoutJob {
-        // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
-        // export's `highlight_code_html` does: an extension-only lookup left
-        // ```rust and ```python to egui's plain highlighter (devlog 197).
-        if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
-            let mut job = egui::text::LayoutJob::default();
-            let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
-
-            for line in LinesWithEndings::from(text) {
-                let ranges = h.highlight_line(line, &cache.ps).unwrap();
-                for v in ranges {
-                    let front = v.0.foreground;
-                    let mut format = egui::TextFormat::simple(
-                        TextStyle::Monospace.resolve(ui.style()),
-                        syntect_color_to_egui(front),
-                    );
-                    // Apply code line height if configured
-                    if let Some(line_height) = code_line_height {
-                        format.line_height = Some(line_height);
-                    }
-                    job.append(v.1, 0.0, format);
-                }
-            }
-
-            job
-        } else {
-            simple_highlighting(ui, text, extension, code_line_height)
-        }
+        highlighted_job(cache, options, extension, ui, text, code_line_height)
     }
 }
 
+#[cfg(not(feature = "better_syntax_highlighting"))]
+fn highlighted_job(
+    _cache: &CommonMarkCache,
+    _options: &CommonMarkOptions,
+    extension: &str,
+    ui: &Ui,
+    text: &str,
+    code_line_height: Option<f32>,
+) -> egui::text::LayoutJob {
+    simple_highlighting(ui, text, extension, code_line_height)
+}
+
+#[cfg(feature = "better_syntax_highlighting")]
+fn highlighted_job(
+    cache: &CommonMarkCache,
+    options: &CommonMarkOptions,
+    extension: &str,
+    ui: &Ui,
+    text: &str,
+    code_line_height: Option<f32>,
+) -> egui::text::LayoutJob {
+    // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
+    // export's `highlight_code_html` does: an extension-only lookup left
+    // ```rust and ```python to egui's plain highlighter (devlog 197).
+    if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
+        let mut job = egui::text::LayoutJob::default();
+        let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
+
+        for line in LinesWithEndings::from(text) {
+            let ranges = h.highlight_line(line, &cache.ps).unwrap();
+            for v in ranges {
+                let front = v.0.foreground;
+                let mut format = egui::TextFormat::simple(
+                    TextStyle::Monospace.resolve(ui.style()),
+                    syntect_color_to_egui(front),
+                );
+                // Apply code line height if configured
+                if let Some(line_height) = code_line_height {
+                    format.line_height = Some(line_height);
+                }
+                job.append(v.1, 0.0, format);
+            }
+        }
+
+        job
+    } else {
+        simple_highlighting(ui, text, extension, code_line_height)
+    }
+}
 fn simple_highlighting(
     ui: &Ui,
     text: &str,
@@ -4670,6 +4696,46 @@ impl CommonMarkCache {
     fn deactivate_link_hooks(&mut self) {
         for v in self.link_hooks.values_mut() {
             *v = false;
+        }
+    }
+
+    /// `code` coloured as the viewer draws a code block of `lang` in the code
+    /// theme `theme`: for an app that shows the code for editing.
+    pub fn code_job(
+        &self,
+        ui: &Ui,
+        theme: &str,
+        lang: &str,
+        code: &str,
+        line_height: f32,
+    ) -> egui::text::LayoutJob {
+        if lang.is_empty() {
+            return plain_highlighting(ui, code, Some(line_height));
+        }
+        let options = CommonMarkOptions {
+            #[cfg(feature = "better_syntax_highlighting")]
+            theme_light: theme.to_owned(),
+            #[cfg(feature = "better_syntax_highlighting")]
+            theme_dark: theme.to_owned(),
+            ..Default::default()
+        };
+        #[cfg(not(feature = "better_syntax_highlighting"))]
+        let _ = theme;
+        highlighted_job(self, &options, lang, ui, code, Some(line_height))
+    }
+
+    /// The background a code block has in the code theme `theme`; `None` for
+    /// the default themes, which sit on the app's own.
+    pub fn code_background(&self, theme: &str) -> Option<egui::Color32> {
+        #[cfg(feature = "better_syntax_highlighting")]
+        return Some(theme)
+            .filter(|theme| ![DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(theme))
+            .and_then(|theme| self.ts.themes.get(theme)?.settings.background)
+            .map(syntect_color_to_egui);
+        #[cfg(not(feature = "better_syntax_highlighting"))]
+        {
+            let _ = theme;
+            None
         }
     }
 
