@@ -2,7 +2,7 @@
 
 Written 2026-12-22, after the visual redesign (devlog 237). The aim: read and edit Markdown with the comfort of Claude Docs, while the file on disk stays plain Markdown.
 
-**Status:** steps 1 and 2 are done (devlogs 238, 239), with no library added; the rest is proposed.
+**Status:** steps 1 to 3 are done (devlogs 238 to 240), with no library added; the rest is proposed.
 
 ## What Claude Docs does differently
 
@@ -56,7 +56,7 @@ It adds rounded, padded inline code (`CodeVisuals`) and a hanging indent (`Layou
 
 1. **Look variants.** Done: three looks under View → Theme (devlog 238).
 2. **Text commands:** done (devlog 239).
-3. **Markdown colouring in the editor,** with our own layouter. It must pass `scripts/typing-regression.sh` on the 3 MB document.
+3. **Markdown colouring in the editor:** done, with our own layouter (devlog 240); a key in a 3 MB document takes about half the time it did.
 4. **Editing a block in place** in the preview: the clicked block opens as Markdown, and only its source range is replaced.
 5. Later: local version history, then comments.
 

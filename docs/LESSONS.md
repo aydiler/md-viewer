@@ -2364,3 +2364,15 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Context:** Devlog 232 — selecting the light style after setting Huge text changed the body from 24 px to 13 px.
 
 **Fix:** apply text sizes with `Context::all_styles_mut`, as for the shared chrome settings. `global_style_mut` changes only the active light or dark style; the other retains its defaults.
+
+---
+
+### A kept `Galley` goes stale when egui rebuilds the font texture
+
+**Problem:** galleys kept across frames outside egui's own cache show wrong letters after a font change, or once the texture passes 80 % full: their glyphs point into the old texture.
+**Fix:** each frame lay out a short probe text through `fonts.layout_no_wrap` and keep its `Arc`. egui empties its galley cache together with the texture, so a probe that is not `Arc::ptr_eq` to the kept one means: lay out again. The kept `Arc` also makes sure the address is not used anew. (`src/edit_text.rs`, devlog 240)
+
+### A text background is as high as the section's line height, hung from the ascent
+
+**Problem:** `TextFormat::background` with a `line_height` larger than the font's own sits low: the text touches its top.
+**Fix:** leave `line_height` at `None` for the section with the background and give it to a neighbour in the same row (here the backticks), which keeps the row's height. (devlog 240)

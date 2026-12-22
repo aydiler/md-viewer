@@ -221,28 +221,44 @@ fn lead(line: &str) -> Option<Lead> {
     })
 }
 
-/// Whether `at` lies in a fenced code block: its text is no Markdown.
-fn in_fence(text: &str, at: usize) -> bool {
-    let mut open: Option<(char, usize)> = None;
-    for line in text[..line_start(text, at)].lines() {
+/// The bytes of white space and quote signs `line` starts with, and where its
+/// text starts after a list marker and a task's box.
+pub(crate) fn line_parts(line: &str) -> (usize, usize) {
+    let indent = indent_len(line);
+    (indent, lead(line).map_or(indent, |lead| lead.len))
+}
+
+/// The fence that opened a code block: its character and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fence {
+    mark: char,
+    len: usize,
+}
+
+impl Fence {
+    /// The code block open after `line`, when `open` was open before it.
+    pub(crate) fn after(open: Option<Self>, line: &str) -> Option<Self> {
         let line = line.trim_start_matches([' ', '\t', '>']);
         let Some(mark) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
-            continue;
+            return open;
         };
-        let run = run_after(line, mark);
-        if run < 3 {
-            continue;
-        }
+        let len = run_after(line, mark);
+        let info = &line[len..];
         match open {
-            None => open = Some((mark, run)),
-            Some((fence, len)) => {
-                if fence == mark && run >= len && line[run..].trim().is_empty() {
-                    open = None;
-                }
-            }
+            // ```` ```code``` ```` on one line is inline code.
+            None if len >= 3 && !(mark == '`' && info.contains('`')) => Some(Self { mark, len }),
+            Some(fence) if fence.mark == mark && len >= fence.len && info.trim().is_empty() => None,
+            _ => open,
         }
     }
-    open.is_some()
+}
+
+/// Whether `at` lies in a fenced code block: its text is no Markdown.
+fn in_fence(text: &str, at: usize) -> bool {
+    text[..line_start(text, at)]
+        .lines()
+        .fold(None, Fence::after)
+        .is_some()
 }
 
 /// What Enter does at the end of `before`, the line's text up to the caret.

@@ -31,6 +31,7 @@ mod backlinks;
 mod bookmarks;
 mod code_theme;
 mod desktop_launch;
+mod edit_text;
 mod export_html;
 mod fold_memory;
 mod folder_search;
@@ -4603,6 +4604,17 @@ impl Tab {
             .map(|unit| (unit.source.start, self.scroll_offset - unit.top))
     }
 
+    /// Where the editor shows the preview's `top`. The document's start is the
+    /// text's: front matter's unit begins after its `---`, which would leave
+    /// that line above the pane.
+    fn editor_place(&self, top: (usize, f32)) -> (usize, f32) {
+        if self.scroll_offset <= 0.0 {
+            (0, -DOCUMENT_TOP_PADDING)
+        } else {
+            top
+        }
+    }
+
     /// Switch to Preview, Edit or Split mode (DSH-better-sidebar-style mode
     /// toggle), keeping the text at the top of the pane. Standard input and
     /// web documents have no file to edit and save, so they stay in Preview.
@@ -4626,7 +4638,7 @@ impl Tab {
         if !from.is_editing() {
             // Preview -> Edit or Split: the editor opens at the preview's
             // top unit.
-            self.pending_edit_target = self.preview_top();
+            self.pending_edit_target = self.preview_top().map(|top| self.editor_place(top));
             self.pending_edit_scroll = self.pending_edit_target.is_none().then_some(ratio);
             self.pre_edit_view_content_height = self.last_content_height;
             self.edit_top = None;
@@ -4704,7 +4716,7 @@ impl Tab {
                 true
             }
             Some(SplitPane::Editor) => {
-                self.pending_edit_target = preview;
+                self.pending_edit_target = preview.map(|top| self.editor_place(top));
                 true
             }
             None => false,
@@ -8271,6 +8283,8 @@ struct MarkdownApp {
     backlinks: backlinks::BacklinksState,
     /// The hover preview of a linked note (devlog 194).
     link_preview: link_preview::LinkPreviewState,
+    /// The shown editor's coloured text (devlog 240).
+    editor_text: edit_text::EditorText,
     /// Fold choices per document, kept across restarts (devlog 200).
     fold_memory: fold_memory::FoldMemory,
     /// Bookmarked lines per document (devlog 211).
@@ -8633,6 +8647,7 @@ impl MarkdownApp {
             folder_search: folder_search::FolderSearchState::default(),
             backlinks: backlinks::BacklinksState::default(),
             link_preview: link_preview::LinkPreviewState::default(),
+            editor_text: edit_text::EditorText::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
             recent_files: persisted.recent_files.unwrap_or_default(),
@@ -11456,6 +11471,14 @@ impl MarkdownApp {
         let mut always_load_remote = false;
         let active_idx = self.search.active_match_index;
 
+        if !self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.view_mode.is_editing())
+        {
+            self.editor_text = edit_text::EditorText::default();
+        }
+
         // No document open → render the welcome / idle page instead.
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             self.render_welcome(ui);
@@ -11643,6 +11666,7 @@ impl MarkdownApp {
                         edit_area = edit_area.vertical_scroll_offset(offset);
                     }
                     let mut assisted = false;
+                    let editor_text = &mut self.editor_text;
                     let edit_out = edit_area
                         .auto_shrink(false)
                         .max_width(content_rect.width())
@@ -11662,8 +11686,14 @@ impl MarkdownApp {
                                     // are taken before it is shown.
                                     let id = ui.make_persistent_id(ui.scope_id().with("edit"));
                                     assisted = tab.edit_assist.before(ui, id, &mut tab.content);
-                                    egui::TextEdit::multiline(&mut tab.content)
+                                    let code_shape = ui.painter().add(egui::Shape::Noop);
+                                    let mut layouter =
+                                        |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+                                            editor_text.layout(ui, text.as_str(), width)
+                                        };
+                                    let editor = egui::TextEdit::multiline(&mut tab.content)
                                         .id(id)
+                                        .layouter(&mut layouter)
                                         .desired_width(width)
                                         .desired_rows(24)
                                         // A click below a short text lands in it.
@@ -11672,7 +11702,14 @@ impl MarkdownApp {
                                             content_rect.height() - DOCUMENT_TOP_PADDING,
                                         ))
                                         .frame(egui::Frame::NONE)
-                                        .show(ui)
+                                        .show(ui);
+                                    let text = egui::Rect::from_min_size(
+                                        editor.galley_pos,
+                                        egui::vec2(width, editor.galley.size().y),
+                                    );
+                                    ui.painter()
+                                        .set(code_shape, editor_text.code_backgrounds(ui, text));
+                                    editor
                                 })
                                 .inner
                             })
@@ -25071,6 +25108,30 @@ mod tests {
             }
             let tab = &app.tabs[app.active_tab];
             assert_eq!(tab.content.matches("abcde").count(), 32, "every key typed");
+            // Devlog 240: a fence opened at the top turns every line below it
+            // into code and back, spread over frames.
+            let home = |pressed| egui::Event::Key {
+                key: egui::Key::Home,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            };
+            timed(&mut app, vec![home(true), home(false)], true);
+            timed(
+                &mut app,
+                press(egui::Key::Enter, egui::Modifiers::NONE),
+                true,
+            );
+            timed(&mut app, vec![home(true), home(false)], true);
+            let mut frames = vec![timed(&mut app, typed_keys("```"), true)];
+            frames.extend((0..200).map(|_| timed(&mut app, vec![], true)));
+            let slow = frames.iter().filter(|&&frame| frame > 15.0).count();
+            eprintln!(
+                "{mode:?}, a fence opened at the top: first frame {:.1} ms, worst {:.1} ms, {slow} frames over 15 ms",
+                frames[0],
+                frames.iter().copied().fold(0.0, f64::max),
+            );
         }
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
@@ -25530,6 +25591,28 @@ mod tests {
         }
         assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three\n");
         let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_editor_opens_at_the_top_of_front_matter() {
+        let text = format!("---\ntitle: A\n---\n\n{}", "A line.\n\n".repeat(200));
+        for mode in [ViewMode::Edit, ViewMode::Split] {
+            let document = reload_test_folder("front-matter-top");
+            fs::write(&document, &text).unwrap();
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+            for _ in 0..4 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            app.tabs[app.active_tab].set_view_mode(mode);
+            for _ in 0..6 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let tab = &app.tabs[app.active_tab];
+            assert_eq!(tab.edit_top.map(|(byte, _)| byte), Some(0), "{mode:?}");
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
     }
 
     #[test]

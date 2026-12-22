@@ -5,6 +5,8 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **The editor shows Markdown's structure.** Headings are larger, bold and italic text look it, links and code stand out, and the signs around them step back; every character of the file stays visible. Typing in a very large document got faster too: in a 3 MB file a key takes about half the time it did.
+- **The editor opens at the top of a document with front matter.** Its first `---` was scrolled out of view.
 - **Write Markdown faster.** In Edit and Split mode Ctrl+B, Ctrl+I and `` Ctrl+` `` make the selection or the word at the caret bold, italic or code (again to undo it), and Ctrl+K makes it a link. Enter continues a list, a checklist or a quote and ends it on an empty item; Tab and Shift+Tab indent list items. A `/` at the start of a line opens a menu of headings, lists, checkbox, quote, code block, table and divider. In Preview, Ctrl+B still adds a bookmark.
 - **Tick checkboxes in the preview.** A click on a task's checkbox changes the file: at once in Preview, and as an unsaved edit in Split mode. A file that changed on disk in the meantime is left alone.
 - **A click below a short text puts the caret in the editor.** The empty space under the last lines took no click.
