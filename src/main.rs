@@ -81,6 +81,9 @@ const OUTLINE_DEFAULT_WIDTH: f32 = 208.0; // 200 + 8 margins
 const PANEL_SEPARATORS: f32 = 16.0;
 const OPTIMAL_WINDOW_HEIGHT: f32 = 750.0;
 const SIDEBAR_MIN_WIDTH: f32 = 70.0;
+/// A narrower window draws one sidebar at a time: two left each 80 points
+/// (devlog 243).
+const BOTH_SIDEBARS_MIN_WIDTH: f32 = 600.0;
 const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 3.0;
 const EXPLORER_RIGHT_RESIZE_GUTTER: i8 = 12;
 const CONTENT_RIGHT_RESIZE_GUTTER: i8 = 10;
@@ -8162,6 +8165,11 @@ struct MarkdownApp {
     system_theme: system_theme::SystemTheme,
     zoom_level: f32,
     show_outline: bool,
+    /// With both sidebars on and room for one, the outline is drawn: the one
+    /// opened last (devlog 243).
+    outline_in_front: bool,
+    /// The window has room for one sidebar only; set each frame.
+    one_sidebar: bool,
     /// Whether the tab bar is shown (#208). The bar is still shown while the
     /// active tab is in Edit mode, because it holds the Preview|Edit toggle
     /// and the unsaved-changes marker.
@@ -8588,6 +8596,8 @@ impl MarkdownApp {
             system_theme,
             zoom_level,
             show_outline,
+            outline_in_front: true,
+            one_sidebar: false,
             show_tab_bar,
             code_line_numbers,
             click_to_edit: persisted.click_to_edit.unwrap_or(true),
@@ -9058,6 +9068,7 @@ impl MarkdownApp {
         push_recent_folder(&mut self.recent_folders, &path);
         self.file_explorer.set_root(path);
         self.show_explorer = true;
+        self.outline_in_front = false;
         if self.watch_enabled {
             self.start_watching();
         }
@@ -10797,10 +10808,36 @@ impl MarkdownApp {
         )
     }
 
+    /// The outline is on, but the explorer has the only room.
+    fn outline_covered(&self) -> bool {
+        self.one_sidebar && self.show_explorer && !self.outline_in_front
+    }
+
+    /// The explorer is on, but the outline has the only room.
+    fn explorer_covered(&self) -> bool {
+        self.one_sidebar && self.outline_shown() && self.outline_in_front
+    }
+
+    /// Open or close the outline; one the explorer covers comes to the front.
+    fn toggle_outline(&mut self) {
+        self.show_outline = !self.show_outline || self.outline_covered();
+        self.outline_in_front = self.show_outline;
+    }
+
+    /// Open or close the explorer; one the outline covers comes to the front.
+    fn toggle_explorer(&mut self) {
+        self.show_explorer = !self.show_explorer || self.explorer_covered();
+        self.outline_in_front = !self.show_explorer;
+    }
+
     /// The widest a sidebar is drawn this frame: `sidebar_cap` for the
     /// window's width and the sidebars drawn in it.
     fn current_sidebar_cap(&self, ctx: &egui::Context) -> f32 {
-        let shown = usize::from(self.show_explorer) + usize::from(self.outline_shown());
+        let shown = if self.one_sidebar {
+            1
+        } else {
+            usize::from(self.show_explorer) + usize::from(self.outline_shown())
+        };
         let split = self
             .tabs
             .get(self.active_tab)
@@ -10819,7 +10856,7 @@ impl MarkdownApp {
         if self.show_outline {
             self.refresh_backlinks(ctx);
         }
-        if !self.outline_shown() {
+        if !self.outline_shown() || self.outline_covered() {
             return;
         }
         let mut backlink_open = None;
@@ -12478,7 +12515,7 @@ impl MarkdownApp {
         let ctx = &ctx_owned;
         let mut action = ExplorerAction::default();
 
-        if !self.show_explorer {
+        if !self.show_explorer || self.explorer_covered() {
             return action;
         }
 
@@ -15178,10 +15215,10 @@ impl eframe::App for MarkdownApp {
             self.dark_mode = !self.dark_mode;
         }
         if toggle_outline {
-            self.show_outline = !self.show_outline;
+            self.toggle_outline();
         }
         if toggle_explorer {
-            self.show_explorer = !self.show_explorer;
+            self.toggle_explorer();
         }
         if toggle_full_width {
             self.full_width_content = !self.full_width_content;
@@ -15317,6 +15354,7 @@ impl eframe::App for MarkdownApp {
         // Menu bar
         // One row for the menus, the tabs, the status and the mode toggle; a
         // narrow window has the tabs and the toggle on a second (devlog 237).
+        self.one_sidebar = ctx.content_rect().width() < BOTH_SIDEBARS_MIN_WIDTH;
         let one_row = ctx.content_rect().width() >= ONE_ROW_MIN_WIDTH;
         let mut tab_to_close: Option<usize> = None;
         let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
@@ -15333,7 +15371,7 @@ impl eframe::App for MarkdownApp {
                     Some(if self.show_explorer { "shown" } else { "hidden" }),
                 );
                 if explorer_btn.clicked() {
-                    self.show_explorer = !self.show_explorer;
+                    self.toggle_explorer();
                 }
                 top_menu(ui, "File", |ui| {
                     if ui
@@ -15721,7 +15759,7 @@ impl eframe::App for MarkdownApp {
                         }
                     });
 
-                    let explorer_text = menu_check(ui, self.show_explorer, "Show Explorer");
+                    let explorer_text = menu_check(ui, self.show_explorer && !self.explorer_covered(), "Show Explorer");
                     let explorer_btn =
                         ui.add(egui::Button::new(explorer_text).shortcut_text("Ctrl+Shift+E"));
                     #[cfg(feature = "mcp")]
@@ -15732,11 +15770,11 @@ impl eframe::App for MarkdownApp {
                         Some(if self.show_explorer { "on" } else { "off" }),
                     );
                     if explorer_btn.clicked() {
-                        self.show_explorer = !self.show_explorer;
+                        self.toggle_explorer();
                         ui.close();
                     }
 
-                    let outline_text = menu_check(ui, self.show_outline, "Show Outline");
+                    let outline_text = menu_check(ui, self.show_outline && !self.outline_covered(), "Show Outline");
                     let outline_btn =
                         ui.add(egui::Button::new(outline_text).shortcut_text("Ctrl+Shift+O"));
                     #[cfg(feature = "mcp")]
@@ -15747,7 +15785,7 @@ impl eframe::App for MarkdownApp {
                         Some(if self.show_outline { "on" } else { "off" }),
                     );
                     if outline_btn.clicked() {
-                        self.show_outline = !self.show_outline;
+                        self.toggle_outline();
                         ui.close();
                     }
 
@@ -16049,7 +16087,7 @@ impl eframe::App for MarkdownApp {
                         Some(if self.show_outline { "shown" } else { "hidden" }),
                     );
                     if outline_btn.clicked() {
-                        self.show_outline = !self.show_outline;
+                        self.toggle_outline();
                     }
                     if one_row {
                         self.render_mode_toggle(ui);
@@ -26124,6 +26162,28 @@ mod tests {
         in_place_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
         assert!((app.split_ratio - 0.52).abs() < 1e-4, "{}", app.split_ratio);
         assert_eq!(ctx.memory(|m| m.focused()), Some(divider));
+    }
+
+    #[test]
+    fn a_narrow_window_draws_the_sidebar_opened_last() {
+        let (_, _, mut app) = in_place_app("one-sidebar", IN_PLACE);
+        app.toggle_explorer();
+        app.toggle_outline();
+        let drawn = |app: &MarkdownApp| {
+            (
+                app.show_explorer && !app.explorer_covered(),
+                app.outline_shown() && !app.outline_covered(),
+            )
+        };
+        assert_eq!(drawn(&app), (true, true), "room for both");
+        app.one_sidebar = true;
+        assert_eq!(drawn(&app), (false, true));
+        app.toggle_explorer();
+        assert_eq!(drawn(&app), (true, false), "comes to the front");
+        app.toggle_explorer();
+        assert_eq!(drawn(&app), (false, true), "closed: the other shows");
+        app.toggle_outline();
+        assert_eq!(drawn(&app), (false, false));
     }
 
     /// Open the block holding `what`, type `keys` at its end.

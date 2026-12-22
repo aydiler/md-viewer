@@ -205,6 +205,9 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     ("preview end", false, |b| {
         b.press(Key::End, Modifiers::NONE);
     }),
+    ("explorer in front", false, |b| {
+        b.app.outline_in_front = false;
+    }),
     ("sidebars closed", false, |b| {
         b.app.show_explorer = false;
         b.app.show_outline = false;
