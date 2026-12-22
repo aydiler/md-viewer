@@ -123,6 +123,13 @@ pub struct CommonMarkOptions<'f> {
     /// clicked one from `CommonMarkCache::take_clicked_task` and changes the
     /// text. Off by default.
     pub clickable_tasks: bool,
+    /// Clicks on the document's text are reported (md-viewer devlog 241):
+    /// the app reads the source byte clicked from
+    /// `CommonMarkCache::take_text_click`. Off by default.
+    pub text_clicks: bool,
+    /// Leave a gap where one top-level block would be drawn (md-viewer
+    /// devlog 241), for the app to draw an editor there.
+    pub block_gap: Option<crate::pulldown::BlockGap>,
     /// Empty space above the document's first block.
     pub top_padding: f32,
     /// The text colour of inline code (#389). `None` keeps the text's own
@@ -168,6 +175,8 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
             .field("clickable_tasks", &self.clickable_tasks)
+            .field("text_clicks", &self.text_clicks)
+            .field("block_gap", &self.block_gap)
             .field("top_padding", &self.top_padding)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
@@ -206,6 +215,8 @@ impl Default for CommonMarkOptions<'_> {
             load_remote_images: true,
             code_line_numbers: false,
             clickable_tasks: false,
+            text_clicks: false,
+            block_gap: None,
             top_padding: 0.0,
             inline_code_color: None,
         }
@@ -1920,7 +1931,7 @@ impl CodeBlock {
         options: &CommonMarkOptions,
         max_width: f32,
         id: egui::Id,
-    ) -> Option<egui::Rect> {
+    ) -> Option<egui::Response> {
         #[cfg(feature = "mermaid")]
         if self.lang.as_deref() == Some("mermaid") {
             self.render_mermaid(ui, cache, options, max_width);
@@ -4028,6 +4039,10 @@ pub struct CommonMarkCache {
     /// The source start of the task marker (`[ ]`) clicked, until the app
     /// takes it.
     clicked_task: Option<usize>,
+    /// The source byte of the text clicked in the last pass (devlog 241).
+    text_click: Option<usize>,
+    /// Where the last pass left the gap of `block_gap`, on screen.
+    block_gap_rect: Option<egui::Rect>,
     /// The hooked link the pointer was on, recorded while it is drawn and
     /// taken by the caller ([`CommonMarkCache::take_hovered_link`]).
     hovered_link: Option<String>,
@@ -4221,6 +4236,8 @@ impl Default for CommonMarkCache {
             footnote_refs_used: HashMap::new(),
             footnote_jump: None,
             clicked_task: None,
+            text_click: None,
+            block_gap_rect: None,
             hovered_link: None,
             link_preview: None,
             details_toggles: Vec::new(),
@@ -5052,6 +5069,47 @@ impl CommonMarkCache {
     /// with `clickable_tasks`. Returns `Some` once per click.
     pub fn take_clicked_task(&mut self) -> Option<usize> {
         self.clicked_task.take()
+    }
+
+    /// The text at source byte `source` was clicked.
+    #[doc(hidden)]
+    pub fn click_text(&mut self, source: usize) {
+        self.text_click = Some(source);
+    }
+
+    /// The source byte of the text clicked in a scrollable viewer, with
+    /// `text_clicks` (md-viewer devlog 241): the character under the
+    /// pointer, or for a click beside or between blocks the end of the text
+    /// on that row. Links, images, checkboxes and buttons keep their clicks.
+    /// Returns `Some` once per click.
+    pub fn take_text_click(&mut self) -> Option<usize> {
+        self.text_click.take()
+    }
+
+    #[doc(hidden)]
+    pub fn set_block_gap_rect(&mut self, rect: Option<egui::Rect>) {
+        self.block_gap_rect = rect;
+    }
+
+    /// Where the last pass left the gap of `block_gap`, in screen
+    /// coordinates; `None` when it is out of view.
+    pub fn block_gap_rect(&self) -> Option<egui::Rect> {
+        self.block_gap_rect
+    }
+
+    /// The source bytes of a top-level block of the text a scrollable viewer
+    /// last laid out, chosen from `source` (md-viewer devlog 241). Blocks
+    /// that open or close a `<details>` region, and those a closed one or a
+    /// folded section hides, are passed over.
+    pub fn top_level_block(
+        &mut self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        source: usize,
+        pick: crate::pulldown::BlockPick,
+    ) -> Option<std::ops::Range<usize>> {
+        self.scroll
+            .get_mut(&egui::Id::unique(source_id))?
+            .top_level_block(source, pick)
     }
 
     /// Record that the pointer is on the hooked link `destination`.

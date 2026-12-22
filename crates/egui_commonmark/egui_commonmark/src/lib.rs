@@ -105,7 +105,7 @@ pub use egui_commonmark_backend_extended::misc::{
     ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
-    front_matter_end, parse_with_front_matter, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
+    front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
 };
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
@@ -387,6 +387,23 @@ impl<'f> CommonMarkViewer<'f> {
     /// [`CommonMarkCache::take_clicked_task`] after the pass, and change it.
     pub fn clickable_tasks(mut self, enabled: bool) -> Self {
         self.options.clickable_tasks = enabled;
+        self
+    }
+
+    /// Report clicks on the document's text, which
+    /// [`CommonMarkCache::take_text_click`] gives as source bytes after the
+    /// pass. Off by default, and only with
+    /// [`show_scrollable`](Self::show_scrollable).
+    pub fn text_clicks(mut self, enabled: bool) -> Self {
+        self.options.text_clicks = enabled;
+        self
+    }
+
+    /// Leave a gap instead of drawing one top-level block, to draw an editor
+    /// for it there: [`CommonMarkCache::block_gap_rect`] gives its place
+    /// after the pass. Only with [`show_scrollable`](Self::show_scrollable).
+    pub fn block_gap(mut self, gap: Option<BlockGap>) -> Self {
+        self.options.block_gap = gap;
         self
     }
 

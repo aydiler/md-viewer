@@ -1201,6 +1201,28 @@ fn render_rtl_block(
         paint_rtl_math(ui, cache, options, &galley, galley_pos, slots, stripe);
     }
 
+    let click_source = |pieces: &[RtlPiece]| {
+        let pointer = response.interact_pointer_pos()?;
+        let index: usize = galley.cursor_from_pos(pointer - galley_pos).index.into();
+        let byte = galley.text().char_indices().nth(index).map(|(at, _)| at);
+        let known = pieces.iter().any(|(_, source)| source.is_some());
+        known.then(|| rtl_source_of(pieces, byte.unwrap_or(galley.text().len())))
+    };
+    if response.clicked() {
+        match click_source(&pieces) {
+            // The byte itself: no text to look for.
+            Some(at) => {
+                let click = TextClick {
+                    text: String::new(),
+                    at: 0,
+                    source: Some(at..at),
+                    y: response.interact_pointer_pos().map_or(0.0, |pos| pos.y),
+                };
+                ui.data_mut(|d| d.insert_temp(text_click_id(), click));
+            }
+            None => note_text_click(ui, &response, galley_pos, &galley, None),
+        }
+    }
     let placed = Some((galley.clone(), response.rect, pieces));
     if link_spans.is_empty() {
         return placed;
@@ -1225,6 +1247,7 @@ fn render_rtl_block(
     if let Some(destination) = hovered_link {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if response.clicked() || response.middle_clicked() {
+            ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
             egui_commonmark_backend_extended::misc::follow_link(ui, cache, &destination);
         }
         if cache.link_hooks().contains_key(&destination) {
@@ -1897,6 +1920,121 @@ fn add_prose_label(
         }
     }
     (response, galley_pos, galley)
+}
+
+/// A click on a piece of the document's text (md-viewer devlog 241), as the
+/// label that took it knows it.
+#[derive(Clone, Debug, Default)]
+struct TextClick {
+    /// The label's text, and the byte of the character clicked in it.
+    text: String,
+    at: usize,
+    /// The label's source bytes, where the renderer has them.
+    source: Option<Range<usize>>,
+    /// The pointer's screen y.
+    y: f32,
+}
+
+fn text_click_id() -> Id {
+    Id::unique("egui_commonmark_text_click")
+}
+
+/// Leave a click on a label showing `galley` for `show_scrollable`, which
+/// finds its source byte once the pass is over.
+fn note_text_click(
+    ui: &Ui,
+    response: &egui::Response,
+    galley_pos: Pos2,
+    galley: &egui::Galley,
+    source: Option<Range<usize>>,
+) {
+    if !response.clicked() {
+        return;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return;
+    };
+    let index: usize = galley.cursor_from_pos(pointer - galley_pos).index.into();
+    let text = galley.text();
+    let at = text
+        .char_indices()
+        .nth(index)
+        .map_or(text.len(), |(at, _)| at);
+    let click = TextClick {
+        text: text.to_owned(),
+        at,
+        source,
+        y: pointer.y,
+    };
+    ui.data_mut(|d| d.insert_temp(text_click_id(), click));
+}
+
+/// The source byte of `click` in `text`: where the label's text is found
+/// word for word in its source, or else in its block, the one nearest the
+/// row clicked. `row` holds the source bytes of that row, `block` of its
+/// block.
+fn text_click_source(
+    text: &str,
+    click: &TextClick,
+    row: Option<Range<usize>>,
+    block: Option<Range<usize>>,
+) -> Option<usize> {
+    let find = |range: Range<usize>, near: usize| {
+        let found = text
+            .get(range.clone())?
+            .match_indices(click.text.as_str())
+            .map(|(at, _)| range.start + at)
+            .min_by_key(|at| at.abs_diff(near))?;
+        Some(found + click.at)
+    };
+    if let Some(source) = click.source.clone() {
+        let near = source.start;
+        return find(source.clone(), near).or_else(|| {
+            let at = source.start + click.at * source.len() / click.text.len().max(1);
+            Some(at.min(source.end))
+        });
+    }
+    let row = row?;
+    (!click.text.is_empty())
+        .then(|| block.and_then(|block| find(block, row.start)))
+        .flatten()
+        .or_else(|| Some(row_end(text, &row)))
+}
+
+/// The end of a row's text, before the space or line break that ends it.
+fn row_end(text: &str, row: &Range<usize>) -> usize {
+    text.get(row.clone())
+        .map_or(row.end, |bytes| row.start + bytes.trim_end().len())
+}
+
+/// Leave a click on a code block's text for `show_scrollable`: its lines do
+/// not wrap and its letters are equally wide.
+fn note_code_click(ui: &Ui, response: &egui::Response, code: &str, lines: &CodeLines) {
+    let count = lines.lines.len();
+    if !response.clicked() || count == 0 || response.rect.height() <= 0.0 {
+        return;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return;
+    };
+    let local = pointer - response.rect.min;
+    let row = (local.y / (response.rect.height() / count as f32)).max(0.0) as usize;
+    let row = row.min(count - 1);
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let letter = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'm')).max(1.0);
+    let column = (local.x / letter).round().max(0.0) as usize;
+    let line = code.split('\n').nth(row).unwrap_or_default();
+    let at = line
+        .char_indices()
+        .nth(column)
+        .map_or(line.len(), |(at, _)| at);
+    let click = TextClick {
+        text: line.to_owned(),
+        at,
+        source: Some(lines.lines[row].clone()),
+        y: pointer.y,
+    };
+    ui.data_mut(|d| d.insert_temp(text_click_id(), click));
 }
 
 /// A code block's lines as its text events arrive (devlog 162).
@@ -6543,6 +6681,11 @@ impl CommonMarkViewerInternal {
                 sc.forget_layout();
                 kept_prefix = None;
             }
+            // The block being edited in place, or its height, changed.
+            if let Some(kept) = sc.take_block_gap(options.block_gap) {
+                layout_invalidated = true;
+                kept_prefix = kept;
+            }
             // The kept part's extent, extrapolated over the new text as while
             // a document is measured progressively.
             if let (Some(frontier), Some(page_size)) = (kept_prefix, sc.page_size.as_mut()) {
@@ -7142,6 +7285,17 @@ impl CommonMarkViewerInternal {
             // A slice of the place records its rows there, and no heading or
             // match positions: those stay the measured layout's.
             self.place_pass = in_place;
+            let background = options.text_clicks.then(|| {
+                ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
+                // Below the document's own widgets, which come after it. Not
+                // focusable: Tab must not stop at it.
+                ui.interact(
+                    ui.clip_rect(),
+                    source_id.with("text_clicks"),
+                    egui::Sense::CLICK,
+                )
+            });
+            cache.set_block_gap_rect(None);
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -7225,6 +7379,40 @@ impl CommonMarkViewerInternal {
                 },
             );
             self.place_pass = false;
+            if let Some(background) = background {
+                let row_at = |cache: &mut CommonMarkCache, y: f32| {
+                    let y = y - content_top;
+                    scroll_cache(cache, &source_id)
+                        .view_layout()
+                        .measured_units(viewport.min.y.min(y)..y + 1.0)
+                        .pop()
+                        .map(|unit| unit.source)
+                };
+                let click = ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
+                let at = if let Some(click) = click {
+                    let row = row_at(cache, click.y);
+                    let block = row.as_ref().and_then(|row| {
+                        scroll_cache(cache, &source_id).top_level_block(row.start, BlockPick::At)
+                    });
+                    text_click_source(text, &click, row, block)
+                } else if let Some(pos) = background
+                    .interact_pointer_pos()
+                    .filter(|_| background.clicked())
+                {
+                    row_at(cache, pos.y).map(|row| {
+                        if pos.x < content_left {
+                            row.start
+                        } else {
+                            row_end(text, &row)
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(at) = at {
+                    cache.click_text(at);
+                }
+            }
 
             // What the last reload changed (devlog 157): bars left of the
             // column beside the blocks on screen that a change touches.
@@ -7501,6 +7689,14 @@ impl CommonMarkViewerInternal {
             self.quote_event(ui, events, event, src_span, cache, options, max_width);
             return;
         }
+        if let Some(gap) = options
+            .block_gap
+            .filter(|gap| gap.source == src_span.start && self.nested_flows == 0)
+        {
+            if self.leave_gap(ui, events, &event, &src_span, gap, cache, options) {
+                return;
+            }
+        }
         if options.details
             && matches!(
                 &event,
@@ -7568,6 +7764,91 @@ impl CommonMarkViewerInternal {
         self.item_list_wrapping(events, max_width, cache, options, ui);
         self.table(events, cache, options, ui, max_width, table_source_start);
         self.blockquote(events, max_width, cache, options, ui, quote_source_start);
+    }
+
+    /// Leave room for an editor instead of drawing the top-level block that
+    /// `event` starts (md-viewer devlog 241), with the spacing the block has.
+    /// Its events are consumed, a folded section's too. Returns whether it
+    /// was one.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_gap<'e>(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        event: &pulldown_cmark::Event,
+        src_span: &Range<usize>,
+        gap: BlockGap,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) -> bool {
+        let Some(source_id) = self.source_id else {
+            return false;
+        };
+        let sc = scroll_cache(cache, &source_id);
+        let starts = sc.top_level_starts();
+        let Ok(block) = starts.binary_search_by_key(&src_span.start, |(_, start)| *start) else {
+            return false;
+        };
+        let next = starts
+            .get(block + 1)
+            .map_or(sc.events.len(), |(index, _)| *index);
+        let mut rest = next.saturating_sub(starts[block].0 + 1);
+        let mut end = src_span.end;
+        let heading = matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. })
+        );
+        if heading && options.heading_folding {
+            let details = cache.details();
+            if let Some(index) = details.heading_region(src_span.start) {
+                let region = &details.regions[index];
+                if !self.details_open(ui, options, region) {
+                    rest += region.body_events;
+                    end = end.max(region.body.end);
+                }
+            }
+        }
+        if rest > 0 {
+            events.nth(rest - 1);
+        }
+        if events.peek().is_none() {
+            self.line.should_end_newline_forced = false;
+        }
+        if heading {
+            ui.end_row();
+            if !self.place_pass {
+                let key =
+                    egui_commonmark_backend_extended::misc::header_position_key(src_span.start);
+                let y = content_relative_y(
+                    ui.cursor().top(),
+                    self.render_origin_y,
+                    self.slice_start_y,
+                );
+                cache.record_header_content_y(&key, y);
+            }
+            heading_start_spacing(ui, &options.typography);
+        } else {
+            self.line.try_insert_start(ui);
+        }
+        let left = ui.cursor().left();
+        let width = (self.column_right - left).max(0.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, gap.height), egui::Sense::hover());
+        if ui.is_visible() {
+            cache.set_block_gap_rect(Some(rect));
+        }
+        if heading {
+            heading_end_spacing(ui, &options.typography);
+        }
+        self.line.try_insert_end(ui);
+        if matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Paragraph)
+        ) {
+            paragraph_end_spacing(ui, &options.typography);
+        }
+        self.details_unit_end = Some(end);
+        true
     }
 
     fn def_list_def_wrapping<'e>(
@@ -8760,7 +9041,8 @@ impl CommonMarkViewerInternal {
                 self.inline_text_valign(ui),
             );
             // Wraps: the cell's ui sets that wrap mode.
-            add_prose_label(ui, job);
+            let (response, pos, galley) = add_prose_label(ui, job);
+            note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
             // mirror exactly the job `ui.label` is about to build (same format,
@@ -8780,7 +9062,8 @@ impl CommonMarkViewerInternal {
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            let (_, galley_pos, galley) = add_prose_label(ui, job);
+            let (response, galley_pos, galley) = add_prose_label(ui, job);
+            note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
             }
@@ -9297,7 +9580,8 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                add_prose_label(ui, job);
+                                let (response, pos, galley) = add_prose_label(ui, job);
+                                note_text_click(ui, &response, pos, &galley, None);
                             }
                             for (_, link) in links {
                                 link.end(ui, cache);
@@ -9598,7 +9882,11 @@ impl CommonMarkViewerInternal {
                     self.scrollbar_gutter > 0.0,
                 )
             });
-            let text_rect = block.end(ui, cache, options, max_width, id);
+            let code = block.end(ui, cache, options, max_width, id);
+            if let (Some(code), Some(lines)) = (&code, &self.code_lines) {
+                note_code_click(ui, code, &block.content, lines);
+            }
+            let text_rect = code.map(|code| code.rect);
             // Where each line lies, for a scroll anchor in the block (devlog
             // 162): code does not wrap, so its lines split the text's rect
             // evenly. Once per layout, like split points.

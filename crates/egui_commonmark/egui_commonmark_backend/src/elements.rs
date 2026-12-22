@@ -488,7 +488,7 @@ pub fn code_block(
     max_width: f32,
     id: egui::Id,
 ) -> egui::Rect {
-    code_block_with_line_numbers(ui, text, layout_job, max_width, id, false)
+    code_block_with_line_numbers(ui, text, layout_job, max_width, id, false).rect
 }
 
 /// The text of a code block's line-number gutter: `1` to `lines`, one per
@@ -530,7 +530,7 @@ fn line_number_gutter(ui: &mut Ui, lines: usize, format: &egui::TextFormat) {
 }
 
 /// [`code_block`], with a gutter of line numbers on the left when
-/// `line_numbers` is set (devlog 189). The returned rect is the code text's
+/// `line_numbers` is set (devlog 189). The returned response is the code text's
 /// own, as without numbers: its rows are what the scroll anchor measures.
 pub fn code_block_with_line_numbers(
     ui: &mut Ui,
@@ -539,7 +539,7 @@ pub fn code_block_with_line_numbers(
     _max_width: f32,
     id: egui::Id,
     line_numbers: bool,
-) -> egui::Rect {
+) -> egui::Response {
     let gutter_format = line_numbers
         .then(|| layout_job.sections.first().map(|s| s.format.clone()))
         .flatten();
@@ -678,7 +678,7 @@ pub fn code_block_with_line_numbers(
     if copy_button.clicked() {
         ui.ctx().copy_text(text.to_owned());
     }
-    frame_response.inner.rect
+    frame_response.inner
 }
 
 /// The space after an [`ImmutableCheckbox`]'s box.

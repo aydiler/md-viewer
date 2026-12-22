@@ -199,6 +199,31 @@ pub struct ScrollableCache {
     /// on the same input, so an offset the caller gives again in a later
     /// pass is in the coordinates it saw before those moves.
     pub place_shift: Option<(u64, f32)>,
+    /// The gap this layout was measured with (md-viewer devlog 241).
+    pub block_gap: Option<BlockGap>,
+}
+
+/// Room left in a scrollable viewer where a top-level block would be drawn
+/// (md-viewer devlog 241).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockGap {
+    /// The source byte the block starts at, as
+    /// `CommonMarkCache::top_level_block` gives it.
+    pub source: usize,
+    /// The gap's height, without the spacing around the block. It is as wide
+    /// as the content column.
+    pub height: f32,
+}
+
+/// Which block `CommonMarkCache::top_level_block` looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockPick {
+    /// The last one that starts at or before the byte, else the first.
+    At,
+    /// The last one that ends at or before the byte.
+    Before,
+    /// The first one that starts at or after the byte.
+    After,
 }
 
 /// The reader's place, laid out from a top-level block start at an estimated
@@ -479,6 +504,77 @@ impl ScrollableCache {
         let starts = std::sync::Arc::new(starts);
         self.top_level_starts = Some(std::sync::Arc::clone(&starts));
         starts
+    }
+
+    /// See `CommonMarkCache::top_level_block`.
+    pub fn top_level_block(&mut self, source: usize, pick: BlockPick) -> Option<Range<usize>> {
+        let starts = self.top_level_starts();
+        let events = self.events.events();
+        let block = |&(index, _): &(usize, usize)| {
+            let (event, span) = events.get(index)?;
+            let html = matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+            );
+            let details = html
+                && self
+                    .details_map
+                    .unit(span.start)
+                    .is_some();
+            let hidden = self
+                .details_closed
+                .iter()
+                .any(|body| body.contains(&span.start));
+            (!details && !hidden).then(|| span.clone())
+        };
+        let after = starts.partition_point(|(_, start)| *start <= source);
+        match pick {
+            BlockPick::At => starts[..after]
+                .iter()
+                .rev()
+                .find_map(block)
+                .or_else(|| starts[after..].iter().find_map(block)),
+            BlockPick::Before => starts[..after]
+                .iter()
+                .rev()
+                .filter_map(block)
+                .find(|span| span.end <= source),
+            BlockPick::After => {
+                let from = starts.partition_point(|(_, start)| *start < source);
+                starts[from..].iter().find_map(block)
+            }
+        }
+    }
+
+    /// Take the gap a pass wants (md-viewer devlog 241). When it differs
+    /// from the one laid out, the layout from the first block it touches is
+    /// forgotten; returns whether any was, with the frontier the rest is
+    /// measured on from (`None`: from the top).
+    pub fn take_block_gap(&mut self, gap: Option<BlockGap>) -> Option<Option<MeasureFrontier>> {
+        if self.block_gap == gap {
+            return None;
+        }
+        let from = [self.block_gap, gap]
+            .into_iter()
+            .flatten()
+            .map(|gap| gap.source)
+            .min();
+        self.block_gap = gap;
+        self.page_size?;
+        let starts = self.top_level_starts();
+        let block = starts.partition_point(|(_, start)| Some(*start) < from);
+        let first = starts.get(block).map_or(usize::MAX, |(index, _)| *index);
+        let cut = self
+            .split_points
+            .iter()
+            .rev()
+            .map(|(index, _, _)| *index)
+            .find(|index| (1..=first).contains(index));
+        let kept = cut.and_then(|cut| self.keep_layout_before(cut));
+        if kept.is_none() {
+            self.forget_layout();
+        }
+        Some(kept)
     }
 
     /// Forget every measured position, so the next frame measures the
