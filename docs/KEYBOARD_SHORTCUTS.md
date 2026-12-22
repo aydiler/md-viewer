@@ -30,8 +30,8 @@ In Split mode the pane you scroll or point at leads and the other follows it. Ct
 
 | Shortcut | Action |
 |----------|--------|
-| Ctrl+P | Open the palette (again: close it) |
-| ↑ / ↓ | Move the selection |
+| Ctrl+P | Open the palette |
+| ↑ / ↓ or Ctrl+P / Ctrl+N | Move the selection |
 | Enter | Open the selected file (or heading) in the current tab |
 | Ctrl+Enter | Open the selected file (or heading) in a new tab |
 | Esc | Close the palette |
@@ -91,7 +91,7 @@ The find bar also has on-screen `↑` and `↓` buttons next to the match count 
 | Shortcut | Action |
 |----------|--------|
 | Ctrl+Shift+F | Search every note of the open folder (again: close) |
-| ↑ / ↓ | Move the selection |
+| ↑ / ↓ or Ctrl+P / Ctrl+N | Move the selection |
 | Enter | Open the selected match in the current tab, with the find bar on it |
 | Ctrl+Enter | Open it in a new tab |
 | Alt+C / Alt+W / Alt+R | Match case / whole word / regular expression, shared with the find bar |
