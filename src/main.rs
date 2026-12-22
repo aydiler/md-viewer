@@ -1675,6 +1675,27 @@ fn key_presses(events: &[egui::Event]) -> Vec<(egui::Key, egui::Modifiers)> {
         .collect()
 }
 
+/// How far a frame's key presses move the selection of an open palette (Quick
+/// Open, Search in Folder): ↓ or Ctrl+N down, ↑ or Ctrl+P up (devlog 236).
+fn palette_move(presses: &[(egui::Key, egui::Modifiers)]) -> i32 {
+    presses
+        .iter()
+        .map(|&(key, m)| {
+            let ctrl_only = m.ctrl && !m.shift && !m.alt;
+            match key {
+                egui::Key::ArrowDown => 1,
+                egui::Key::ArrowUp => -1,
+                egui::Key::N if ctrl_only => 1,
+                egui::Key::P if ctrl_only => -1,
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// Under a palette's rows: the keys that open the selected one (#426).
+const PALETTE_HINT: &str = "Enter: open  ·  Ctrl+Enter: open in a new tab";
+
 /// Joins the text of the keys typed in one frame into one `Text` event
 /// (devlog 221). winit sends a typed character as a key press, the text and
 /// a release, so the texts of a frame's keys are never next to each other,
@@ -12770,6 +12791,10 @@ impl MarkdownApp {
                             }
                         });
                     state.scroll_to_selected = false;
+                    if lines > 0 {
+                        ui.separator();
+                        ui.weak(PALETTE_HINT);
+                    }
                     if let Some((path, occurrence)) = clicked {
                         action = Some(FolderSearchAction::Open {
                             path,
@@ -13101,6 +13126,10 @@ impl MarkdownApp {
                         ui.weak("Searching the folder…");
                     } else if truncated {
                         ui.weak("The folder is large: only part of it was searched");
+                    }
+                    if rows > 0 {
+                        ui.separator();
+                        ui.weak(PALETTE_HINT);
                     }
                 });
             });
@@ -14155,12 +14184,12 @@ impl eframe::App for MarkdownApp {
         let mut open_quick_open = false;
         let mut print_request = false;
         let mut add_bookmark = false;
-        let mut quick_open_move: i32 = 0;
+        let mut quick_open_move = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
         let mut open_folder_search = false;
         let mut close_folder_search = false;
-        let mut folder_search_move: i32 = 0;
+        let mut folder_search_move = 0;
         let mut folder_search_enter: Option<bool> = None;
 
         // Ctrl+/- zoom: applies to lightbox when open, document otherwise.
@@ -14236,27 +14265,17 @@ impl eframe::App for MarkdownApp {
                     {
                         close_folder_search = true;
                     }
-                    if i.key_pressed(egui::Key::ArrowDown) {
-                        folder_search_move += 1;
-                    }
-                    if i.key_pressed(egui::Key::ArrowUp) {
-                        folder_search_move -= 1;
-                    }
+                    folder_search_move = palette_move(&presses);
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         folder_search_enter = Some(m.ctrl || m.command);
                     }
                     return;
                 }
                 if self.quick_open.is_open {
-                    if i.key_pressed(egui::Key::Escape) || chord(egui::Key::P, |m| m.ctrl) {
+                    if i.key_pressed(egui::Key::Escape) {
                         close_quick_open = true;
                     }
-                    if i.key_pressed(egui::Key::ArrowDown) {
-                        quick_open_move += 1;
-                    }
-                    if i.key_pressed(egui::Key::ArrowUp) {
-                        quick_open_move -= 1;
-                    }
+                    quick_open_move = palette_move(&presses);
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         quick_open_enter = Some(m.ctrl || m.command);
                     }
@@ -18763,6 +18782,28 @@ mod tests {
     /// The palette's ranking (devlog 158): a subsequence match, the file name
     /// before the path, a contiguous run or a word start before scattered
     /// letters, the shorter name on a tie.
+    #[test]
+    fn palette_keys_move_the_selection() {
+        use egui::{Key, Modifiers};
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(palette_move(&[(Key::ArrowDown, Modifiers::NONE)]), 1);
+        assert_eq!(palette_move(&[(Key::ArrowUp, Modifiers::NONE)]), -1);
+        assert_eq!(palette_move(&[(Key::N, ctrl)]), 1);
+        assert_eq!(palette_move(&[(Key::P, ctrl)]), -1);
+        // Every press of a frame counts.
+        assert_eq!(palette_move(&[(Key::N, ctrl), (Key::N, ctrl)]), 2);
+        // Typed letters and other chords stay out of it.
+        for mods in [
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            ctrl | Modifiers::SHIFT,
+            ctrl | Modifiers::ALT,
+        ] {
+            assert_eq!(palette_move(&[(Key::N, mods), (Key::N, mods)]), 0);
+            assert_eq!(palette_move(&[(Key::P, mods)]), 0);
+        }
+    }
+
     #[test]
     fn quick_open_ranks_name_matches_tight_matches_and_short_names_first() {
         let entries = quick_open_test_entries(&[
