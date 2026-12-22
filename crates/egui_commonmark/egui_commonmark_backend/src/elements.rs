@@ -460,11 +460,8 @@ pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response 
     let body = ui
         .painter()
         .layout_no_wrap("1".to_owned(), body, egui::Color32::PLACEHOLDER);
-    let at = rect.right_top()
-        + egui::vec2(
-            -galley.size().x - gap,
-            baseline(&body) - baseline(&galley),
-        );
+    let at =
+        rect.right_top() + egui::vec2(-galley.size().x - gap, baseline(&body) - baseline(&galley));
     ui.painter().galley(at, galley, color);
     if linked {
         response
@@ -691,11 +688,7 @@ pub fn code_block_with_line_numbers(
                 .interact_cursor
                 .unwrap_or(egui::CursorIcon::Default),
         );
-    let copy_button = copy_button.accessible_name(if copied_icon {
-        "Copied"
-    } else {
-        "Copy code"
-    });
+    let copy_button = copy_button.accessible_name(if copied_icon { "Copied" } else { "Copy code" });
     paint_copy_icon(ui, &copy_button, copied_icon);
     // Update icon state in persistent memory
     if copied_icon && !copy_button.hovered() {

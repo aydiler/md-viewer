@@ -516,11 +516,7 @@ impl ScrollableCache {
                 event,
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
             );
-            let details = html
-                && self
-                    .details_map
-                    .unit(span.start)
-                    .is_some();
+            let details = html && self.details_map.unit(span.start).is_some();
             let hidden = self
                 .details_closed
                 .iter()

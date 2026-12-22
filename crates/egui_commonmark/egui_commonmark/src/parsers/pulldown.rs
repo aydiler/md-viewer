@@ -1,3 +1,4 @@
+use egui_commonmark_backend_extended::glue::leading_run;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -469,6 +470,8 @@ struct StreamIndexes {
     alerts: std::collections::HashSet<usize>,
     details: egui_commonmark_backend_extended::details::DetailsMap,
     footnotes: egui_commonmark_backend_extended::misc::FootnoteIndex,
+    /// The text each piece of prose must share a row with (devlog 243).
+    glue: std::collections::HashMap<usize, Box<str>>,
 }
 
 /// A stream with at least this many events walks its indexes on scoped
@@ -509,12 +512,15 @@ fn walk_in_a_row(
     details: bool,
     headings: bool,
 ) -> StreamIndexes {
-    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    use egui_commonmark_backend_extended::{
+        details::folding_map, glue::glue_index, misc::footnote_index,
+    };
     StreamIndexes {
         rtl: rtl_block_starts(events),
         alerts: alert_quote_starts(events),
         details: folding_map(events, text, details, headings),
         footnotes: footnote_index(events),
+        glue: glue_index(events),
     }
 }
 
@@ -527,7 +533,9 @@ fn walk_on_threads(
     details: bool,
     headings: bool,
 ) -> StreamIndexes {
-    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    use egui_commonmark_backend_extended::{
+        details::folding_map, glue::glue_index, misc::footnote_index,
+    };
     // A walk that panicked panics here, as it would have in a row.
     fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
         handle
@@ -544,14 +552,17 @@ fn walk_on_threads(
             .spawn_scoped(scope, || alert_quote_starts(events))
             .ok();
         let footnotes = spawn("markdown-index-footnotes")
-            .spawn_scoped(scope, || footnote_index(events))
+            .spawn_scoped(scope, || (footnote_index(events), glue_index(events)))
             .ok();
         let details = folding_map(events, text, details, headings);
+        let (footnotes, glue) =
+            footnotes.map_or_else(|| (footnote_index(events), glue_index(events)), joined);
         StreamIndexes {
             rtl: rtl.map_or_else(|| rtl_block_starts(events), joined),
             alerts: alerts.map_or_else(|| alert_quote_starts(events), joined),
             details,
-            footnotes: footnotes.map_or_else(|| footnote_index(events), joined),
+            footnotes,
+            glue,
         }
     })
 }
@@ -1867,6 +1878,31 @@ fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + 
     })
 }
 
+/// A piece of a heading, which is drawn when the heading ends.
+enum HeadingPiece {
+    Text(egui::RichText),
+    Link(crate::Link),
+}
+
+impl HeadingPiece {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text.text(),
+            Self::Link(link) => link.text.first().map_or("", |text| text.text()),
+        }
+    }
+}
+
+/// The glue of `piece`, a slice of `text` (devlog 243): what follows it there,
+/// or `after`, what follows `text`, for the last piece.
+fn glue_after_piece<'a>(text: &'a str, piece: &str, after: &'a str) -> &'a str {
+    let end = (piece.as_ptr() as usize + piece.len()).wrapping_sub(text.as_ptr() as usize);
+    match text.get(end..) {
+        Some("") | None => after,
+        Some(rest) => leading_run(rest),
+    }
+}
+
 /// What `ui.add(egui::Label::new(job))` does (egui 0.37's `Label::ui`),
 /// returning the galley and where it was painted, so a paragraph can record
 /// its wrapped rows (md-viewer devlog 167). Prose labels are never elided,
@@ -1874,10 +1910,13 @@ fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + 
 fn add_prose_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
+    glue: &str,
 ) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
     let mut job = job;
     let under = take_code_chip(ui, &mut job).then(|| ui.painter().add(egui::Shape::Noop));
-    let (galley_pos, galley, response) = egui::Label::new(job).layout_in_ui(ui);
+    let selectable = ui.style().interaction.selectable_labels;
+    let (galley_pos, galley, response) =
+        egui_commonmark_backend_extended::glue::layout_label(ui, job, None, selectable, glue);
     if let Some(under) = under {
         if ui.is_rect_visible(response.rect) {
             let color = ui.visuals().code_bg_color;
@@ -4545,6 +4584,10 @@ struct DefinitionList {
 pub struct CommonMarkViewerInternal {
     /// The open link holds a formula of a right-to-left block (devlog 144).
     link_has_math: bool,
+    /// What follows the piece of text being drawn without a space, to stay on
+    /// a row with its last word (devlog 243). Set per text or code event, and
+    /// read again when a link that ends with that text is drawn.
+    glue: String,
     curr_table: usize,
     curr_code_block: usize,
     source_id: Option<Id>,
@@ -4715,6 +4758,7 @@ impl CommonMarkViewerInternal {
             current_heading_links: Vec::new(),
             current_heading_rtl: false,
             link_has_math: false,
+            glue: String::new(),
             current_heading_math: Vec::new(),
             rtl_paragraph: None,
             tall_image_row: None,
@@ -5400,6 +5444,7 @@ impl CommonMarkViewerInternal {
         cache.set_alert_quote_starts(indexes.alerts);
         cache.set_details(indexes.details);
         cache.set_footnotes(indexes.footnotes);
+        cache.set_glue(indexes.glue);
         let events = std::sync::Arc::new(stream);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
@@ -7819,11 +7864,8 @@ impl CommonMarkViewerInternal {
             if !self.place_pass {
                 let key =
                     egui_commonmark_backend_extended::misc::header_position_key(src_span.start);
-                let y = content_relative_y(
-                    ui.cursor().top(),
-                    self.render_origin_y,
-                    self.slice_start_y,
-                );
+                let y =
+                    content_relative_y(ui.cursor().top(), self.render_origin_y, self.slice_start_y);
                 cache.record_header_content_y(&key, y);
             }
             heading_start_spacing(ui, &options.typography);
@@ -8753,10 +8795,14 @@ impl CommonMarkViewerInternal {
                 if let Some(buffer) = self.frontmatter.as_mut() {
                     buffer.push_str(&text);
                 } else {
+                    self.glue.clear();
+                    self.glue.push_str(cache.glue_after(src_span.start));
                     self.event_text_with_highlights(text, &src_span, cache, ui, options);
                 }
             }
             pulldown_cmark::Event::Code(text) => {
+                self.glue.clear();
+                self.glue.push_str(cache.glue_after(src_span.start));
                 // A bare local Markdown filename is often written as inline code.
                 // Preserve the code styling, but give an exact registered path the
                 // same click behavior as its plain-text counterpart.
@@ -8806,7 +8852,7 @@ impl CommonMarkViewerInternal {
                             if self.rtl_paragraph.is_some() {
                                 self.finish_link(link, ui, cache);
                             } else {
-                                link.end(ui, cache);
+                                self.finish_link(link, ui, cache);
                             }
                         }
                     }
@@ -8972,7 +9018,7 @@ impl CommonMarkViewerInternal {
     }
 
     fn event_text(&mut self, text: CowStr, ui: &mut Ui, options: &CommonMarkOptions) {
-        self.emit_text(text, None, None, HighlightKind::None, ui, options);
+        self.emit_text(text, None, None, HighlightKind::None, "", ui, options);
     }
 
     /// How a text label about to be added to `ui`'s current row is aligned
@@ -8997,6 +9043,7 @@ impl CommonMarkViewerInternal {
         raw_heading_text: Option<&str>,
         source: Option<Range<usize>>,
         hl: HighlightKind,
+        glue: &str,
         ui: &mut Ui,
         options: &CommonMarkOptions,
     ) {
@@ -9054,7 +9101,8 @@ impl CommonMarkViewerInternal {
                 self.inline_text_valign(ui),
             );
             // Wraps: the cell's ui sets that wrap mode.
-            let (response, pos, galley) = add_prose_label(ui, job);
+            // Its row height was measured without glue.
+            let (response, pos, galley) = add_prose_label(ui, job, "");
             note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
@@ -9075,7 +9123,7 @@ impl CommonMarkViewerInternal {
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            let (response, galley_pos, galley) = add_prose_label(ui, job);
+            let (response, galley_pos, galley) = add_prose_label(ui, job, glue);
             note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
@@ -9094,6 +9142,7 @@ impl CommonMarkViewerInternal {
     ) {
         // Emit borrowed slices directly; record captured active Y after cache borrows end.
         let mut active_y = None;
+        let glue = std::mem::take(&mut self.glue);
         visit_highlight_segments(
             &text,
             span,
@@ -9104,9 +9153,11 @@ impl CommonMarkViewerInternal {
                     active_y = Some(ui.cursor().top());
                 }
                 let source = piece_span(&text, segment_text, span);
-                self.emit_text(segment_text.into(), None, source, hl, ui, options);
+                let glue = glue_after_piece(&text, segment_text, &glue);
+                self.emit_text(segment_text.into(), None, source, hl, glue, ui, options);
             },
         );
+        self.glue = glue;
         if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
@@ -9152,7 +9203,12 @@ impl CommonMarkViewerInternal {
         } else if let Some(block) = self.rtl_paragraph.as_mut() {
             block.links.push((block.texts.len(), link));
         } else {
-            link.end(ui, cache);
+            let glue = if self.is_table {
+                ""
+            } else {
+                self.glue.as_str()
+            };
+            link.end_before(ui, cache, glue);
         }
     }
 
@@ -9183,6 +9239,7 @@ impl CommonMarkViewerInternal {
             let links = dedupe_link_ranges(links);
             if !links.is_empty() {
                 let mut cursor = 0;
+                let glue = std::mem::take(&mut self.glue);
                 for (range, destination) in links {
                     if cursor < range.start {
                         self.event_text_segment_with_highlights(
@@ -9194,6 +9251,12 @@ impl CommonMarkViewerInternal {
                         );
                     }
 
+                    let rest = &text[range.end..];
+                    self.glue = if rest.is_empty() {
+                        glue.clone()
+                    } else {
+                        leading_run(rest).to_owned()
+                    };
                     self.link = Some(crate::Link {
                         destination,
                         text: Vec::new(),
@@ -9209,7 +9272,9 @@ impl CommonMarkViewerInternal {
                         self.finish_link(link, ui, cache);
                     }
                     cursor = range.end;
+                    self.glue.clear();
                 }
+                self.glue = glue;
                 if cursor < text.len() {
                     self.event_text_segment_with_highlights(
                         (&text[cursor..]).into(),
@@ -9243,7 +9308,13 @@ impl CommonMarkViewerInternal {
 
         // Emit borrowed source slices and static emoji strings directly.
         let mut active_y = None;
+        let glue = std::mem::take(&mut self.glue);
         visit_emoji_text_segments(&text, span, |segment| {
+            let glue = if segment.source_range.end == span.end {
+                glue.as_str()
+            } else {
+                ""
+            };
             if segment.replaced {
                 // Replacement glyphs are indivisible, but overlap uses raw source range.
                 let hl = highlight_for_source_span(
@@ -9259,6 +9330,7 @@ impl CommonMarkViewerInternal {
                     Some(segment.raw),
                     Some(segment.source_range.clone()),
                     hl,
+                    glue,
                     ui,
                     options,
                 );
@@ -9276,10 +9348,12 @@ impl CommonMarkViewerInternal {
                         active_y = Some(ui.cursor().top());
                     }
                     let source = piece_span(segment.rendered, segment_text, &segment.source_range);
-                    self.emit_text(segment_text.into(), None, source, hl, ui, options);
+                    let glue = glue_after_piece(segment.rendered, segment_text, glue);
+                    self.emit_text(segment_text.into(), None, source, hl, glue, ui, options);
                 },
             );
         });
+        self.glue = glue;
         if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
@@ -9574,15 +9648,34 @@ impl CommonMarkViewerInternal {
                         ),
                     );
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
-                    let mut links = std::mem::take(&mut self.current_heading_links)
-                        .into_iter()
-                        .peekable();
+                    let links = std::mem::take(&mut self.current_heading_links);
+                    // The heading's pieces in order, and the text of each, to
+                    // keep a word with what follows it (devlog 243).
+                    let mut pieces = Vec::with_capacity(rich_texts.len() + links.len());
+                    let mut links = links.into_iter().peekable();
+                    for (index, text) in rich_texts.into_iter().enumerate() {
+                        while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
+                            pieces.push(HeadingPiece::Link(link));
+                        }
+                        pieces.push(HeadingPiece::Text(text));
+                    }
+                    pieces.extend(links.map(|(_, link)| HeadingPiece::Link(link)));
+                    let glue: Vec<String> = pieces
+                        .iter()
+                        .skip(1)
+                        .map(|piece| leading_run(piece.text()).to_owned())
+                        .chain([String::new()])
+                        .collect();
                     let end =
                         ui.scope_builder(egui::UiBuilder::new().max_rect(heading_rect), |ui| {
-                            for (index, rt) in rich_texts.into_iter().enumerate() {
-                                while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
-                                    link.end(ui, cache);
-                                }
+                            for (piece, glue) in pieces.into_iter().zip(&glue) {
+                                let rt = match piece {
+                                    HeadingPiece::Text(text) => text,
+                                    HeadingPiece::Link(link) => {
+                                        link.end_before(ui, cache, glue);
+                                        continue;
+                                    }
+                                };
                                 // Headings wrap at the reading column too, not
                                 // the pane width (same pin as prose).
                                 let mut job = egui::text::LayoutJob::default();
@@ -9593,11 +9686,8 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                let (response, pos, galley) = add_prose_label(ui, job);
+                                let (response, pos, galley) = add_prose_label(ui, job, glue);
                                 note_text_click(ui, &response, pos, &galley, None);
-                            }
-                            for (_, link) in links {
-                                link.end(ui, cache);
                             }
                             // The end of the heading's last row.
                             (ui.cursor().left(), ui.cursor().top())

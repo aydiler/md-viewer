@@ -105,7 +105,8 @@ pub use egui_commonmark_backend_extended::misc::{
     ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
-    front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
+    front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,
+    ScrollAnchorStatus,
 };
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]

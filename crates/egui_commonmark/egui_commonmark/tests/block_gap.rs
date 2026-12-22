@@ -135,12 +135,18 @@ fn a_gap_replaces_its_block_and_nothing_else() {
         let (_, gapped, left) = settled(DOC, Some(gap));
         let rect = gapped.block_gap_rect().expect("a gap on screen");
         assert_eq!(rect.height(), 77.0, "{start}");
-        assert!(!left.iter().any(|(text, _)| text == gone), "{start}: {left:?}");
+        assert!(
+            !left.iter().any(|(text, _)| text == gone),
+            "{start}: {left:?}"
+        );
         for (text, _) in &all {
             // Not the copy button's icon, which is the code block's.
             let other = DOC.contains(text.trim());
             if other && !DOC[block.clone()].contains(text.trim()) {
-                assert!(left.iter().any(|(t, _)| t == text), "{start}: {text:?} is gone");
+                assert!(
+                    left.iter().any(|(t, _)| t == text),
+                    "{start}: {text:?} is gone"
+                );
             }
         }
     }
@@ -202,7 +208,15 @@ fn a_gap_that_opens_grows_and_closes_ends_as_a_fresh_layout_does() {
 #[test]
 fn a_click_reports_the_character_under_the_pointer() {
     let (ctx, mut cache, texts) = settled(DOC, None);
-    for what in ["First paragraph", "Last paragraph", "Title", "two", "quoted", "c", "let x"] {
+    for what in [
+        "First paragraph",
+        "Last paragraph",
+        "Title",
+        "two",
+        "quoted",
+        "c",
+        "let x",
+    ] {
         let rect = texts
             .iter()
             .find(|(text, _)| text.starts_with(what))

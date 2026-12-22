@@ -1509,6 +1509,13 @@ pub struct Link {
 
 impl Link {
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache) {
+        self.end_before(ui, cache, "");
+    }
+
+    /// [`Self::end`], keeping its last word on a row with `glue`, the text
+    /// that follows without a space (md-viewer devlog 243).
+    #[doc(hidden)]
+    pub fn end_before(self, ui: &mut Ui, cache: &mut CommonMarkCache, glue: &str) {
         let Self { destination, text } = self;
 
         // Top-aligned. A link has no extra line height (removed below), and
@@ -1537,11 +1544,21 @@ impl Link {
         }
 
         // Use clickable label to preserve our custom underline styling
-        let response = ui.add(
-            egui::Label::new(layout_job)
-                .selectable(false)
-                .sense(egui::Sense::click()),
-        );
+        let (pos, galley, response) =
+            crate::glue::layout_label(ui, layout_job, Some(egui::Sense::click()), false, glue);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
+        });
+        if ui.is_rect_visible(response.rect) {
+            let color = ui.style().interact(&response).text_color();
+            let underline = if response.has_focus() || response.highlighted() {
+                egui::Stroke::new(1.0_f32, color)
+            } else {
+                egui::Stroke::NONE
+            };
+            ui.painter()
+                .add(egui::epaint::TextShape::new(pos, galley, color).with_underline(underline));
+        }
 
         crate::elements::paint_focus_ring(ui, &response);
 
@@ -2357,13 +2374,14 @@ impl CodeBlock {
             }
             Some(MermaidState::Ready { texture, size }) => {
                 let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
-                let response = ui.add(
-                    egui::Image::new(egui::ImageSource::Texture(sized_texture))
-                        .fit_to_original_size(1.0)
-                        .max_width(options.max_width(ui).min(max_width))
-                        .sense(egui::Sense::click()),
-                )
-                .accessible_name("Diagram");
+                let response = ui
+                    .add(
+                        egui::Image::new(egui::ImageSource::Texture(sized_texture))
+                            .fit_to_original_size(1.0)
+                            .max_width(options.max_width(ui).min(max_width))
+                            .sense(egui::Sense::click()),
+                    )
+                    .accessible_name("Diagram");
                 crate::elements::paint_focus_ring(ui, &response);
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4068,6 +4086,9 @@ pub struct CommonMarkCache {
     /// The footnotes of the cached events (devlog 177). Set together with
     /// `cached_events`.
     footnotes: std::sync::Arc<FootnoteIndex>,
+    /// What follows each piece of inline text without a space (devlog 243).
+    /// Set together with `cached_events`.
+    glue: HashMap<usize, Box<str>>,
     /// The reference last used to reach each footnote's definition, by
     /// label, so the definition's number leads back to it.
     footnote_refs_used: HashMap<String, usize>,
@@ -4271,6 +4292,7 @@ impl Default for CommonMarkCache {
             alert_quote_starts: Default::default(),
             details: Default::default(),
             footnotes: Default::default(),
+            glue: Default::default(),
             footnote_refs_used: HashMap::new(),
             footnote_jump: None,
             clicked_task: None,
@@ -5099,6 +5121,18 @@ impl CommonMarkCache {
     pub fn set_footnotes(&mut self, footnotes: FootnoteIndex) {
         self.footnotes = std::sync::Arc::new(footnotes);
         self.footnote_refs_used.clear();
+    }
+
+    /// Record what follows each piece of inline text without a space, from
+    /// [`crate::glue::glue_index`].
+    pub fn set_glue(&mut self, glue: HashMap<usize, Box<str>>) {
+        self.glue = glue;
+    }
+
+    /// The text that must stay on a row with the end of the piece of inline
+    /// text at `source_start`; empty for most.
+    pub fn glue_after(&self, source_start: usize) -> &str {
+        self.glue.get(&source_start).map_or("", |glue| glue)
     }
 
     /// The footnotes of the cached events.
