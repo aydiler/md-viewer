@@ -15,7 +15,10 @@ use eframe::egui::{
     text::{ByteIndex, LayoutJob, LayoutSection, TextFormat},
     Color32, FontFamily, FontId, Galley, Stroke,
 };
-use egui_commonmark_extended::{CommonMarkCache, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY};
+use egui_commonmark_extended::{
+    CommonMarkCache, EMPHASIS_FONT_FAMILY, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY,
+    STRONG_FONT_FAMILY,
+};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::md_edit::{self, Fence};
@@ -284,6 +287,8 @@ struct Look {
     chip: Color32,
     /// Headings as large as the preview's: a block edited in place.
     preview_headings: bool,
+    /// Emphasis has its own faces instead of being slanted.
+    italics: bool,
     width: f32,
     pixels_per_point: f32,
 }
@@ -305,6 +310,7 @@ impl Look {
             link: visuals.hyperlink_color,
             chip: visuals.code_bg_color,
             preview_headings,
+            italics: crate::system_fonts::has_italics(ui.ctx()),
             // As egui's layout cache rounds it.
             width: width.round(),
             pixels_per_point: ui.ctx().pixels_per_point(),
@@ -345,6 +351,14 @@ impl Look {
                 self.font.family.clone()
             } else if style.heading > 0 {
                 FontFamily::Name(HEADING_FONT_FAMILY.into())
+            } else if style.italic && self.italics {
+                let strong = style.strong;
+                let name = if strong {
+                    STRONG_EMPHASIS_FONT_FAMILY
+                } else {
+                    EMPHASIS_FONT_FAMILY
+                };
+                FontFamily::Name(name.into())
             } else if style.strong {
                 FontFamily::Name(STRONG_FONT_FAMILY.into())
             } else {
@@ -378,7 +392,9 @@ impl Look {
                 (self.line_height * scale * tighter).round()
             }),
             expand_bg: 2.0,
-            italics: style.italic && !style.dim,
+            italics: style.italic
+                && !style.dim
+                && (style.mono || style.heading > 0 || !self.italics),
             background: if style.chip {
                 self.chip
             } else {

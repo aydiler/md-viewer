@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use crate::theme::Look;
 use egui::{FontData, FontDefinitions, FontFamily};
-use egui_commonmark_extended::{HEADING_FONT_FAMILY, STRONG_FONT_FAMILY};
+use egui_commonmark_extended::{
+    EMPHASIS_FONT_FAMILY, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
+};
 use fontique::{
     Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily,
     Script, SourceCache, SourceKind,
@@ -1024,10 +1026,11 @@ const HEADING_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-H
 /// Literata for Folio's documents, with the characters of
 /// `SourceSerif4-Headings.ttf` and made the same way (and `liga`), from Google
 /// Fonts' `Literata[opsz,wght].ttf`: text at wght=400 opsz=18, strong text at
-/// wght=680 opsz=18, headings at wght=600 opsz=36.
+/// wght=680 opsz=18, headings at wght=600 opsz=36. The italics are from
+/// `Literata-Italic[opsz,wght].ttf`, like text and strong text.
 ///
 /// License in `THIRD_PARTY_NOTICES`.
-const LITERATA: [(&str, &[u8]); 3] = [
+const LITERATA: [(&str, &[u8]); 5] = [
     (
         "LiterataText",
         include_bytes!("../assets/fonts/Literata-Text.ttf"),
@@ -1040,7 +1043,26 @@ const LITERATA: [(&str, &[u8]); 3] = [
         "LiterataHeadings",
         include_bytes!("../assets/fonts/Literata-Headings.ttf"),
     ),
+    (
+        LITERATA_ITALIC,
+        include_bytes!("../assets/fonts/Literata-Italic.ttf"),
+    ),
+    (
+        "LiterataStrongItalic",
+        include_bytes!("../assets/fonts/Literata-StrongItalic.ttf"),
+    ),
 ];
+
+const LITERATA_ITALIC: &str = "LiterataItalic";
+
+/// Whether the fonts in use have real italics; without, emphasis is slanted.
+pub(crate) fn has_italics(ctx: &egui::Context) -> bool {
+    let emphasis = FontFamily::Name(EMPHASIS_FONT_FAMILY.into());
+    ctx.fonts(|fonts| {
+        let chain = fonts.definitions().families.get(&emphasis);
+        chain.is_some_and(|chain| chain.first().is_some_and(|name| name == LITERATA_ITALIC))
+    })
+}
 
 /// The family of a document's text. In every look but Folio it is the
 /// interface's own chain.
@@ -1054,15 +1076,32 @@ fn install_reading_font_family(definitions: &mut FontDefinitions, look: Look, se
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
+    let mut emphasis = chain.clone();
+    let mut strong_emphasis = definitions
+        .families
+        .get(&strong)
+        .cloned()
+        .unwrap_or_default();
     if look == Look::Folio && serif {
         for (name, bytes) in LITERATA {
             let data = FontData::from_static(bytes);
             definitions.font_data.insert(name.to_owned(), data.into());
         }
         chain.insert(0, "LiterataText".to_owned());
-        let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
         let strong = definitions.families.entry(strong).or_default();
         strong.insert(0, "LiterataStrong".to_owned());
+        emphasis.insert(0, LITERATA_ITALIC.to_owned());
+        strong_emphasis.insert(0, "LiterataStrongItalic".to_owned());
+    }
+    // Registered always, as egui panics on an unknown family.
+    for (name, chain) in [
+        (EMPHASIS_FONT_FAMILY, emphasis),
+        (STRONG_EMPHASIS_FONT_FAMILY, strong_emphasis),
+    ] {
+        definitions
+            .families
+            .insert(FontFamily::Name(name.into()), chain);
     }
     definitions
         .families
@@ -1460,6 +1499,11 @@ mod tests {
         assert_eq!(folio.families[&headings][0], "LiterataHeadings");
         assert_eq!(folio.families[&strong][0], "LiterataStrong");
         assert_eq!(folio.families[&reading][0], "LiterataText");
+        let emphasis = FontFamily::Name(EMPHASIS_FONT_FAMILY.into());
+        assert_eq!(folio.families[&emphasis][0], LITERATA_ITALIC);
+        let strong_emphasis = FontFamily::Name(STRONG_EMPHASIS_FONT_FAMILY.into());
+        assert_eq!(folio.families[&strong_emphasis][0], "LiterataStrongItalic");
+        assert_eq!(slate.families[&strong_emphasis], slate.families[&strong]);
         // The interface keeps its own face.
         assert_ne!(folio.families[&FontFamily::Proportional][0], "LiterataText");
         let folio_github = fonts(Look::Folio, FontPreset::Github);

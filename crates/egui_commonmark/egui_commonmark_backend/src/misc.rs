@@ -72,6 +72,13 @@ pub struct CommonMarkOptions<'f> {
     /// Draw headings in [`HEADING_FONT_FAMILY`]. Off by default; the app must
     /// register that family in egui first, as for `use_strong_font_family`.
     pub use_heading_font_family: bool,
+    /// Draw emphasis in [`EMPHASIS_FONT_FAMILY`] and
+    /// [`STRONG_EMPHASIS_FONT_FAMILY`], real italics, instead of slanting the
+    /// text's own face. Off by default; the app must register both first.
+    pub use_emphasis_font_family: bool,
+    /// Draw tables with a line under each row and nothing else: no frame, no
+    /// fill, no lines between columns. Off by default.
+    pub table_lines_only: bool,
     /// Measure a large document over several frames in `show_scrollable`
     /// instead of all in the first one (devlog 103). Off by default.
     pub progressive_measure: bool,
@@ -163,6 +170,8 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("typography", &self.typography)
             .field("use_strong_font_family", &self.use_strong_font_family)
             .field("use_heading_font_family", &self.use_heading_font_family)
+            .field("use_emphasis_font_family", &self.use_emphasis_font_family)
+            .field("table_lines_only", &self.table_lines_only)
             .field("progressive_measure", &self.progressive_measure)
             .field(
                 "progressive_measure_blocks",
@@ -206,6 +215,8 @@ impl Default for CommonMarkOptions<'_> {
             typography: TypographyConfig::default(),
             use_strong_font_family: false,
             use_heading_font_family: false,
+            use_emphasis_font_family: false,
+            table_lines_only: false,
             progressive_measure: false,
             progressive_measure_blocks: None,
             render_frontmatter: false,
@@ -260,6 +271,28 @@ pub const STRONG_FONT_FAMILY: &str = "MarkdownStrong";
 
 /// Font family name used for headings when the app registers one.
 pub const HEADING_FONT_FAMILY: &str = "MarkdownHeading";
+
+/// Font family names used for emphasis, and for strong emphasis, when the app
+/// registers italic faces.
+pub const EMPHASIS_FONT_FAMILY: &str = "MarkdownEmphasis";
+pub const STRONG_EMPHASIS_FONT_FAMILY: &str = "MarkdownStrongEmphasis";
+
+/// The named family of prose set like this, `None` for the body font's own.
+pub fn prose_font_family(
+    strong: bool,
+    emphasis: bool,
+    options: &CommonMarkOptions,
+) -> Option<&'static str> {
+    match (
+        strong && options.use_strong_font_family,
+        emphasis && options.use_emphasis_font_family,
+    ) {
+        (true, true) => Some(STRONG_EMPHASIS_FONT_FAMILY),
+        (false, true) => Some(EMPHASIS_FONT_FAMILY),
+        (true, false) => Some(STRONG_FONT_FAMILY),
+        (false, false) => None,
+    }
+}
 
 /// Prefix of [`header_position_key`].
 const HEADER_POSITION_PREFIX: &str = "heading-source:";
@@ -352,6 +385,7 @@ impl Style {
             text,
             Some(&options.typography),
             options.use_strong_font_family,
+            options.use_emphasis_font_family,
         );
         // A heading in the app's heading face, `**strong**` words included;
         // code in it stays monospace.
@@ -392,7 +426,7 @@ impl Style {
     ) -> RichText {
         // Public low-level helper remains safe by default for library users
         // who did not register md-viewer's named strong font family.
-        self.to_richtext_internal(ui, text, typography, false)
+        self.to_richtext_internal(ui, text, typography, false, false)
     }
 
     fn to_richtext_internal(
@@ -401,6 +435,7 @@ impl Style {
         text: &str,
         typography: Option<&TypographyConfig>,
         use_strong_font_family: bool,
+        use_emphasis_font_family: bool,
     ) -> RichText {
         let mut rich_text = RichText::new(text);
 
@@ -474,8 +509,19 @@ impl Style {
         }
 
         if self.emphasis {
-            // FIXME: Might want to add some space between the next text
-            rich_text = rich_text.italics();
+            if use_emphasis_font_family && !self.code && self.heading.is_none() {
+                let family = if self.strong && use_strong_font_family {
+                    STRONG_EMPHASIS_FONT_FAMILY
+                } else {
+                    EMPHASIS_FONT_FAMILY
+                };
+                rich_text = rich_text.font(egui::FontId::new(
+                    selected_font_size,
+                    egui::FontFamily::Name(family.into()),
+                ));
+            } else {
+                rich_text = rich_text.italics();
+            }
         }
 
         if self.strikethrough {

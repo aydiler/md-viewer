@@ -12,6 +12,8 @@ All notable changes to markdown-viewer will be documented in this file.
 - **Settings in one window** (View → Settings…, Ctrl+,): theme and colors, page width, fonts and formulas, code blocks, and how files open. The View menu keeps what changes from day to day. The Colors and Fonts dialogs are part of it.
 - "Linked from" shows only when a note links to the document, and leaves the outline its room otherwise.
 - **A new look, Folio** (View → Theme): the page is a sheet with round corners in a warm frame, set in the book face Literata, with blue links. In light and dark. A font you picked yourself stays.
+- **Tables and italics in Folio.** Tables have a fine line under each row instead of a frame around every cell, and italic text is set in Literata's own italic instead of slanted letters.
+- Table cells that wrap follow their column's `:---:` or `---:` alignment in every row; they stayed at the left. The heads of HTML tables are bold like those of Markdown tables.
 - **A calmer page.** The page is a surface of its own, lighter than the bars and panels around it, in every look. Quotes, notes, formulas and code in lists keep the same distance from the text as everything else, and the smallest heading is quieter.
 - **Page width: Normal, Wide or Full** (View → Page Width; Ctrl+Shift+W goes through them). Wide is for large screens, where full lines are too long to read. It replaces Full Width; who had that on keeps Full.
 - **Reading mode (F9)** hides everything but the page. F9 or Esc brings it back.

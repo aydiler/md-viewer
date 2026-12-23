@@ -102,7 +102,8 @@ pub use egui_commonmark_backend_extended::misc::{
 };
 pub use egui_commonmark_backend_extended::misc::{
     footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
-    ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_FONT_FAMILY,
+    ImageGallery, LinkPreview, EMPHASIS_FONT_FAMILY, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY,
+    STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
     front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,
@@ -330,6 +331,19 @@ impl<'f> CommonMarkViewer<'f> {
     /// emit an unregistered font family for `**strong**` spans.
     pub fn use_strong_font_family(mut self, enabled: bool) -> Self {
         self.options.use_strong_font_family = enabled;
+        self
+    }
+
+    /// Draw emphasis in the italic faces registered as `EMPHASIS_FONT_FAMILY`
+    /// and `STRONG_EMPHASIS_FONT_FAMILY` instead of slanting the text.
+    pub fn use_emphasis_font_family(mut self, enable: bool) -> Self {
+        self.options.use_emphasis_font_family = enable;
+        self
+    }
+
+    /// Draw tables with a line under each row and nothing else.
+    pub fn table_lines_only(mut self, enable: bool) -> Self {
+        self.options.table_lines_only = enable;
         self
     }
 

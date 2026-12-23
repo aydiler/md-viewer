@@ -12385,6 +12385,8 @@ impl MarkdownApp {
                             .indentation_spaces(2)
                             .use_strong_font_family(true)
                             .use_heading_font_family(true)
+                            .use_emphasis_font_family(system_fonts::has_italics(ui.ctx()))
+                            .table_lines_only(folio)
                             // Large documents: lay out the first screens in the
                             // first frame and measure the rest over the next
                             // frames, instead of all of it before the first

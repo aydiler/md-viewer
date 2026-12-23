@@ -426,6 +426,51 @@ fn rtl_table_cell_aligns_its_text_right() {
     }
 }
 
+/// A cell that wraps aligns each of its rows as its column says, whatever
+/// inline text it holds, and lines up with the cells of one row (md-viewer
+/// devlog 253).
+#[test]
+fn wrapped_table_cells_follow_their_columns_alignment() {
+    let long = "long words that have to **wrap over** some rows of `the column` here ".repeat(5);
+    let doc = format!(
+        "{ENGLISH}\n\n| Head | Middle | Right |\n|---|:---:|---:|\n\
+         | a | one | two |\n| b | centred {long} | flush {long} |\n\
+         | c | [link](https://example.com) {long} | end |\n"
+    );
+    for (pass, painted) in ["bootstrap", "slice"].iter().zip(render(&doc)) {
+        let row_edges = |cell: &Painted| -> Vec<(f32, f32)> {
+            let rows = cell.galley.rows.iter();
+            rows.map(|row| {
+                // The space a row wraps at hangs over its end.
+                let ink = row.glyphs.iter().filter(|glyph| glyph.chr != ' ');
+                let (left, right) = ink.fold((f32::MAX, f32::MIN), |(left, right), glyph| {
+                    let x = cell.pos.x + row.pos.x + glyph.pos.x;
+                    (left.min(x), right.max(x + glyph.advance_width))
+                });
+                (left, right)
+            })
+            .collect()
+        };
+        let (left, right) = row_edges(find(&painted, "one"))[0];
+        let middle = (left + right) / 2.0;
+        let centred = row_edges(find(&painted, "centred"));
+        assert!(centred.len() > 2, "{pass}: the cell does not wrap");
+        for (left, right) in centred {
+            let off = (left + right) / 2.0 - middle;
+            assert!(off.abs() < 1.5, "{pass}: a centred row is {off} off");
+        }
+        let edge = row_edges(find(&painted, "two"))[0].1;
+        let flush = row_edges(find(&painted, "flush"));
+        assert!(flush.len() > 2, "{pass}: the cell does not wrap");
+        for (_, right) in flush {
+            assert!(
+                (right - edge).abs() < 1.5,
+                "{pass}: a row ends at {right}, the column at {edge}"
+            );
+        }
+    }
+}
+
 /// Square rectangles of checkbox size: the boxes of task-list checkboxes.
 fn checkboxes(ctx: &Context, cache: &mut CommonMarkCache, markdown: &str) -> Vec<Rect> {
     fn walk(shape: &Shape, out: &mut Vec<Rect>) {

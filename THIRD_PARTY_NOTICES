@@ -188,9 +188,10 @@ The font is redistributed under the SIL Open Font License, Version 1.1:
 Literata (subset)
 -----------------
 
-md-viewer embeds `assets/fonts/Literata-Text.ttf`, `Literata-Strong.ttf` and
-`Literata-Headings.ttf`, Latin, Greek and Cyrillic subsets of Literata at
-weights 400, 680 and 600, in its binary as the document font of the Folio look.
+md-viewer embeds `assets/fonts/Literata-Text.ttf`, `Literata-Strong.ttf`,
+`Literata-Headings.ttf`, `Literata-Italic.ttf` and `Literata-StrongItalic.ttf`,
+Latin, Greek and Cyrillic subsets of Literata at weights 400, 680, 600, 400 and
+680, in its binary as the document font of the Folio look.
 
 Source: https://github.com/google/fonts/tree/main/ofl/literata
 

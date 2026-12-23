@@ -678,6 +678,9 @@ struct RtlBlock {
     /// The stripe egui_extras paints under a table cell's row, if any: a
     /// formula's patch repeats it over the page background (devlog 140).
     stripe: Option<egui::Color32>,
+    /// Where the rows go, if not to the right edge as right-to-left text
+    /// does: a wrapped table cell's own alignment (devlog 253).
+    align: Option<egui::Align>,
 }
 
 impl RtlBlock {
@@ -1041,8 +1044,11 @@ fn render_rtl_block(
         links,
         math,
         stripe,
+        align,
         ..
     } = block;
+    let aligned = align.is_some();
+    let align = align.unwrap_or(egui::Align::RIGHT);
     if texts.is_empty() && links.is_empty() && math.is_empty() {
         return None;
     }
@@ -1189,7 +1195,20 @@ fn render_rtl_block(
     }
 
     job.wrap.max_width = width;
-    job.halign = egui::Align::RIGHT;
+    job.halign = align;
+    // Code in an aligned cell gets the chip it has in the other cells.
+    let mut chips: Vec<Range<usize>> = Vec::new();
+    if aligned {
+        let code = ui.visuals().code_bg_color;
+        for section in &mut job.sections {
+            let mono = section.format.font_id.family == egui::FontFamily::Monospace;
+            if mono && section.format.background == code {
+                section.format.background = egui::Color32::TRANSPARENT;
+                chips.push(section.byte_range.start.into()..section.byte_range.end.into());
+            }
+        }
+    }
+    let under = (!chips.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
 
     let rect =
@@ -1198,7 +1217,7 @@ fn render_rtl_block(
         .scope_builder(
             egui::UiBuilder::new()
                 .max_rect(rect)
-                .layout(egui::Layout::top_down(egui::Align::Max)),
+                .layout(egui::Layout::top_down(align)),
             |ui| {
                 ui.set_min_width(width);
                 ui.add(egui::Label::new(galley.clone()))
@@ -1206,8 +1225,34 @@ fn render_rtl_block(
         )
         .inner;
 
-    // The label placed the galley's origin at its right edge (Align::RIGHT).
-    let galley_pos = response.rect.right_top();
+    // The label placed the galley's origin at the edge or middle it is
+    // aligned to.
+    let galley_pos = aligned_origin(&galley, response.rect);
+    if let Some(under) = under {
+        let color = ui.visuals().code_bg_color;
+        let shapes = chips
+            .iter()
+            .flat_map(|bytes| letter_rects(&galley, bytes))
+            .map(|(row, x)| {
+                let row = &galley.rows[row];
+                let (top, bottom) = row
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| x.contains(row.pos.x + glyph.pos.x + 0.5))
+                    .map(|glyph| (glyph.pos.y - glyph.font_ascent, glyph.font_height))
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), at| {
+                        (top.min(at.0), bottom.max(at.0 + at.1))
+                    });
+                let rect = egui::Rect::from_x_y_ranges(
+                    x.expand(2.0),
+                    row.pos.y + top..=row.pos.y + bottom,
+                );
+                let rect = rect.translate(galley_pos.to_vec2());
+                egui::Shape::rect_filled(rect, CODE_CHIP_RADIUS, color)
+            })
+            .collect();
+        ui.painter().set(under, egui::Shape::Vec(shapes));
+    }
     if !slots.is_empty() {
         paint_rtl_math(ui, cache, options, &galley, galley_pos, slots, stripe);
     }
@@ -1420,8 +1465,9 @@ fn cell_visual_lines(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     ui: &Ui,
     column_width: f32,
+    options: &CommonMarkOptions,
 ) -> usize {
-    cell_visual_lines_with(cell, ui, column_width, true)
+    cell_visual_lines_with(cell, ui, column_width, options, true)
 }
 
 /// `cell_visual_lines`, with the row replay switchable so a test can compare
@@ -1430,13 +1476,17 @@ fn cell_visual_lines_with(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     ui: &Ui,
     column_width: f32,
+    options: &CommonMarkOptions,
     allow_replay: bool,
 ) -> usize {
     // `RichText::code().size(selected_font_size)` renders code with the body
     // size and monospace family, not with the (usually smaller) Monospace text
     // style. Keep measurement on that exact font-size path.
     let body_font = egui::TextStyle::Body.resolve(ui.style());
-    let code_font = egui::FontId::new(body_font.size, egui::FontFamily::Monospace);
+    let code_size = body_font.size * options.inline_code_scale;
+    let code_font = egui::FontId::new(code_size, egui::FontFamily::Monospace);
+    // Strong and emphasized pieces in the faces they are drawn in.
+    let (mut strong, mut emphasis) = (false, false);
     let wrap_width = (column_width - TABLE_CELL_INSET).max(1.0);
     let item_spacing = ui.spacing().item_spacing.x;
     let mut remaining_width = wrap_width;
@@ -1480,11 +1530,22 @@ fn cell_visual_lines_with(
 
     for (event, _) in cell {
         match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => strong = true,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Strong) => strong = false,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => emphasis = true,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Emphasis) => emphasis = false,
             pulldown_cmark::Event::Text(text)
             | pulldown_cmark::Event::InlineHtml(text)
             | pulldown_cmark::Event::Html(text)
             | pulldown_cmark::Event::FootnoteReference(text) => {
-                add_label(text, &body_font, &mut remaining_width, &mut completed_lines);
+                let named = egui_commonmark_backend_extended::misc::prose_font_family(
+                    strong, emphasis, options,
+                );
+                let family = named.map_or(body_font.family.clone(), |name| {
+                    egui::FontFamily::Name(name.into())
+                });
+                let font = egui::FontId::new(body_font.size, family);
+                add_label(text, &font, &mut remaining_width, &mut completed_lines);
             }
             pulldown_cmark::Event::Code(code) => {
                 let segments = inline_code_wrap_segments(code);
@@ -1642,48 +1703,73 @@ fn strong_factor(
     }
 }
 
-/// The room left of a cell's text for its column's alignment. A text that
-/// wraps stays at the left.
-fn cell_indent(
+/// How a cell's text follows its column's alignment.
+#[derive(Debug, PartialEq)]
+enum CellPlace {
+    /// From the left, after this much room.
+    After(f32),
+    /// It wraps: each row is aligned by itself.
+    Rows(egui::Align),
+}
+
+/// Where a cell's text goes for its column's alignment. A cell that wraps and
+/// holds a link, a formula or a picture stays at the left.
+fn cell_place(
     ui: &Ui,
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     alignment: Option<&pulldown_cmark::Alignment>,
     column_width: f32,
     options: &CommonMarkOptions,
-) -> f32 {
+) -> CellPlace {
     use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+    let start = CellPlace::After(0.0);
     let share = match alignment {
         Some(Alignment::Center) => 0.5,
         Some(Alignment::Right) => 1.0,
-        _ => return 0.0,
+        _ => return start,
     };
     let body = egui::TextStyle::Body.resolve(ui.style());
     let code_size = body.size * options.inline_code_scale;
-    let (mut strong, mut width) = (false, 0.0);
+    let (mut strong, mut emphasis, mut link) = (false, false, false);
+    let mut width = 0.0;
     for (event, _) in cell {
         let (text, family) = match event {
             Event::Start(Tag::Strong) => {
-                strong = options.use_strong_font_family;
+                strong = true;
                 continue;
             }
             Event::End(TagEnd::Strong) => {
                 strong = false;
                 continue;
             }
-            Event::Start(Tag::Image { .. }) => return 0.0,
+            Event::Start(Tag::Emphasis) => {
+                emphasis = true;
+                continue;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                emphasis = false;
+                continue;
+            }
+            Event::Start(Tag::Link { .. }) => {
+                link = true;
+                continue;
+            }
+            Event::Start(Tag::Image { .. }) => return start,
             Event::Start(_) | Event::End(_) => continue,
             Event::InlineHtml(tag) if is_hidden_tag(tag) && !is_html_img(event) => continue,
-            Event::Text(text) if strong => (
-                text,
-                egui::FontFamily::Name(
-                    egui_commonmark_backend_extended::misc::STRONG_FONT_FAMILY.into(),
-                ),
-            ),
-            Event::Text(text) => (text, body.family.clone()),
+            Event::Text(text) => {
+                let named = egui_commonmark_backend_extended::misc::prose_font_family(
+                    strong, emphasis, options,
+                );
+                let family = named.map_or(body.family.clone(), |name| {
+                    egui::FontFamily::Name(name.into())
+                });
+                (text, family)
+            }
             Event::Code(text) if text.chars().count() <= INLINE_CODE_SEGMENT_CHARS => {
                 (text, egui::FontFamily::Monospace)
             }
-            _ => return 0.0,
+            _ => return start,
         };
         let size = if family == egui::FontFamily::Monospace {
             code_size
@@ -1696,8 +1782,16 @@ fn cell_indent(
             .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
         width += galley.size().x + ui.spacing().item_spacing.x;
     }
-    // A point for the rounding of positions.
-    ((column_width - width - 1.0) * share).max(0.0).floor()
+    // A little for the rounding of positions.
+    let room = column_width - width - 0.25;
+    if room >= 0.0 || link {
+        return CellPlace::After((room * share).max(0.0));
+    }
+    CellPlace::Rows(if share < 1.0 {
+        egui::Align::Center
+    } else {
+        egui::Align::RIGHT
+    })
 }
 
 /// The table whose events come next in `events` (its `Start(Table)` already
@@ -2003,6 +2097,39 @@ fn code_chip_rects(galley: &egui::Galley, pad: f32) -> impl Iterator<Item = egui
     })
 }
 
+/// Where a galley with this alignment, laid out in `rect`, has its origin.
+fn aligned_origin(galley: &egui::Galley, rect: egui::Rect) -> Pos2 {
+    match galley.job.halign {
+        egui::Align::Min => rect.left_top(),
+        egui::Align::Center => rect.center_top(),
+        egui::Align::Max => rect.right_top(),
+    }
+}
+
+/// Where the letters at `bytes` of the galley's text are: a row and the
+/// stretch of it, relative to the galley.
+fn letter_rects(galley: &egui::Galley, bytes: &Range<usize>) -> Vec<(usize, egui::Rangef)> {
+    let text = galley.text();
+    let letters = |at: usize| {
+        let before = text.char_indices().take_while(|(byte, _)| *byte < at);
+        before.count()
+    };
+    let (from, to) = (letters(bytes.start), letters(bytes.end));
+    let mut index = 0;
+    let mut found = Vec::new();
+    for (number, row) in galley.rows.iter().enumerate() {
+        let length: usize = row.char_count_excluding_newline().into();
+        let (first, last) = (from.max(index), to.min(index + length));
+        if first < last {
+            let x = |at: usize| row.pos.x + row.x_offset((at - index).into());
+            let (left, right) = (x(first), x(last));
+            found.push((number, egui::Rangef::new(left.min(right), left.max(right))));
+        }
+        index += usize::from(row.char_count_including_newline());
+    }
+    found
+}
+
 /// Tint the letters of a painted label that `marks` cover, if each of its
 /// letters is one of `source`; without a source, all of them.
 fn tint_notes(
@@ -2012,9 +2139,21 @@ fn tint_notes(
     galley: &egui::Galley,
     source: Option<&Range<usize>>,
 ) {
-    let text = galley.text();
-    let source = source.cloned().unwrap_or(0..text.len());
-    if marks.is_empty() || source.len() != text.len() {
+    let whole = 0..galley.text().len();
+    let source = source.cloned().unwrap_or(whole.clone());
+    tint_piece(ui, marks, pos, galley, &whole, &source);
+}
+
+/// [`tint_notes`] for the piece at `bytes` of the label's text.
+fn tint_piece(
+    ui: &Ui,
+    marks: &[Range<usize>],
+    pos: Pos2,
+    galley: &egui::Galley,
+    bytes: &Range<usize>,
+    source: &Range<usize>,
+) {
+    if marks.is_empty() || source.len() != bytes.len() {
         return;
     }
     let color = ui.visuals().hyperlink_color.gamma_multiply(0.22);
@@ -2023,26 +2162,12 @@ fn tint_notes(
         if from >= to {
             continue;
         }
-        let letters = |at: usize| {
-            let before = text.char_indices().take_while(|(byte, _)| *byte < at);
-            before.count()
-        };
-        let (from, to) = (letters(from - source.start), letters(to - source.start));
-        let mut index = 0;
-        for row in &galley.rows {
-            let length: usize = row.char_count_excluding_newline().into();
-            let (first, last) = (from.max(index), to.min(index + length));
-            if first < last {
-                let x = |at: usize| pos.x + row.pos.x + row.x_offset((at - index).into());
-                let (left, right) = (x(first), x(last));
-                let top = pos.y + row.pos.y;
-                let rect = egui::Rect::from_x_y_ranges(
-                    left.min(right)..=left.max(right),
-                    top..=top + row.size.y,
-                );
-                ui.painter().rect_filled(rect, 2.0, color);
-            }
-            index += usize::from(row.char_count_including_newline());
+        let start = bytes.start + (from - source.start);
+        for (row, x) in letter_rects(galley, &(start..start + (to - from))) {
+            let row = &galley.rows[row];
+            let rect = egui::Rect::from_x_y_ranges(x, row.pos.y..=row.pos.y + row.size.y);
+            let rect = rect.translate(pos.to_vec2());
+            ui.painter().rect_filled(rect, 2.0, color);
         }
     }
 }
@@ -2361,8 +2486,9 @@ fn bounded_table_cell_height(
     bounds: &mut TableWidthBounds,
 ) -> f32 {
     TABLE_CELLS_MEASURED.with(|count| count.set(count.get() + 1));
-    let column_width = column_width / strong_factor(cell, options);
-    if one_line_cell(cell, ui, column_width, bounds) {
+    // The bounds are those of body text, and strong text is wider.
+    let narrowed = column_width / strong_factor(cell, options);
+    if one_line_cell(cell, ui, narrowed, bounds) {
         // What `wrapped_text_height` (one row) and `cell_visual_lines` (one
         // row, plus the item spacing) give such a cell; it has no formula
         // or image to add.
@@ -2371,7 +2497,7 @@ fn bounded_table_cell_height(
     count_table_text_shaped();
     let text = markdown_cell_text(cell);
     let mut height = wrapped_text_height(ui, &text, column_width, line_height).max(
-        line_height * cell_visual_lines(cell, ui, column_width) as f32
+        line_height * cell_visual_lines(cell, ui, column_width, options) as f32
             + ui.spacing().item_spacing.y,
     );
     let has_visible_text = cell.iter().any(|(event, _)| {
@@ -4512,15 +4638,29 @@ fn cached_height_aware_widths(
 /// The outline around a table. Its margins are half the item spacing, so the
 /// lines between rows and columns, drawn in the middle of that spacing, meet
 /// it.
-fn table_frame_style(ui: &Ui) -> egui::Frame {
+fn table_frame_style(ui: &Ui, lines_only: bool) -> egui::Frame {
     let spacing = ui.spacing().item_spacing;
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(
-            (spacing.x * 0.5).round() as i8,
-            (spacing.y * 0.5).round() as i8,
-        ))
+    let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(
+        (spacing.x * 0.5).round() as i8,
+        (spacing.y * 0.5).round() as i8,
+    ));
+    if lines_only {
+        return frame;
+    }
+    frame
         .corner_radius(TABLE_CORNER_RADIUS)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+}
+
+/// Hide the lines between a table's columns, which egui_extras draws in the
+/// ui's own line style; one still shows under the pointer, to drag it.
+/// Returns the style for the lines between rows.
+fn table_line_style(ui: &mut Ui, lines_only: bool) -> egui::Stroke {
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    if lines_only {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+    }
+    line
 }
 
 const TABLE_CORNER_RADIUS: u8 = 6;
@@ -4535,13 +4675,14 @@ fn paint_table_grid(
     body: egui::Rect,
     heights: &[f32],
     header_rows: usize,
+    line: egui::Stroke,
+    lines_only: bool,
 ) {
     if !ui.is_visible() {
         return;
     }
     let spacing = ui.spacing().item_spacing;
     let visuals = ui.visuals();
-    let line = visuals.widgets.noninteractive.bg_stroke;
     let outer = body.expand2(egui::vec2(
         (spacing.x * 0.5).round(),
         (spacing.y * 0.5).round(),
@@ -4550,7 +4691,8 @@ fn paint_table_grid(
     let tops = table_row_tops(body.top(), heights, spacing.y);
     let row_bottom = |row: usize| tops[row] + heights[row] + spacing.y * 0.5;
     let mut shapes = Vec::new();
-    if let Some(last) = header_rows.min(heights.len()).checked_sub(1) {
+    let last_header = header_rows.min(heights.len()).checked_sub(1);
+    if let Some(last) = last_header.filter(|_| !lines_only) {
         let bottom = if last + 1 == heights.len() {
             outer.bottom()
         } else {
@@ -4570,12 +4712,21 @@ fn paint_table_grid(
             ));
         }
     }
-    for row in 0..heights.len().saturating_sub(1) {
+    let lines = heights.len() - usize::from(!lines_only && !heights.is_empty());
+    for row in 0..lines {
         let y = row_bottom(row);
         if y > clip.bottom() {
             break;
         }
         if y >= clip.top() {
+            // Alone, without a frame, the lines need to be a little stronger,
+            // and the head's, which has no fill, the strongest.
+            let color = match lines_only {
+                true if Some(row) == last_header => visuals.weak_text_color(),
+                true => line.color.lerp_to_gamma(visuals.text_color(), 0.12),
+                false => line.color,
+            };
+            let line = egui::Stroke::new(line.width, color);
             shapes.push(egui::Shape::hline(outer.x_range(), y, line));
         }
     }
@@ -4587,8 +4738,9 @@ fn framed_table_widths(
     desired: &[f32],
     minimums: &[f32],
     table_bound: f32,
+    lines_only: bool,
 ) -> (egui::Frame, Vec<f32>, f32) {
-    let frame = table_frame_style(ui);
+    let frame = table_frame_style(ui, lines_only);
     let column_space = ui.spacing().item_spacing.x * desired.len().saturating_sub(1) as f32;
     let frame_width = frame.total_margin().sum().x;
     let column_budget = (table_bound - frame_width - column_space).max(0.0);
@@ -8579,8 +8731,13 @@ impl CommonMarkViewerInternal {
                     .get_or_insert_with(|| markdown_table_digest(table_rows)),
                 None => markdown_table_digest(table_rows),
             };
-            let (table_frame, baseline_widths, visible_column_budget) =
-                framed_table_widths(ui, &desired_widths, &minimum_widths, table_bound);
+            let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
+                ui,
+                &desired_widths,
+                &minimum_widths,
+                table_bound,
+                options.table_lines_only,
+            );
             let layout_key = table_layout_key(
                 ui,
                 &desired_widths,
@@ -8716,7 +8873,7 @@ impl CommonMarkViewerInternal {
                         .collect()
                 },
             );
-            let group_frame = table_frame_style(ui);
+            let group_frame = table_frame_style(ui, options.table_lines_only);
             let reserved_height = reserved_row_heights.iter().sum::<f32>()
                 + ui.spacing().item_spacing.y * reserved_row_heights.len().saturating_sub(1) as f32
                 + f32::from(group_frame.inner_margin.top)
@@ -8740,6 +8897,8 @@ impl CommonMarkViewerInternal {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 table_frame.show(ui, |ui| {
+ let lines_only = options.table_lines_only;
+ let line = table_line_style(ui, lines_only);
                                     let under = ui.painter().add(egui::Shape::Noop);
  let body_min = ui.cursor().min;
                                     let mut row_heights = Vec::new();
@@ -8875,7 +9034,7 @@ impl CommonMarkViewerInternal {
                                             let row = &table_rows[row_ui.index()];
                                             // Only the header row is filled
                                             // (`paint_table_grid`).
-                                            let striped_row = row_ui.index() == 0;
+                                            let striped_row = row_ui.index() == 0 && !lines_only;
                                                                                                 for (column, col) in row.iter().enumerate() {
 
                                                     row_ui.col(|ui| {
@@ -8914,12 +9073,22 @@ impl CommonMarkViewerInternal {
                                                                         ..RtlBlock::default()
                                                                     });
                                                                 }
-                                                                                                                                let indent = if rtl {
-                                                                    0.0
-                                                                } else {
-                                                                    let alignment = self.table_alignments.get(column);
-                                                                    cell_indent(ui, col, alignment, col_w, options)
-                                                                };
+                                                                                                                                let place = if rtl {
+    CellPlace::After(0.0)
+} else {
+    let alignment = self.table_alignments.get(column);
+    cell_place(ui, col, alignment, col_w, options)
+};
+let indent = match place {
+    CellPlace::After(room) => room,
+    CellPlace::Rows(align) => {
+        self.rtl_paragraph = Some(RtlBlock {
+            align: Some(align),
+            ..RtlBlock::default()
+        });
+        0.0
+    }
+};
                                                                 ui.horizontal_wrapped(|ui| {
                                                                     if indent > 0.0 {
                                                                         ui.add_space(indent);
@@ -8959,11 +9128,19 @@ impl CommonMarkViewerInternal {
                                                                         // The width the cell's labels wrap at.
                                                                         let cell_right =
                                                                             ui.cursor().left() + col_w;
-                                                                        render_rtl_block(
+                                                                        let placed = render_rtl_block(
                                                                             ui, cache, block,
                                                                             cell_right, col_w,
                                                                             options,
                                                                         );
+if let Some((galley, rect, pieces)) = placed {
+    let pos = aligned_origin(&galley, rect);
+    for (bytes, source) in &pieces {
+        if let Some(source) = source {
+            tint_piece(ui, &self.note_marks, pos, &galley, bytes, source);
+        }
+    }
+}
                                                                     }
                                                                 });
                                                             });
@@ -8972,7 +9149,7 @@ impl CommonMarkViewerInternal {
                                         });
                                     });
                                     let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
-                                    paint_table_grid(ui, under, body, &row_heights, 1);
+                                    paint_table_grid(ui, under, body, &row_heights, 1, line, lines_only);
                                 });
                             });
                         });
@@ -11224,13 +11401,20 @@ impl CommonMarkViewerInternal {
             .map(|row| (true, row.as_slice()))
             .chain(table.rows.iter().map(|row| (false, row.as_slice())))
             .collect();
+        // Heads are measured as body text and drawn strong.
+        let strong = if options.use_strong_font_family {
+            STRONG_WIDTH
+        } else {
+            1.0
+        };
+        let head = |is_header: bool| if is_header { strong } else { 1.0 };
         let minimum_widths: Vec<f32> = (0..num_cols)
             .map(|column| {
                 table
                     .header
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| unbreakable_text_width(ui, &cell.text))
+                    .map(|cell| unbreakable_text_width(ui, &cell.text) * strong)
                     .fold(40.0, f32::max)
             })
             .collect();
@@ -11238,13 +11422,18 @@ impl CommonMarkViewerInternal {
             .map(|column| {
                 table_rows
                     .iter()
-                    .filter_map(|(_, row)| row.get(column))
-                    .map(|cell| natural_text_width(ui, &cell.text))
+                    .filter_map(|(header, row)| Some((header, row.get(column)?)))
+                    .map(|(header, cell)| natural_text_width(ui, &cell.text) * head(*header))
                     .fold(40.0, f32::max)
             })
             .collect();
-        let (table_frame, baseline_widths, visible_column_budget) =
-            framed_table_widths(ui, &desired_widths, &minimum_widths, table_bound);
+        let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
+            ui,
+            &desired_widths,
+            &minimum_widths,
+            table_bound,
+            options.table_lines_only,
+        );
         let layout_key = table_layout_key(
             ui,
             &desired_widths,
@@ -11269,7 +11458,7 @@ impl CommonMarkViewerInternal {
             |column, width| {
                 table_rows
                     .iter()
-                    .map(|(_, row)| {
+                    .map(|(header, row)| {
                         row.get(column).map_or(0.0, |cell| match &cell.rich {
                             Some(rich) => html_cell_height(
                                 ui,
@@ -11279,7 +11468,9 @@ impl CommonMarkViewerInternal {
                                 width - TABLE_CELL_INSET,
                                 line_h,
                             ),
-                            None => wrapped_text_height(ui, &cell.text, width, line_h),
+                            None => {
+                                wrapped_text_height(ui, &cell.text, width / head(*header), line_h)
+                            }
                         })
                     })
                     .collect()
@@ -11331,6 +11522,8 @@ impl CommonMarkViewerInternal {
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             table_frame.show(ui, |ui| {
+                                let lines_only = options.table_lines_only;
+                                let line = table_line_style(ui, lines_only);
                                 let under = ui.painter().add(egui::Shape::Noop);
                                 let body_min = ui.cursor().min;
                                 let mut row_heights = Vec::new();
@@ -11362,6 +11555,10 @@ impl CommonMarkViewerInternal {
                                     builder.reset();
                                 }
 
+                                let strong_style = Style {
+                                    strong: true,
+                                    ..self.text_style.clone()
+                                };
                                 let render_cell_strong = |ui: &mut Ui, cell: &str| {
                                     egui::Frame::NONE
                                         .inner_margin(egui::Margin::symmetric(
@@ -11369,7 +11566,10 @@ impl CommonMarkViewerInternal {
                                             TABLE_CELL_PAD_Y,
                                         ))
                                         .show(ui, |ui| {
-                                            ui.strong(cell);
+                                            let style = strong_style.clone();
+                                            ui.label(
+                                                style.to_richtext_with_options(ui, cell, options),
+                                            );
                                         });
                                 };
 
@@ -11379,7 +11579,7 @@ impl CommonMarkViewerInternal {
                                         let measure_ui = body.ui_mut();
                                         table_rows
                                             .iter()
-                                            .map(|(_, row)| {
+                                            .map(|(header, row)| {
                                                 row.iter()
                                                     .enumerate()
                                                     .map(|(column, cell)| {
@@ -11397,7 +11597,9 @@ impl CommonMarkViewerInternal {
                                                                 line_h,
                                                             ),
                                                             None => wrapped_text_height(
-                                                                measure_ui, &cell.text, width,
+                                                                measure_ui,
+                                                                &cell.text,
+                                                                width / head(*header),
                                                                 line_h,
                                                             ),
                                                         }
@@ -11459,7 +11661,15 @@ impl CommonMarkViewerInternal {
                                     });
                                 });
                                 let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
-                                paint_table_grid(ui, under, body, &row_heights, table.header.len());
+                                paint_table_grid(
+                                    ui,
+                                    under,
+                                    body,
+                                    &row_heights,
+                                    table.header.len(),
+                                    line,
+                                    lines_only,
+                                );
                             });
                         });
                     });
@@ -12280,7 +12490,10 @@ pub(crate) mod tests {
                 (Event::Code(second.into()), 69..129),
             ];
 
-            assert_eq!(cell_visual_lines(&cell, ui, 2_000.0), 4);
+            assert_eq!(
+                cell_visual_lines(&cell, ui, 2_000.0, &CommonMarkOptions::default()),
+                4
+            );
         });
     }
 
@@ -12334,7 +12547,10 @@ pub(crate) mod tests {
                 ),
             ];
 
-            assert_eq!(cell_visual_lines(&cell, ui, column_width), 2);
+            assert_eq!(
+                cell_visual_lines(&cell, ui, column_width, &CommonMarkOptions::default()),
+                2
+            );
         });
         let _ = ctx.end_frame();
     }
@@ -12479,13 +12695,56 @@ pub(crate) mod tests {
         });
     }
 
+    /// One strong word made the whole cell count as strong, and its row was
+    /// up to two lines too high (md-viewer devlog 253).
+    #[test]
+    fn a_strong_word_does_not_make_its_whole_cell_wider() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let body = fonts.families[&egui::FontFamily::Proportional].clone();
+        // The body's own face: strong text is then exactly as wide.
+        let family = egui_commonmark_backend_extended::misc::STRONG_FONT_FAMILY;
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(family.into()), body);
+        ctx.set_fonts(fonts);
+        let options = CommonMarkOptions {
+            use_strong_font_family: true,
+            ..Default::default()
+        };
+        let cell = |text: &'static str| {
+            let events = pulldown_cmark::Parser::new(text).into_offset_iter();
+            events.collect::<Vec<_>>()
+        };
+        let words = "words in a cell that wraps over quite a few rows of its column ".repeat(6);
+        let words: &'static str = words.leak();
+        let plain = cell(words);
+        let mixed = cell(format!("**one** {words}").leak());
+        let mixed_plain = cell(format!("one {words}").leak());
+        let mut compared = 0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let cache = CommonMarkCache::default();
+            let height = |cell: &[(pulldown_cmark::Event, Range<usize>)], width: f32| {
+                table_cell_height(cell, 20.0, &cache, ui, width, &options)
+            };
+            for width in [120.0, 160.0, 200.0, 240.0] {
+                assert!(height(&plain, width) > 60.0);
+                let more = height(&mixed, width) - height(&mixed_plain, width);
+                assert!(more.abs() <= 20.0, "{more} too high at {width}");
+                compared += 1;
+            }
+        });
+        output.textures_delta.clear();
+        assert!(compared >= 4);
+    }
+
     #[test]
     fn fitted_columns_leave_room_for_the_visible_table_frame() {
         egui::__run_test_ui(|ui| {
             let table_bound = 360.0;
             let desired = [400.0, 500.0, 600.0];
             let (frame, widths, column_budget) =
-                framed_table_widths(ui, &desired, &[40.0; 3], table_bound);
+                framed_table_widths(ui, &desired, &[40.0; 3], table_bound, false);
             let column_space = ui.spacing().item_spacing.x * desired.len().saturating_sub(1) as f32;
             let visible_width =
                 widths.iter().sum::<f32>() + column_space + frame.total_margin().sum().x;
@@ -13033,8 +13292,20 @@ pub(crate) mod tests {
                 let mut width = 20.0;
                 while width <= 420.0 {
                     assert_eq!(
-                        cell_visual_lines_with(cell, ui, width, true),
-                        cell_visual_lines_with(cell, ui, width, false),
+                        cell_visual_lines_with(
+                            cell,
+                            ui,
+                            width,
+                            &CommonMarkOptions::default(),
+                            true
+                        ),
+                        cell_visual_lines_with(
+                            cell,
+                            ui,
+                            width,
+                            &CommonMarkOptions::default(),
+                            false
+                        ),
                         "cell {cell:?} at column width {width}"
                     );
                     compared += 1;
