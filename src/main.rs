@@ -27,6 +27,7 @@ use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
+mod ai_memory;
 mod backlinks;
 mod block_edit;
 mod bookmarks;
@@ -1180,6 +1181,8 @@ struct PersistedState {
     bookmarks: Option<Vec<bookmarks::BookmarkEntry>>,
     /// Comments per document (devlog 245); `None` in older state.
     comments: Option<Vec<comments::CommentEntry>>,
+    /// The Explorer's AI Memory section is unfolded (devlog 246).
+    ai_memory_open: Option<bool>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -8372,6 +8375,8 @@ struct MarkdownApp {
     bookmarks: bookmarks::BookmarkMemory,
     /// Comments for an AI agent (devlog 245).
     comments: comments::Comments,
+    /// What AI programs read for the Explorer's folder (devlog 246).
+    ai_memory: ai_memory::AiMemory,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -8742,6 +8747,7 @@ impl MarkdownApp {
             editor_text: edit_text::EditorText::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
+            ai_memory: ai_memory::AiMemory::new(persisted.ai_memory_open.unwrap_or(false)),
             comments: comments::Comments::from_saved(
                 persisted.comments.unwrap_or_default(),
                 |path| is_gvfs_path(path) || path.exists(),
@@ -11314,6 +11320,7 @@ impl MarkdownApp {
                                     .then_some(has_children.then_some(!is_collapsed)),
                                 icon: None,
                                 dot: changed.then_some(change_dot),
+                                names_itself: true,
                             }
                             .show(ui);
                             if let Some(chevron) = chevron {
@@ -12701,7 +12708,7 @@ impl MarkdownApp {
             )
             .show(ui, |ui| {
                 // The folder's name and the buttons - OUTSIDE ScrollArea
-                let Some(root) = &self.file_explorer.root else {
+                let Some(root) = self.file_explorer.root.clone() else {
                     self.render_empty_explorer(ui);
                     return;
                 };
@@ -12742,6 +12749,26 @@ impl MarkdownApp {
                     );
                 }
                 ui.add_space(4.0);
+
+                // Before the tree, which fills the rest. Not in an Explorer
+                // too low for both.
+                let version = self.file_explorer.tree_version;
+                self.ai_memory.refresh(ctx, &root, version);
+                let room = ui.available_height();
+                if self.ai_memory.visible() && room > 140.0 {
+                    let active = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
+                    let row_height = explorer_row_height(ui);
+                    let height = self.ai_memory.panel_height() + 8.0;
+                    egui::Panel::bottom("ai_memory")
+                        .resizable(false)
+                        .exact_size(height.min(room - 60.0))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+                        .show(ui, |ui| {
+                            let most = (room * 0.5 - 34.0).max(50.0);
+                            let file = self.ai_memory.show(ui, most, active.as_deref(), row_height);
+                            action.file_to_open = file;
+                        });
+                }
 
                 // Take the tree so its rows can be borrowed while `self`
                 // renders them, then put it back.
@@ -12869,6 +12896,7 @@ impl MarkdownApp {
                     icon: Some(Icon::File),
                     // Open in another tab.
                     dot: (is_open && !is_active).then(|| ui.visuals().weak_text_color()),
+                    names_itself: true,
                 }
                 .show(ui)
                 .row;
@@ -12945,6 +12973,7 @@ impl MarkdownApp {
                     chevron: Some(Some(is_expanded)),
                     icon: Some(Icon::Folder),
                     dot: None,
+                    names_itself: true,
                 }
                 .show(ui);
                 if let Some(chevron) = chevron {
@@ -14764,6 +14793,7 @@ impl eframe::App for MarkdownApp {
             fold_states: Some(self.fold_memory.saved()),
             bookmarks: Some(self.bookmarks.saved()),
             comments: Some(self.comments.saved()),
+            ai_memory_open: Some(self.ai_memory.open),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -15902,6 +15932,28 @@ impl eframe::App for MarkdownApp {
                             ui.ctx().request_repaint();
                             ui.close();
                         }
+                    }
+                                        ui.separator();
+                    let shown = self.show_explorer && !self.explorer_covered();
+                    let memory = ui
+                        .add_enabled(
+                            self.file_explorer.root.is_some(),
+                            egui::Button::new("AI Memory"),
+                        )
+                        .on_hover_text("The files an AI reads before it works in this folder");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → AI Memory",
+                        "button",
+                        &memory,
+                        None,
+                    );
+                    if memory.clicked() {
+                        self.ai_memory.open = !(shown && self.ai_memory.open);
+                        if !shown {
+                            self.toggle_explorer();
+                        }
+                        ui.close();
                     }
                     ui.separator();
                     let has_document = !self.tabs.is_empty();

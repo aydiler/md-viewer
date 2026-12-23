@@ -171,6 +171,44 @@ impl Bench {
         &mut self.app.tabs[0]
     }
 
+    /// Files AI programs read for the folder shown, and a home with more.
+    fn give_ai_files(&mut self) {
+        let folder = self.root.join("documents/spring-launch/notes");
+        let home = self.root.join("home");
+        let name: String = folder
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let learned = home.join(".claude/projects").join(name).join("memory");
+        for (path, text) in [
+            (folder.join("CLAUDE.md"), "# Rules\n\nBe brief. @plan.md\n"),
+            (folder.join("AGENTS.md"), "# Agents\n\nBe brief.\n"),
+            (folder.join(".claude/rules/style.md"), ""),
+            (home.join(".claude/CLAUDE.md"), "Be kind.\n"),
+            (learned.join("MEMORY.md"), &"- A line\n".repeat(201)),
+            (learned.join(format!("{LONG}.md")), "Long.\n"),
+            (learned.join("prices.md"), "Prices are final.\n"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        self.app.ai_memory = crate::ai_memory::AiMemory::new(false);
+        self.app.ai_memory.homes = crate::ai_memory::Homes {
+            home: Some(home.clone()),
+            claude: Some(home.join(".claude")),
+            codex: None,
+        };
+        for _ in 0..100 {
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if self.app.ai_memory.visible() {
+                break;
+            }
+        }
+        self.settle();
+    }
+
     fn tab_path(&mut self) -> PathBuf {
         self.tab().path.clone()
     }
@@ -362,6 +400,28 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.comment("Second", "Third, not second.");
         b.click("Close comments");
         b.spot("1 comment");
+    }),
+    ("ai memory", true, |b| {
+        b.give_ai_files();
+        b.click("AI Memory (8, 2 to check)");
+        b.click("⚠ Learned by Claude (3)");
+        b.spot("⚠ This project (4)");
+        b.spot("Too long: only the first 200 lines are read");
+    }),
+    ("ai memory folded", false, |b| {
+        b.give_ai_files();
+        b.spot("AI Memory (8, 2 to check)");
+    }),
+    ("ai memory file", false, |b| {
+        b.give_ai_files();
+        b.click("AI Memory (8, 2 to check)");
+        b.click("CLAUDE.md");
+        assert!(b.tab_path().ends_with("notes/CLAUDE.md"));
+    }),
+    ("ai memory none", false, |b| {
+        b.app.ai_memory.open = true;
+        b.settle();
+        b.spot("AI Memory (0)");
     }),
     ("comments none", false, |b| {
         b.press(Key::M, Modifiers::CTRL | Modifiers::SHIFT);

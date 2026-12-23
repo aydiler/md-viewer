@@ -731,7 +731,7 @@ impl BacklinksState {
 /// `CollapsingHeader` lays its text out on one line however long it is
 /// (`TextWrapMode::Extend`), and in a narrow outline that widened the whole
 /// section past the panel (devlog 205); a laid-out galley is drawn as is.
-fn header_text(ui: &egui::Ui, text: String) -> egui::WidgetText {
+pub(crate) fn header_text(ui: &egui::Ui, text: String) -> egui::WidgetText {
     let width = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
     let mut job = egui::text::LayoutJob::simple_singleline(
         text,

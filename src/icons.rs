@@ -225,6 +225,8 @@ pub(crate) struct SideRow<'a> {
     pub(crate) icon: Option<Icon>,
     /// A dot after the text.
     pub(crate) dot: Option<Color32>,
+    /// Show a name that is cut off when pointed at.
+    pub(crate) names_itself: bool,
 }
 
 pub(crate) struct SideRowResponse {
@@ -351,7 +353,7 @@ impl SideRow<'_> {
                 paint_focus_ring(ui, response.rect);
             }
         }
-        let row = if elided {
+        let row = if elided && self.names_itself {
             row.on_hover_text(self.text)
         } else {
             row
