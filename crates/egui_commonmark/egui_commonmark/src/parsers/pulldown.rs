@@ -2134,7 +2134,7 @@ fn letter_rects(galley: &egui::Galley, bytes: &Range<usize>) -> Vec<(usize, egui
 /// letters is one of `source`; without a source, all of them.
 fn tint_notes(
     ui: &Ui,
-    marks: &[Range<usize>],
+    marks: &[crate::NoteMark],
     pos: Pos2,
     galley: &egui::Galley,
     source: Option<&Range<usize>>,
@@ -2147,7 +2147,7 @@ fn tint_notes(
 /// [`tint_notes`] for the piece at `bytes` of the label's text.
 fn tint_piece(
     ui: &Ui,
-    marks: &[Range<usize>],
+    marks: &[crate::NoteMark],
     pos: Pos2,
     galley: &egui::Galley,
     bytes: &Range<usize>,
@@ -2156,9 +2156,9 @@ fn tint_piece(
     if marks.is_empty() || source.len() != bytes.len() {
         return;
     }
-    let color = ui.visuals().hyperlink_color.gamma_multiply(0.22);
-    for mark in marks {
-        let (from, to) = (mark.start.max(source.start), mark.end.min(source.end));
+    for crate::NoteMark { range, changed } in marks {
+        let color = note_color(ui, *changed);
+        let (from, to) = (range.start.max(source.start), range.end.min(source.end));
         if from >= to {
             continue;
         }
@@ -2167,8 +2167,31 @@ fn tint_piece(
             let row = &galley.rows[row];
             let rect = egui::Rect::from_x_y_ranges(x, row.pos.y..=row.pos.y + row.size.y);
             let rect = rect.translate(pos.to_vec2());
-            ui.painter().rect_filled(rect, 2.0, color);
+            ui.painter()
+                .rect_filled(rect, 2.0, color.gamma_multiply(0.22));
+            if *changed {
+                let line = egui::Stroke::new(1.5, color);
+                ui.painter().hline(rect.x_range(), rect.bottom(), line);
+            }
         }
+    }
+}
+
+/// The colour of added and changed text.
+fn change_color(ui: &Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(70, 160, 90)
+    } else {
+        egui::Color32::from_rgb(60, 170, 90)
+    }
+}
+
+/// The colour of commented text and its bar.
+fn note_color(ui: &Ui, changed: bool) -> egui::Color32 {
+    if changed {
+        change_color(ui)
+    } else {
+        ui.visuals().hyperlink_color
     }
 }
 
@@ -3836,11 +3859,7 @@ fn paint_change_marks(
         return;
     };
     let dark = ui.visuals().dark_mode;
-    let bar = if dark {
-        egui::Color32::from_rgb(70, 160, 90)
-    } else {
-        egui::Color32::from_rgb(60, 170, 90)
-    };
+    let bar = change_color(ui);
     let removed = if dark {
         egui::Color32::from_rgb(200, 90, 90)
     } else {
@@ -3922,25 +3941,25 @@ fn paint_change_marks(
 /// `marks` touches. `origin` is the screen y of content y 0.
 fn paint_note_marks(
     ui: &Ui,
-    marks: &[Range<usize>],
+    marks: &[crate::NoteMark],
     blocks: &[MeasuredBlock],
     right: f32,
     origin: f32,
 ) {
     let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
-    let color = ui.visuals().hyperlink_color;
     for block in blocks {
         let source = &block.source;
-        if marks
+        let mut touching = marks
             .iter()
-            .any(|mark| mark.start < source.end && mark.end > source.start)
-        {
+            .filter(|mark| mark.range.start < source.end && mark.range.end > source.start);
+        if let Some(first) = touching.next() {
+            let changed = first.changed && touching.all(|mark| mark.changed);
             let bottom = (block.bottom - half_row).max(block.top + half_row);
             let rect = egui::Rect::from_x_y_ranges(
                 right - CHANGE_BAR_WIDTH..=right,
                 origin + block.top..=origin + bottom,
             );
-            ui.painter().rect_filled(rect, 1.0, color);
+            ui.painter().rect_filled(rect, 1.0, note_color(ui, changed));
         }
     }
 }
@@ -5001,7 +5020,7 @@ pub struct CommonMarkViewerInternal {
     /// already or not recorded for this paragraph.
     paragraph_rows: Option<ParagraphRows>,
     /// Text with a comment, tinted where it is painted (devlog 245).
-    note_marks: Vec<Range<usize>>,
+    note_marks: Vec<crate::NoteMark>,
 
     /// Only populated if the html_fn option has been set
     html_block: String,
@@ -10182,11 +10201,16 @@ if let Some((galley, rect, pieces)) = placed {
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
                     let links = std::mem::take(&mut self.current_heading_links);
                     // Its pieces have no source: a comment tints all of them.
-                    let heading_noted = self.current_heading_source_start.is_some_and(|start| {
+                    let heading_noted = self.current_heading_source_start.and_then(|start| {
                         let end = start + self.current_heading_text.len();
-                        self.note_marks
+                        let mark = self
+                            .note_marks
                             .iter()
-                            .any(|mark| mark.start <= end && mark.end > start)
+                            .find(|mark| mark.range.start <= end && mark.range.end > start)?;
+                        Some(crate::NoteMark {
+                            range: 0..usize::MAX,
+                            changed: mark.changed,
+                        })
                     });
                     // The heading's pieces in order, and the text of each, to
                     // keep a word with what follows it (devlog 243).
@@ -10243,8 +10267,8 @@ if let Some((galley, rect, pieces)) = placed {
                                 job.wrap.max_width = max_width.min(ui.available_width());
                                 let (response, pos, galley) =
                                     add_prose_label(ui, job, Some(glue), row);
-                                if heading_noted {
-                                    tint_notes(ui, &[0..usize::MAX], pos, &galley, None);
+                                if let Some(mark) = &heading_noted {
+                                    tint_notes(ui, std::slice::from_ref(mark), pos, &galley, None);
                                 }
                                 note_text_click(ui, &response, pos, &galley, None);
                             }

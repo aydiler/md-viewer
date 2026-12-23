@@ -354,6 +354,9 @@ pub(crate) fn removed(visuals: &egui::Visuals) -> (Color32, Color32) {
     }
 }
 
+/// The line from a comment to its changed text, as the bar beside changes.
+pub(crate) const CHANGED: Color32 = rgb(0x46A05A);
+
 /// The background of text a change added, and of the new words in it.
 pub(crate) fn added(visuals: &egui::Visuals) -> (Color32, Color32) {
     if visuals.dark_mode {

@@ -102,8 +102,8 @@ pub use egui_commonmark_backend_extended::misc::{
 };
 pub use egui_commonmark_backend_extended::misc::{
     footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
-    ImageGallery, LinkPreview, EMPHASIS_FONT_FAMILY, FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY,
-    STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
+    ImageGallery, LinkPreview, NoteMark, EMPHASIS_FONT_FAMILY, FOOTNOTE_PREVIEW_CHARS,
+    HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
     front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,

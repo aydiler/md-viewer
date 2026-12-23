@@ -16,6 +16,8 @@ pub mod html;
 #[doc(hidden)]
 pub mod html_table;
 #[doc(hidden)]
+#[cfg(feature = "mermaid")]
+mod mermaid_theme;
 pub mod misc;
 #[doc(hidden)]
 pub mod pulldown;

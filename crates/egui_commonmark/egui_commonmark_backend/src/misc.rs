@@ -2316,7 +2316,13 @@ fn mermaid_renderer() -> merman::render::HeadlessRenderer {
 #[cfg(feature = "mermaid")]
 pub fn mermaid_svg(source: &str) -> Option<String> {
     let svg = mermaid_renderer().render_svg_sync(source).ok()??;
-    Some(fix_double_escaped_xml_entities(&svg))
+    let svg = fix_double_escaped_xml_entities(&svg);
+    let theme = crate::mermaid_theme::DiagramTheme {
+        accent: egui::Color32::from_rgb(0x1F, 0x62, 0xC7),
+        background: [255; 3],
+        dark: false,
+    };
+    Some(theme.apply(&svg, source))
 }
 
 #[cfg(feature = "mermaid")]
@@ -2355,50 +2361,6 @@ pub fn mermaid_dark_pixel(rgb: [u8; 3], background: [u8; 3]) -> [u8; 3] {
         out[i] = ((bg + (1.0 - bg) * inverted) * 255.0).round() as u8;
     }
     out
-}
-
-/// A diagram's default colours in the hue of the theme's accent (md-viewer
-/// devlog 250): mermaid's own are purple and yellow whatever the page looks
-/// like. Colours the `source` names itself stay. All in the light palette,
-/// which [`mermaid_dark_pixel`] turns dark.
-#[cfg(feature = "mermaid")]
-fn mermaid_in_theme(svg: &str, source: &str, accent: egui::Color32) -> String {
-    let hue = egui::ecolor::Hsva::from(accent);
-    // `amount` of the hue in white, or for a line a dark shade of it.
-    let shade = |saturation: f32, value: f32| {
-        let color = egui::Color32::from(egui::ecolor::Hsva::new(hue.h, saturation, value, 1.0));
-        format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
-    };
-    let strength = hue.s.min(0.8);
-    let replaced = [
-        // Boxes and their edges.
-        ("#ECECFF", shade(strength * 0.08, 0.97)),
-        ("#9370DB", shade(strength * 0.45, 0.52)),
-        // Groups, notes and active parts, and their edges.
-        ("#ffffde", shade(strength * 0.04, 0.985)),
-        ("#fff5ad", shade(strength * 0.18, 0.95)),
-        ("#EDF2AE", shade(strength * 0.18, 0.95)),
-        ("#aaaa33", shade(strength * 0.35, 0.72)),
-        // Behind a line's label.
-        ("rgba(232,232,232,0.8)", "#ffffff".to_owned()),
-        ("rgba(232, 232, 232, 0.8)", "#ffffff".to_owned()),
-        ("rgba(232, 232, 232, 0.5)", "#ffffff".to_owned()),
-    ];
-    let mut svg = svg.to_owned();
-    let source = source.to_ascii_lowercase();
-    for (own, themed) in replaced {
-        if source.contains(&own.to_ascii_lowercase()) {
-            continue;
-        }
-        for own in [
-            own.to_owned(),
-            own.to_ascii_lowercase(),
-            own.to_ascii_uppercase(),
-        ] {
-            svg = svg.replace(&own, &themed);
-        }
-    }
-    svg
 }
 
 #[cfg(feature = "mermaid")]
@@ -2640,7 +2602,12 @@ impl CodeBlock {
                     let svg_string = CodeBlock::sanitize_svg_font_family(&svg_string);
                     let svg_string = CodeBlock::strip_stroke_text(&svg_string);
                     let svg_string = CodeBlock::wrap_fallback_text(&svg_string);
-                    let svg_string = mermaid_in_theme(&svg_string, &content, accent);
+                    let svg_string = crate::mermaid_theme::DiagramTheme {
+                        accent,
+                        background,
+                        dark,
+                    }
+                    .apply(&svg_string, &content);
                     let svg_bytes = svg_string.into_bytes();
 
                     match rasterize_mermaid_svg(&svg_bytes, background, dark) {
@@ -4303,6 +4270,15 @@ fn default_theme(ui: &Ui) -> &str {
     }
 }
 
+/// A part of the text that has a comment ([`CommonMarkCache::set_note_marks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteMark {
+    pub range: std::ops::Range<usize>,
+    /// The text was changed since: coloured as changes are, and underlined
+    /// (md-viewer devlog 257).
+    pub changed: bool,
+}
+
 /// A cache used for storing content such as images.
 pub struct CommonMarkCache {
     // Everything stored in `CommonMarkCache` must take into account that
@@ -4398,7 +4374,7 @@ pub struct CommonMarkCache {
     /// The mark being looked at; the others step back.
     active_change: Option<std::ops::Range<usize>>,
     /// Text the reader commented on.
-    note_marks: Vec<std::ops::Range<usize>>,
+    note_marks: Vec<NoteMark>,
     /// Whether bars mark them too, beside the colour of their text.
     no_note_bars: bool,
     /// Links show no tooltip and no preview.
@@ -5127,8 +5103,8 @@ impl CommonMarkCache {
 
     /// Mark the parts of the text that have a comment (md-viewer devlog 245):
     /// a scrollable viewer paints a bar right of each measured block one
-    /// overlaps, in the link colour.
-    pub fn set_note_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
+    /// overlaps, in the link colour, or for a changed one in that of changes.
+    pub fn set_note_marks(&mut self, marks: Vec<NoteMark>) {
         self.note_marks = marks;
     }
 
@@ -5153,7 +5129,7 @@ impl CommonMarkCache {
         self.quiet_links
     }
 
-    pub fn note_marks(&self) -> &[std::ops::Range<usize>] {
+    pub fn note_marks(&self) -> &[NoteMark] {
         &self.note_marks
     }
 

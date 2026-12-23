@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use egui_commonmark_extended::NoteMark;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     egui::{self, text_selection::LabelSelectionState, Key},
     icons::{self, Icon},
     link_preview::plain_text,
-    reload_diff::TextChange,
+    reload_diff::{kept_ends, TextChange},
     theme, MarkdownApp, PageWidth, Tab, ViewMode,
 };
 
@@ -61,6 +62,9 @@ const BOX_HEIGHT: f32 = 130.0;
 struct Place {
     range: Range<usize>,
     text: String,
+    /// For a changed one: what stands there now, empty when it was removed.
+    #[serde(default)]
+    now: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -279,6 +283,7 @@ impl Place {
         let cut = floor_boundary(content, range.end.min(range.start + ANCHOR_BYTES));
         Self {
             text: content[range.start..cut].to_owned(),
+            now: String::new(),
             range,
         }
     }
@@ -307,7 +312,8 @@ impl Place {
         }
         let became = |at: usize| became(change, old, content, at);
         let Some(first) = became(self.range.start).filter(|_| !sent) else {
-            self.follow_done(change, content);
+            self.range = self.replacement(change, old, content);
+            self.keep_now(content);
             return true;
         };
         let last = became(self.range.end.saturating_sub(1)).unwrap_or(first.clone());
@@ -324,6 +330,58 @@ impl Place {
     fn follow_done(&mut self, change: &TextChange, content: &str) {
         let range = change.map_range(self.range.clone());
         self.range = floor_boundary(content, range.start)..floor_boundary(content, range.end);
+        self.keep_now(content);
+    }
+
+    fn keep_now(&mut self, content: &str) {
+        let cut = floor_boundary(content, self.range.end.min(self.range.start + ANCHOR_BYTES));
+        self.now = content[self.range.start..cut.max(self.range.start)].to_owned();
+    }
+
+    /// What stands in `content` for the text of this place, which `change`
+    /// touched or changed beside: the text itself if it is still there, else
+    /// the words that differ in the lines it was in. Empty when removed.
+    fn replacement(&self, change: &TextChange, old: &str, content: &str) -> Range<usize> {
+        let first = self.range.start;
+        let last = self.range.end.saturating_sub(1).max(first);
+        let replaced = change.replaced();
+        let find = |at: usize| {
+            became(change, old, content, at).or_else(|| {
+                let (_, new) = replaced.iter().find(|(old, _)| old.contains(&at))?;
+                Some(trimmed(content, new.clone())).filter(|new| !new.is_empty())
+            })
+        };
+        let (first_line, last_line) = (find(first), find(last));
+        let Some(start) = first_line.clone().or(last_line.clone()) else {
+            let at = floor_boundary(content, change.map(first).offset);
+            return at..at;
+        };
+        let end = last_line.or(first_line).unwrap_or(start.clone());
+        let new = start.start.min(end.start)..end.end.max(start.end);
+        let there = &content[new.clone()];
+        if let Some(at) = there.find(&self.text).filter(|_| !self.text.is_empty()) {
+            return new.start + at..new.start + at + self.text.len();
+        }
+        let lines = line_around(old, first).start..line_around(old, last).end;
+        let (prefix, suffix) = kept_ends(&old[trimmed(old, lines)], there);
+        let differs = trimmed(there, prefix..there.len() - suffix);
+        if differs.is_empty() {
+            // Words were taken out: what is left of the line.
+            return new;
+        }
+        let words = whole_words(there, differs);
+        new.start + words.start..new.start + words.end
+    }
+
+    /// [`relocate`](Self::relocate) for one whose text was changed: by what
+    /// stood there instead.
+    fn relocate_changed(&mut self, content: &str) {
+        let text = std::mem::take(&mut self.now);
+        let own = std::mem::replace(&mut self.text, text);
+        if !self.relocate(content) {
+            self.range.end = self.range.start;
+        }
+        self.now = std::mem::replace(&mut self.text, own);
     }
 
     /// Find it in a text that may have changed unseen: where it was, else
@@ -651,6 +709,7 @@ impl Comments {
                 Some(place) => {
                     match &change {
                         Some((change, _)) if comment.changed => place.follow_done(change, content),
+                        None if comment.changed => place.relocate_changed(content),
                         _ => comment.changed |= follow(place, comment.copied),
                     }
                     comment.show(content);
@@ -672,15 +731,18 @@ impl Comments {
         let marks: Vec<_> = self
             .get(&tab.path)
             .iter()
-            .filter(|comment| !comment.changed)
-            .filter_map(|comment| comment.place.as_ref())
+            .filter_map(|comment| Some((comment.place.as_ref()?, comment.changed)))
             .chain(
                 self.draft
                     .iter()
                     .filter(|draft| draft.path == tab.path)
-                    .filter_map(|draft| draft.place.as_ref()),
+                    .filter_map(|draft| Some((draft.place.as_ref()?, false))),
             )
-            .map(|place| place.range.clone())
+            .filter(|(place, _)| !place.range.is_empty())
+            .map(|(place, changed)| NoteMark {
+                range: place.range.clone(),
+                changed,
+            })
             .collect();
         tab.cache.set_note_marks(marks);
         // The notes stand where the bars would.
@@ -935,7 +997,7 @@ impl Comments {
                 continue;
             }
             let color = if comments[index].changed {
-                style.visuals.weak_text_color()
+                theme::CHANGED
             } else {
                 line
             };
@@ -1450,7 +1512,11 @@ impl MarkdownApp {
                     // The text may have changed since they were removed.
                     for comment in &mut removed.comments {
                         if let Some(place) = &mut comment.place {
-                            comment.changed |= !place.relocate(&tab.content);
+                            if comment.changed {
+                                place.relocate_changed(&tab.content);
+                            } else {
+                                comment.changed = !place.relocate(&tab.content);
+                            }
                             comment.show(&tab.content);
                         }
                     }
@@ -1839,6 +1905,10 @@ mod tests {
             &new[sam.place.as_ref().unwrap().range.clone()],
             "Sam writes."
         );
+        // What replaced it is marked.
+        let monday = monday.place.as_ref().unwrap();
+        assert_eq!(&new[monday.range.clone()], "Friday");
+        assert_eq!(monday.now, "Friday");
         assert_eq!(comments.waiting(path), 1);
         // One more change elsewhere: the old text is still what it shows.
         comments.settle(path, &format!("{new}\nMore.\n"));
@@ -1858,6 +1928,43 @@ mod tests {
         assert!(Comments::from_saved(restored.saved(), |_| false)
             .saved()
             .is_empty());
+    }
+
+    #[test]
+    fn what_replaced_a_commented_text_is_found() {
+        let there = |old: &str, text: &str, new: &str| {
+            let at = old.find(text).unwrap();
+            let mut place = Place::new(old, at..at + text.len());
+            let done = place.follow(&TextChange::new(old, new), old, new, true);
+            assert!(done);
+            let found = new[place.range.clone()].to_owned();
+            // Found again after a restart, also when it moved.
+            let mut later = place.clone();
+            later.relocate_changed(&format!("Above.\n\n{new}"));
+            assert_eq!(later.range.len(), place.range.len());
+            assert_eq!(later.now, place.now);
+            assert_eq!(later.text, text);
+            found
+        };
+        let list = "Intro.\n\n1. First\n2. Second\n\nEnd.\n";
+        assert_eq!(
+            there(list, "Second", &list.replace("Second", "Third")),
+            "Third"
+        );
+        // Written anew.
+        let anew = "Intro.\n\nSomething else.\n\nEnd.\n";
+        assert_eq!(
+            there("Intro.\n\nWe ship now.\n\nEnd.\n", "ship", anew),
+            "Something else"
+        );
+        // The answer stands beside it.
+        assert_eq!(there("We ship.\n", "ship", "We ship on Friday.\n"), "ship");
+        // Taken out: the word, and the whole paragraph.
+        assert_eq!(there("We ship now.\n", "now", "We ship.\n"), "We ship.");
+        assert_eq!(
+            there("One.\n\nTwo.\n\nEnd.\n", "Two.", "One.\n\nEnd.\n"),
+            ""
+        );
     }
 
     #[test]
