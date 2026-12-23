@@ -27,6 +27,7 @@ use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
+mod agent_link;
 mod ai_memory;
 mod backlinks;
 mod block_edit;
@@ -7683,6 +7684,11 @@ struct Args {
     #[arg(long)]
     no_watch: bool,
 
+    /// Serve a Claude Code session on standard input and output, so comments
+    /// can be sent to it (an MCP server; no window opens)
+    #[arg(long, conflicts_with = "file")]
+    agent_link: bool,
+
     /// Keep the GUI process attached to the terminal for debugging/logs
     #[arg(long)]
     foreground: bool,
@@ -7902,6 +7908,14 @@ fn main() -> eframe::Result<()> {
     env_logger::init();
 
     let args = Args::parse();
+
+    if args.agent_link {
+        if let Err(error) = agent_link::serve() {
+            eprintln!("md-viewer agent link: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // `-` reads the whole document while still attached to the terminal: a
     // detached child must not read a terminal the shell has taken back, and

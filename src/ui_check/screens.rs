@@ -244,6 +244,16 @@ impl Bench {
         self.press(Key::Enter, Modifiers::NONE);
     }
 
+    /// Claude Code sessions that work in `folders`.
+    fn connect_agents(&mut self, folders: &[&str]) {
+        let session = |folder: &&str| {
+            let mailbox = self.root.join("mailbox").join(folder);
+            crate::agent_link::Session::in_test(mailbox, self.root.join(folder))
+        };
+        self.app.comments.link.sessions = folders.iter().map(session).collect();
+        self.settle();
+    }
+
     /// Another program changes the document shown.
     fn agent_writes(&mut self, change: impl Fn(&str) -> String) {
         let path = self.tab().path.clone();
@@ -384,6 +394,46 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.agent_writes(|text| text.replacen("2. Second", "2. Third", 1));
         b.spot("Changed");
         b.spot("Clear Changed");
+    }),
+    ("comments sent", true, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.connect_agents(&["documents"]);
+        b.click("Send to AI");
+        b.spot("Sent, no answer yet");
+        b.spot("Send Again");
+        b.spot("read my comments");
+        b.app
+            .comments
+            .answer_first(&format!("Changed it to the third one. See {LONG}{LONG}."));
+        b.settle();
+        b.spot("AI:");
+        b.comment("new shop", "Which shop?");
+        b.spot("Send to AI");
+    }),
+    ("comments waiting", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.connect_agents(&["documents"]);
+        b.click("Send to AI");
+        b.spot("Copy Words");
+    }),
+    ("comments answered", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.connect_agents(&["documents"]);
+        b.click("Send to AI");
+        b.app
+            .comments
+            .answer_first("The three from the summer shoot. I left the line as it was.");
+        b.settle();
+        b.spot("AI:");
+    }),
+    ("comments sessions", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.connect_agents(&["elsewhere", LONG]);
+        b.click("Send to AI…");
+        b.spot("Which Claude Code session?");
+        b.spot("elsewhere");
     }),
     ("comments edit", false, |b| {
         b.comment("Second", "Third, not second.");

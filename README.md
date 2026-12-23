@@ -75,6 +75,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Review Changes** - See the old and new text of everything an AI agent or another program changed (F8), and keep each change or put the old text back
 - **Comments for Your AI** - Select text, press Ctrl+M and write what should change; Copy for AI puts all comments on the clipboard as one message (Ctrl+Shift+M shows the list)
 - **AI Memory** - The instructions and notes an AI reads for the open folder (`CLAUDE.md`, `AGENTS.md`, rules, Claude's own notes …), gathered below the file explorer to read and correct (Navigate → AI Memory)
+- **Send to AI** (trial) - Send your comments to a running Claude Code session and read its answers at each comment. Set up once with `claude mcp add md-viewer -- md-viewer --agent-link`, then tell Claude Code "read my comments"
 - **Custom Colors** - Customize highlight and link text colors (View → Colors…)
 - **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
 - **Smooth Text Rendering** - Optional toggle (View → Smooth Text Rendering) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels

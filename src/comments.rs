@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    agent_link::{self, AgentLink, Message, Session},
     char_index_to_byte,
     egui::{self, text_selection::LabelSelectionState, Key},
     icons::{self, Icon},
@@ -36,6 +37,8 @@ const HIDDEN_WORDS: usize = 24;
 const EDIT_PAUSE: f64 = 0.3;
 /// How long the button says that the request was copied.
 const COPIED_SECONDS: f64 = 2.5;
+/// What makes an agent fetch the comments.
+const ASK_TO_READ: &str = "read my comments";
 const BOX_WIDTH: f32 = 320.0;
 /// About how tall the box is.
 const BOX_HEIGHT: f32 = 130.0;
@@ -56,6 +59,12 @@ pub(crate) struct Comment {
     copied: bool,
     /// Its text changed since.
     changed: bool,
+    /// The id it was sent to an agent with; empty before that.
+    #[serde(default)]
+    sent: String,
+    /// What the agent answered.
+    #[serde(default)]
+    answers: Vec<String>,
     /// The first and last line of its place, for display.
     #[serde(skip)]
     lines: (usize, usize),
@@ -109,6 +118,9 @@ pub(crate) struct Comments {
     known: Option<(PathBuf, String)>,
     removed: Option<CommentEntry>,
     copied_at: Option<f64>,
+    pub(crate) link: AgentLink,
+    /// The comment an answer just came for: the list shows it.
+    fresh: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +132,8 @@ enum Action {
     ClearChanged,
     PutBack,
     Copy,
+    /// Send them to the session with this place in `sessions_for`.
+    Send(usize),
     /// Write one on the whole document.
     Whole,
     Close,
@@ -365,6 +379,16 @@ impl Comment {
         }
     }
 
+    /// It waits to be sent.
+    fn unsent(&self) -> bool {
+        self.sent.is_empty() && !self.changed
+    }
+
+    /// The agent has it and has not answered.
+    fn unanswered(&self) -> bool {
+        !self.sent.is_empty() && self.answers.is_empty()
+    }
+
     fn quote(&self, most: usize) -> Option<String> {
         self.place.as_ref().map(|place| one_line(&place.text, most))
     }
@@ -376,7 +400,11 @@ fn request(comments: &[Comment], document: &str) -> String {
         format!("Here are my comments on {document}. Please change the text accordingly.\n");
     let open = comments.iter().filter(|comment| !comment.changed);
     for (index, comment) in open.enumerate() {
-        text.push_str(&format!("\n{}. {}", index + 1, comment.about()));
+        text.push_str(&format!("\n{}. ", index + 1));
+        if !comment.sent.is_empty() {
+            text.push_str(&format!("[{}] ", comment.sent));
+        }
+        text.push_str(&comment.about());
         if let Some(quote) = comment.quote(QUOTE_CHARS) {
             text.push_str(&format!(": \"{quote}\""));
         }
@@ -438,6 +466,39 @@ impl Comments {
     pub(crate) fn waiting(&self, path: &Path) -> usize {
         let comments = self.get(path).iter();
         comments.filter(|comment| !comment.changed).count()
+    }
+
+    /// Put `text` at the comment sent as `id`. Whether it is here.
+    fn answered(&mut self, id: &str, text: &str) -> bool {
+        let mut comments = self
+            .entries
+            .iter_mut()
+            .flat_map(|entry| &mut entry.comments);
+        let Some(comment) = comments.find(|comment| comment.sent == id) else {
+            return false;
+        };
+        comment.answers.push(text.to_owned());
+        self.fresh = Some(id.to_owned());
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answer_first(&mut self, text: &str) {
+        let first = self.entries[0].comments[0].sent.clone();
+        assert!(!first.is_empty() && self.answered(&first, text));
+    }
+
+    /// Look for agent sessions while the list is open, and for answers while
+    /// some are due.
+    fn poll_link(&mut self, ctx: &egui::Context) {
+        let mut comments = self.entries.iter().flat_map(|entry| &entry.comments);
+        let wanted = self.open || comments.any(Comment::unanswered);
+        for (path, answer) in self.link.poll(ctx, wanted) {
+            // Another window's comment, if it is not here.
+            if self.answered(&answer.comment, &answer.text) {
+                self.link.took(path);
+            }
+        }
     }
 
     pub(crate) fn writing(&self, path: &Path) -> bool {
@@ -608,6 +669,8 @@ impl Comments {
         if let Some(comment) = draft.edits.and_then(|index| comments.get_mut(index)) {
             comment.note = note;
             (comment.copied, comment.changed) = (false, false);
+            comment.sent.clear();
+            comment.answers.clear();
             if let Some(place) = &mut comment.place {
                 *place = Place::new(content, place.range.clone());
             }
@@ -620,6 +683,8 @@ impl Comments {
                 note,
                 copied: false,
                 changed: false,
+                sent: String::new(),
+                answers: Vec::new(),
             };
             comment.show(content);
             comments.push(comment);
@@ -826,14 +891,27 @@ impl MarkdownApp {
 
     /// The list of comments under the document.
     pub(crate) fn render_comments(&mut self, ui: &mut egui::Ui) {
+        self.comments.poll_link(ui.ctx());
         if !self.comments.open {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
+        let fresh = self.comments.fresh.take();
         let comments = self.comments.get(&tab.path);
+        let fresh = fresh.filter(|id| comments.iter().any(|comment| comment.sent == *id));
         let height = ui.available_height();
+        if fresh.is_some() {
+            // Room to read it. A taller panel stays as it is.
+            let id = ui.scope_id().with_salt(egui::IdSalt::new("comments"));
+            let low = egui::PanelState::load(ui.ctx(), id)
+                .is_some_and(|state| state.outer_rect.height() < height * 0.5);
+            if low {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<egui::PanelState>(id));
+            }
+        }
         let fill = theme::side_fill(ui.visuals());
         let panel = if comments.is_empty() {
             egui::Panel::bottom("no comments")
@@ -843,7 +921,11 @@ impl MarkdownApp {
             let most = (height * 0.65).max(91.0);
             egui::Panel::bottom("comments")
                 .resizable(true)
-                .default_size((height * 0.34).clamp(150.0_f32.min(most), 260.0))
+                .default_size(if fresh.is_some() {
+                    (height * 0.5).min(most)
+                } else {
+                    (height * 0.34).clamp(150.0_f32.min(most), 260.0)
+                })
                 .size_range(90.0..=most)
         };
         let removed = self
@@ -858,13 +940,29 @@ impl MarkdownApp {
             .copied_at
             .is_some_and(|at| (0.0..COPIED_SECONDS).contains(&(now - at)));
         let unsaved = tab.has_unsaved_edits();
+        // An agent cannot read a text that is no file.
+        let sessions = if tab.has_file() {
+            self.comments.link.sessions_for(&tab.path)
+        } else {
+            Default::default()
+        };
         let panel = panel
             .frame(
                 egui::Frame::new()
                     .fill(fill)
                     .inner_margin(egui::Margin::symmetric(14, 2)),
             )
-            .show(ui, |ui| show_list(ui, comments, removed, copied, unsaved));
+            .show(ui, |ui| {
+                show_list(
+                    ui,
+                    comments,
+                    removed,
+                    copied,
+                    unsaved,
+                    &sessions,
+                    fresh.as_deref(),
+                )
+            });
         crate::paint_panel_edge(ui, "comments", panel.response.rect);
         if let Some(action) = panel.inner {
             self.comment_action(action, ui.ctx());
@@ -927,6 +1025,34 @@ impl MarkdownApp {
                 self.comments.copied_at = Some(ctx.input(|i| i.time));
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(COPIED_SECONDS));
             }
+            Action::Send(index) => {
+                let (sessions, _) = self.comments.link.sessions_for(&path);
+                let Some(session) = sessions.get(index) else {
+                    return;
+                };
+                // All of them again once each was sent: a message can get
+                // lost.
+                let again = !comments.iter().any(Comment::unsent);
+                let mut message = Vec::new();
+                for comment in comments.iter_mut() {
+                    if comment.unsent() || again && comment.unanswered() && !comment.changed {
+                        comment.sent = agent_link::new_id();
+                        comment.copied = true;
+                        message.push(comment.clone());
+                    }
+                }
+                let message = Message {
+                    document: tab.location(),
+                    text: request(&message, &format!("`{}`", tab.location())),
+                    comments: message.into_iter().map(|comment| comment.sent).collect(),
+                };
+                match agent_link::send(session, &message) {
+                    Ok(()) => self.comments.set(&path, comments),
+                    Err(error) => {
+                        self.error_message = Some(format!("The comments were not sent: {error}"));
+                    }
+                }
+            }
             Action::PutBack => {
                 if let Some(mut removed) = self.comments.removed.take() {
                     // The text may have changed since they were removed.
@@ -962,6 +1088,8 @@ fn show_list(
     removed: Option<usize>,
     copied: bool,
     unsaved: bool,
+    (sessions, clear): &(Vec<Session>, bool),
+    fresh: Option<&str>,
 ) -> Option<Action> {
     let mut action = None;
     let changed = comments.iter().filter(|comment| comment.changed).count();
@@ -984,11 +1112,20 @@ fn show_list(
                 count => {
                     // Room for every button in one row.
                     let words = match count {
-                        _ if room < 430.0 => count.to_string(),
+                        _ if room < 430.0 && (changed > 0 || removed.is_some()) => {
+                            count.to_string()
+                        }
                         1 => "1 comment".to_owned(),
                         _ => format!("{count} comments"),
                     };
                     ui.strong(words);
+                    let answered = comments
+                        .iter()
+                        .filter(|comment| !comment.answers.is_empty());
+                    let answered = answered.count();
+                    if answered > 0 && room >= 520.0 {
+                        ui.label(format!("{answered} answered"));
+                    }
                     if changed > 0 {
                         theme::changed_badge(ui, &format!("{changed} changed"));
                     }
@@ -997,8 +1134,19 @@ fn show_list(
             if !comments.is_empty() {
                 // With every comment dealt with there is nothing to send.
                 if changed < comments.len() {
-                    let name = if copied { "Copied ✓" } else { "Copy for AI" };
-                    let button = crate::main_button(ui, name).min_size(egui::vec2(92.0, 0.0));
+                    let sends = send_button(ui, comments, sessions, *clear, unsaved);
+                    action = action.or(sends);
+                    let name = match (copied, sessions.is_empty()) {
+                        (true, _) => "Copied ✓",
+                        (false, true) => "Copy for AI",
+                        (false, false) => "Copy",
+                    };
+                    let button = if sessions.is_empty() {
+                        crate::main_button(ui, name)
+                    } else {
+                        egui::Button::new(name)
+                    };
+                    let button = button.min_size(egui::vec2(92.0, 0.0));
                     let copy = ui.add(button);
                     if copy
                         .on_hover_text("Copy all comments as one message for your AI chat")
@@ -1027,7 +1175,7 @@ fn show_list(
                 }
             }
             // A narrow row has no room for it beside Clear Changed.
-            let fits = room >= 430.0 || changed == 0;
+            let fits = room >= 520.0 || (room >= 430.0 || changed == 0) && sessions.is_empty();
             if fits
                 && ui
                     .button("Add on Document")
@@ -1047,12 +1195,30 @@ fn show_list(
     if comments.is_empty() {
         return action;
     }
-    let hint = if unsaved {
-        "Save first (Ctrl+S): your AI reads the file, not this window."
+    let waits = comments.iter().any(Comment::unanswered);
+    if !unsaved && !sessions.is_empty() && waits && !comments.iter().any(Comment::unsent) {
+        // A session does not say whether it lets a program start it.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let small = |text: &str| egui::RichText::new(text).small();
+            ui.label(small("Sent. If Claude Code does not start, type").weak());
+            ui.label(small(ASK_TO_READ).strong());
+            ui.label(small("there.").weak());
+            let copy = ui.small_button("Copy Words");
+            if copy.on_hover_text("Copy “read my comments”").clicked() {
+                ui.ctx().copy_text(ASK_TO_READ.to_owned());
+            }
+        });
     } else {
-        "Paste them into your AI chat. Comments whose text changes are marked here."
-    };
-    ui.label(egui::RichText::new(hint).small().weak());
+        let hint = if unsaved {
+            "Save first (Ctrl+S): your AI reads the file, not this window."
+        } else if sessions.is_empty() {
+            "Paste them into your AI chat. Comments whose text changes are marked here."
+        } else {
+            "Claude Code is connected. Its answers appear at each comment."
+        };
+        ui.label(egui::RichText::new(hint).small().weak());
+    }
     ui.add_space(4.0);
     small_text(ui);
     // A bar that stays shows that the list goes on.
@@ -1065,12 +1231,78 @@ fn show_list(
                     ui.separator();
                 }
                 ui.push_id(index, |ui| {
-                    if let Some(asked) = show_comment(ui, index, comment) {
-                        action = Some(asked);
+                    let row = ui.vertical(|ui| show_comment(ui, index, comment));
+                    action = row.inner.or(action);
+                    if fresh == Some(comment.sent.as_str()) {
+                        row.response.scroll_to_me(Some(egui::Align::Min));
                     }
                 });
             }
         });
+    action
+}
+
+/// The button that sends the comments, or the menu to pick a session.
+fn send_button(
+    ui: &mut egui::Ui,
+    comments: &[Comment],
+    sessions: &[Session],
+    clear: bool,
+    unsaved: bool,
+) -> Option<Action> {
+    let new = comments.iter().any(Comment::unsent);
+    let due = comments
+        .iter()
+        .any(|comment| comment.unanswered() && !comment.changed);
+    if sessions.is_empty() || !(new || due) {
+        return None;
+    }
+    let mut action = None;
+    let name = match (new, clear) {
+        (true, true) => "Send to AI",
+        (true, false) => "Send to AI…",
+        (false, true) => "Send Again",
+        (false, false) => "Send Again…",
+    };
+    let button = if new {
+        crate::main_button(ui, name)
+    } else {
+        egui::Button::new(name)
+    };
+    ui.add_enabled_ui(!unsaved, |ui| {
+        if clear {
+            let sent = ui.add(button).on_hover_text(format!(
+                "Send to the Claude Code session in {}",
+                sessions[0].folder.display()
+            ));
+            if sent.clicked() {
+                action = Some(Action::Send(0));
+            }
+            return;
+        }
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+            crate::menu_rows(ui);
+            ui.weak(egui::RichText::new("Which Claude Code session?").small());
+            ui.separator();
+            for (index, session) in sessions.iter().enumerate() {
+                let name = session.name();
+                let twice = sessions.iter().filter(|other| other.name() == name).count() > 1;
+                let name = if twice {
+                    session.folder.display().to_string()
+                } else {
+                    name
+                };
+                let row = ui.push_id(index, |ui| ui.button(name)).inner;
+                if row
+                    .on_hover_text(session.folder.display().to_string())
+                    .clicked()
+                {
+                    action = Some(Action::Send(index));
+                    ui.close();
+                }
+            }
+        });
+    });
     action
 }
 
@@ -1130,6 +1362,20 @@ fn show_comment(ui: &mut egui::Ui, index: usize, comment: &Comment) -> Option<Ac
     if cut {
         shown.on_hover_text(&comment.note);
     }
+    if comment.unanswered() {
+        ui.weak("Sent, no answer yet");
+    }
+    for answer in &comment.answers {
+        let shown = ui.horizontal_top(|ui| {
+            ui.add_space(10.0);
+            ui.strong("AI:");
+            ui.add(egui::Label::new(answer).wrap());
+        });
+        let rect = shown.response.rect;
+        let color = ui.visuals().hyperlink_color;
+        let line = egui::Stroke::new(2.0, color);
+        ui.painter().vline(rect.left() + 2.0, rect.y_range(), line);
+    }
     action
 }
 
@@ -1147,6 +1393,8 @@ mod tests {
             note: note.to_owned(),
             copied: false,
             changed: false,
+            sent: String::new(),
+            answers: Vec::new(),
         }
     }
 

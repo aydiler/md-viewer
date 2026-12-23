@@ -3492,6 +3492,7 @@ dependencies = [
  "regex",
  "rfd",
  "serde",
+ "serde_json",
  "similar",
  "sys-locale",
  "ttf-parser",
