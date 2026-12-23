@@ -65,7 +65,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 
 ### View
 - **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
-- **Three Looks** - Slate (cool greys, bold headings), Paper (warm greys, serif headings) or Forest (green panels), each in light and dark (View → Theme)
+- **Four Looks** - Slate (cool greys, bold headings), Paper (warm greys, serif headings), Forest (green panels) or Folio (a sheet in a warm frame, set in a book face), each in light and dark (View → Theme)
 - **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
 - **Page Width** - Normal (a centred reading column), Wide for large screens, or Full; Ctrl+Shift+W goes through them, and prose and tables follow together
 - **Reading Mode** - F9 hides everything but the page; F9 or Esc brings it back

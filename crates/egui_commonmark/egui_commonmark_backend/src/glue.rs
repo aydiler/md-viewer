@@ -163,6 +163,8 @@ pub fn layout_label(
 /// font in the row, which put links and inline code a pixel higher.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyRow {
+    /// The size of the text around the piece.
+    pub size: f32,
     pub line_height: f32,
     pub valign: egui::Align,
 }
@@ -175,10 +177,7 @@ impl BodyRow {
         };
         let own = section.format.clone();
         let body = egui::TextFormat {
-            font_id: egui::FontId::new(
-                own.font_id.size,
-                egui::TextStyle::Body.resolve(ui.style()).family,
-            ),
+            font_id: egui::FontId::new(self.size, egui::TextStyle::Body.resolve(ui.style()).family),
             line_height: Some(self.line_height),
             valign: self.valign,
             ..Default::default()

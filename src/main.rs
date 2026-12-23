@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui;
 use egui_commonmark_extended::{
-    header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
-    ScrollAnchor, ScrollAnchorStatus,
+    header_position_key, set_task_fill, wikilink_destinations, wikilink_target, CommonMarkCache,
+    CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
 };
 use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
@@ -234,6 +234,9 @@ impl PageWidth {
     }
 }
 
+/// Between the sheet and the panels, in a look that has one.
+const SHEET_GAP: i8 = 8;
+
 /// The document's left margin; a heading's fold toggle fits in it.
 const CONTENT_LEFT_MARGIN: i8 = 20;
 
@@ -249,6 +252,25 @@ const FIND_BAR_ROOM: f32 = 36.0;
 /// What the find bar's field and its three toggles need beside the match
 /// count.
 const FIND_FIELD_ROOM: f32 = 200.0;
+
+/// The document's text in its own family, a little larger where that is
+/// Folio's book face, which looks smaller than the interface's.
+fn document_text_style(ui: &mut egui::Ui, look: theme::Look) {
+    let family = egui::FontFamily::Name(system_fonts::READING_FONT_FAMILY.into());
+    if !ui
+        .ctx()
+        .fonts(|fonts| fonts.definitions().families.contains_key(&family))
+    {
+        return;
+    }
+    let mut body = egui::TextStyle::Body.resolve(ui.style());
+    if look == theme::Look::Folio {
+        body.size *= 1.0625;
+    }
+    body.family = family;
+    let styles = &mut ui.style_mut().text_styles;
+    styles.insert(egui::TextStyle::Body, body);
+}
 
 /// The find bar's inner width over a document area `document` points wide.
 fn find_bar_width(document: f32) -> f32 {
@@ -1129,7 +1151,7 @@ fn tab_button(
         let hovered = response.hovered() || close.hovered();
         if active {
             ui.painter()
-                .rect_filled(rect, 6.0, theme::selected_fill(visuals));
+                .rect_filled(rect, 6.0, theme::tab_fill(visuals));
         } else if hovered {
             ui.painter()
                 .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);
@@ -11308,7 +11330,11 @@ impl MarkdownApp {
         let is_dragging = ctx.input(|i| i.pointer.any_down());
 
         let panel = sizing
-            .size(egui::Panel::right("outline").resizable(true))
+            .size(
+                egui::Panel::right("outline")
+                    .resizable(true)
+                    .show_separator_line(!self.look.has_sheet()),
+            )
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style())
                     .fill(theme::side_fill(&ctx.global_style().visuals))
@@ -12149,6 +12175,10 @@ impl MarkdownApp {
                 ..Default::default()
             })
             .show(ui, |ui| {
+                document_text_style(ui, self.look);
+                let accent = ui.visuals().hyperlink_color;
+                let task_fill = (self.look == theme::Look::Folio).then_some(accent);
+                set_task_fill(ui.ctx(), task_fill);
                 // Keep the document's first lines clear of the find bar where it
                 // reaches over them: at the top they cannot be scrolled away.
                 if self.search.is_open
@@ -12402,8 +12432,13 @@ impl MarkdownApp {
                     let content_width = content_width_limit(self.page_width, content_rect.width());
                     // Line heights follow the emulated viewer (GitHub 1.5/1.45,
                     // VS Code preview 1.6/1.36); the font preset owns the metrics.
-                    let (preset_line_height, preset_code_line_height) =
+                    let (mut preset_line_height, preset_code_line_height) =
                         self.font_preset.line_heights();
+                    let folio = self.look == theme::Look::Folio;
+                    if folio {
+                        // A book face wants more room between its lines.
+                        preset_line_height = preset_line_height.max(1.6);
+                    }
                     // The chosen code colours (devlog 197), or the default
                     // while a custom theme is not read yet.
                     let (code_theme_dark, code_theme_light) =
@@ -12467,6 +12502,7 @@ impl MarkdownApp {
                             .block_gap(block_gap)
                             .top_padding(DOCUMENT_TOP_PADDING)
                             .inline_code_color(self.code_text_color)
+                            .inline_code_scale(if folio { 0.88 } else { 1.0 })
                             .show_alt_text_on_hover(true)
                             .syntax_theme_dark(code_theme_dark)
                             .syntax_theme_light(code_theme_light)
@@ -12951,7 +12987,11 @@ impl MarkdownApp {
             self.current_sidebar_cap(ctx),
         );
         let panel = sizing
-            .size(egui::Panel::left("file_explorer").resizable(true))
+            .size(
+                egui::Panel::left("file_explorer")
+                    .resizable(true)
+                    .show_separator_line(!self.look.has_sheet()),
+            )
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style())
                     .fill(theme::side_fill(&ctx.global_style().visuals))
@@ -15952,7 +15992,9 @@ impl eframe::App for MarkdownApp {
         let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
             .fill(theme::side_fill(&ctx.global_style().visuals))
             .inner_margin(egui::Margin::symmetric(8, 5));
-        let menu_bar = egui::Panel::top("menu_bar").frame(top_frame);
+        let menu_bar = egui::Panel::top("menu_bar")
+            .frame(top_frame)
+            .show_separator_line(!self.look.has_sheet());
         let menu_bar = (!self.reading).then_some(menu_bar);
         menu_bar.map(|bar| bar.show(ui, |ui| {
             egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
@@ -17056,17 +17098,23 @@ impl eframe::App for MarkdownApp {
             .is_some_and(|tab| tab.is_editing());
         self.render_reading_note(ctx);
         if !self.reading && !one_row && tab_bar_visible(self.show_tab_bar, editing) {
-            egui::Panel::top("tab_bar").frame(top_frame).show(ui, |ui| {
-                ui.scope(|ui| {
-                    top_bar_style(ui.style_mut());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.render_mode_toggle(ui);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            tab_to_close = self.render_tab_bar(ui);
+            egui::Panel::top("tab_bar")
+                .frame(top_frame)
+                .show_separator_line(!self.look.has_sheet())
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        top_bar_style(ui.style_mut());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.render_mode_toggle(ui);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    tab_to_close = self.render_tab_bar(ui);
+                                },
+                            );
                         });
                     });
                 });
-            });
         }
 
         // Close tab if requested
@@ -17102,13 +17150,40 @@ impl eframe::App for MarkdownApp {
         // first pass (devlog 200).
         self.sync_tab_folds();
         let path_before_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
-        let central = egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::ZERO))
-            .show(ui, |ui| {
+        let visuals = ctx.global_style().visuals.clone();
+        let sheet = self.look.has_sheet() && !self.reading;
+        let around = egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin {
+            left: if sheet { SHEET_GAP } else { 0 },
+            right: if sheet { SHEET_GAP } else { 0 },
+            top: 0,
+            bottom: if sheet { SHEET_GAP } else { 0 },
+        });
+        let around = if sheet {
+            around.fill(theme::side_fill(&visuals))
+        } else {
+            around
+        };
+        let mut page = egui::Frame::NONE;
+        if sheet {
+            page = page
+                .fill(visuals.panel_fill)
+                .stroke(visuals.window_stroke)
+                .corner_radius(12);
+        }
+        let central = egui::CentralPanel::default().frame(around).show(ui, |ui| {
+            page.show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
-            });
-        if self.document_rect != central.response.rect {
-            self.document_rect = central.response.rect;
+            })
+            .response
+        });
+        let page_rect = if sheet {
+            central.inner.rect
+        } else {
+            central.response.rect
+        };
+        if self.document_rect != page_rect {
+            self.document_rect = page_rect;
             // The find bar was placed by last frame's.
             if self.search.is_open {
                 ctx.request_repaint();

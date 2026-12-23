@@ -1021,6 +1021,54 @@ const UI_SYMBOL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-U
 /// License in `THIRD_PARTY_NOTICES`.
 const HEADING_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Headings.ttf");
 
+/// Literata for Folio's documents, with the characters of
+/// `SourceSerif4-Headings.ttf` and made the same way (and `liga`), from Google
+/// Fonts' `Literata[opsz,wght].ttf`: text at wght=400 opsz=18, strong text at
+/// wght=680 opsz=18, headings at wght=600 opsz=36.
+///
+/// License in `THIRD_PARTY_NOTICES`.
+const LITERATA: [(&str, &[u8]); 3] = [
+    (
+        "LiterataText",
+        include_bytes!("../assets/fonts/Literata-Text.ttf"),
+    ),
+    (
+        "LiterataStrong",
+        include_bytes!("../assets/fonts/Literata-Strong.ttf"),
+    ),
+    (
+        "LiterataHeadings",
+        include_bytes!("../assets/fonts/Literata-Headings.ttf"),
+    ),
+];
+
+/// The family of a document's text. In every look but Folio it is the
+/// interface's own chain.
+pub(crate) const READING_FONT_FAMILY: &str = "DocumentText";
+
+/// Register the document text's family, and in Folio the book face for it and
+/// for strong text. A family or preset the user picked wins, as for headings.
+fn install_reading_font_family(definitions: &mut FontDefinitions, look: Look, serif: bool) {
+    let mut chain = definitions
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if look == Look::Folio && serif {
+        for (name, bytes) in LITERATA {
+            let data = FontData::from_static(bytes);
+            definitions.font_data.insert(name.to_owned(), data.into());
+        }
+        chain.insert(0, "LiterataText".to_owned());
+        let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
+        let strong = definitions.families.entry(strong).or_default();
+        strong.insert(0, "LiterataStrong".to_owned());
+    }
+    definitions
+        .families
+        .insert(FontFamily::Name(READING_FONT_FAMILY.into()), chain);
+}
+
 /// Register the headings' family: the bundled serif ahead of the document's
 /// own chain, or that chain alone when the user picked a family or a preset
 /// that emulates another viewer (devlog 237). Registered always, since egui
@@ -1028,7 +1076,7 @@ const HEADING_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-H
 fn install_heading_font_family(definitions: &mut FontDefinitions, look: Look, serif: bool) {
     // Slate's headings are bold, in whatever family the document has.
     let base = match look {
-        Look::Slate => FontFamily::Name(STRONG_FONT_FAMILY.into()),
+        Look::Slate | Look::Folio => FontFamily::Name(STRONG_FONT_FAMILY.into()),
         Look::Paper | Look::Forest => FontFamily::Proportional,
     };
     let mut chain = definitions.families.get(&base).cloned().unwrap_or_default();
@@ -1038,6 +1086,9 @@ fn install_heading_font_family(definitions: &mut FontDefinitions, look: Look, se
             FontData::from_static(HEADING_FONT_BYTES).into(),
         );
         chain.insert(0, "HeadingSerif".to_owned());
+    }
+    if look == Look::Folio && serif {
+        chain.insert(0, "LiterataHeadings".to_owned());
     }
     definitions
         .families
@@ -1140,11 +1191,9 @@ impl FontLoader {
             )
         };
         install_bundled_fallbacks(&mut definitions, full);
-        install_heading_font_family(
-            &mut definitions,
-            look,
-            preferred_family.is_none() && preset == FontPreset::Current,
-        );
+        let serif = preferred_family.is_none() && preset == FontPreset::Current;
+        install_reading_font_family(&mut definitions, look, serif);
+        install_heading_font_family(&mut definitions, look, serif);
         if installed.is_empty() {
             log::warn!("No suitable system font fallbacks found; using egui defaults.");
         } else {
@@ -1381,6 +1430,7 @@ mod tests {
             install_preset_mono_font(&mut collection, &mut source_cache, &mut definitions, mono);
         }
         install_bundled_fallbacks(&mut definitions, true);
+        install_reading_font_family(&mut definitions, Look::Paper, false);
         install_heading_font_family(&mut definitions, Look::Paper, preset == FontPreset::Current);
         definitions
     }
@@ -1405,6 +1455,15 @@ mod tests {
         // A preset names the document's faces, headings included.
         let github = fonts(Look::Paper, FontPreset::Github);
         assert!(!github.font_data.contains_key("HeadingSerif"));
+        let folio = fonts(Look::Folio, FontPreset::Current);
+        let reading = FontFamily::Name(READING_FONT_FAMILY.into());
+        assert_eq!(folio.families[&headings][0], "LiterataHeadings");
+        assert_eq!(folio.families[&strong][0], "LiterataStrong");
+        assert_eq!(folio.families[&reading][0], "LiterataText");
+        // The interface keeps its own face.
+        assert_ne!(folio.families[&FontFamily::Proportional][0], "LiterataText");
+        let folio_github = fonts(Look::Folio, FontPreset::Github);
+        assert!(!folio_github.font_data.contains_key("LiterataText"));
         let forest = fonts(Look::Forest, FontPreset::Current);
         assert_eq!(
             forest.families[&headings],

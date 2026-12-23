@@ -340,7 +340,7 @@ impl SideRow<'_> {
             let color = if self.selected {
                 visuals.strong_text_color()
             } else {
-                visuals.text_color()
+                crate::theme::row_text(visuals)
             };
             ui.painter().galley(text_pos, galley, color);
             if let Some(dot) = self.dot {

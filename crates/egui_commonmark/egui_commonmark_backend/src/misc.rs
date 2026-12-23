@@ -135,6 +135,8 @@ pub struct CommonMarkOptions<'f> {
     /// The text colour of inline code (#389). `None` keeps the text's own
     /// colour. Its background is egui's `Visuals::code_bg_color`.
     pub inline_code_color: Option<egui::Color32>,
+    /// Inline code's font size as a share of the text's around it.
+    pub inline_code_scale: f32,
 }
 
 impl std::fmt::Debug for CommonMarkOptions<'_> {
@@ -219,6 +221,7 @@ impl Default for CommonMarkOptions<'_> {
             block_gap: None,
             top_padding: 0.0,
             inline_code_color: None,
+            inline_code_scale: 1.0,
         }
     }
 }
@@ -360,6 +363,15 @@ impl Style {
                 ))
             }
             _ => rich_text,
+        };
+        let rich_text = if self.code && options.inline_code_scale != 1.0 {
+            let around = match self.heading {
+                Some(level) => heading_font_size(ui, level),
+                None => TextStyle::Body.resolve(ui.style()).size,
+            };
+            rich_text.size(around * options.inline_code_scale)
+        } else {
+            rich_text
         };
         self.with_code_color(rich_text, options)
     }

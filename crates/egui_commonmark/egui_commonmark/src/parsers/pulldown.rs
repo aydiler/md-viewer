@@ -1658,6 +1658,7 @@ fn cell_indent(
         _ => return 0.0,
     };
     let body = egui::TextStyle::Body.resolve(ui.style());
+    let code_size = body.size * options.inline_code_scale;
     let (mut strong, mut width) = (false, 0.0);
     for (event, _) in cell {
         let (text, family) = match event {
@@ -1684,7 +1685,12 @@ fn cell_indent(
             }
             _ => return 0.0,
         };
-        let font = egui::FontId::new(body.size, family);
+        let size = if family == egui::FontFamily::Monospace {
+            code_size
+        } else {
+            body.size
+        };
+        let font = egui::FontId::new(size, family);
         let galley = ui
             .painter()
             .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
@@ -9354,6 +9360,7 @@ impl CommonMarkViewerInternal {
     /// Where body text on `ui`'s current row stands.
     fn body_row(&self, ui: &Ui, options: &CommonMarkOptions) -> BodyRow {
         BodyRow {
+            size: egui::TextStyle::Body.resolve(ui.style()).size,
             line_height: body_line_height(ui, options),
             valign: self.inline_text_valign(ui),
         }
@@ -10033,6 +10040,7 @@ impl CommonMarkViewerInternal {
                             );
                             let line_height = probe.sections[0].format.line_height;
                             let row = BodyRow {
+                                size: probe.sections[0].format.font_id.size,
                                 line_height: line_height
                                     .unwrap_or_else(|| body_line_height(ui, options)),
                                 valign: ui.text_valign(),

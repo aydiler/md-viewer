@@ -94,7 +94,7 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 /// `<details>` regions of a parse (devlog 152), for consumers that need
 /// to know which source bytes the renderer hides.
 pub use egui_commonmark_backend_extended::details;
-pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
+pub use egui_commonmark_backend_extended::elements::{set_task_fill, COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::html;
 #[cfg(feature = "better_syntax_highlighting")]
 pub use egui_commonmark_backend_extended::misc::{
@@ -413,6 +413,12 @@ impl<'f> CommonMarkViewer<'f> {
     /// its copy button never includes them.
     pub fn code_line_numbers(mut self, enabled: bool) -> Self {
         self.options.code_line_numbers = enabled;
+        self
+    }
+
+    /// See [`CommonMarkOptions::inline_code_scale`].
+    pub fn inline_code_scale(mut self, scale: f32) -> Self {
+        self.options.inline_code_scale = scale;
         self
     }
 

@@ -20,16 +20,19 @@ pub(crate) enum Look {
     Paper,
     /// Green-tinted panels, plain headings.
     Forest,
+    /// A white sheet in a warm frame, set in a book face (devlog 251).
+    Folio,
 }
 
 impl Look {
-    pub(crate) const ALL: [Look; 3] = [Look::Slate, Look::Paper, Look::Forest];
+    pub(crate) const ALL: [Look; 4] = [Look::Slate, Look::Paper, Look::Forest, Look::Folio];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Look::Slate => "Slate",
             Look::Paper => "Paper",
             Look::Forest => "Forest",
+            Look::Folio => "Folio",
         }
     }
 
@@ -38,7 +41,14 @@ impl Look {
             Look::Slate => "Cool greys and teal, bold headings",
             Look::Paper => "Warm greys and blue, serif headings",
             Look::Forest => "Green panels, plain headings",
+            Look::Folio => "A sheet in a warm frame, book type",
         }
+    }
+
+    /// The page is a sheet with round corners in the frame of the bars and
+    /// panels, without lines between them.
+    pub(crate) fn has_sheet(self) -> bool {
+        self == Look::Folio
     }
 }
 
@@ -213,6 +223,52 @@ const FOREST_DARK: Palette = Palette {
     marker: None,
 };
 
+const FOLIO_LIGHT: Palette = Palette {
+    page: rgb(0xFFFFFF),
+    side: rgb(0xECEBE8),
+    menu: rgb(0xFFFFFF),
+    well: rgb(0xF5F4F2),
+    tint: rgb(0xF6F5F3),
+    chip: rgb(0xF0EEEA),
+    border: rgb(0xDDDBD6),
+    text: rgb(0x28282A),
+    strong: rgb(0x121214),
+    weak: rgb(0x57565A),
+    button: rgb(0xE4E2DD),
+    hover: rgb(0xE1DFDA),
+    active: rgb(0xD7D4CE),
+    link: rgb(0x1D4FBF),
+    selection: rgb(0xC9D8F8),
+    warn: rgb(0x864900),
+    error: rgb(0xB3261E),
+    shadow: Color32::from_black_alpha(28),
+    raised: rgb(0xFFFFFF),
+    marker: None,
+};
+
+const FOLIO_DARK: Palette = Palette {
+    page: rgb(0x232326),
+    side: rgb(0x161618),
+    menu: rgb(0x2D2D31),
+    well: rgb(0x1A1A1D),
+    tint: rgb(0x2B2B2F),
+    chip: rgb(0x343439),
+    border: rgb(0x3A3A40),
+    text: rgb(0xDCDCDF),
+    strong: rgb(0xF5F5F7),
+    weak: rgb(0xA6A6AE),
+    button: rgb(0x303036),
+    hover: rgb(0x28282C),
+    active: rgb(0x36363C),
+    link: rgb(0x8FB3FF),
+    selection: rgb(0x2F4A80),
+    warn: rgb(0xF0B35E),
+    error: rgb(0xF2857B),
+    shadow: Color32::from_black_alpha(110),
+    raised: rgb(0x4C4C54),
+    marker: None,
+};
+
 fn palette(look: Look, dark: bool) -> &'static Palette {
     match (look, dark) {
         (Look::Slate, false) => &SLATE_LIGHT,
@@ -221,6 +277,8 @@ fn palette(look: Look, dark: bool) -> &'static Palette {
         (Look::Paper, true) => &PAPER_DARK,
         (Look::Forest, false) => &FOREST_LIGHT,
         (Look::Forest, true) => &FOREST_DARK,
+        (Look::Folio, false) => &FOLIO_LIGHT,
+        (Look::Folio, true) => &FOLIO_DARK,
     }
 }
 
@@ -243,6 +301,32 @@ pub(crate) fn side_fill(visuals: &egui::Visuals) -> Color32 {
 /// The fill of a selected tab, row or toggle.
 pub(crate) fn selected_fill(visuals: &egui::Visuals) -> Color32 {
     palette_of(visuals).active
+}
+
+/// The fill of the tab shown: the sheet's own colour in a look that has one.
+pub(crate) fn tab_fill(visuals: &egui::Visuals) -> Color32 {
+    let palette = palette_of(visuals);
+    if has_sheet(visuals) {
+        palette.raised
+    } else {
+        palette.active
+    }
+}
+
+/// An explorer or outline row's text when it is not the selected one.
+pub(crate) fn row_text(visuals: &egui::Visuals) -> Color32 {
+    let palette = palette_of(visuals);
+    if has_sheet(visuals) {
+        palette.weak
+    } else {
+        palette.text
+    }
+}
+
+fn has_sheet(visuals: &egui::Visuals) -> bool {
+    [false, true]
+        .map(|dark| palette(Look::Folio, dark).border)
+        .contains(&visuals.window_stroke.color)
 }
 
 /// The track of a segmented control.

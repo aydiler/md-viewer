@@ -127,10 +127,8 @@ pub enum ListMarkerKind {
 pub fn reserve_list_marker(ui: &mut Ui, row_height: f32) -> ListMarkerSlot {
     let raw = height_body(ui);
     let height = row_height.max(raw);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height),
-        Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(list_marker_width(ui), height), Sense::hover());
     ListMarkerSlot {
         centre_x: rect.center().x,
         right_x: rect.right(),
@@ -178,7 +176,7 @@ pub fn paint_list_marker(
             );
         }
         ListMarkerKind::Task(checked) => {
-            let size = (slot.raw * 0.75).round();
+            let size = task_box_size(slot.raw);
             let center = egui::pos2(slot.right_x - size * 0.5, optical_centre_y);
             let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
             paint_task_box(ui, rect, *checked);
@@ -232,6 +230,22 @@ pub fn task_box_clicked(ui: &Ui, rect: egui::Rect, source: usize, checked: bool)
 
 /// A rounded checkbox: an outline, or filled in the text's colour with the
 /// check in the page's.
+fn task_fill_id() -> egui::Id {
+    egui::Id::unique("egui_commonmark_task_fill")
+}
+
+/// The colour of a ticked box from now on; `None` is the text's.
+pub fn set_task_fill(ctx: &egui::Context, color: Option<egui::Color32>) {
+    ctx.data_mut(|data| match color {
+        Some(color) => {
+            data.insert_temp(task_fill_id(), color);
+        }
+        None => {
+            data.remove_temp::<egui::Color32>(task_fill_id());
+        }
+    });
+}
+
 pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
     let radius = rect.width() * 0.25;
     let painter = ui.painter();
@@ -244,7 +258,8 @@ pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
         );
         return;
     }
-    painter.rect_filled(rect, radius, ui.visuals().text_color());
+    let fill = ui.data(|data| data.get_temp::<egui::Color32>(task_fill_id()));
+    painter.rect_filled(rect, radius, fill.unwrap_or(ui.visuals().text_color()));
     let at = |x: f32, y: f32| rect.min + rect.size() * egui::vec2(x, y);
     painter.add(egui::Shape::line(
         vec![at(0.25, 0.53), at(0.43, 0.70), at(0.76, 0.32)],
@@ -306,7 +321,13 @@ fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
 /// Width of a list marker's slot: four body spaces, as `reserve_list_marker`
 /// allocates.
 pub fn list_marker_width(ui: &Ui) -> f32 {
-    width_body_space(ui) * 4.0
+    (width_body_space(ui) * 4.0).max(task_box_size(height_body(ui)))
+}
+
+/// The side of a task's checkbox beside text `raw` points high. A face with
+/// narrow spaces, as md-viewer's book face, has less than that in four.
+fn task_box_size(raw: f32) -> f32 {
+    (raw * 0.75).round()
 }
 
 /// Width of `count` body spaces, the unit of list indentation.
@@ -349,7 +370,7 @@ pub fn paint_rtl_list_marker(
             );
         }
         ListMarkerKind::Task(checked) => {
-            let size = (raw * 0.75).round();
+            let size = task_box_size(raw);
             let centre = egui::pos2(slot_left + size * 0.5, optical_centre_y);
             let rect = egui::Rect::from_center_size(centre, Vec2::splat(size));
             paint_task_box(ui, rect, *checked);
