@@ -1526,6 +1526,40 @@ mod tests {
         }
     }
 
+    /// The sizes of a formula's text runs, largest first (devlog 255).
+    #[cfg(feature = "math")]
+    #[test]
+    fn inline_fractions_are_set_larger_than_tex_does() {
+        fn collect(frame: &typst::layout::Frame, sizes: &mut Vec<i64>) {
+            for (_, item) in frame.items() {
+                match item {
+                    typst::layout::FrameItem::Text(text) => {
+                        sizes.push((text.size.to_pt() * 10.0).round() as i64);
+                    }
+                    typst::layout::FrameItem::Group(group) => collect(&group.frame, sizes),
+                    _ => {}
+                }
+            }
+        }
+        let sizes = |latex: &str, is_inline: bool| {
+            let mut sizes = Vec::new();
+            collect(
+                &math_page(latex, is_inline, 10.0).unwrap().frame,
+                &mut sizes,
+            );
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            sizes.dedup();
+            sizes
+        };
+        assert_eq!(sizes(r"\frac{a}{b}", true), [84]);
+        assert_eq!(sizes(r"x^{\frac{a}{b}}", true), [100, 60]);
+        // One inside another is never larger than the one around it.
+        assert_eq!(sizes(r"\frac{a}{\frac{b}{\frac{c}{d}}}", true), [84, 60]);
+        // Full-size ones, and those in a formula of its own, stay as they are.
+        assert_eq!(sizes(r"\dfrac{a}{b}", true), [100]);
+        assert_eq!(sizes(r"\frac{a}{b}", false), [100]);
+    }
+
     #[cfg(feature = "math")]
     #[test]
     fn inline_fraction_raster_keeps_vertical_ink_margin() {
@@ -3433,6 +3467,10 @@ fn math_baseline_ratio(page: &typst::layout::Page) -> f32 {
     (base.iter().sum::<f64>() / base.len() as f64 / h).clamp(0.0, 1.0) as f32
 }
 
+/// How much larger than TeX sets them the parts of an inline fraction are.
+#[cfg(feature = "math")]
+const INLINE_FRACTION_SCALE: f32 = 1.2;
+
 /// Compile a LaTeX formula to a typst page: MiTeX converts it, typst lays it
 /// out with the embedded fonts, and the page is padded so ink outside the
 /// layout bounds (accents, limits, descenders) is kept.
@@ -3472,8 +3510,22 @@ fn math_page(latex: &str, is_inline: bool, size_pt: f32) -> Result<typst::layout
         format!("$ {typst_math} $")
     };
 
+    // A fraction in running text sets its parts at 70 % and the parts of one
+    // inside it, or in an exponent, at 50 %. MiTeX calls `frac` by name, so this
+    // takes its place; the bar stays on the formula's axis. The size is absolute,
+    // or fractions inside each other would grow with every level (devlog 255).
+    let inline_frac = if is_inline {
+        format!(
+            "#let frac(num, denom) = math.frac(text(size: {0}pt, num), text(size: {0}pt, denom))",
+            size_pt * INLINE_FRACTION_SCALE
+        )
+    } else {
+        String::new()
+    };
+
     let source = format!(
         r#"{preamble}
+{inline_frac}
 #set page(width: auto, height: auto, margin: 0pt, fill: none)
 #set text(size: {size_pt}pt, fill: black)
 {equation}"#,

@@ -9879,6 +9879,7 @@ impl MarkdownApp {
         let names: Vec<String> = indices.iter().map(|&i| self.tabs[i].title()).collect();
         let question = unsaved_prompt_text(&names, action);
         let mut choice = None;
+        close_page_tooltips(ctx);
         let modal = egui::Modal::new(egui::Id::unique("unsaved-prompt"));
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(14.0);
         let modal = modal.frame(frame).show(ctx, |ui| {
@@ -13522,6 +13523,7 @@ impl MarkdownApp {
         if !self.folder_search.is_open {
             return None;
         }
+        close_page_tooltips(ctx);
         self.refresh_folder_search(ctx);
         let screen = ctx.content_rect();
         let mut action = None;
@@ -13918,6 +13920,7 @@ impl MarkdownApp {
         if !self.quick_open.is_open {
             return None;
         }
+        close_page_tooltips(ctx);
         self.refresh_quick_open();
         let screen = ctx.content_rect();
         // In line with the rows' own text.
@@ -14579,6 +14582,21 @@ fn edit_scrollbar_strip(inner_rect: egui::Rect, scroll: &egui::style::ScrollStyl
         inner_rect.right() - reach..=inner_rect.right() + reach,
         inner_rect.y_range(),
     )
+}
+
+/// Close the tooltips of the page and its bars while something covers them.
+/// egui keeps an open one as long as the pointer stays on its widget, covered or
+/// not, unless a popup is open in that widget's layer: this says so. Without a
+/// place of its own, the popup draws nothing (devlog 255).
+fn close_page_tooltips(ctx: &egui::Context) {
+    egui::Popup::new(
+        egui::Id::unique("page_covered"),
+        ctx.clone(),
+        egui::PopupAnchor::PointerFixed,
+        egui::LayerId::background(),
+    )
+    .open(true)
+    .show(|_| ());
 }
 
 /// Room around the words of a menu's rows: egui's 2 px put them against the
@@ -27220,6 +27238,48 @@ mod tests {
         assert!(app.settings_open);
         app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
         assert!(!app.settings_open);
+    }
+
+    /// An open tooltip goes when something covers the page, and comes back
+    /// (devlog 255).
+    #[test]
+    fn a_covered_page_shows_no_tooltip() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut time = 0.0;
+        let mut open = |covered: bool| {
+            let mut open = false;
+            for _ in 0..4 {
+                time += 0.5;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 15.0))],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+                    let picture = ui.allocate_rect(rect, egui::Sense::click());
+                    open = false;
+                    picture.on_hover_ui_at_pointer(|ui| {
+                        open = true;
+                        ui.label("A picture");
+                    });
+                    if covered {
+                        close_page_tooltips(ui.ctx());
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            open
+        };
+        assert!(open(false));
+        assert!(!open(true));
+        assert!(open(false));
     }
 
     /// F1, a few letters and Enter run a command (devlog 254).
