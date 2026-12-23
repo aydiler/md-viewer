@@ -14,7 +14,7 @@ Its technical design is not published, as far as a search on 2026-12-22 showed. 
 | The document is | a plain `.md` file on disk | blocks with ids on a server; Markdown for import and export |
 | Editing | the raw text in one `TextEdit`; since devlog 241 also a block in place | blocks, in place |
 | Several people | no; reloads when the file changes | live, with comments and suggestions |
-| History | none | numbered revisions that can be restored |
+| History | none; changes by other programs can be reviewed (devlog 244) | numbered revisions that can be restored |
 
 Live co-editing needs a server and is out of scope.
 

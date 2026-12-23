@@ -3492,6 +3492,8 @@ fn continue_budget(
 /// app leaves an 8 pt margin left of the column, also at full width.
 const CHANGE_BAR_WIDTH: f32 = 3.0;
 const CHANGE_BAR_GAP: f32 = 3.0;
+/// How strong the bars of the changes not looked at stay.
+const OTHER_CHANGE: f32 = 0.45;
 
 /// Paint the bars and wedges of `marks` (sorted source ranges) for the
 /// measured `blocks` (on screen, and the one just above it):
@@ -3501,10 +3503,13 @@ const CHANGE_BAR_GAP: f32 = 3.0;
 ///   between two blocks, before the document's first block, or after its
 ///   last (`at_end`: the last of `blocks` is the document's last), below it.
 ///
+/// With an `active` mark its bar or wedge is larger and the others paler.
+///
 /// `origin` is the screen y of content y 0.
 fn paint_change_marks(
     ui: &Ui,
     marks: &[Range<usize>],
+    active: Option<&Range<usize>>,
     blocks: &[MeasuredBlock],
     at_end: bool,
     content_left: f32,
@@ -3542,7 +3547,22 @@ fn paint_change_marks(
             let bottom = (block.bottom - half_row).max(block.top + half_row);
             let rect =
                 egui::Rect::from_x_y_ranges(left..=right, origin + block.top..=origin + bottom);
-            painter.rect_filled(rect, 1.0, bar);
+            // An empty range counts inside the block, as above.
+            let is_active = |mark: &Range<usize>| {
+                mark.start < source.end && (mark.end > source.start || mark.start > source.start)
+            };
+            match active {
+                Some(mark) if is_active(mark) => {
+                    let wide = rect.with_min_x(left - CHANGE_BAR_WIDTH);
+                    painter.rect_filled(wide, 1.0, bar);
+                }
+                Some(_) => {
+                    painter.rect_filled(rect, 1.0, bar.gamma_multiply(OTHER_CHANGE));
+                }
+                None => {
+                    painter.rect_filled(rect, 1.0, bar);
+                }
+            }
         }
     }
     // The document's first block starts at the top: text removed before it
@@ -3564,13 +3584,18 @@ fn paint_change_marks(
             continue;
         }
         let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
+        let (size, color) = match active {
+            Some(active) if active == mark => (2.0, removed),
+            Some(_) => (1.0, removed.gamma_multiply(OTHER_CHANGE)),
+            None => (1.0, removed),
+        };
         painter.add(egui::Shape::convex_polygon(
             vec![
-                egui::pos2(left - 2.0, y - 4.0),
+                egui::pos2(left - 2.0 * size, y - 4.0 * size),
                 egui::pos2(right, y),
-                egui::pos2(left - 2.0, y + 4.0),
+                egui::pos2(left - 2.0 * size, y + 4.0 * size),
             ],
-            removed,
+            color,
             egui::Stroke::NONE,
         ));
     }
@@ -7477,6 +7502,7 @@ impl CommonMarkViewerInternal {
                 paint_change_marks(
                     ui,
                     cache.change_marks(),
+                    cache.active_change(),
                     &blocks,
                     at_end,
                     content_left,

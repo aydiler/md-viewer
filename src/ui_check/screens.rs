@@ -171,6 +171,15 @@ impl Bench {
         &mut self.app.tabs[0]
     }
 
+    /// Another program changes the document shown.
+    fn agent_writes(&mut self, change: impl Fn(&str) -> String) {
+        let path = self.tab().path.clone();
+        let text = change(&self.tab().content);
+        fs::write(&path, text).unwrap();
+        self.tab().reload().unwrap();
+        self.settle();
+    }
+
     /// Open the block that holds `text` for editing.
     fn edit_block(&mut self, text: &str) {
         let at = self.tab().content.find(text).unwrap();
@@ -232,6 +241,45 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.press(Key::End, Modifiers::CTRL);
         b.press(Key::Enter, Modifiers::NONE);
         b.type_text("/");
+    }),
+    ("review", true, |b| {
+        b.agent_writes(|text| {
+            text.replacen("We open", "We will open the shop", 1)
+                .replacen("on Monday", "on Tuesday", 1)
+                .replacen("Keep the old", "Keep none of the old", 1)
+        });
+        b.press(Key::F8, Modifiers::NONE);
+        // Whatever the window's size, both texts have their place.
+        let window = b.frame(vec![]);
+        assert!(["Before", "Old text struck through"]
+            .iter()
+            .any(|name| window.find(name).is_some()));
+    }),
+    ("review long", false, |b| {
+        b.agent_writes(|text| {
+            let added = format!("{LONG}{LONG}{LONG} and words around it.\n\n").repeat(12);
+            format!("{added}{text}")
+        });
+        b.press(Key::F8, Modifiers::NONE);
+    }),
+    ("review removed", false, |b| {
+        b.agent_writes(|text| {
+            let start = text.find("## What is left").unwrap();
+            let end = text.find("1. First").unwrap();
+            format!("{}{}", &text[..start], &text[end..])
+        });
+        b.press(Key::F8, Modifiers::NONE);
+    }),
+    ("review done", false, |b| {
+        b.agent_writes(|text| text.replacen("We open", "We will open", 1));
+        b.press(Key::F8, Modifiers::NONE);
+        b.press(Key::K, Modifiers::ALT);
+        assert!(b.tab().reviews.open);
+        let row = b.spot("All changes reviewed");
+        assert!(b.app.document_rect.bottom() < row.y && row.y < b.size.y);
+    }),
+    ("review waits", false, |b| {
+        b.agent_writes(|text| text.replacen("We open", "We will open", 1));
     }),
     ("find", true, |b| {
         b.press(Key::F, Modifiers::CTRL);

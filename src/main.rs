@@ -42,6 +42,7 @@ mod link_preview;
 mod md_edit;
 mod print_pdf;
 mod reload_diff;
+mod review;
 mod system_fonts;
 mod system_theme;
 mod theme;
@@ -342,6 +343,25 @@ fn paint_sidebar_resize_affordance(
         0.0,
         stroke.color,
     );
+}
+
+/// The edge the review's panel is resized by, shown while it is pointed at,
+/// dragged or has the keyboard.
+fn paint_review_edge(ui: &egui::Ui, panel: egui::Rect) {
+    let id = ui
+        .scope_id()
+        .with_salt(egui::IdSalt::new("review"))
+        .with("__resize");
+    let Some(edge) = ui.ctx().read_response(id) else {
+        return;
+    };
+    if edge.hovered() || edge.dragged() || edge.has_focus() {
+        ui.painter().hline(
+            panel.x_range(),
+            panel.top(),
+            egui::Stroke::new(2.0, ui.visuals().hyperlink_color),
+        );
+    }
 }
 
 /// Height of one Explorer row: the tallest thing a row holds (a folder
@@ -990,6 +1010,9 @@ fn format_relative_time(epoch_secs: u64, now: u64) -> String {
 
 /// Below this window width the tabs have a row of their own (devlog 237).
 const ONE_ROW_MIN_WIDTH: f32 = 1000.0;
+/// A narrower window's top bar leaves out the word count while it shows
+/// changes (devlog 244).
+const SMALL_BAR_WIDTH: f32 = 600.0;
 
 /// A tab in the strip: its label, the dot of a reload it has not shown yet
 /// and its close button. Returns the tab's response and the close button's.
@@ -4150,6 +4173,9 @@ struct Tab {
     /// For each outline heading, whether a change mark touches its own text
     /// (devlog 169): the outline draws a dot beside it.
     changed_headers: Vec<bool>,
+    /// What other programs changed and the reader has not kept or undone
+    /// yet (devlog 244).
+    reviews: review::Reviews,
     /// A jump to a change (F7, devlog 169) or to a footnote or its
     /// reference (`jump_to_source`, devlog 177) whose unit may not be
     /// measured yet: its source offset.
@@ -4539,6 +4565,7 @@ impl Tab {
             last_body_line_height: 0.0,
             change_marks: Vec::new(),
             changed_headers: Vec::new(),
+            reviews: review::Reviews::default(),
             pending_change_jump: None,
             pending_zoom_anchor: None,
             change_jump_reveal: None,
@@ -4641,6 +4668,7 @@ impl Tab {
             return;
         }
         self.close_block();
+        self.reviews.open = false;
         self.reload_anchor = None;
         self.change_marks.clear();
         self.changed_headers.clear();
@@ -5133,6 +5161,7 @@ impl Tab {
             .and_then(|jump| self.outline_headers.get(jump.index))
             .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
+        let review_base = self.review_base();
         self.apply_loaded_content(self.path.clone(), content, false);
         // Against the reader's text when a staged rewrite is under way: the
         // stages in between (an empty file) would mark everything.
@@ -5192,6 +5221,7 @@ impl Tab {
         if self.reload_anchor.is_some() {
             self.pending_scroll_offset = None;
         }
+        self.review_reload(review_base);
         Ok(Some(change))
     }
 
@@ -5608,6 +5638,7 @@ impl Tab {
         // keeps the cache, folds included, so they are still there to save
         // even when the tab is not shown before then.
         if reset_scroll {
+            self.leave_review();
             if !self.folds_wanted && !self.is_virtual() {
                 self.left_folds
                     .push((self.path.clone(), self.cache.fold_states().to_vec()));
@@ -5684,6 +5715,9 @@ impl Tab {
 
         // Stale byte ranges; caller rebuilds if search bar is open.
         self.search_matches.clear();
+        if reset_scroll {
+            self.return_to_review();
+        }
     }
 
     fn navigate_to_link(&mut self, link: &str) -> io::Result<bool> {
@@ -9312,6 +9346,79 @@ impl MarkdownApp {
             if tab.jump_to_change(forward) {
                 ctx.request_repaint();
             }
+        }
+    }
+
+    /// Open or close the review of what other programs changed (devlog 244).
+    fn toggle_review(&mut self, ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.toggle_review() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn review(&mut self, action: review::ReviewAction, ctx: &egui::Context) {
+        use review::ReviewAction::{Undo, UndoAll};
+        ctx.request_repaint();
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        tab.close_block();
+        if matches!(action, Undo | UndoAll) && tab.differs_on_disk() {
+            // Changed again just now: show that first, and overwrite nothing.
+            let path = tab.path.clone();
+            self.error_message =
+                reload_tabs_showing(&mut self.tabs, self.active_tab, &mut self.search, &path)
+                    .or_else(|| {
+                        Some(format!(
+                    "{} changed again just now, so nothing was undone. The review shows its \
+                             newest text.",
+                    path.display()
+                ))
+                    });
+            return;
+        }
+        tab.review(action);
+    }
+
+    /// The review's panel under the document.
+    fn render_review(&mut self, ui: &mut egui::Ui) {
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .filter(|tab| tab.reviews.open)
+        else {
+            return;
+        };
+        let height = ui.available_height();
+        let fill = theme::side_fill(ui.visuals());
+        // Nothing left: one row says so. Its own id, or the panel would come
+        // back at that height.
+        let panel = if tab.changes_to_review() == 0 {
+            egui::Panel::bottom("review done")
+                .resizable(false)
+                .exact_size(40.0)
+        } else {
+            // Not fitted to each change: Keep would move away from under the
+            // pointer between two clicks.
+            let most = (height * 0.65).max(91.0);
+            egui::Panel::bottom("review")
+                .resizable(true)
+                .default_size((height * 0.38).clamp(170.0_f32.min(most), 300.0))
+                .size_range(90.0..=most)
+        };
+        let action = panel
+            .frame(
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(14, 2)),
+            )
+            .show(ui, |ui| tab.render_review(ui));
+        paint_review_edge(ui, action.response.rect);
+        let action = action.inner;
+        if let Some(action) = action {
+            self.review(action, ui.ctx());
         }
     }
 
@@ -14863,6 +14970,15 @@ impl eframe::App for MarkdownApp {
         let mut toggle_watch = false;
         // F7 / Shift+F7: the next or previous change (devlog 169).
         let mut change_jump: Option<bool> = None;
+        // F8 opens or closes the review; its own keys while it is open
+        // (devlog 244).
+        let mut toggle_review = false;
+        let mut review_action: Option<review::ReviewAction> = None;
+        let reviewing = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.reviews.open);
+        let popup_open = egui::Popup::is_any_open(ctx);
         let mut toggle_dark = false;
         let mut toggle_outline = false;
         let mut toggle_explorer = false;
@@ -15120,6 +15236,23 @@ impl eframe::App for MarkdownApp {
                 {
                     change_jump = Some(!m.shift);
                 }
+                if chord(egui::Key::F8, |m| m.is_none()) {
+                    toggle_review = true;
+                }
+                if reviewing && !typing {
+                    if chord(egui::Key::K, |m| m.alt && !m.ctrl) {
+                        review_action = Some(review::ReviewAction::Keep);
+                    }
+                    if chord(egui::Key::U, |m| m.alt && !m.ctrl) {
+                        review_action = Some(review::ReviewAction::Undo);
+                    }
+                    if chord(egui::Key::Escape, |m| m.is_none())
+                        && !self.search.is_open
+                        && !popup_open
+                    {
+                        review_action = Some(review::ReviewAction::Close);
+                    }
+                }
                 // Ctrl+F: Open find bar (or refocus if already open)
                 if chord(egui::Key::F, |m| m.ctrl && !m.shift) {
                     open_search = true;
@@ -15238,6 +15371,12 @@ impl eframe::App for MarkdownApp {
 
         if open_dialog || new_tab {
             self.open_file_dialog();
+        }
+        if toggle_review {
+            self.toggle_review(ctx);
+        }
+        if let Some(action) = review_action {
+            self.review(action, ctx);
         }
         if let Some(forward) = change_jump {
             self.jump_to_change(forward, ctx);
@@ -15597,6 +15736,32 @@ impl eframe::App for MarkdownApp {
                         .tabs
                         .get(self.active_tab)
                         .is_some_and(|tab| !tab.change_marks.is_empty() && tab.shows_preview());
+                    let (to_review, reviewing) = self
+                        .tabs
+                        .get(self.active_tab)
+                        .map_or((false, false), |tab| {
+                            (tab.changes_to_review() > 0, tab.reviews.open)
+                        });
+                    let label = if reviewing {
+                        "Close Review"
+                    } else {
+                        "Review Changes"
+                    };
+                    let review = ui.add_enabled(
+                        to_review || reviewing,
+                        egui::Button::new(label).shortcut_text("F8"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: Navigate → Review Changes",
+                        "button",
+                        &review,
+                        None,
+                    );
+                    if review.clicked() {
+                        self.toggle_review(ui.ctx());
+                        ui.close();
+                    }
                     let next = ui.add_enabled(
                         has_changes,
                         egui::Button::new("Next Change").shortcut_text("F7"),
@@ -16184,12 +16349,37 @@ impl eframe::App for MarkdownApp {
                         .on_hover_text(path.display().to_string());
                     }
 
+                    // What waits for a review, also from earlier reloads.
+                    let (waiting, open) = self
+                        .tabs
+                        .get(self.active_tab)
+                        .map_or((0, false), |tab| {
+                            (tab.changes_to_review(), tab.reviews.open)
+                        });
+                    if waiting > 0 && !open {
+                        let button = ui
+                            .add(main_button(ui, "Review").frame(true).small())
+                            .on_hover_text(format!(
+                                "See the old and the new text, and keep each change or take it back ({waiting}, F8)"
+                            ));
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            "Changes: Review",
+                            "button",
+                            &button,
+                            None,
+                        );
+                        if button.clicked() {
+                            self.toggle_review(ui.ctx());
+                        }
+                    }
+
                     // How many places the last reload changed; a click goes
                     // to the next one (devlog 169).
                     let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| tab.shows_preview())
+                        .filter(|tab| tab.shows_preview() && !tab.reviews.open)
                         .map_or((0, None), |tab| {
                             (tab.change_marks.len(), tab.current_change())
                         });
@@ -16223,7 +16413,12 @@ impl eframe::App for MarkdownApp {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
                         }
-                        if let Some((text, hover)) = word_count_label(tab.word_count) {
+                        // In a small window the changes need its room.
+                        let room = changes == 0 && waiting == 0
+                            || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
+                        if let Some((text, hover)) =
+                            word_count_label(tab.word_count).filter(|_| room)
+                        {
                             let label = ui
                                 .add(
                                     egui::Label::new(
@@ -16378,6 +16573,7 @@ impl eframe::App for MarkdownApp {
 
         // Outline sidebar (right) - at top level for proper layout
         self.render_outline(ui);
+        self.render_review(ui);
 
         // Main content area
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
@@ -26086,6 +26282,164 @@ mod tests {
         assert!(app.tabs[0].content.contains("First one.abc"));
         in_place_key(&ctx, &mut app, egui::Key::S, true);
         assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    /// Another program writes `text`, and the watcher tells.
+    fn agent_writes(ctx: &egui::Context, app: &mut MarkdownApp, document: &Path, text: &str) {
+        fs::write(document, text).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, document);
+        for _ in 0..4 {
+            app_frame(ctx, app, vec![]);
+        }
+    }
+
+    fn alt_key(ctx: &egui::Context, app: &mut MarkdownApp, key: egui::Key) {
+        for pressed in [true, false] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT,
+            };
+            app_frame(ctx, app, vec![event]);
+        }
+        app_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn a_review_keeps_and_undoes_changes_of_several_saves() {
+        let (document, ctx, mut app) = in_place_app("review", IN_PLACE);
+        let read = || fs::read_to_string(&document).unwrap();
+        let first = IN_PLACE.replace("First one.", "First, by the agent.");
+        agent_writes(&ctx, &mut app, &document, &first);
+        assert_eq!(app.tabs[0].changes_to_review(), 1);
+        let second = first.replace("End.", "The end.\n\nMore.");
+        agent_writes(&ctx, &mut app, &document, &second);
+        // The bars are the last save's; the review has both.
+        assert_eq!(app.tabs[0].changes_to_review(), 2);
+        in_place_key(&ctx, &mut app, egui::Key::F8, false);
+        assert!(app.tabs[0].reviews.open);
+        assert_eq!(app.tabs[0].change_marks.len(), 2);
+
+        // The first is undone, in the file too; the second is kept.
+        alt_key(&ctx, &mut app, egui::Key::U);
+        let undone = second.replace("First, by the agent.", "First one.");
+        assert_eq!(read(), undone);
+        assert_eq!(app.tabs[0].changes_to_review(), 1);
+        // Ctrl+Z brings the change back, open for review.
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(read(), second);
+        assert_eq!(app.tabs[0].changes_to_review(), 2);
+        alt_key(&ctx, &mut app, egui::Key::K);
+        assert_eq!(app.tabs[0].changes_to_review(), 1);
+        alt_key(&ctx, &mut app, egui::Key::K);
+        assert_eq!(app.tabs[0].changes_to_review(), 0);
+        assert_eq!(read(), second);
+        assert!(app.tabs[0].change_marks.is_empty());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].reviews.open);
+        // Our own writes, echoed by the watcher, are no changes.
+        agent_writes(&ctx, &mut app, &document, &second);
+        assert_eq!(app.tabs[0].changes_to_review(), 0);
+    }
+
+    #[test]
+    fn a_review_leaves_out_what_the_reader_typed() {
+        let (document, ctx, mut app) = in_place_app("review-own", IN_PLACE);
+        let agent = IN_PLACE.replace("Second one.", "Second, by the agent.");
+        agent_writes(&ctx, &mut app, &document, &agent);
+        let at = in_place_spot(&app, agent.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let own = agent.replace("First one.", "First one.abc");
+        assert_eq!(fs::read_to_string(&document).unwrap(), own);
+        // And another save by the agent, on top of it.
+        let more = own.replace("End.", "Fin.");
+        agent_writes(&ctx, &mut app, &document, &more);
+        in_place_key(&ctx, &mut app, egui::Key::F8, false);
+        assert_eq!(app.tabs[0].changes_to_review(), 2);
+        app.review(review::ReviewAction::UndoAll, &ctx);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            IN_PLACE.replace("First one.", "First one.abc")
+        );
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --release"]
+    fn review_cost_on_a_large_document() {
+        let part =
+            "## Part\n\nSome *text* with a [link](a.md) in it, and more words.\n\n- a\n- b\n\n";
+        let text = part.repeat(3_000_000 / part.len());
+        let (document, _, mut app) = in_place_app("review-large", &text);
+        let tab = &mut app.tabs[0];
+        for (what, changed) in [
+            ("one line", text.replacen("more words", "MORE words", 1)),
+            ("every tenth part", {
+                let mut parts: Vec<&str> = vec![part; text.len() / part.len()];
+                parts
+                    .iter_mut()
+                    .step_by(10)
+                    .for_each(|part| *part = "## New\n\nOther text.\n\n");
+                parts.concat()
+            }),
+        ] {
+            fs::write(&document, &changed).unwrap();
+            let start = Instant::now();
+            let base = tab.review_base();
+            let copied = start.elapsed();
+            tab.reload().unwrap();
+            let start = Instant::now();
+            tab.review_reload(base);
+            println!(
+                "{what}: base {copied:?}, compared {:?}, {} changes",
+                start.elapsed(),
+                tab.changes_to_review()
+            );
+            tab.toggle_review();
+            for action in [
+                review::ReviewAction::Next,
+                review::ReviewAction::Keep,
+                review::ReviewAction::Undo,
+                review::ReviewAction::UndoAll,
+            ] {
+                let start = Instant::now();
+                tab.review(action);
+                println!("  {action:?} {:?}", start.elapsed());
+            }
+            tab.reviews = review::Reviews::default();
+        }
+    }
+
+    #[test]
+    fn an_undo_overwrites_nothing_written_just_before_it() {
+        let (document, ctx, mut app) = in_place_app("review-race", IN_PLACE);
+        let agent = IN_PLACE.replace("First one.", "First, by the agent.");
+        agent_writes(&ctx, &mut app, &document, &agent);
+        in_place_key(&ctx, &mut app, egui::Key::F8, false);
+        let newer = agent.replace("End.", "Written a moment ago.");
+        fs::write(&document, &newer).unwrap();
+        app.review(review::ReviewAction::UndoAll, &ctx);
+        assert_eq!(fs::read_to_string(&document).unwrap(), newer);
+        assert!(app.error_message.is_some());
+        assert_eq!(app.tabs[0].changes_to_review(), 2);
+    }
+
+    #[test]
+    fn a_review_waits_while_the_tab_shows_another_document() {
+        let (document, ctx, mut app) = in_place_app("review-away", IN_PLACE);
+        let agent = IN_PLACE.replace("First one.", "First, by the agent.");
+        agent_writes(&ctx, &mut app, &document, &agent);
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "# Other\n").unwrap();
+        assert!(app.tabs[0].navigate_to_path(&other).unwrap());
+        assert_eq!(app.tabs[0].changes_to_review(), 0);
+        fs::write(&document, agent.replace("End.", "Fin.")).unwrap();
+        assert!(app.tabs[0].navigate_to_path(&document).unwrap());
+        assert_eq!(app.tabs[0].changes_to_review(), 2);
     }
 
     #[test]

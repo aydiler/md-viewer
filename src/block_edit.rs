@@ -83,6 +83,30 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    /// `with` in place of `range` of `text`, less what both start and end
+    /// with.
+    pub(crate) fn between(text: &str, range: Range<usize>, with: &str) -> Self {
+        let old = &text[range.clone()];
+        let start = old
+            .chars()
+            .zip(with.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        let end = old[start..]
+            .chars()
+            .rev()
+            .zip(with[start..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        Self {
+            start: range.start + start,
+            before: old[start..old.len() - end].to_owned(),
+            after: with[start..with.len() - end].to_owned(),
+        }
+    }
+
     fn apply(&self, text: &mut String) -> bool {
         let range = self.start..self.start + self.before.len();
         let fits = text.get(range.clone()) == Some(self.before.as_str());
@@ -485,6 +509,23 @@ impl Tab {
         if failed.is_some() {
             self.in_place.error = failed;
         }
+    }
+
+    /// Make `change` as an edit in place: Ctrl+Z takes it back, and the file
+    /// is written when nothing else in it was unsaved.
+    pub(crate) fn replace_in_place(&mut self, change: Change) {
+        let before = egui::util::hash(&self.content);
+        let clean = !self.has_unsaved_edits();
+        if change.before == change.after || !change.apply(&mut self.content) {
+            return;
+        }
+        self.anchor_below(change.start, &change);
+        self.map_marks(&change);
+        self.record_step(before, change);
+        self.preview_takes_content();
+        self.outline_stale = true;
+        self.in_place.parse_wanted = true;
+        self.write_in_place(clean);
     }
 
     /// Undo (or, with `redo`, redo) the last change made in place. Returns

@@ -4151,6 +4151,8 @@ pub struct CommonMarkCache {
     /// paints a bar beside the blocks they touch, and an empty range marks
     /// where text was removed.
     change_marks: Vec<std::ops::Range<usize>>,
+    /// The mark being looked at; the others step back.
+    active_change: Option<std::ops::Range<usize>>,
     /// Active match — gets a stronger highlight color.
     active_search_range: Option<std::ops::Range<usize>>,
     /// Content-relative y position recorded by the renderer when the active match
@@ -4263,6 +4265,7 @@ impl Default for CommonMarkCache {
             current_scroll_offset: 0.0,
             search_ranges: Vec::new(),
             change_marks: Vec::new(),
+            active_change: None,
             active_search_range: None,
             active_search_y: None,
             layout_revision: 0,
@@ -4851,10 +4854,22 @@ impl CommonMarkCache {
     /// lies (text removed there). Sorted by start, like the search ranges.
     pub fn set_change_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
         self.change_marks = marks;
+        self.active_change = None;
+    }
+
+    /// The change being looked at (md-viewer devlog 244): its bar is wider,
+    /// and those of the other marks are paler. Until the marks are set again.
+    pub fn set_active_change(&mut self, mark: Option<std::ops::Range<usize>>) {
+        self.active_change = mark;
+    }
+
+    pub fn active_change(&self) -> Option<&std::ops::Range<usize>> {
+        self.active_change.as_ref()
     }
 
     pub fn clear_change_marks(&mut self) {
         self.change_marks.clear();
+        self.active_change = None;
     }
 
     pub fn change_marks(&self) -> &[std::ops::Range<usize>] {
