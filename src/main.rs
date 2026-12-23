@@ -49,6 +49,7 @@ mod print_pdf;
 mod reload_diff;
 mod review;
 mod settings;
+mod side_notes;
 mod system_fonts;
 mod system_theme;
 mod theme;
@@ -372,6 +373,21 @@ fn editor_column(pane: f32, page: PageWidth) -> (f32, f32) {
     let column = page.column().map_or(f32::INFINITY, |width| width as f32);
     let width = room.min(column);
     (((pane - width) * 0.5).clamp(0.0, room - width), width)
+}
+
+/// How far a picture or table may reach past a text `column` wide in the
+/// middle of a pane `pane` wide, on each side.
+fn wide_room(pane: f32, column: f32) -> f32 {
+    /// Clear of the lists and the scroll bar.
+    const EDGE: f32 = 20.0;
+    const MOST: f32 = 128.0;
+    let room = ((pane - column) * 0.5 - EDGE).min(MOST).floor();
+    // A little looks like a mistake.
+    if room < 24.0 {
+        0.0
+    } else {
+        room
+    }
 }
 
 /// `path` with leading folders replaced by "…" until `fits` takes it; its last
@@ -1340,6 +1356,10 @@ struct PersistedState {
     text_size_class: Option<TextSizeClass>,
     /// View → Theme's look; `None` is the default one.
     look: Option<theme::Look>,
+    /// The page set off from the bars and lists around it (devlog 261).
+    framed_page: Option<bool>,
+    /// Footnotes stand beside the text (devlog 261).
+    side_notes: Option<bool>,
     open_tabs: Option<Vec<PathBuf>>,
     active_tab: Option<usize>,
     // File explorer state
@@ -4414,6 +4434,8 @@ struct Tab {
     pending_zoom_anchor: Option<ZoomAnchor>,
     /// The room right of the text its last pass left (devlog 256).
     side_room: f32,
+    /// How far pictures and tables may reach past it.
+    wide: [f32; 2],
     /// The scroll offset when `settle_change_jump` last asked for one, and
     /// how many times it has: a jump near the end is clamped against an
     /// extent that may still grow, so it asks again until the offset holds.
@@ -4803,6 +4825,7 @@ impl Tab {
             pending_change_jump: None,
             pending_zoom_anchor: None,
             side_room: 0.0,
+            wide: [0.0; 2],
             change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
@@ -5145,13 +5168,32 @@ impl Tab {
         self.cache.reset_scroll_anchor(self.id);
     }
 
+    /// How much larger than usual the title may be on a text `column` wide:
+    /// so that it stays on one row, and at most by a quarter.
+    fn title_scale(&self, ui: &egui::Ui, column: f32) -> f32 {
+        let title = self.outline_headers.iter().find(|header| header.level == 1);
+        let Some(title) = title else {
+            return 1.0;
+        };
+        let size = egui::TextStyle::Body.resolve(ui.style()).size * 2.0;
+        let family = egui::FontFamily::Name(egui_commonmark_extended::HEADING_FONT_FAMILY.into());
+        let font = egui::FontId::new(size, family);
+        let text = title.title.clone();
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(text, font, egui::Color32::PLACEHOLDER));
+        let fits = (column - 4.0) / galley.size().x.max(1.0);
+        (fits.clamp(1.0, 1.25) * 50.0).floor() / 50.0
+    }
+
     /// Preview mode, before the preview's pass: `room` points right of the
-    /// text go to the notes (devlog 256). When that moves or narrows the
+    /// text go to the notes (devlog 256), and what needs it may reach `wide`
+    /// past the text. When that moves or narrows the
     /// column, the text at `kept`, else at the top of the pane, stays where it
     /// is on screen, and the layout
     /// from before is kept for the way back.
-    fn keep_side_room(&mut self, room: f32, kept: Option<usize>) {
-        if std::mem::replace(&mut self.side_room, room) == room {
+    fn keep_side_room(&mut self, room: f32, wide: [f32; 2], kept: Option<usize>) {
+        let had = (self.side_room, self.wide);
+        (self.side_room, self.wide) = (room, wide);
+        if had == (room, wide) {
             return;
         }
         // In view, where the offsets are the whole document's (devlog 231).
@@ -8617,6 +8659,12 @@ struct MarkdownApp {
     text_size_class: TextSizeClass,
     /// Colours and heading face (Settings → Appearance, devlog 238).
     look: theme::Look,
+    /// The page is set off from the bars and lists around it, as it was until
+    /// devlog 261; else all share one ground.
+    framed_page: bool,
+    /// Footnotes stand beside the text where there is room.
+    side_notes: bool,
+    last_applied_framed: Option<bool>,
     last_applied_look: Option<theme::Look>,
     watch_enabled: bool,
     error_message: Option<String>,
@@ -9064,6 +9112,9 @@ impl MarkdownApp {
             font_preset,
             text_size_class,
             look,
+            framed_page: persisted.framed_page.unwrap_or(false),
+            side_notes: persisted.side_notes.unwrap_or(true),
+            last_applied_framed: None,
             last_applied_look: None,
             watch_enabled: watch,
             error_message: startup_error,
@@ -11315,6 +11366,16 @@ impl MarkdownApp {
             });
     }
 
+    /// The page is drawn as a sheet.
+    fn has_sheet(&self) -> bool {
+        self.look.has_sheet() && self.framed_page && !self.reading
+    }
+
+    /// Lines set the bars and lists off from the page.
+    fn has_panel_lines(&self) -> bool {
+        self.framed_page && !self.look.has_sheet()
+    }
+
     /// The page's edges in the document area `area`: dragged, they set how
     /// wide the text is, and both move. A double-click brings the normal
     /// width back.
@@ -11469,6 +11530,7 @@ impl MarkdownApp {
             self.outline_width,
             self.current_sidebar_cap(ctx),
         );
+        let lines = self.has_panel_lines();
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -11504,7 +11566,7 @@ impl MarkdownApp {
             .size(
                 egui::Panel::right("outline")
                     .resizable(true)
-                    .show_separator_line(!self.look.has_sheet()),
+                    .show_separator_line(lines),
             )
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style())
@@ -12248,6 +12310,7 @@ impl MarkdownApp {
             }
         }
 
+        let sheet = self.has_sheet();
         // No document open → render the welcome / idle page instead.
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             self.render_welcome(ui);
@@ -12443,7 +12506,7 @@ impl MarkdownApp {
                 // The page ends where its text does; the scroll area does not.
                 let fade_x = self
                     .text_column
-                    .filter(|_| self.look.has_sheet() && !self.reading)
+                    .filter(|_| sheet)
                     .map(|text| text.page(page_area).shrink(SHEET_CORNER));
                 // Split mode: the pane the reader points at or scrolls with
                 // leads the scroll sync (devlog 213). Only input moves the
@@ -12677,14 +12740,28 @@ impl MarkdownApp {
                         tab.watch_presses(ui.ctx());
                     }
                     let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
-                    if mode == ViewMode::Preview {
-                        let kept = self.comments.kept_place(&tab.path);
-                        tab.keep_side_room(side_room, kept);
-                    }
                     let column = beside.as_ref().map_or_else(
                         || editor_column(content_rect.width(), self.page_width).1,
                         |beside| beside.column,
                     );
+                    // On an open page, what is wider than the text may use
+                    // some of the room beside it (devlog 261).
+                    let open = mode == ViewMode::Preview && !self.framed_page;
+                    let wide = match &beside {
+                        _ if !open => [0.0; 2],
+                        None => [wide_room(content_rect.width(), column); 2],
+                        // The notes make way for it.
+                        Some(beside) => [0.0, beside.past_text()],
+                    };
+                    let title_scale = if open && column >= CONTENT_OPTIMAL_WIDTH - 72.0 {
+                        tab.title_scale(ui, column)
+                    } else {
+                        1.0
+                    };
+                    if mode == ViewMode::Preview {
+                        let kept = self.comments.kept_place(&tab.path);
+                        tab.keep_side_room(side_room, wide, kept);
+                    }
                     if mode == ViewMode::Preview {
                         tab.keep_column(column);
                     }
@@ -12699,6 +12776,7 @@ impl MarkdownApp {
                             * preset_code_line_height,
                     };
                     self.comments.mark(tab, ui.input(|i| i.time));
+                    self.comments.mark_footnotes(tab);
                     // A link's tooltip would cover what is written.
                     let quiet = self.comments.busy(&tab.path);
                     tab.cache.set_quiet_links(quiet);
@@ -12743,6 +12821,8 @@ impl MarkdownApp {
                             .block_gap(block_gap)
                             .top_padding(DOCUMENT_TOP_PADDING)
                             .side_room(side_room)
+                            .wide(wide[0], wide[1])
+                            .title_scale(title_scale)
                             .fade_x(fade_x)
                             .inline_code_color(self.code_text_color)
                             .inline_code_scale(if folio { 0.88 } else { 1.0 })
@@ -12766,6 +12846,14 @@ impl MarkdownApp {
                             .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
                     );
                     tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
+                    if mode == ViewMode::Preview
+                        && self.comments.footnotes_changed(tab)
+                        && self.side_notes
+                    {
+                        // Known only now: lay the text out with room for them
+                        // before anything is shown.
+                        ui.ctx().request_discard("footnotes beside the text");
+                    }
 
                     if let Some(so) = scroll_output.as_ref() {
                         let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -13242,7 +13330,7 @@ impl MarkdownApp {
             .size(
                 egui::Panel::left("file_explorer")
                     .resizable(true)
-                    .show_separator_line(!self.look.has_sheet()),
+                    .show_separator_line(self.has_panel_lines()),
             )
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style())
@@ -15280,6 +15368,8 @@ impl eframe::App for MarkdownApp {
             font_preset: Some(self.font_preset),
             text_size_class: Some(self.text_size_class),
             look: Some(self.look),
+            framed_page: Some(self.framed_page),
+            side_notes: Some(self.side_notes),
             open_tabs: Some(self.get_open_tab_paths()),
             // Counted among the saved tabs: a stdin tab or a deleted file is
             // left out, and would otherwise shift the restored selection.
@@ -15424,16 +15514,18 @@ impl eframe::App for MarkdownApp {
         // Apply theme settings when dark_mode, the look or a color override changes
         if self.last_applied_dark_mode != Some(self.dark_mode)
             || self.last_applied_look != Some(self.look)
+            || self.last_applied_framed != Some(self.framed_page)
             || self.last_applied_highlight_color != self.highlight_color
             || self.last_applied_link_color != self.link_color
             || self.last_applied_code_bg_color != self.code_bg_color
         {
             self.last_applied_dark_mode = Some(self.dark_mode);
             self.last_applied_look = Some(self.look);
+            self.last_applied_framed = Some(self.framed_page);
             self.last_applied_highlight_color = self.highlight_color;
             self.last_applied_link_color = self.link_color;
             self.last_applied_code_bg_color = self.code_bg_color;
-            let mut visuals = theme::visuals(self.look, self.dark_mode);
+            let mut visuals = theme::visuals(self.look, self.dark_mode, self.framed_page);
             if let Some(color) = self.highlight_color {
                 visuals.selection.bg_fill = color;
             }
@@ -16179,7 +16271,7 @@ impl eframe::App for MarkdownApp {
             .inner_margin(egui::Margin::symmetric(8, 5));
         let menu_bar = egui::Panel::top("menu_bar")
             .frame(top_frame)
-            .show_separator_line(!self.look.has_sheet());
+            .show_separator_line(self.has_panel_lines());
         let menu_bar = (!self.reading).then_some(menu_bar);
         menu_bar.map(|bar| bar.show(ui, |ui| {
             egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
@@ -17148,7 +17240,7 @@ impl eframe::App for MarkdownApp {
         if !self.reading && !one_row && tab_bar_visible(self.show_tab_bar, editing) {
             egui::Panel::top("tab_bar")
                 .frame(top_frame)
-                .show_separator_line(!self.look.has_sheet())
+                .show_separator_line(self.has_panel_lines())
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         top_bar_style(ui.style_mut());
@@ -17199,7 +17291,7 @@ impl eframe::App for MarkdownApp {
         self.sync_tab_folds();
         let path_before_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
         let visuals = ctx.global_style().visuals.clone();
-        let sheet = self.look.has_sheet() && !self.reading;
+        let sheet = self.has_sheet();
         let around = egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin {
             left: if sheet { SHEET_GAP } else { 0 },
             right: if sheet { SHEET_GAP } else { 0 },
@@ -27710,6 +27802,56 @@ mod tests {
         app.tabs[0].set_view_mode(ViewMode::Edit);
         settle(&mut app);
         assert!(app.comments.open && app.comments.beside.is_none());
+    }
+
+    /// Footnotes stand beside the text from the first frame that shows it, give
+    /// way where there is no room, and can be turned off (devlog 261).
+    #[test]
+    fn footnotes_beside_the_text() {
+        let mut text = String::from("# Notes\n\nSome words[^1] here.\n\n");
+        for i in 0..40 {
+            text.push_str(&format!(
+                "Paragraph {i} {}\n\n",
+                "and more words ".repeat(12)
+            ));
+        }
+        text.push_str("Last words[^2].\n\n[^1]: The first.\n[^2]: The second.\n");
+        let (_, ctx, mut app) = in_place_app("footnotes-beside", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        settle(&mut app);
+        assert!(app.comments.beside.is_some() && app.comments.footnotes_beside);
+        assert!(!app.comments.comments_beside && !app.comments.open);
+        assert!(app.tabs[0].wide[0] == 0.0 && app.tabs[0].wide[1] > 200.0);
+        let column = app.text_column.unwrap().x;
+
+        app.side_notes = false;
+        settle(&mut app);
+        assert!(app.comments.beside.is_none());
+        assert!(app.tabs[0].wide[0] > 0.0);
+        assert_ne!(app.text_column.unwrap().x, column);
+        app.side_notes = true;
+        settle(&mut app);
+        assert_eq!(app.text_column.unwrap().x, column);
+
+        // Comments take their place among them.
+        app_frame(&ctx, &mut app, press(egui::Key::M, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, typed_keys("shorter"));
+        app_frame(
+            &ctx,
+            &mut app,
+            press(egui::Key::Enter, egui::Modifiers::NONE),
+        );
+        settle(&mut app);
+        assert!(app.comments.comments_beside && app.comments.footnotes_beside);
+        assert_eq!(app.text_column.unwrap().x, column);
+
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        settle(&mut app);
+        assert!(app.comments.beside.is_none());
     }
 
     /// A new comment is written beside the text, where it will stand, and

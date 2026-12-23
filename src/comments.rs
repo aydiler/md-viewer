@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use egui_commonmark_extended::NoteMark;
+use egui_commonmark_extended::{follow_link, NoteMark};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     icons::{self, Icon},
     link_preview::plain_text,
     reload_diff::{kept_ends, TextChange},
+    side_notes::{Click, SideNotes},
     theme, MarkdownApp, PageWidth, Tab, ViewMode,
 };
 
@@ -141,10 +142,15 @@ pub(crate) struct Comments {
     pub(crate) link: AgentLink,
     /// The comment an answer just came for: the list shows it.
     fresh: Option<String>,
-    /// How wide the comments stand beside the text, if they do (devlog 256).
+    /// How wide the notes stand beside the text, if any do (devlog 256).
     pub(crate) beside: Option<f32>,
+    /// Comments are among them.
+    pub(crate) comments_beside: bool,
+    /// Footnotes are among them (devlog 261).
+    pub(crate) footnotes_beside: bool,
+    footnotes: SideNotes,
     /// The note that stands right at its text; the others make room.
-    front: Option<usize>,
+    front: Option<Note>,
     /// The note shown in full.
     opened: Option<usize>,
     /// Each note's height, and what it is the height of.
@@ -156,6 +162,17 @@ pub(crate) struct Comments {
     /// See [`Self::kept_place`].
     kept: Option<usize>,
     box_height: f32,
+}
+
+/// What stands beside the text.
+#[derive(Clone, Copy, PartialEq)]
+enum Note {
+    /// A comment, by its number.
+    Comment(usize),
+    /// A footnote, by its number among the side notes.
+    Footnote(usize),
+    /// The box to write in.
+    Draft,
 }
 
 /// Where the notes beside the text stand.
@@ -189,6 +206,11 @@ impl Beside {
         (free - width >= NARROWEST_TEXT).then_some(width)
     }
 
+    /// How far from the text the notes' column ends.
+    pub(crate) fn past_text(&self) -> f32 {
+        NOTE_GAP + self.x.span()
+    }
+
     pub(crate) fn new(pane: egui::Rect, page: PageWidth, width: f32) -> Self {
         let taken = NOTE_GAP + width;
         let free = pane.width() - NOTE_EDGE - taken;
@@ -208,6 +230,25 @@ impl Beside {
             room: taken,
             x: egui::Rangef::new(left, left + width),
         }
+    }
+}
+
+/// Move notes at `ys`, with those heights, off the `blocks` (tops and
+/// bottoms, in order) that reach into their column: above one where that is
+/// nearer and free, else below it.
+fn clear_of(ys: &mut [f32], heights: &[f32], blocks: &[(f32, f32)]) {
+    let mut from = 0.0_f32;
+    for (y, height) in ys.iter_mut().zip(heights) {
+        *y = y.max(from);
+        for (top, bottom) in blocks {
+            if *y < bottom + BETWEEN_NOTES && *y + height > top - BETWEEN_NOTES {
+                let above = top - BETWEEN_NOTES - height;
+                let below = bottom + BETWEEN_NOTES;
+                let nearer = above >= from && *y - above <= below - *y;
+                *y = if nearer { above } else { below };
+            }
+        }
+        from = *y + height + BETWEEN_NOTES;
     }
 }
 
@@ -509,7 +550,7 @@ fn find_quote(source: &str, quote: &str) -> Option<Range<usize>> {
 }
 
 /// `text` in one line of at most `most` characters.
-fn one_line(text: &str, most: usize) -> String {
+pub(crate) fn one_line(text: &str, most: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(most) {
         Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
@@ -786,7 +827,7 @@ impl Comments {
         tab.cache.set_note_marks(marks);
         // The notes stand where the bars would.
         tab.cache
-            .set_note_bars(self.beside.is_none() || tab.view_mode != ViewMode::Preview);
+            .set_note_bars(!self.comments_beside || tab.view_mode != ViewMode::Preview);
     }
 
     /// After a preview pass in `pane`: see which text the reader selects.
@@ -911,11 +952,52 @@ impl Comments {
     pub(crate) fn show_beside(
         &mut self,
         ui: &egui::Ui,
-        tab: &Tab,
+        tab: &mut Tab,
         pane: egui::Rect,
         height: f32,
         beside: &Beside,
     ) {
+        let followed = self.show_notes(ui, tab, pane, height, beside);
+        match followed {
+            Some(Click::Link(to)) => follow_link(ui, &mut tab.cache, &to),
+            Some(Click::Definition) => {
+                let note = self.footnotes.lit;
+                let notes = &self.footnotes.notes;
+                if let Some(note) = notes.iter().find(|n| Some(n.at) == note) {
+                    tab.cache.follow_footnote_reference(note.label(), note.at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Before a preview pass: which footnotes stand beside the text.
+    pub(crate) fn mark_footnotes(&self, tab: &mut Tab) {
+        let beside = self.footnotes_beside && tab.view_mode == ViewMode::Preview;
+        let notes = self.footnotes.notes.iter().filter(|_| beside);
+        tab.cache
+            .set_footnotes_beside(notes.map(|note| note.at).collect(), self.footnotes.lit);
+    }
+
+    /// Whether the first pass on a text found footnotes to put beside it, or
+    /// none, which the room beside it was not made for.
+    pub(crate) fn footnotes_changed(&mut self, tab: &Tab) -> bool {
+        if !self.footnotes.stale(&tab.cache) {
+            return false;
+        }
+        let had = !self.footnotes.notes.is_empty();
+        self.footnotes.update(&tab.cache);
+        had == self.footnotes.notes.is_empty()
+    }
+
+    fn show_notes(
+        &mut self,
+        ui: &egui::Ui,
+        tab: &mut Tab,
+        pane: egui::Rect,
+        height: f32,
+        beside: &Beside,
+    ) -> Option<Click> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let ctx = ui.ctx();
         let style = ctx.global_style();
@@ -923,9 +1005,12 @@ impl Comments {
             .entries
             .iter()
             .find(|entry| entry.path == tab.path)
+            .filter(|_| self.comments_beside)
             .map_or(&[][..], |entry| &entry.comments);
         // An answer is shown where it belongs; nothing moves for it.
-        self.fresh = None;
+        if self.comments_beside {
+            self.fresh = None;
+        }
         let page = egui::Rect::from_x_y_ranges(beside.x, pane.y_range());
         let area = page.expand2(egui::vec2(NOTE_GAP, 0.0)).intersect(pane);
         let child = |rect: egui::Rect, id: egui::Id, hidden: bool| {
@@ -954,25 +1039,25 @@ impl Comments {
             .cache
             .shows_place_ahead(tab.id)
             .then(|| tab.cache.measured_units(tab.id, view.clone()));
-        let top_of = |place: &Option<Place>| {
-            let Some(place) = place else {
-                return Some(crate::DOCUMENT_TOP_PADDING);
-            };
-            let at = place.range.start;
-            match &ahead {
-                Some(units) => units
-                    .iter()
-                    .find(|unit| unit.source.contains(&at))
-                    .map(|unit| unit.top),
-                None => tab.cache.measured_unit_top(tab.id, at),
-            }
+        let top_at = |at: usize| match &ahead {
+            Some(units) => units
+                .iter()
+                .find(|unit| unit.source.contains(&at))
+                .map(|unit| unit.top),
+            None => tab.cache.measured_unit_top(tab.id, at),
         };
-        let draft = self.draft.as_ref().filter(|draft| draft.path == tab.path);
+        let top_of = |place: &Option<Place>| match place {
+            Some(place) => top_at(place.range.start),
+            None => Some(crate::DOCUMENT_TOP_PADDING),
+        };
+        let draft = self
+            .draft
+            .as_ref()
+            .filter(|draft| draft.path == tab.path && self.comments_beside);
         let edited = draft.and_then(|draft| draft.edits);
         let font = egui::TextStyle::Button.resolve(&style).size;
         self.heights.resize(comments.len(), (0, 0.0));
-        // Each note's number, `None` for the box to write in, with its top
-        // and height.
+        // Each note with its top and height.
         let mut shown = Vec::new();
         for (index, comment) in comments.iter().enumerate() {
             // The box stands in for the note it edits.
@@ -1000,7 +1085,23 @@ impl Comments {
                 show_note(&mut hidden, index, comment, open);
                 *known = (key, hidden.min_rect().height());
             }
-            shown.push((Some(index), (top, known.1)));
+            shown.push((Note::Comment(index), (top, known.1)));
+        }
+        if self.footnotes_beside {
+            for (index, note) in self.footnotes.notes.iter().enumerate() {
+                // Not one in a folded section.
+                if tab.cache.closed_range_at(tab.id, note.at).is_some() {
+                    continue;
+                }
+                let Some(top) = top_at(note.at) else {
+                    continue;
+                };
+                let id = egui::Id::unique("footnote height");
+                let hidden = layer.new_child(child(page, id, true));
+                let height = note.height_shown(&hidden);
+                // Its first row in line with the text's.
+                shown.push((Note::Footnote(index), (top + 4.0, height)));
+            }
         }
         let mut written = None;
         if let Some(draft) = draft {
@@ -1010,33 +1111,92 @@ impl Comments {
                 .unwrap_or(tab.scroll_offset + draft.at.y - pane.top())
                 .min(view.end - self.box_height - 8.0)
                 .max(view.start + 8.0);
-            shown.push((None, (top, self.box_height)));
-            shown.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+            shown.push((Note::Draft, (top, self.box_height)));
         }
-        let front = if draft.is_some() { None } else { self.front };
-        let front = shown.iter().position(|(index, _)| *index == front);
+        shown.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+        let front = draft.map(|_| Note::Draft).or(self.front);
+        let front = shown.iter().position(|(note, _)| Some(*note) == front);
         let places: Vec<_> = shown.iter().map(|(_, place)| *place).collect();
-        let ys = stack(&places, front, height.max(pane.height()));
+        let mut ys = stack(&places, front, height.max(pane.height()));
+        let mut blocks: Vec<(f32, f32)> = Vec::new();
+        if draft.is_none() {
+            blocks = tab
+                .cache
+                .wide_block_places(tab.id)
+                .into_iter()
+                .filter(|block| block.right > NOTE_GAP - 12.0)
+                .map(|block| (block.top, block.bottom))
+                .collect();
+            blocks.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let heights: Vec<_> = places.iter().map(|place| place.1).collect();
+            clear_of(&mut ys, &heights, &blocks);
+        }
 
         let line = style.visuals.hyperlink_color;
-        for ((index, (top, height)), y) in shown.into_iter().zip(ys) {
+        let from_text = tab.cache.take_hovered_footnote();
+        let reference = tab.cache.take_lit_footnote_rect();
+        let over_text = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+        let mut lit = None;
+        let mut asked = None;
+        for ((note, (top, height)), y) in shown.into_iter().zip(ys) {
             let on_screen = |y: f32| pane.top() + y - tab.scroll_offset;
             let rect = egui::Rect::from_min_size(
                 egui::pos2(page.left(), on_screen(y)),
                 egui::vec2(page.width(), height),
             );
-            let Some(index) = index else {
-                // `render_comment_box` draws it.
-                self.edit_spot = Some(rect);
-                let row = written.map(|top| on_screen(top) + 12.0);
-                if let Some(row) = row.filter(|row| pane.y_range().contains(*row)) {
-                    let from = egui::pos2(page.left() - NOTE_GAP + 8.0, row);
-                    let to = row.clamp(rect.top() + 12.0, rect.bottom() - 12.0);
-                    let to = egui::pos2(rect.left(), to);
-                    let stroke = egui::Stroke::new(1.5, line);
-                    layer.painter().line_segment([from, to], stroke);
+            let index = match note {
+                Note::Comment(index) => index,
+                Note::Footnote(index) => {
+                    if !rect.intersects(pane) {
+                        continue;
+                    }
+                    let id = tab.id.with(("footnote", index));
+                    let mut ui = layer.new_child(child(rect, id, false));
+                    let note = &self.footnotes.notes[index];
+                    let was = self.footnotes.lit == Some(note.at);
+                    let (response, click) = note.show(&mut ui, id, was);
+                    let pointed = response.contains_pointer();
+                    if pointed || from_text == Some(note.at) {
+                        lit = Some(note.at);
+                        // From under the reference along its row, then to
+                        // the note.
+                        if let Some(reference) = reference {
+                            let row = reference.bottom() + 1.0;
+                            let first = rect.top() + 10.0;
+                            let mut points = vec![
+                                egui::pos2(reference.right(), row),
+                                egui::pos2(page.left() - NOTE_GAP + 8.0, row),
+                            ];
+                            // Not across a table between the two.
+                            let (from, to) = (row.min(first), row.max(first));
+                            if !blocks.iter().any(|(top, bottom)| {
+                                on_screen(*top) < to && on_screen(*bottom) > from
+                            }) {
+                                points.push(egui::pos2(rect.left() - 8.0, first));
+                            }
+                            over_text.line(points, egui::Stroke::new(1.0, line));
+                        }
+                    }
+                    if click.is_some() {
+                        self.front = Some(Note::Footnote(index));
+                        ctx.request_repaint();
+                        asked = click;
+                    }
+                    continue;
                 }
-                continue;
+                Note::Draft => {
+                    // `render_comment_box` draws it.
+                    self.edit_spot = Some(rect);
+                    let row = written.map(|top| on_screen(top) + 12.0);
+                    if let Some(row) = row.filter(|row| pane.y_range().contains(*row)) {
+                        let from = egui::pos2(page.left() - NOTE_GAP + 8.0, row);
+                        let to = row.clamp(rect.top() + 12.0, rect.bottom() - 12.0);
+                        let to = egui::pos2(rect.left(), to);
+                        let stroke = egui::Stroke::new(1.5, line);
+                        layer.painter().line_segment([from, to], stroke);
+                    }
+                    continue;
+                }
             };
             if !rect.intersects(pane) {
                 continue;
@@ -1045,7 +1205,7 @@ impl Comments {
             // Under its buttons and text: a click brings it to its text.
             let whole = layer.interact(rect, tab.id.with(id), egui::Sense::click());
             if whole.clicked() {
-                self.front = Some(index);
+                self.front = Some(Note::Comment(index));
                 ctx.request_repaint();
             }
             let pointed = whole.contains_pointer();
@@ -1054,7 +1214,7 @@ impl Comments {
             match show_note(&mut note, index, &comments[index], open) {
                 Some(Action::Open) => {
                     self.opened = (!open).then_some(index);
-                    self.front = Some(index);
+                    self.front = Some(Note::Comment(index));
                     ctx.request_repaint();
                 }
                 action => self.asked = action.or(self.asked),
@@ -1083,6 +1243,11 @@ impl Comments {
                 layer.painter().line_segment([from, to], stroke);
             }
         }
+        if self.footnotes.lit != lit {
+            self.footnotes.lit = lit;
+            ctx.request_repaint();
+        }
+        asked
     }
 }
 
@@ -1412,6 +1577,8 @@ impl MarkdownApp {
     pub(crate) fn render_comments(&mut self, ui: &mut egui::Ui) {
         self.comments.poll_link(ui.ctx());
         self.comments.beside = None;
+        self.comments.comments_beside = false;
+        self.comments.footnotes_beside = false;
         self.comments.edit_spot = None;
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -1419,25 +1586,38 @@ impl MarkdownApp {
         let draft = self.comments.draft.as_mut();
         let draft = draft.filter(|draft| draft.path == tab.path);
         let writing = draft.map(|draft| draft.seen = true).is_some();
-        if !self.comments.open && !writing {
-            return;
-        }
+        self.comments.footnotes.update(&tab.cache);
         // Beside the text where there is room for all of them, else in a
         // list below it (devlog 256).
         let mut pane = ui.available_width()
             - f32::from(crate::CONTENT_SIDE_MARGIN + crate::CONTENT_SIDE_MARGIN / 2);
-        if self.look.has_sheet() && !self.reading {
+        if self.has_sheet() {
             pane -= 2.0 * f32::from(crate::SHEET_GAP);
         }
         let comments = self.comments.get(&tab.path);
-        let beside = Beside::width(pane, self.page_width)
-            .filter(|_| tab.view_mode == ViewMode::Preview && (writing || !comments.is_empty()))
-            .filter(|&width| {
-                let height = |comment: &Comment| comment.height_beside(width) + BETWEEN_NOTES;
-                let room = tab.last_content_height.max(tab.last_viewport_height);
-                comments.iter().map(height).sum::<f32>() <= room
-            });
-        self.comments.beside = beside;
+        let commented = writing || self.comments.open && !comments.is_empty();
+        let noted = self.side_notes && !self.comments.footnotes.notes.is_empty();
+        let width = Beside::width(pane, self.page_width)
+            .filter(|_| tab.view_mode == ViewMode::Preview && (commented || noted));
+        // As many of them as there is room for in the document's height,
+        // comments before footnotes.
+        let (commented, noted) = width.map_or((false, false), |width| {
+            let mut room = tab.last_content_height.max(tab.last_viewport_height);
+            let mut fits = |wanted: bool, needed: f32| {
+                let fits = wanted && needed <= room;
+                room -= if fits { needed } else { 0.0 };
+                fits
+            };
+            let height = |comment: &Comment| comment.height_beside(width) + BETWEEN_NOTES;
+            let comments = comments.iter().map(height).sum();
+            let notes = self.comments.footnotes.notes.iter();
+            let notes = notes.map(|note| note.height(width) + BETWEEN_NOTES).sum();
+            (fits(commented, comments), fits(noted, notes))
+        });
+        let beside = width.filter(|_| commented);
+        self.comments.comments_beside = commented;
+        self.comments.footnotes_beside = noted;
+        self.comments.beside = width.filter(|_| commented || noted);
         if !self.comments.open {
             return;
         }
@@ -1543,7 +1723,7 @@ impl MarkdownApp {
                 let Some(comment) = comments.get(index) else {
                     return;
                 };
-                self.comments.front = Some(index);
+                self.comments.front = Some(Note::Comment(index));
                 if let Some(place) = &comment.place {
                     if !tab.shows_preview() {
                         tab.set_view_mode(ViewMode::Preview);
@@ -2087,6 +2267,20 @@ mod tests {
             [0.0, 64.0]
         );
         assert!(stack(&[], Some(3), 900.0).is_empty());
+    }
+
+    #[test]
+    fn notes_make_way_for_a_wide_table() {
+        let table = [(200.0, 500.0)];
+        // One stays above it, one that would reach into it moves up, the one
+        // beside its end goes below, and the next after that.
+        let mut ys = [20.0, 170.0, 480.0, 505.0];
+        clear_of(&mut ys, &[50.0; 4], &table);
+        assert_eq!(ys, [20.0, 136.0, 514.0, 578.0]);
+        // No room above: below, though that is farther.
+        let mut ys = [100.0, 170.0];
+        clear_of(&mut ys, &[50.0; 2], &table);
+        assert_eq!(ys, [100.0, 514.0]);
     }
 
     #[test]

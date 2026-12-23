@@ -2388,3 +2388,8 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** `TextFormat::background` with a `line_height` larger than the font's own sits low: the text touches its top.
 **Fix:** leave `line_height` at `None` for the section with the background and give it to a neighbour in the same row (here the backticks), which keeps the row's height. (devlog 240)
+
+### `Galley::cursor_from_pos` is the nearest gap, not the character pointed at
+
+**Problem:** hit-testing a link or label by the cursor's index misses on the right half of its last character, and a one-character label misses half of its clicks.
+**Fix:** when `pos_from_cursor(cursor).left()` is right of the pointer, step one character back. (`src/side_notes.rs`, devlog 261)

@@ -52,6 +52,8 @@ pub(crate) enum Command {
     Outline,
     Reading,
     Width(PageWidth),
+    Framed(bool),
+    SideNotes,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -412,6 +414,20 @@ impl MarkdownApp {
         add(true, C::Look(Look::Paper), "Theme: Paper", "", theme);
         add(true, C::Look(Look::Forest), "Theme: Forest", "", theme);
         add(true, C::Look(Look::Folio), "Theme: Folio", "", theme);
+        let page = "page frame sheet box border ground rahmen seite";
+        add(true, C::Framed(false), "Page: Open", "", page);
+        add(true, C::Framed(true), "Page: Framed", "", page);
+        add(
+            true,
+            C::SideNotes,
+            either(
+                self.side_notes,
+                "Footnotes at the End Only",
+                "Footnotes beside the Text",
+            ),
+            "",
+            "notes sources margin sidenotes fußnoten quellen",
+        );
         let width = "column text line breite";
         add(
             true,
@@ -526,6 +542,7 @@ impl MarkdownApp {
             let now = match row.command {
                 C::Dark(dark) => dark == mode,
                 C::Look(look) => look == self.look,
+                C::Framed(framed) => framed == self.framed_page,
                 C::Width(width) => width == self.page_width,
                 _ => false,
             };
@@ -628,6 +645,8 @@ impl MarkdownApp {
                 self.dark_mode = dark.unwrap_or(self.dark_mode);
             }
             C::Look(look) => self.look = look,
+            C::Framed(framed) => self.framed_page = framed,
+            C::SideNotes => self.side_notes = !self.side_notes,
             C::Explorer => self.toggle_explorer(),
             C::Outline => self.toggle_outline(),
             C::Reading => self.toggle_reading(ctx),

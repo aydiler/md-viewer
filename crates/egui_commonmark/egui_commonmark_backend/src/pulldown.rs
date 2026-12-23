@@ -154,6 +154,9 @@ pub struct ScrollableCache {
     /// 168). Reset wherever
     /// `split_points` are.
     pub block_rows: std::collections::BTreeMap<usize, BlockRows>,
+    /// The blocks wider than the text, by a source start in each; kept as
+    /// `block_rows` are (md-viewer devlog 261).
+    pub wide_blocks: std::collections::BTreeMap<usize, WidePlace>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
     /// devlog 157). Unlike the layout above it survives a content change:
     /// a reload is what it is for.
@@ -325,6 +328,15 @@ pub struct ParkedLayout {
     pub header_positions: std::collections::HashMap<String, f32>,
 }
 
+/// Where a block wider than the text is: its content y, and how far it reaches
+/// past the text at the right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidePlace {
+    pub top: f32,
+    pub bottom: f32,
+    pub right: f32,
+}
+
 /// The rows of a table, the lines of a code block, or the wrapped rows of a
 /// paragraph or a list item's lead text, in a viewer's layout (md-viewer
 /// devlogs 157, 162, 167, 168).
@@ -471,6 +483,10 @@ impl ScrollableCache {
             rows.tops.iter_mut().for_each(|top| *top += by);
             rows.bottom += by;
         }
+        for place in self.wide_blocks.values_mut() {
+            place.top += by;
+            place.bottom += by;
+        }
         if let Some(page_size) = self.page_size.as_mut() {
             page_size.y += by;
         }
@@ -586,6 +602,7 @@ impl ScrollableCache {
         self.nested_item_resumes.clear();
         self.quote_boundaries.clear();
         self.block_rows.clear();
+        self.wide_blocks.clear();
         self.split_frontiers.clear();
         self.changed_hooks.clear();
         self.measure_frontier = None;
@@ -606,6 +623,8 @@ impl ScrollableCache {
         self.nested_item_resumes.retain(|index, _| *index <= cut);
         self.quote_boundaries.retain(|index| *index <= cut);
         self.block_rows.retain(|start, _| *start < frontier.src_end);
+        self.wide_blocks
+            .retain(|start, _| *start < frontier.src_end);
         self.measure_frontier = Some(frontier);
         self.observed_extent_bottom = 0.0;
         self.place = None;

@@ -1068,6 +1068,9 @@ pub(crate) fn has_italics(ctx: &egui::Context) -> bool {
 /// interface's own chain.
 pub(crate) const READING_FONT_FAMILY: &str = "DocumentText";
 
+/// The interface's own bold, whatever face the document has.
+pub(crate) const INTERFACE_STRONG_FONT_FAMILY: &str = "InterfaceStrong";
+
 /// Register the document text's family, and in Folio the book face for it and
 /// for strong text. A family or preset the user picked wins, as for headings.
 fn install_reading_font_family(definitions: &mut FontDefinitions, look: Look, serif: bool) {
@@ -1083,6 +1086,10 @@ fn install_reading_font_family(definitions: &mut FontDefinitions, look: Look, se
         .get(&strong)
         .cloned()
         .unwrap_or_default();
+    definitions.families.insert(
+        FontFamily::Name(INTERFACE_STRONG_FONT_FAMILY.into()),
+        strong_emphasis.clone(),
+    );
     if look == Look::Folio && serif {
         for (name, bytes) in LITERATA {
             let data = FontData::from_static(bytes);

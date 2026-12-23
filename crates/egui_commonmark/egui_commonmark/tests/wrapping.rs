@@ -203,7 +203,8 @@ fn fitted_markdown_cells_keep_visible_horizontal_padding() {
 
 #[test]
 fn markdown_table_uses_height_aware_column_widths() {
-    let markdown = "| Key | Description |\n|---|---|\n| A | ALPHA long prose that wraps over several lines and benefits from extra width in this column |\n| LongerKey | BETA another differently sized explanation that should determine the actual row maximum |";
+    // No key is so long that it takes room to stay whole (devlog 261).
+    let markdown = "| Key | Description |\n|---|---|\n| A | ALPHA long prose that wraps over several lines and benefits from extra width in this column |\n| Two | BETA another differently sized explanation that should determine the actual row maximum |";
     let (body, _, painted) = render_geometry(markdown, 360.0);
     let alpha = painted
         .iter()

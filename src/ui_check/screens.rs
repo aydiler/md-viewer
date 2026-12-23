@@ -35,6 +35,17 @@ the shop\nfn main() {{\n    println!(\"open\"); // {LONG}{LONG}{LONG}\n}}\n```\n
     )
 }
 
+const WIDE_BLOCKS: &str = "# A week in the hills above the lake\n\nWe walked for six days with \
+light bags and slept in five huts, and the weather held until the last evening.\n\n\
+| Day | From | To | Hours | Where we slept | What we would do differently |\n\
+|---|---|---|---|---|---|\n\
+| 1 | Valley station | Lower hut | 4 | Lower hut, room of six | Start an hour earlier, the path \
+lies in the sun |\n\
+| 2 | Lower hut | Saddle | 6 | Saddle hut, dormitory | Take more water |\n\n\
+![The ridge](wide.png)\n\nA plain paragraph below.\n\n\
+```mermaid\nflowchart LR\n  A[Look at the forecast] --> B{Rain before noon?} --> C[Stay in the \
+hut] --> D[Ask the keeper]\n```\n\nThe end.\n";
+
 /// The app in a window of its own, with a folder of notes.
 struct Bench {
     ctx: egui::Context,
@@ -96,6 +107,8 @@ impl Bench {
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
+            // As a graphics card has it; a wide diagram needs it.
+            max_texture_side: Some(8192),
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
@@ -126,6 +139,20 @@ impl Bench {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
         self.frame(vec![])
+    }
+
+    fn point_at_footnote(&mut self) {
+        let window = self.frame(vec![]);
+        let note = window
+            .controls
+            .iter()
+            .find(|c| c.name.starts_with("Footnote 1"));
+        // The small windows have no room for it.
+        assert!(note.is_some() || self.size.x < 1000.0, "no note beside");
+        if let Some(note) = note {
+            self.frame(vec![egui::Event::PointerMoved(note.seen.center())]);
+            self.frame(vec![]);
+        }
     }
 
     fn click_at(&mut self, at: Pos2, button: egui::PointerButton) {
@@ -303,6 +330,27 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.press(Key::F9, Modifiers::NONE);
         b.spot("Reading mode: F9 or Esc to leave");
     }),
+    ("framed page", true, |b| b.app.framed_page = true),
+    ("footnotes at the end", false, |b| {
+        b.app.side_notes = false;
+    }),
+    // `point_at_footnote`, in each window anew.
+    ("footnote pointed at", false, |_| {}),
+    ("wide blocks", false, |b| {
+        let path = b.tab_path();
+        image::RgbaImage::from_fn(1600, 500, |x, y| {
+            image::Rgba([60, (x / 10) as u8, (y / 3) as u8, 255])
+        })
+        .save(path.with_file_name("wide.png"))
+        .unwrap();
+        b.agent_writes(|_| WIDE_BLOCKS.to_owned());
+        for _ in 0..200 {
+            b.settle();
+            if b.tab().last_content_height > 1000.0 {
+                break;
+            }
+        }
+    }),
     ("page width", false, |b| {
         b.click("View");
         b.click("Page Width");
@@ -312,6 +360,9 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         if b.size.x < 700.0 {
             return;
         }
+        // Notes beside the text pin one edge.
+        b.app.side_notes = false;
+        b.settle();
         let text = b.app.text_column.unwrap().x;
         let page = b.app.document_rect;
         let edge = Pos2::new(text.min - 32.0, page.center().y);
@@ -670,6 +721,12 @@ const SCREENS: &[(&str, bool, Setup)] = &[
 /// why.
 const ACCEPTED: &[(Kind, &str, &str, &str)] = &[
     (
+        Kind::Unreachable,
+        "Footnote ",
+        "",
+        "the same note at the end of the document is the keyboard's",
+    ),
+    (
         Kind::TextContrast,
         "// ",
         "",
@@ -763,6 +820,9 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
         bench.app.dark_mode = dark;
         for _ in 0..12 {
             bench.frame(vec![]);
+        }
+        if name == "footnote pointed at" {
+            bench.point_at_footnote();
         }
         let window = bench.frame_drawn(vec![], true);
         if edits && size == LAPTOP {

@@ -102,9 +102,9 @@ pub use egui_commonmark_backend_extended::misc::{
     bundled_syntax_themes, parse_syntax_theme, SyntaxTheme,
 };
 pub use egui_commonmark_backend_extended::misc::{
-    footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
-    ImageGallery, LinkPreview, NoteMark, EMPHASIS_FONT_FAMILY, FOOTNOTE_PREVIEW_CHARS,
-    HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
+    follow_link, footnote_preview, header_position_key, wikilink_destination, wikilink_target,
+    CommonMarkCache, FootnoteIndex, ImageGallery, LinkPreview, NoteMark, EMPHASIS_FONT_FAMILY,
+    FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
     front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,
@@ -403,6 +403,21 @@ impl<'f> CommonMarkViewer<'f> {
     /// else it moves left and then gets narrower. Only for `show_scrollable`.
     pub fn side_room(mut self, points: f32) -> Self {
         self.options.side_room = points;
+        self
+    }
+
+    /// Let a picture, a diagram or a table of the page that is wider than the
+    /// text reach up to `left` and `right` points past it (a picture only with
+    /// room at the left too). The caller sees to
+    /// it that there is room.
+    pub fn wide(mut self, left: f32, right: f32) -> Self {
+        self.options.wide = [left, right];
+        self
+    }
+
+    /// Draw first-level headings this much larger than usual.
+    pub fn title_scale(mut self, scale: f32) -> Self {
+        self.options.title_scale = scale;
         self
     }
 

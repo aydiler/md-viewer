@@ -212,6 +212,16 @@ pub(crate) fn sized_button(
     response
 }
 
+/// The interface's bold face, once the app has its fonts.
+pub(crate) fn strong_family(ctx: &egui::Context) -> egui::FontFamily {
+    let family = egui::FontFamily::Name(crate::system_fonts::INTERFACE_STRONG_FONT_FAMILY.into());
+    if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+        family
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
+
 /// One row of the explorer or the outline, as wide as the list. A text that
 /// does not fit ends in "…" and shows whole on hover.
 pub(crate) struct SideRow<'a> {
@@ -243,7 +253,11 @@ impl SideRow<'_> {
         const ICON_GAP: f32 = 6.0;
         const DOT: f32 = 12.0;
         const SHORTEST: f32 = 40.0;
-        let font = egui::TextStyle::Button.resolve(ui.style());
+        let mut font = egui::TextStyle::Button.resolve(ui.style());
+        let row_fill = crate::theme::row_fill(ui.visuals());
+        if self.selected && row_fill.is_none() {
+            font.family = strong_family(ui.ctx());
+        }
         let chevron_width = if self.chevron.is_some() { CHEVRON } else { 0.0 };
         let icon_width = if self.icon.is_some() {
             ICON + ICON_GAP
@@ -292,9 +306,11 @@ impl SideRow<'_> {
             let visuals = ui.visuals();
             let over_chevron = chevron.as_ref().is_some_and(|(_, r)| r.hovered());
             let hovered = row.hovered() || over_chevron;
+            let hover_fill = visuals.widgets.hovered.weak_bg_fill;
             if self.selected {
-                ui.painter()
-                    .rect_filled(rect, 6.0, crate::theme::selected_fill(visuals));
+                if let Some(fill) = row_fill.or(hovered.then_some(hover_fill)) {
+                    ui.painter().rect_filled(rect, 6.0, fill);
+                }
                 if let Some(marker) = crate::theme::row_marker(visuals) {
                     let bar = Rect::from_min_size(
                         pos2(rect.left(), rect.top() + 5.0),
@@ -303,8 +319,7 @@ impl SideRow<'_> {
                     ui.painter().rect_filled(bar, 1.5, marker);
                 }
             } else if hovered {
-                ui.painter()
-                    .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);
+                ui.painter().rect_filled(rect, 6.0, hover_fill);
             }
             if let Some((open, response)) = &chevron {
                 paint(

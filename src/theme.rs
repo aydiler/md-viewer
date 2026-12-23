@@ -56,6 +56,7 @@ const fn rgb(value: u32) -> Color32 {
     Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
+#[derive(Clone, Copy)]
 struct Palette {
     page: Color32,
     side: Color32,
@@ -81,6 +82,8 @@ struct Palette {
     shadow: Color32,
     /// The chosen segment of a segmented control.
     raised: Color32,
+    /// See [`Palette::open`].
+    open: bool,
     /// A bar at the start of the selected explorer or outline row.
     marker: Option<Color32>,
 }
@@ -104,6 +107,7 @@ const PAPER_LIGHT: Palette = Palette {
     warn: rgb(0x8F5A00),
     error: rgb(0xB3261E),
     shadow: Color32::from_black_alpha(28),
+    open: false,
     raised: rgb(0xFFFFFF),
     marker: None,
 };
@@ -127,6 +131,7 @@ const PAPER_DARK: Palette = Palette {
     warn: rgb(0xF0B95B),
     error: rgb(0xF2857B),
     shadow: Color32::from_black_alpha(110),
+    open: false,
     raised: rgb(0x4C4C48),
     marker: None,
 };
@@ -150,6 +155,7 @@ const SLATE_LIGHT: Palette = Palette {
     warn: rgb(0x8A5600),
     error: rgb(0xB3261E),
     shadow: Color32::from_black_alpha(28),
+    open: false,
     raised: rgb(0xFFFFFF),
     marker: Some(rgb(0x0A6A7C)),
 };
@@ -173,6 +179,7 @@ const SLATE_DARK: Palette = Palette {
     warn: rgb(0xF0B95B),
     error: rgb(0xF2857B),
     shadow: Color32::from_black_alpha(110),
+    open: false,
     raised: rgb(0x485563),
     marker: Some(rgb(0x5CC3D6)),
 };
@@ -196,6 +203,7 @@ const FOREST_LIGHT: Palette = Palette {
     warn: rgb(0x855000),
     error: rgb(0xB3261E),
     shadow: Color32::from_black_alpha(28),
+    open: false,
     raised: rgb(0xFFFFFF),
     marker: None,
 };
@@ -219,6 +227,7 @@ const FOREST_DARK: Palette = Palette {
     warn: rgb(0xF0B95B),
     error: rgb(0xF2857B),
     shadow: Color32::from_black_alpha(110),
+    open: false,
     raised: rgb(0x435A4D),
     marker: None,
 };
@@ -242,6 +251,7 @@ const FOLIO_LIGHT: Palette = Palette {
     warn: rgb(0x864900),
     error: rgb(0xB3261E),
     shadow: Color32::from_black_alpha(28),
+    open: false,
     raised: rgb(0xFFFFFF),
     marker: None,
 };
@@ -265,11 +275,40 @@ const FOLIO_DARK: Palette = Palette {
     warn: rgb(0xF0B35E),
     error: rgb(0xF2857B),
     shadow: Color32::from_black_alpha(110),
+    open: false,
     raised: rgb(0x4C4C54),
     marker: None,
 };
 
-fn palette(look: Look, dark: bool) -> &'static Palette {
+impl Palette {
+    /// For a window all on the page's own ground (devlog 261): nothing around
+    /// the text has a colour of its own.
+    const fn open(self) -> Self {
+        let [r, g, b, _] = self.border.to_array();
+        Self {
+            side: self.page,
+            // One step off, so that visuals lead back to this one.
+            border: Color32::from_rgb(r, g, b ^ 1),
+            open: true,
+            ..self
+        }
+    }
+}
+
+fn palette(look: Look, dark: bool, framed: bool) -> &'static Palette {
+    static OPEN: [Palette; 8] = [
+        SLATE_LIGHT.open(),
+        SLATE_DARK.open(),
+        PAPER_LIGHT.open(),
+        PAPER_DARK.open(),
+        FOREST_LIGHT.open(),
+        FOREST_DARK.open(),
+        FOLIO_LIGHT.open(),
+        FOLIO_DARK.open(),
+    ];
+    if !framed {
+        return &OPEN[look as usize * 2 + usize::from(dark)];
+    }
     match (look, dark) {
         (Look::Slate, false) => &SLATE_LIGHT,
         (Look::Slate, true) => &SLATE_DARK,
@@ -288,9 +327,9 @@ fn palette(look: Look, dark: bool) -> &'static Palette {
 fn palette_of(visuals: &egui::Visuals) -> &'static Palette {
     Look::ALL
         .into_iter()
-        .map(|look| palette(look, visuals.dark_mode))
+        .flat_map(|look| [true, false].map(|framed| palette(look, visuals.dark_mode, framed)))
         .find(|p| p.border == visuals.window_stroke.color)
-        .unwrap_or_else(|| palette(Look::default(), visuals.dark_mode))
+        .unwrap_or_else(|| palette(Look::default(), visuals.dark_mode, true))
 }
 
 /// The background of the explorer and the outline.
@@ -301,6 +340,13 @@ pub(crate) fn side_fill(visuals: &egui::Visuals) -> Color32 {
 /// The fill of a selected tab, row or toggle.
 pub(crate) fn selected_fill(visuals: &egui::Visuals) -> Color32 {
     palette_of(visuals).active
+}
+
+/// The fill of the explorer or outline row of what is shown; none on an open
+/// page, where its bold name says it.
+pub(crate) fn row_fill(visuals: &egui::Visuals) -> Option<Color32> {
+    let palette = palette_of(visuals);
+    (!palette.open).then_some(palette.active)
 }
 
 /// The fill of the tab shown: the sheet's own colour in a look that has one.
@@ -316,7 +362,7 @@ pub(crate) fn tab_fill(visuals: &egui::Visuals) -> Color32 {
 /// An explorer or outline row's text when it is not the selected one.
 pub(crate) fn row_text(visuals: &egui::Visuals) -> Color32 {
     let palette = palette_of(visuals);
-    if has_sheet(visuals) {
+    if has_sheet(visuals) || palette.open {
         palette.weak
     } else {
         palette.text
@@ -325,7 +371,7 @@ pub(crate) fn row_text(visuals: &egui::Visuals) -> Color32 {
 
 fn has_sheet(visuals: &egui::Visuals) -> bool {
     [false, true]
-        .map(|dark| palette(Look::Folio, dark).border)
+        .map(|dark| palette(Look::Folio, dark, true).border)
         .contains(&visuals.window_stroke.color)
 }
 
@@ -379,8 +425,8 @@ pub(crate) fn changed_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// egui's visuals in md-viewer's colours, before the user's own.
-pub(crate) fn visuals(look: Look, dark: bool) -> egui::Visuals {
-    let p = palette(look, dark);
+pub(crate) fn visuals(look: Look, dark: bool, framed: bool) -> egui::Visuals {
+    let p = palette(look, dark, framed);
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -471,21 +517,22 @@ mod tests {
     fn all_palettes() -> impl Iterator<Item = &'static Palette> {
         Look::ALL
             .into_iter()
-            .flat_map(|look| [palette(look, false), palette(look, true)])
+            .flat_map(|look| [(look, false), (look, true)])
+            .flat_map(|(look, dark)| [true, false].map(|framed| palette(look, dark, framed)))
     }
 
     #[test]
     fn visuals_lead_back_to_their_palette() {
         for look in Look::ALL {
-            for dark in [false, true] {
-                let mut v = visuals(look, dark);
+            for (dark, framed) in [(false, true), (true, true), (false, false), (true, false)] {
+                let mut v = visuals(look, dark, framed);
                 // The user's own colours do not hide it.
                 v.selection.bg_fill = Color32::RED;
                 v.hyperlink_color = Color32::RED;
                 v.code_bg_color = Color32::RED;
                 assert!(
-                    std::ptr::eq(palette_of(&v), palette(look, dark)),
-                    "{look:?}, dark {dark}"
+                    std::ptr::eq(palette_of(&v), palette(look, dark, framed)),
+                    "{look:?}, dark {dark}, framed {framed}"
                 );
             }
         }

@@ -142,6 +142,11 @@ pub struct CommonMarkOptions<'f> {
     /// Points a scrollable viewer keeps free right of the column, beside the
     /// scrollbar's (md-viewer devlog 256).
     pub side_room: f32,
+    /// How far a picture, a diagram or a table of the page may reach past the
+    /// text at its left and right where it needs to (md-viewer devlog 261).
+    pub wide: [f32; 2],
+    /// The first level's headings, against their usual size.
+    pub title_scale: f32,
     /// Where across the screen a scrollable viewer fades out at its top and
     /// bottom, `None` for its whole width (md-viewer devlog 259).
     pub fade_x: Option<egui::Rangef>,
@@ -196,6 +201,8 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("block_gap", &self.block_gap)
             .field("top_padding", &self.top_padding)
             .field("side_room", &self.side_room)
+            .field("wide", &self.wide)
+            .field("title_scale", &self.title_scale)
             .field("fade_x", &self.fade_x)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
@@ -240,6 +247,8 @@ impl Default for CommonMarkOptions<'_> {
             block_gap: None,
             top_padding: 0.0,
             side_room: 0.0,
+            wide: [0.0; 2],
+            title_scale: 1.0,
             fade_x: None,
             inline_code_color: None,
             inline_code_scale: 1.0,
@@ -388,6 +397,14 @@ fn heading_font_size(ui: &Ui, level: u8) -> f32 {
     }
 }
 
+fn title_scale(level: u8, title: f32) -> f32 {
+    if level == 0 {
+        title
+    } else {
+        1.0
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Style {
     pub heading: Option<u8>,
@@ -427,7 +444,11 @@ impl Style {
             Some(&options.typography),
             options.use_strong_font_family,
             options.use_emphasis_font_family,
+            options.title_scale,
         );
+        let heading_font_size = |ui: &Ui, level: u8| {
+            heading_font_size(ui, level) * title_scale(level, options.title_scale)
+        };
         // A heading in the app's heading face, `**strong**` words included;
         // code in it stays monospace.
         let rich_text = match self.heading {
@@ -467,7 +488,7 @@ impl Style {
     ) -> RichText {
         // Public low-level helper remains safe by default for library users
         // who did not register md-viewer's named strong font family.
-        self.to_richtext_internal(ui, text, typography, false, false)
+        self.to_richtext_internal(ui, text, typography, false, false, 1.0)
     }
 
     fn to_richtext_internal(
@@ -477,6 +498,7 @@ impl Style {
         typography: Option<&TypographyConfig>,
         use_strong_font_family: bool,
         use_emphasis_font_family: bool,
+        title: f32,
     ) -> RichText {
         let mut rich_text = RichText::new(text);
 
@@ -493,7 +515,7 @@ impl Style {
             // Research: Nielsen Norman Group "layer-cake" scanning pattern requires distinct hierarchy
             // H1: 32px, H2: 26px, H3: 20px, H4: 18px, H5: 16px, H6: 14px at a
             // 16px body.
-            let size = heading_font_size(ui, level);
+            let size = heading_font_size(ui, level) * title_scale(level, title);
 
             let is_bold = level <= 3;
 
@@ -1897,6 +1919,9 @@ pub struct FootnoteDefinition {
     /// Its text without markup, blocks joined by a space, at most
     /// [`FOOTNOTE_PREVIEW_CHARS`] characters (then cut with "…").
     pub preview: String,
+    /// The links in `preview`: their bytes there and where they lead.
+    /// Web addresses that are no Markdown links are among them.
+    pub links: Vec<(std::ops::Range<usize>, String)>,
 }
 
 /// The footnotes of a document: each label's definition and the source
@@ -1915,21 +1940,18 @@ pub fn footnote_index<'e>(
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut index = FootnoteIndex::default();
     // The definition being read: its label, start and text so far.
-    let mut open: Option<(String, usize, String)> = None;
+    let mut open: Option<(String, usize, NoteText)> = None;
     for (event, range) in events {
         match event {
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                open = Some((label.to_string(), range.start, String::new()));
+                open = Some((label.to_string(), range.start, NoteText::default()));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
                 if let Some((label, start, text)) = open.take() {
                     index
                         .definitions
                         .entry(label)
-                        .or_insert_with(|| FootnoteDefinition {
-                            start,
-                            preview: footnote_preview(&text),
-                        });
+                        .or_insert_with(|| text.finish(start));
                 }
             }
             Event::FootnoteReference(label) => {
@@ -1943,25 +1965,98 @@ pub fn footnote_index<'e>(
             | Event::Code(text)
             | Event::InlineMath(text)
             | Event::DisplayMath(text) => {
-                if let Some((_, _, preview)) = open.as_mut() {
-                    // Stop collecting well past the cap: a long definition
-                    // costs nothing more.
-                    if preview.len() < FOOTNOTE_PREVIEW_CHARS * 4 {
-                        preview.push_str(text);
-                    }
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.push(text);
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.link = Some((note.text.len(), dest_url.to_string()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.end_link();
                 }
             }
             Event::SoftBreak | Event::HardBreak | Event::End(_) => {
-                if let Some((_, _, preview)) = open.as_mut() {
-                    if !preview.is_empty() && !preview.ends_with(' ') {
-                        preview.push(' ');
-                    }
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.push(" ");
                 }
             }
             _ => {}
         }
     }
     index
+}
+
+/// The text of a footnote as it is read, with single spaces.
+#[derive(Default)]
+struct NoteText {
+    text: String,
+    links: Vec<(std::ops::Range<usize>, String)>,
+    /// The link being read: where its text starts and where it leads.
+    link: Option<(usize, String)>,
+}
+
+impl NoteText {
+    fn push(&mut self, text: &str) {
+        // Stop collecting well past the cap: a long definition costs nothing
+        // more.
+        if self.text.len() >= FOOTNOTE_PREVIEW_CHARS * 4 {
+            return;
+        }
+        let from = self.text.len();
+        for c in text.chars() {
+            if !c.is_whitespace() {
+                self.text.push(c);
+            } else if !self.text.is_empty() && !self.text.ends_with(' ') {
+                self.text.push(' ');
+            }
+        }
+        if self.link.is_some() {
+            return;
+        }
+        let mut at = from;
+        for word in self.text[from..].split_inclusive(' ') {
+            let start = word.find("https://").or_else(|| word.find("http://"));
+            if let Some(start) = start {
+                let address = word[start..]
+                    .trim_end()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+                if address.len() > "https://".len() {
+                    let range = at + start..at + start + address.len();
+                    self.links.push((range, address.to_owned()));
+                }
+            }
+            at += word.len();
+        }
+    }
+
+    fn end_link(&mut self) {
+        if let Some((start, to)) = self.link.take() {
+            let end = self.text.trim_end().len();
+            if start < end {
+                self.links.push((start..end, to));
+            }
+        }
+    }
+
+    fn finish(self, start: usize) -> FootnoteDefinition {
+        let preview = footnote_preview(&self.text);
+        let shown = preview.trim_end_matches('…').len();
+        let links = self
+            .links
+            .into_iter()
+            .map(|(range, to)| (range.start..range.end.min(shown), to))
+            .filter(|(range, _)| range.start < range.end)
+            .collect();
+        FootnoteDefinition {
+            start,
+            preview,
+            links,
+        }
+    }
 }
 
 /// `text` with runs of whitespace as one space, trimmed, cut to
@@ -2013,6 +2108,18 @@ impl Image {
     }
 
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache, options: &CommonMarkOptions) {
+        self.end_wide(ui, cache, options, 0.0);
+    }
+
+    /// [`Self::end`], for a picture that starts a row of the page: one wider
+    /// than the text reaches up to `wide` past it.
+    pub fn end_wide(
+        self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        wide: f32,
+    ) {
         let size_key = self.size_key();
         if !options.load_remote_images && is_remote_image_uri(&self.uri) {
             // No `egui::Image`: creating one is what starts the fetch.
@@ -2033,13 +2140,25 @@ impl Image {
             return;
         }
         let image = egui::Image::from_uri(&self.uri).sense(egui::Sense::click());
-        let response = ui.add(match self.sized(ui, options) {
-            Some(size) => image.fit_to_exact_size(size),
-            None => image
-                .fit_to_original_size(1.0)
-                .max_width(options.max_width(ui)),
-        });
-        cache.observe_image_size(&size_key, response.rect.size());
+        let response = if let Some(size) = self.wider(ui, options, wide) {
+            let place = allocate_wide(ui, options, size);
+            cache.note_wide_block(ui, place);
+            let response = ui
+                .new_child(egui::UiBuilder::new().max_rect(place))
+                .add(image.fit_to_exact_size(size));
+            // A table that holds the same picture draws it smaller.
+            cache.observe_image_size(&format!("{size_key}\u{0}wide"), size);
+            response
+        } else {
+            let response = ui.add(match self.sized(ui, options) {
+                Some(size) => image.fit_to_exact_size(size),
+                None => image
+                    .fit_to_original_size(1.0)
+                    .max_width(options.max_width(ui)),
+            });
+            cache.observe_image_size(&size_key, response.rect.size());
+            response
+        };
         crate::elements::paint_focus_ring(ui, &response);
         // egui names a picture only once it is loaded, by its address.
         let name = if self.alt_text.is_empty() {
@@ -2076,6 +2195,21 @@ impl Image {
                 }
             });
         }
+    }
+
+    /// The size of a picture without a size of its own that is wider than the
+    /// text, once it is loaded.
+    fn wider(&self, ui: &Ui, options: &CommonMarkOptions, wide: f32) -> Option<egui::Vec2> {
+        if wide <= 0.0 || self.width.is_some() || self.height.is_some() {
+            return None;
+        }
+        let hint = egui::load::SizeHint::default();
+        let poll = ui
+            .ctx()
+            .try_load_texture(&self.uri, egui::TextureOptions::default(), hint);
+        let size = poll.ok()?.size()?;
+        let column = options.max_width(ui);
+        (size.x > column + 1.0).then(|| size * ((column + wide) / size.x).min(1.0))
     }
 
     /// The size the `width` and `height` attributes ask for, within the
@@ -2115,6 +2249,17 @@ impl Image {
         };
         Some(size * (limit / size.x).min(1.0))
     }
+}
+
+/// Take a row of the text's width for something `size` large that is wider
+/// than the text; returns where it goes, past both sides of the text in the
+/// proportion of the room there.
+fn allocate_wide(ui: &mut Ui, options: &CommonMarkOptions, size: egui::Vec2) -> egui::Rect {
+    let column = options.max_width(ui);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(column, size.y), egui::Sense::hover());
+    let [left, right] = options.wide;
+    let past = (size.x - column) * left / (left + right).max(1.0);
+    egui::Rect::from_min_size(row.left_top() - egui::vec2(past, 0.0), size)
 }
 
 pub struct CodeBlock {
@@ -2545,6 +2690,7 @@ impl CodeBlock {
         // Display based on current state
         let mut clicked: Option<(egui::TextureHandle, egui::Vec2)> = None;
 
+        let mut reached = None;
         match cache.mermaid_states.get(&hash) {
             Some(MermaidState::Rendering) => {
                 // Placeholder with loading text
@@ -2568,11 +2714,21 @@ impl CodeBlock {
                 let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
                 // In a frame like a code block's, as wide as the column.
                 let margin = egui::Margin::symmetric(14, 10);
-                let column = options
+                let text = options
                     .max_width(ui)
                     .min(max_width)
-                    .min(ui.available_width())
-                    - margin.sum().x;
+                    .min(ui.available_width());
+                // More than the text's width is given where it may reach past
+                // the text (md-viewer devlog 261).
+                let outer = (size.x + margin.sum().x).min(max_width).max(text);
+                let column = outer - margin.sum().x;
+                let mut wide = (outer > text + 1.0).then(|| {
+                    let height = size.y * (column / size.x).min(1.0) + margin.sum().y;
+                    let rect = allocate_wide(ui, options, egui::vec2(outer, height));
+                    reached = Some(rect);
+                    ui.new_child(egui::UiBuilder::new().max_rect(rect))
+                });
+                let ui = wide.as_mut().unwrap_or(ui);
                 let response = egui::Frame::new()
                     .fill(ui.visuals().extreme_bg_color)
                     .corner_radius(ui.style().noninteractive().corner_radius)
@@ -2613,6 +2769,9 @@ impl CodeBlock {
             None => unreachable!(),
         }
 
+        if let Some(rect) = reached {
+            cache.note_wide_block(ui, rect);
+        }
         if let Some(data) = clicked {
             cache.clicked_mermaid = Some(data);
         }
@@ -4354,6 +4513,14 @@ pub struct CommonMarkCache {
     /// The reference last used to reach each footnote's definition, by
     /// label, so the definition's number leads back to it.
     footnote_refs_used: HashMap<String, usize>,
+    /// See [`Self::set_footnotes_beside`].
+    footnotes_beside: Vec<usize>,
+    lit_footnote: Option<usize>,
+    /// Where the blocks wider than the text are on screen.
+    wide_blocks: Vec<egui::Rect>,
+    last_wide_block: Option<egui::Rect>,
+    lit_footnote_rect: Option<egui::Rect>,
+    hovered_footnote: Option<usize>,
     /// Set when a footnote reference or a definition's number is clicked:
     /// the source byte to bring into view. Taken by the caller.
     footnote_jump: Option<usize>,
@@ -4568,6 +4735,12 @@ impl Default for CommonMarkCache {
             footnotes: Default::default(),
             glue: Default::default(),
             footnote_refs_used: HashMap::new(),
+            footnotes_beside: Vec::new(),
+            lit_footnote: None,
+            wide_blocks: Vec::new(),
+            last_wide_block: None,
+            lit_footnote_rect: None,
+            hovered_footnote: None,
             footnote_jump: None,
             clicked_task: None,
             text_click: None,
@@ -5456,6 +5629,80 @@ impl CommonMarkCache {
     /// The footnotes of the cached events.
     pub fn footnotes(&self) -> std::sync::Arc<FootnoteIndex> {
         std::sync::Arc::clone(&self.footnotes)
+    }
+
+    /// The references (source starts, in order) whose notes the app shows
+    /// beside the text: they show no tooltip, and the one at `lit` is marked,
+    /// as its note is pointed at (md-viewer devlog 261).
+    pub fn set_footnotes_beside(&mut self, references: Vec<usize>, lit: Option<usize>) {
+        self.footnotes_beside = references;
+        self.lit_footnote = lit;
+    }
+
+    /// Whether the note of the reference at `source` is beside the text, and
+    /// whether that is pointed at.
+    #[doc(hidden)]
+    pub fn footnote_beside(&self, source: usize) -> Option<bool> {
+        self.footnotes_beside
+            .binary_search(&source)
+            .ok()
+            .map(|_| self.lit_footnote == Some(source))
+    }
+
+    /// A block that reaches past the text is drawn at `rect`: the bars beside
+    /// it have to stand clear of it.
+    #[doc(hidden)]
+    pub fn note_wide_block(&mut self, ui: &Ui, rect: egui::Rect) {
+        if ui.is_visible() {
+            self.wide_blocks.push(rect);
+        }
+        self.last_wide_block = Some(rect);
+    }
+
+    /// The one drawn since this was last asked.
+    #[doc(hidden)]
+    pub fn take_last_wide_block(&mut self) -> Option<egui::Rect> {
+        self.last_wide_block.take()
+    }
+
+    /// Where the layout in view has blocks wider than the text: the content
+    /// y of each and how far it reaches past the text at the right.
+    pub fn wide_block_places(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+    ) -> Vec<crate::pulldown::WidePlace> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.view_layout().wide_blocks.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Where the reference is on screen that was marked in the last pass.
+    pub fn take_lit_footnote_rect(&mut self) -> Option<egui::Rect> {
+        self.lit_footnote_rect.take()
+    }
+
+    #[doc(hidden)]
+    pub fn note_lit_footnote(&mut self, ui: &Ui, rect: egui::Rect) {
+        if ui.is_visible() {
+            self.lit_footnote_rect = Some(rect);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn take_wide_blocks(&mut self) -> Vec<egui::Rect> {
+        std::mem::take(&mut self.wide_blocks)
+    }
+
+    #[doc(hidden)]
+    pub fn hover_footnote(&mut self, source: usize) {
+        self.hovered_footnote = Some(source);
+    }
+
+    /// The reference pointed at in the last pass whose note is beside the
+    /// text.
+    pub fn take_hovered_footnote(&mut self) -> Option<usize> {
+        self.hovered_footnote.take()
     }
 
     /// A click on the footnote reference at `reference` (a source start)

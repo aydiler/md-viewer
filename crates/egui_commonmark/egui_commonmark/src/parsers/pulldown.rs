@@ -2993,6 +2993,12 @@ impl WidthBound {
         if !self.enabled {
             return None;
         }
+        self.sum(ui, text)
+            .map(|sum| sum * (1.0 + WIDTH_BOUND_SLACK) + WIDTH_BOUND_MARGIN)
+    }
+
+    /// The characters' advances together, or `None` as for [`Self::bound`].
+    fn sum(&mut self, ui: &Ui, text: &str) -> Option<f32> {
         let mut sum = 0.0;
         for c in text.chars() {
             if !shapes_one_glyph_per_char(c) {
@@ -3000,7 +3006,7 @@ impl WidthBound {
             }
             sum += self.advance(ui, c)?;
         }
-        Some(sum * (1.0 + WIDTH_BOUND_SLACK) + WIDTH_BOUND_MARGIN)
+        Some(sum)
     }
 }
 
@@ -3056,6 +3062,67 @@ fn unbreakable_text_width(ui: &Ui, text: &str) -> f32 {
     text.unicode_words()
         .map(|word| natural_text_width(ui, word))
         .fold(40.0, f32::max)
+}
+
+/// Words at most this many characters long are kept whole where the table has
+/// the room; a longer one is an address or the like.
+const WHOLE_WORD_CHARS: usize = 20;
+
+/// Width a column needs so that no word of `text` with at most `longest`
+/// characters is cut in two (`Sad` / `dle`), from the characters' advances:
+/// nothing is shaped. `None` when those cannot tell.
+fn word_floor(
+    ui: &Ui,
+    bounds: &mut TableWidthBounds,
+    text: &str,
+    longest: usize,
+    factor: f32,
+) -> Option<f32> {
+    let mut floor = 0.0_f32;
+    // Rows break after a hyphen too, which stays with its word.
+    for word in text
+        .split_whitespace()
+        .flat_map(|word| word.split_inclusive('-'))
+    {
+        if word.chars().count() <= longest {
+            let width = bounds.body.sum(ui, word)?;
+            floor = floor.max((width + WIDTH_BOUND_MARGIN) * factor + TABLE_CELL_INSET);
+        }
+    }
+    Some(floor)
+}
+
+/// `minimums` with the columns in which `floors` keeps the words whole, as
+/// many as the budget has room for, those that need the least more first.
+/// Where all fit only without the minimums' spare room, that goes.
+fn with_whole_words(minimums: &[f32], floors: &[f32], desired: &[f32], budget: f32) -> Vec<f32> {
+    // Never more than the column wants.
+    let floors: Vec<f32> = floors
+        .iter()
+        .zip(desired)
+        .map(|(floor, desired)| floor.min(*desired))
+        .collect();
+    let both = floors.iter().zip(minimums).map(|(a, b)| a.max(*b));
+    if both.sum::<f32>() > budget && floors.iter().sum::<f32>() <= budget {
+        return floors;
+    }
+    let mut widths = minimums.to_vec();
+    let mut raises: Vec<(f32, usize)> = minimums
+        .iter()
+        .enumerate()
+        .map(|(column, minimum)| (floors[column] - minimum, column))
+        .filter(|(raise, _)| *raise > 0.0)
+        .collect();
+    raises.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut room = budget - minimums.iter().sum::<f32>();
+    for (raise, column) in raises {
+        if raise > room {
+            break;
+        }
+        room -= raise;
+        widths[column] += raise;
+    }
+    widths
 }
 
 /// Inline code at most this many characters long sets a minimum column width.
@@ -3423,6 +3490,8 @@ struct TableMeasurements {
     digest: Option<u64>,
     /// Minimum and desired column widths.
     column_widths: Option<(Vec<f32>, Vec<f32>)>,
+    /// Per column, the width its words need (`word_floor`).
+    word_floors: Option<Vec<f32>>,
     /// Heights the table reserves its outer height from.
     reserved_heights: Option<MeasuredRowHeights>,
     /// Heights the body lays its rows out with (the widths egui_extras
@@ -3899,6 +3968,7 @@ fn paint_change_marks(
     blocks: &[MeasuredBlock],
     at_end: bool,
     content_left: f32,
+    wide: &[egui::Rect],
     origin: f32,
 ) {
     let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
@@ -3911,8 +3981,6 @@ fn paint_change_marks(
     } else {
         egui::Color32::from_rgb(210, 70, 70)
     };
-    let right = content_left - CHANGE_BAR_GAP;
-    let left = right - CHANGE_BAR_WIDTH;
     // A block runs to where the next one starts, past the empty row its end
     // newline leaves; half a body line short of that the bar ends at its
     // text, and two changed blocks in a row keep a gap between their bars.
@@ -3927,8 +3995,10 @@ fn paint_change_marks(
             .any(|mark| !mark.is_empty() || mark.start > source.start);
         if touched {
             let bottom = (block.bottom - half_row).max(block.top + half_row);
-            let rect =
-                egui::Rect::from_x_y_ranges(left..=right, origin + block.top..=origin + bottom);
+            let rows = egui::Rangef::new(origin + block.top, origin + bottom);
+            let right = bar_right(content_left, wide, rows);
+            let left = right - CHANGE_BAR_WIDTH;
+            let rect = egui::Rect::from_x_y_ranges(left..=right, rows);
             // An empty range counts inside the block, as above.
             let is_active = |mark: &Range<usize>| {
                 mark.start < source.end && (mark.end > source.start || mark.start > source.start)
@@ -3966,6 +4036,8 @@ fn paint_change_marks(
             continue;
         }
         let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
+        let right = bar_right(content_left, wide, egui::Rangef::new(y, y + 8.0));
+        let left = right - CHANGE_BAR_WIDTH;
         let (size, color) = match active {
             Some(active) if active == mark => (2.0, removed),
             Some(_) => (1.0, removed.gamma_multiply(OTHER_CHANGE)),
@@ -3983,16 +4055,29 @@ fn paint_change_marks(
     }
 }
 
-/// A bar that ends at `right` beside each block on screen that one of
+/// Where a bar beside the block in `rows` ends: left of the text, or of a
+/// block there that reaches past it.
+fn bar_right(content_left: f32, wide: &[egui::Rect], rows: egui::Rangef) -> f32 {
+    let beside = wide.iter().filter(|block| {
+        let shared = block.y_range().intersection(rows);
+        shared.span() > 0.5 * block.height().min(rows.span())
+    });
+    beside
+        .map(|block| block.left())
+        .fold(content_left, f32::min)
+        - CHANGE_BAR_GAP
+}
+
+/// A bar beside each block on screen that one of
 /// `marks` touches. `origin` is the screen y of content y 0.
 fn paint_note_marks(
     ui: &Ui,
     cache: &CommonMarkCache,
     blocks: &[MeasuredBlock],
     content_left: f32,
+    wide: &[egui::Rect],
     origin: f32,
 ) {
-    let right = content_left - CHANGE_BAR_GAP;
     let marks = cache.note_marks();
     let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
     for block in blocks {
@@ -4008,10 +4093,9 @@ fn paint_note_marks(
         if let Some(first) = touching.next().filter(|_| !has_bar) {
             let changed = first.changed && touching.all(|mark| mark.changed);
             let bottom = (block.bottom - half_row).max(block.top + half_row);
-            let rect = egui::Rect::from_x_y_ranges(
-                right - CHANGE_BAR_WIDTH..=right,
-                origin + block.top..=origin + bottom,
-            );
+            let rows = egui::Rangef::new(origin + block.top, origin + bottom);
+            let right = bar_right(content_left, wide, rows);
+            let rect = egui::Rect::from_x_y_ranges(right - CHANGE_BAR_WIDTH..=right, rows);
             ui.painter().rect_filled(rect, 1.0, note_color(ui, changed));
         }
     }
@@ -5551,6 +5635,8 @@ fn compute_layout_signature(ui: &egui::Ui, options: &CommonMarkOptions) -> u64 {
     // at the old scale are stale. Quantized like the heights above.
     ((options.math_scale * 100.0).round() as i32).hash(&mut h);
     (options.side_room.round() as i32).hash(&mut h);
+    options.wide.map(|room| room.round() as i32).hash(&mut h);
+    ((options.title_scale * 100.0).round() as i32).hash(&mut h);
     h.finish()
 }
 
@@ -6989,6 +7075,11 @@ impl CommonMarkViewerInternal {
                     layout.block_rows.insert(start, rows);
                 }
             }
+            for (start, place) in above.wide_blocks {
+                if start < start_src {
+                    layout.wide_blocks.insert(start, place);
+                }
+            }
             for (index, resume) in above.item_resumes {
                 if index < start_index {
                     layout.item_resumes.insert(index, resume);
@@ -7968,6 +8059,7 @@ impl CommonMarkViewerInternal {
                 }
             }
 
+            let wide = cache.take_wide_blocks();
             // What the last reload changed (devlog 157): bars left of the
             // column beside the blocks on screen that a change touches.
             if !cache.change_marks().is_empty() {
@@ -7990,6 +8082,7 @@ impl CommonMarkViewerInternal {
                     &blocks,
                     at_end,
                     content_left,
+                    &wide,
                     ui.max_rect().top(),
                 );
             }
@@ -7998,7 +8091,7 @@ impl CommonMarkViewerInternal {
                 let blocks = scroll_cache(cache, &source_id)
                     .view_layout()
                     .measured_blocks(viewport.min.y..viewport.max.y);
-                paint_note_marks(ui, cache, &blocks, content_left, ui.max_rect().top());
+                paint_note_marks(ui, cache, &blocks, content_left, &wide, ui.max_rect().top());
             }
 
             // Progressive measurement: spend this frame's budget measuring on
@@ -8811,6 +8904,79 @@ impl CommonMarkViewerInternal {
                     .get_or_insert_with(|| markdown_table_digest(table_rows)),
                 None => markdown_table_digest(table_rows),
             };
+            // One that needs more than the text's width reaches past it on
+            // both sides (md-viewer devlog 261).
+            let column = table_bound;
+            let table_bound = match self.wide_here(ui, options, max_width) {
+                wide if wide > 0.0 => {
+                    let spare = framed_table_widths(
+                        ui,
+                        &desired_widths,
+                        &minimum_widths,
+                        column,
+                        options.table_lines_only,
+                    )
+                    .2;
+                    let needed = column - spare + desired_widths.iter().sum::<f32>();
+                    needed.ceil().clamp(column, column + wide)
+                }
+                _ => column,
+            };
+            let past = {
+                let [left, right] = options.wide;
+                (table_bound - column) * left / (left + right).max(1.0)
+            };
+            // Words stay whole where all columns have the room for that; a
+            // table is not made to scroll for it (md-viewer devlog 261).
+            let word_floors = measurements
+                .as_ref()
+                .and_then(|measured| measured.word_floors.clone())
+                .unwrap_or_else(|| {
+                    let floors: Vec<f32> = (0..num_cols)
+                        .map(|column| {
+                            let mut floor = 40.0_f32;
+                            let header = header.get(column);
+                            let cells = header.into_iter().map(|cell| (cell, usize::MAX));
+                            let body = rows.iter().filter_map(|row| row.get(column));
+                            for (cell, longest) in
+                                cells.chain(body.map(|cell| (cell, WHOLE_WORD_CHARS)))
+                            {
+                                let text = markdown_cell_text(cell);
+                                let factor = strong_factor(cell, options);
+                                let words =
+                                    word_floor(ui, &mut width_bounds, &text, longest, factor);
+                                // Code, or words only shaping can measure.
+                                floor = match words {
+                                    Some(words) if short_inline_code(cell).next().is_none() => {
+                                        floor.max(words)
+                                    }
+                                    _ => {
+                                        floor.max(words.unwrap_or(0.0)).max(minimum_widths[column])
+                                    }
+                                };
+                            }
+                            floor
+                        })
+                        .collect();
+                    if let Some(measured) = measurements.as_mut() {
+                        measured.word_floors = Some(floors.clone());
+                    }
+                    floors
+                });
+            let column_budget = framed_table_widths(
+                ui,
+                &desired_widths,
+                &minimum_widths,
+                table_bound,
+                options.table_lines_only,
+            )
+            .2;
+            let minimum_widths = with_whole_words(
+                &minimum_widths,
+                &word_floors,
+                &desired_widths,
+                column_budget,
+            );
             let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
                 ui,
                 &desired_widths,
@@ -8902,6 +9068,7 @@ impl CommonMarkViewerInternal {
                     .collect::<Vec<f32>>()
             });
             let mut table_scope_rect = ui.cursor();
+            table_scope_rect.min.x -= past;
             // Carve out a viewport wider than the prose column (#64), but
             // never wider than what is visible. The bound must be
             // `max_rect`, not `clip_rect`: the inherited clip is window-wide
@@ -8912,7 +9079,7 @@ impl CommonMarkViewerInternal {
             // ScrollArea still pans the columns within whatever width
             // remains.
             table_scope_rect.max.x = (table_scope_rect.min.x + table_bound)
-                .min(ui.max_rect().right())
+                .min(ui.max_rect().right() + (table_bound - column - past))
                 .max(table_scope_rect.min.x);
             // Reserve the table's own height rather than "everything below the
             // cursor".
@@ -9243,7 +9410,16 @@ if let Some((galley, rect, pieces)) = placed {
             if !last_row_laid_out.get() && !table_rows.is_empty() {
                 table_rect.max.y -= ui.spacing().item_spacing.y;
             }
+            if table_bound > column {
+                cache.note_wide_block(ui, table_rect);
+                let x = ui.cursor().left();
+                table_rect.min.x = x;
+                table_rect.max.x = x + column;
+            }
             ui.advance_cursor_after_rect(table_rect);
+            if let Some((key, _)) = row_record.borrow().as_ref() {
+                self.record_wide_block(cache, *key);
+            }
             if let (Some(source_id), Some((key, mut rows))) =
                 (self.source_id, row_record.into_inner())
             {
@@ -9361,7 +9537,10 @@ if let Some((galley, rect, pieces)) = placed {
                     }
                 }
             }
-            pulldown_cmark::Event::End(tag) => self.end_tag(ui, tag, cache, options, max_width),
+            pulldown_cmark::Event::End(tag) => {
+                self.end_tag(ui, tag, cache, options, max_width);
+                self.record_wide_block(cache, src_span.start);
+            }
             pulldown_cmark::Event::Text(text) => {
                 // Inside a frontmatter block the text is metadata, not prose:
                 // collect it and paint the whole block at TagEnd instead.
@@ -9452,10 +9631,26 @@ if let Some((galley, rect, pieces)) = placed {
                 let response = footnote_reference(ui, &footnote, definition.is_some());
                 egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
                 if let Some(definition) = definition {
-                    let response = response.on_hover_ui(|ui| {
-                        ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
-                        ui.label(&definition.preview);
-                    });
+                    let beside = cache.footnote_beside(src_span.start);
+                    if beside.is_some() && response.hovered() {
+                        cache.hover_footnote(src_span.start);
+                    }
+                    if beside == Some(true) || beside.is_some() && response.hovered() {
+                        cache.note_lit_footnote(ui, response.rect);
+                        ui.painter().rect_filled(
+                            response.rect.expand2(egui::vec2(1.0, 0.0)),
+                            3.0,
+                            ui.visuals().hyperlink_color.gamma_multiply(0.3),
+                        );
+                    }
+                    let response = if beside.is_some() {
+                        response
+                    } else {
+                        response.on_hover_ui(|ui| {
+                            ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
+                            ui.label(&definition.preview);
+                        })
+                    };
                     if response.clicked() {
                         cache.follow_footnote_reference(&footnote, src_span.start);
                     }
@@ -10517,7 +10712,14 @@ if let Some((galley, rect, pieces)) = placed {
                             in_link,
                         });
                     } else {
-                        image.end(ui, cache, options);
+                        // With room at the right only, there are notes: they
+                        // stay by their lines, and a click enlarges it.
+                        let wide = if options.wide[0] > 0.0 {
+                            self.wide_here(ui, options, max_width)
+                        } else {
+                            0.0
+                        };
+                        image.end_wide(ui, cache, options, wide);
                         // egui grows a row only downward: the words before
                         // a taller image keep the row's top, and the words
                         // after it go there too (devlog 150).
@@ -10611,6 +10813,38 @@ if let Some((galley, rect, pieces)) = placed {
             });
     }
 
+    /// Remember where the block just drawn is in the layout if it reached past
+    /// the text. Once per layout, like split points.
+    fn record_wide_block(&self, cache: &mut CommonMarkCache, start: usize) {
+        let Some(rect) = cache.take_last_wide_block() else {
+            return;
+        };
+        let Some(source_id) = self.source_id else {
+            return;
+        };
+        let content_y = |y| content_relative_y(y, self.render_origin_y, self.slice_start_y);
+        let place = WidePlace {
+            top: content_y(rect.top()),
+            bottom: content_y(rect.bottom()),
+            right: rect.right() - self.column_right,
+        };
+        layout_cache(cache, &source_id, self.place_pass)
+            .wide_blocks
+            .entry(start)
+            .or_insert(place);
+    }
+
+    /// How much wider than the text what comes next may be: only
+    /// what starts a row of the page itself, not of a list or quote.
+    fn wide_here(&self, ui: &Ui, options: &CommonMarkOptions, max_width: f32) -> f32 {
+        let left = self.column_right - max_width;
+        if (ui.cursor().left() - left).abs() < 1.0 {
+            options.wide.iter().sum()
+        } else {
+            0.0
+        }
+    }
+
     fn end_code_block(
         &mut self,
         ui: &mut Ui,
@@ -10634,9 +10868,14 @@ if let Some((galley, rect, pieces)) = placed {
             // In a list no empty row keeps the block clear of the text above
             // and below it.
             let gap = if self.list.is_inside_a_list() { 6 } else { 0 };
+            let width = if block.lang.as_deref() == Some("mermaid") {
+                max_width + self.wide_here(ui, options, max_width)
+            } else {
+                max_width
+            };
             let code = egui::Frame::new()
                 .outer_margin(egui::Margin::symmetric(0, gap))
-                .show(ui, |ui| block.end(ui, cache, options, max_width, id))
+                .show(ui, |ui| block.end(ui, cache, options, width, id))
                 .inner;
             if let (Some(code), Some(lines)) = (&code, &self.code_lines) {
                 note_code_click(ui, code, &block.content, lines);

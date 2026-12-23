@@ -157,6 +157,16 @@ impl MarkdownApp {
         choice(ui, &mut self.look, looks);
         ui.weak(egui::RichText::new(self.look.description()).small());
 
+        heading(ui, "Page");
+        choice(
+            ui,
+            &mut self.framed_page,
+            [
+                (false, "Open", "Text, lists and bars on one ground"),
+                (true, "Framed", "The page set off from what is around it"),
+            ],
+        );
+
         switch(
             ui,
             &mut self.show_tab_bar,
@@ -175,6 +185,12 @@ impl MarkdownApp {
             .then(|| (self.page_width, self.page_width.label(), ""));
         choice(ui, &mut self.page_width, widths.into_iter().chain(own));
         ui.weak("Or drag the left or right edge of the page.");
+        switch(
+            ui,
+            &mut self.side_notes,
+            "Footnotes beside the text",
+            "Where the window has room; the notes at the end stay.",
+        );
 
         // At least six fonts, and in a high window what the rest leaves.
         self.font_settings(ui, (height - 400.0).max(168.0));

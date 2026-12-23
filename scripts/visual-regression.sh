@@ -212,8 +212,12 @@ def analyse(path):
                   if differs(x, y))
     edges = [next((x for x in range(left, right) if differs(x, y)), None)
              for y in range(60, 220, 10)]
-    edges = [e for e in edges if e is not None]
-    return content, (min(edges) if edges else None)
+    edges = sorted(e for e in edges if e is not None)
+    # The leftmost of one row alone is a heading's fold arrow, left of the
+    # text (devlog 261); content that shifted does so in many rows.
+    if len(edges) > 1 and edges[1] - edges[0] > 4:
+        edges = edges[1:]
+    return content, (edges[0] if edges else None)
 
 results = [analyse(p) for p in shots]
 baseline_edge = results[0][1]
