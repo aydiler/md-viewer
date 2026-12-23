@@ -1,11 +1,11 @@
 # Worktree Workflow
 
-This repo uses a bare repository setup at `~/markdown-viewer/.bare`. All worktrees live inside `~/markdown-viewer/worktrees/`.
+This repo uses a bare repository setup at `~/dev/apps/markdown-viewer/.bare`. All worktrees live inside `~/dev/apps/markdown-viewer/worktrees/`.
 
 ## Directory Structure
 
 ```
-~/markdown-viewer/
+~/dev/apps/markdown-viewer/
 ├── .bare/                      # Bare git repository
 ├── .claude -> worktrees/main/.claude  # Symlink to tracked config
 └── worktrees/
@@ -20,11 +20,11 @@ When asked to implement a feature that requires a new branch, **automatically cr
 
 ```bash
 # Create worktree from current main (ALWAYS specify main as start point)
-git -C ~/markdown-viewer/.bare worktree add \
-    ~/markdown-viewer/worktrees/<name> -b feature/<name> main
+git -C ~/dev/apps/markdown-viewer/.bare worktree add \
+    ~/dev/apps/markdown-viewer/worktrees/<name> -b feature/<name> main
 
 # Change to the new worktree
-cd ~/markdown-viewer/worktrees/<name>
+cd ~/dev/apps/markdown-viewer/worktrees/<name>
 
 # Create devlog (see devlog-workflow.md for automation)
 LAST=$(ls docs/devlog/[0-9]*.md 2>/dev/null | sort | tail -1 | grep -oP '\d{3}' | head -1)
@@ -38,7 +38,7 @@ git log --oneline main..origin/main
 
 If the last command shows commits, main is behind remote. Update main first:
 ```bash
-git -C ~/markdown-viewer/.bare fetch origin main:main
+git -C ~/dev/apps/markdown-viewer/.bare fetch origin main:main
 ```
 
 Devlog MUST exist before any commits. Infrastructure and "phase work" still require devlogs.
@@ -48,9 +48,9 @@ Claude Code automatically finds `.claude/rules/` by searching parent directories
 ## Managing Worktrees
 
 ```bash
-git -C ~/markdown-viewer/.bare worktree list              # See all worktrees
-git -C ~/markdown-viewer/.bare worktree remove \
-    ~/markdown-viewer/worktrees/<name>                    # Remove after merge
+git -C ~/dev/apps/markdown-viewer/.bare worktree list              # See all worktrees
+git -C ~/dev/apps/markdown-viewer/.bare worktree remove \
+    ~/dev/apps/markdown-viewer/worktrees/<name>                    # Remove after merge
 ```
 
 ## Before Writing Code
