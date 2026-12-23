@@ -4,7 +4,8 @@
 
 | Shortcut | Action |
 |----------|--------|
-| Ctrl+T | Open file in new tab |
+| Ctrl+T or + | New tab: pick a file from the list, or Ctrl+O there for the file dialog |
+| Ctrl+Click or middle click on a file or link | Open it in a new tab |
 | Ctrl+W | Close current tab |
 | Ctrl+Tab | Next tab |
 | Ctrl+Shift+Tab | Previous tab |
@@ -15,7 +16,7 @@
 | Shortcut | Action |
 |----------|--------|
 | Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
-| Ctrl+O | Open file in new tab |
+| Ctrl+O | Open files, each in a tab of its own (several can be picked) |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
 | Ctrl+Alt+E | Toggle Split: the editor beside the live preview |
 | Ctrl+S | Save the active tab (Edit or Split mode) |

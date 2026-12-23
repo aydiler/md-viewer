@@ -14,6 +14,9 @@ use std::sync::Arc;
 /// Longer runs are not kept whole, only the punctuation they start with.
 const MAX_RUN_CHARS: usize = 16;
 
+/// How much of what follows an opening bracket is kept beside it.
+const MAX_OPENED_CHARS: usize = 56;
+
 /// The start of `next` that belongs to the word before it: everything up to
 /// the first space. Of a long run, or one in a script that breaks between
 /// characters, only the punctuation in front. Empty when nothing sticks.
@@ -36,6 +39,17 @@ pub fn leading_run(next: &str) -> &str {
     }
 }
 
+/// Whether `text` ends with a bracket or quote that opens what comes next. A
+/// row never ends with one (md-viewer devlog 248).
+fn ends_with_opener(text: &str) -> bool {
+    let mut back = text.chars().rev();
+    match back.next() {
+        Some('(' | '[' | '{' | '“' | '„' | '‚' | '«' | '‹' | '¿' | '¡') => true,
+        Some('"' | '\'' | '‘') => back.next().is_none_or(char::is_whitespace),
+        _ => false,
+    }
+}
+
 /// The glue of each piece of inline text that has any, by the source start of
 /// the piece's event.
 pub fn glue_index(
@@ -44,21 +58,41 @@ pub fn glue_index(
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut index = HashMap::new();
     // The last piece, while nothing but inline tags came after it.
-    let mut before: Option<usize> = None;
+    let mut before: Option<(usize, bool)> = None;
     for (event, span) in events {
         match event {
             Event::Text(text) | Event::Code(text) => {
-                if let Some(before) = before {
-                    let run = leading_run(text);
+                if let Some((before, opens)) = before {
+                    let first = text.split(char::is_whitespace).next().unwrap_or("");
+                    let run = if opens && first.chars().count() <= MAX_OPENED_CHARS {
+                        first
+                    } else {
+                        leading_run(text)
+                    };
                     if !run.is_empty() {
                         index.insert(before, run.into());
                     }
                 }
-                before = (!text.ends_with(char::is_whitespace)).then_some(span.start);
+                before = (!text.ends_with(char::is_whitespace)).then(|| {
+                    let opens = matches!(event, Event::Text(_)) && ends_with_opener(text);
+                    (span.start, opens)
+                });
             }
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. })
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Superscript
+                | Tag::Subscript,
+            )
             | Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Superscript
+                | TagEnd::Subscript,
             ) => {}
             _ => before = None,
         }
@@ -68,9 +102,9 @@ pub fn glue_index(
 
 /// [`egui::Label::layout_in_ui`], with room for `glue` after the last word.
 ///
-/// When the label's last row has none, the label is laid out again that much
-/// narrower, so its last word moves to the next row and the glue finds room
-/// beside it. A word that fills a whole row stays where it was.
+/// When the label's last row has none, its last word moves to a row of its
+/// own and the glue finds room beside it. A word that has the row for itself
+/// already stays where it was.
 ///
 /// Only the first row of a label that takes clicks takes the keyboard: egui
 /// makes every row a widget, so a link over two rows was two Tab stops, the
@@ -84,7 +118,9 @@ pub fn layout_label(
     sense: Option<Sense>,
     selectable: bool,
     glue: Option<&str>,
+    body: Option<BodyRow>,
 ) -> (Pos2, Arc<egui::Galley>, egui::Response) {
+    let shift = body.map_or((0.0, 0.0), |body| body.shift(ui, &job));
     if let Some((pos, galley)) = wrapped(ui, &job, glue) {
         // From here on what the wrapping branch of `Label::layout_in_ui` does.
         let mut sense = sense.unwrap_or_else(|| {
@@ -112,13 +148,62 @@ pub fn layout_label(
         for row in galley.rows.iter().skip(1) {
             response |= ui.allocate_rect(row.rect().translate(pos.to_vec2()), rest);
         }
-        return (pos, galley, response);
+        return (pos, lowered(galley, shift), response);
     }
     let mut label = egui::Label::new(job).selectable(selectable);
     if let Some(sense) = sense {
         label = label.sense(sense);
     }
-    label.layout_in_ui(ui)
+    let (pos, galley, response) = label.layout_in_ui(ui);
+    (pos, lowered(galley, shift), response)
+}
+
+/// How the body text around a piece in another font is laid out, so that the
+/// piece stands on the same line (md-viewer devlog 248): egui centres each
+/// font in the row, which put links and inline code a pixel higher.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyRow {
+    pub line_height: f32,
+    pub valign: egui::Align,
+}
+
+impl BodyRow {
+    /// How far down the first row of `job` has to move, and its other rows.
+    fn shift(self, ui: &Ui, job: &egui::text::LayoutJob) -> (f32, f32) {
+        let Some(section) = job.sections.first() else {
+            return (0.0, 0.0);
+        };
+        let own = section.format.clone();
+        let body = egui::TextFormat {
+            font_id: egui::FontId::new(
+                own.font_id.size,
+                egui::TextStyle::Body.resolve(ui.style()).family,
+            ),
+            line_height: Some(self.line_height),
+            valign: self.valign,
+            ..Default::default()
+        };
+        let baseline = |format: &egui::TextFormat, height: f32| {
+            let mut job = egui::text::LayoutJob::single_section("x".to_owned(), format.clone());
+            job.first_row_min_height = height;
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            galley.rows[0]
+                .glyphs
+                .first()
+                .map_or(0.0, |glyph| glyph.pos.y)
+        };
+        let down = |height: f32| baseline(&body, height) - baseline(&own, height);
+        (down(ui.cursor().height()), down(0.0))
+    }
+}
+
+fn lowered(mut galley: Arc<egui::Galley>, (first, rest): (f32, f32)) -> Arc<egui::Galley> {
+    if first != 0.0 || rest != 0.0 {
+        for (index, row) in Arc::make_mut(&mut galley).rows.iter_mut().enumerate() {
+            row.pos.y += if index == 0 { first } else { rest };
+        }
+    }
+    galley
 }
 
 /// The label's layout after what its row holds so far, narrower if the glue
@@ -165,19 +250,42 @@ fn wrapped(
     );
     // The space after the glue too: epaint breaks a row only after a space
     // that fits on it. And a point for egui's rounding of positions.
-    let needed: f32 = 1.0
-        + ui.fonts_mut(|fonts| {
-            glue.chars()
-                .chain([' '])
-                .map(|c| fonts.glyph_width(&font, c))
-                .sum::<f32>()
-        });
+    let width_in = |font: &egui::FontId| {
+        ui.fonts_mut(|fonts| {
+            let glyphs = glue.chars().chain([' ']);
+            glyphs.map(|c| fonts.glyph_width(font, c)).sum::<f32>()
+        })
+    };
+    // What a bracket opens is mostly code.
+    let code = egui::FontId::new(font.size, egui::FontFamily::Monospace);
+    let opened = ends_with_opener(&job.text);
+    let glue_width = width_in(&font).max(if opened { width_in(&code) } else { 0.0 });
+    // Inline code has some room of its own on both sides.
+    let needed = 1.0 + glue_width + 2.0 * CODE_PAD;
 
     let fits = |galley: &egui::Galley| {
         let last = galley.rows.last();
         last.is_some_and(|row| row.rect().right() + needed <= width)
     };
     if !fits(&galley) {
+        let words = job.text.trim_start().len();
+        let space = job
+            .text
+            .rfind(' ')
+            .filter(|at| *at > job.text.len() - words);
+        if let Some(space) = space {
+            // A break in the space's place, and only there: the rows above
+            // keep their whole width.
+            let mut broken = job.clone();
+            broken.text.replace_range(space..=space, "\n");
+            let mut moved = ui.fonts_mut(|fonts| fonts.layout_job(broken));
+            if moved.rows.len() == galley.rows.len() + 1 {
+                // The text itself, to copy and to find words in, has a space.
+                Arc::make_mut(&mut moved).job = Arc::new(job);
+                return Some((pos, moved));
+            }
+            return Some((pos, galley));
+        }
         job.wrap.max_width = width - needed;
         let narrower = ui.fonts_mut(|fonts| fonts.layout_job(job));
         if fits(&narrower) {
@@ -186,6 +294,9 @@ fn wrapped(
     }
     Some((pos, galley))
 }
+
+/// The room inline code has on each side, which its chip fills.
+pub const CODE_PAD: f32 = 3.0;
 
 /// Give the job's first character, a space, a section with next to no width.
 fn hide_first_space(job: &mut egui::text::LayoutJob) {
@@ -206,7 +317,7 @@ fn hide_first_space(job: &mut egui::text::LayoutJob) {
 
 #[cfg(test)]
 mod tests {
-    use super::leading_run;
+    use super::{ends_with_opener, leading_run};
 
     #[test]
     fn a_run_ends_at_a_space_and_long_ones_keep_their_punctuation() {
@@ -218,5 +329,13 @@ mod tests {
         assert_eq!(leading_run("https://example.org/long"), "");
         assert_eq!(leading_run("。次の文"), "。");
         assert_eq!(leading_run("は次の文"), "");
+    }
+
+    #[test]
+    fn a_quote_opens_only_after_a_space() {
+        assert!(ends_with_opener("a step ("));
+        assert!(ends_with_opener("called \""));
+        assert!(!ends_with_opener("called \"it\""));
+        assert!(!ends_with_opener("(a)"));
     }
 }

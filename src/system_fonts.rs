@@ -286,6 +286,8 @@ const SCRIPT_FALLBACKS: &[ScriptFallback] = &[
     },
 ];
 
+const SIGNS_FAMILY: &str = "Noto Sans Math";
+
 const GENERIC_FALLBACKS: &[(GenericFamily, &str, &str)] = &[
     (GenericFamily::Math, "SystemMathFallback", "→"),
     (GenericFamily::SansSerif, "SystemSymbolFallback", "⚠"),
@@ -682,6 +684,25 @@ fn install_regular_fonts(
 
     if !include_fallbacks {
         return installed;
+    }
+
+    // Arrows and signs from a plain face before the scripts' own: a CJK font
+    // has them too, but as wide as an ideograph and above the line (devlog
+    // 248). Other maths fonts are drawn for formulas and stay behind.
+    let signs = collection.family_id(SIGNS_FAMILY).and_then(|family| {
+        let weight = FontWeight::NORMAL;
+        select_from_families(collection, source_cache, &[family], weight, "→", false)
+    });
+    if let Some(selected) = signs.filter(|_| !installed_fonts_cover(&installed, "→")) {
+        install_regular_font(
+            definitions,
+            &mut installed,
+            &mut loaded_faces,
+            "SystemSigns",
+            selected,
+            "→",
+            false,
+        );
     }
 
     for spec in SCRIPT_FALLBACKS {

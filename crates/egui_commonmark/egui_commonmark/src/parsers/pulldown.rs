@@ -1,4 +1,4 @@
-use egui_commonmark_backend_extended::glue::leading_run;
+use egui_commonmark_backend_extended::glue::{leading_run, BodyRow, CODE_PAD};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -1592,6 +1592,108 @@ pub fn tables_parsed_for_test() -> usize {
     TABLES_PARSED.with(std::cell::Cell::get)
 }
 
+/// The cell's events, with its text strong.
+fn strong_cell<'e>(
+    mut cell: Vec<(pulldown_cmark::Event<'e>, Range<usize>)>,
+) -> Vec<(pulldown_cmark::Event<'e>, Range<usize>)> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    // The first cell also holds the head's own start, the last one's its end.
+    let from = cell
+        .iter()
+        .position(|(event, _)| matches!(event, Event::Start(Tag::TableCell)))
+        .map_or(0, |at| at + 1);
+    // Strong words in it are part of that.
+    cell.retain(|(event, _)| {
+        !matches!(
+            event,
+            Event::Start(Tag::Strong) | Event::End(TagEnd::Strong)
+        )
+    });
+    let to = cell
+        .iter()
+        .position(|(event, _)| matches!(event, Event::End(TagEnd::TableCell)))
+        .unwrap_or(cell.len());
+    let from = from.min(to);
+    let source = |at: usize| cell.get(at).map_or(0..0, |(_, span)| span.clone());
+    let (first, last) = (source(from), source(to.saturating_sub(1)));
+    cell.insert(to, (Event::End(TagEnd::Strong), last));
+    cell.insert(from, (Event::Start(Tag::Strong), first));
+    cell
+}
+
+/// How much wider strong text can be than the body text it is measured as.
+const STRONG_WIDTH: f32 = 1.12;
+
+fn strong_factor(
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    options: &CommonMarkOptions,
+) -> f32 {
+    let strong = options.use_strong_font_family
+        && cell.iter().any(|(event, _)| {
+            matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong)
+            )
+        });
+    if strong {
+        STRONG_WIDTH
+    } else {
+        1.0
+    }
+}
+
+/// The room left of a cell's text for its column's alignment. A text that
+/// wraps stays at the left.
+fn cell_indent(
+    ui: &Ui,
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    alignment: Option<&pulldown_cmark::Alignment>,
+    column_width: f32,
+    options: &CommonMarkOptions,
+) -> f32 {
+    use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+    let share = match alignment {
+        Some(Alignment::Center) => 0.5,
+        Some(Alignment::Right) => 1.0,
+        _ => return 0.0,
+    };
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let (mut strong, mut width) = (false, 0.0);
+    for (event, _) in cell {
+        let (text, family) = match event {
+            Event::Start(Tag::Strong) => {
+                strong = options.use_strong_font_family;
+                continue;
+            }
+            Event::End(TagEnd::Strong) => {
+                strong = false;
+                continue;
+            }
+            Event::Start(Tag::Image { .. }) => return 0.0,
+            Event::Start(_) | Event::End(_) => continue,
+            Event::InlineHtml(tag) if is_hidden_tag(tag) && !is_html_img(event) => continue,
+            Event::Text(text) if strong => (
+                text,
+                egui::FontFamily::Name(
+                    egui_commonmark_backend_extended::misc::STRONG_FONT_FAMILY.into(),
+                ),
+            ),
+            Event::Text(text) => (text, body.family.clone()),
+            Event::Code(text) if text.chars().count() <= INLINE_CODE_SEGMENT_CHARS => {
+                (text, egui::FontFamily::Monospace)
+            }
+            _ => return 0.0,
+        };
+        let font = egui::FontId::new(body.size, family);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+        width += galley.size().x + ui.spacing().item_spacing.x;
+    }
+    // A point for the rounding of positions.
+    ((column_width - width - 1.0) * share).max(0.0).floor()
+}
+
 /// The table whose events come next in `events` (its `Start(Table)` already
 /// consumed), with those events consumed.
 ///
@@ -1650,7 +1752,10 @@ fn parsed_table<'e>(
             })
             .collect::<TableRow>()
     };
+    // The header's words are strong, for drawing and measuring alike.
+    let header: Vec<_> = header.into_iter().map(strong_cell).collect();
     let has_header = !header.is_empty();
+
     let mut table_rows = Vec::with_capacity(rows.len() + usize::from(has_header));
     if has_header {
         table_rows.push(to_static(header));
@@ -1860,8 +1965,8 @@ fn take_code_chip(ui: &Ui, job: &mut egui::text::LayoutJob) -> bool {
 }
 
 /// The chip of each of the galley's rows, relative to the galley.
-fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + '_ {
-    galley.rows.iter().filter_map(|row| {
+fn code_chip_rects(galley: &egui::Galley, pad: f32) -> impl Iterator<Item = egui::Rect> + '_ {
+    galley.rows.iter().filter_map(move |row| {
         row.glyphs
             .iter()
             .map(|glyph| {
@@ -1872,7 +1977,7 @@ fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + 
             })
             .reduce(egui::Rect::union)
             .map(|rect| {
-                rect.expand2(egui::vec2(2.0, 0.0))
+                rect.expand2(egui::vec2(pad, 0.0))
                     .translate(row.pos.to_vec2())
             })
     })
@@ -1955,16 +2060,36 @@ fn add_prose_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
     glue: Option<&str>,
+    body: BodyRow,
 ) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
     let mut job = job;
     let under = take_code_chip(ui, &mut job).then(|| ui.painter().add(egui::Shape::Noop));
+    // Room for the chip, so it does not cover the spaces around it. A table
+    // cell was measured without.
+    let pad = if glue.is_some() && under.is_some() {
+        CODE_PAD
+    } else {
+        0.0
+    };
+    if pad > 0.0 {
+        ui.add_space(pad);
+    }
     let selectable = ui.style().interaction.selectable_labels;
-    let (galley_pos, galley, response) =
-        egui_commonmark_backend_extended::glue::layout_label(ui, job, None, selectable, glue);
+    let (galley_pos, galley, response) = egui_commonmark_backend_extended::glue::layout_label(
+        ui,
+        job,
+        None,
+        selectable,
+        glue,
+        under.is_some().then_some(body),
+    );
+    if pad > 0.0 {
+        ui.add_space(pad);
+    }
     if let Some(under) = under {
         if ui.is_rect_visible(response.rect) {
             let color = ui.visuals().code_bg_color;
-            let shapes = code_chip_rects(&galley)
+            let shapes = code_chip_rects(&galley, pad.max(2.0))
                 .map(|rect| {
                     egui::Shape::rect_filled(
                         rect.translate(galley_pos.to_vec2()),
@@ -2216,6 +2341,7 @@ fn bounded_table_cell_height(
     bounds: &mut TableWidthBounds,
 ) -> f32 {
     TABLE_CELLS_MEASURED.with(|count| count.set(count.get() + 1));
+    let column_width = column_width / strong_factor(cell, options);
     if one_line_cell(cell, ui, column_width, bounds) {
         // What `wrapped_text_height` (one row) and `cell_visual_lines` (one
         // row, plus the item spacing) give such a cell; it has no formula
@@ -2439,10 +2565,11 @@ fn is_html_img(event: &pulldown_cmark::Event) -> bool {
 
 /// Whether `inline_html` acts on the tag instead of showing it.
 fn is_hidden_tag(tag: &str) -> bool {
+    // As `settle_inline_html` leaves a pair.
     let lower = tag.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "<sub>" | "</sub>" | "<sup>" | "</sup>" | "</a>"
+        "<mark>" | "</mark>" | "<u>" | "</u>" | "</a>"
     ) || egui_commonmark_backend_extended::html::parse_img(tag).is_some()
         || egui_commonmark_backend_extended::html::is_link_tag(tag)
 }
@@ -4711,6 +4838,8 @@ pub struct CommonMarkViewerInternal {
     is_list_item: bool,
     def_list: DefinitionList,
     is_table: bool,
+    /// Of the table being drawn, by column.
+    table_alignments: Vec<pulldown_cmark::Alignment>,
     is_blockquote: bool,
     /// Inside a footnote definition, which turns the newline rules off for
     /// its body: no split point there (devlog 138).
@@ -4836,6 +4965,7 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             html_link: false,
             is_table: false,
+            table_alignments: Vec::new(),
             is_blockquote: false,
             in_footnote: false,
             footnote_back: None,
@@ -8326,7 +8456,10 @@ impl CommonMarkViewerInternal {
                         .map(|column| {
                             let header_floor = header
                                 .get(column)
-                                .map(|cell| unbreakable_text_width(ui, &markdown_cell_text(cell)))
+                                .map(|cell| {
+                                    unbreakable_text_width(ui, &markdown_cell_text(cell))
+                                        * strong_factor(cell, options)
+                                })
                                 .unwrap_or(40.0);
                             // Short inline code anywhere in the column is a floor too,
                             // or a narrow column cuts identifiers mid-word.
@@ -8357,25 +8490,28 @@ impl CommonMarkViewerInternal {
                                 return column_cells(column)
                                     .map(|cell| {
                                         let text = markdown_cell_text(cell);
-                                        width_bounds.body.bound(ui, &text).map_or_else(
+                                        let width = width_bounds.body.bound(ui, &text).map_or_else(
                                             || natural_text_width(ui, &text),
                                             |width| width + TABLE_WIDTH_MARGIN,
-                                        )
+                                        );
+                                        width * strong_factor(cell, options)
                                     })
                                     .fold(40.0, f32::max);
                             }
                             max_by_bounds(
-                                column_cells(column).map(|cell| markdown_cell_text(cell)),
+                                column_cells(column).map(|cell| {
+                                    (markdown_cell_text(cell), strong_factor(cell, options))
+                                }),
                                 40.0,
-                                |text| {
+                                |(text, factor)| {
                                     width_bounds
                                         .body
                                         .bound(ui, text)
-                                        .map(|width| width + TABLE_WIDTH_MARGIN)
+                                        .map(|width| (width + TABLE_WIDTH_MARGIN) * factor)
                                 },
-                                |text| {
+                                |(text, factor)| {
                                     count_table_text_shaped();
-                                    natural_text_width(ui, text)
+                                    natural_text_width(ui, text) * factor
                                 },
                             )
                         })
@@ -8690,7 +8826,8 @@ impl CommonMarkViewerInternal {
                                             // Only the header row is filled
                                             // (`paint_table_grid`).
                                             let striped_row = row_ui.index() == 0;
-                                                for col in row {
+                                                                                                for (column, col) in row.iter().enumerate() {
+
                                                     row_ui.col(|ui| {
                                                         ui.style_mut().wrap_mode =
                                                             Some(egui::TextWrapMode::Wrap);
@@ -8727,7 +8864,16 @@ impl CommonMarkViewerInternal {
                                                                         ..RtlBlock::default()
                                                                     });
                                                                 }
+                                                                                                                                let indent = if rtl {
+                                                                    0.0
+                                                                } else {
+                                                                    let alignment = self.table_alignments.get(column);
+                                                                    cell_indent(ui, col, alignment, col_w, options)
+                                                                };
                                                                 ui.horizontal_wrapped(|ui| {
+                                                                    if indent > 0.0 {
+                                                                        ui.add_space(indent);
+                                                                    }
                                                                     for (e, src_span) in col {
                                                                         let tmp_start =
                                                                             std::mem::replace(
@@ -8865,7 +9011,7 @@ impl CommonMarkViewerInternal {
                 self.footnote_back = back_label.as_ref().map(|_| false);
                 // A Markdown link would replace one an inline `<a>` left open.
                 if matches!(tag, pulldown_cmark::Tag::Link { .. }) {
-                    self.close_html_link(ui, cache);
+                    self.close_html_link(ui, cache, options);
                 }
                 self.start_tag(ui, tag, src_span.clone(), options);
                 if let (Some(label), Some(true)) = (back_label, self.footnote_back.take()) {
@@ -8929,7 +9075,8 @@ impl CommonMarkViewerInternal {
                 // code text. Wrapped (>56 char) code skips highlighting in v1.
                 let interior_span = if !wrap && src_span.len() >= text.len() {
                     let delim_total = src_span.len() - text.len();
-                    if delim_total > 0 && delim_total % 2 == 0 {
+                    // None around `<kbd>`'s words.
+                    if delim_total % 2 == 0 {
                         let bt = delim_total / 2;
                         Some((src_span.start + bt)..(src_span.end - bt))
                     } else {
@@ -8960,9 +9107,9 @@ impl CommonMarkViewerInternal {
                     if auto_link.is_some() {
                         if let Some(link) = self.link.take() {
                             if self.rtl_paragraph.is_some() {
-                                self.finish_link(link, ui, cache);
+                                self.finish_link(link, ui, cache, options);
                             } else {
-                                self.finish_link(link, ui, cache);
+                                self.finish_link(link, ui, cache, options);
                             }
                         }
                     }
@@ -9146,6 +9293,24 @@ impl CommonMarkViewerInternal {
         }
     }
 
+    /// Where body text on `ui`'s current row stands.
+    fn body_row(&self, ui: &Ui, options: &CommonMarkOptions) -> BodyRow {
+        BodyRow {
+            line_height: body_line_height(ui, options),
+            valign: self.inline_text_valign(ui),
+        }
+    }
+
+    /// The alignment of a label about to be added: a subscript stands at the
+    /// row's bottom.
+    fn piece_valign(&self, ui: &Ui) -> egui::Align {
+        if self.text_style.script == Some(Script::Sub) {
+            egui::Align::BOTTOM
+        } else {
+            self.inline_text_valign(ui)
+        }
+    }
+
     /// Render text while optionally retaining a different raw spelling for heading identity.
     fn emit_text(
         &mut self,
@@ -9208,11 +9373,12 @@ impl CommonMarkViewerInternal {
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
-                self.inline_text_valign(ui),
+                self.piece_valign(ui),
             );
             // Wraps: the cell's ui sets that wrap mode.
             // Its row height was measured without glue.
-            let (response, pos, galley) = add_prose_label(ui, job, None);
+            let (response, pos, galley) =
+                add_prose_label(ui, job, None, self.body_row(ui, options));
             tint_notes(ui, &self.note_marks, pos, &galley, source.as_ref());
             note_text_click(ui, &response, pos, &galley, source);
         } else {
@@ -9225,7 +9391,7 @@ impl CommonMarkViewerInternal {
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
-                self.inline_text_valign(ui),
+                self.piece_valign(ui),
             );
             let format = job.sections.first().map(|section| section.format.clone());
             // A click on its checkbox is passed on at the item's end.
@@ -9234,7 +9400,8 @@ impl CommonMarkViewerInternal {
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            let (response, galley_pos, galley) = add_prose_label(ui, job, Some(glue));
+            let (response, galley_pos, galley) =
+                add_prose_label(ui, job, Some(glue), self.body_row(ui, options));
             tint_notes(ui, &self.note_marks, galley_pos, &galley, source.as_ref());
             note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
@@ -9308,7 +9475,13 @@ impl CommonMarkViewerInternal {
         }
     }
 
-    fn finish_link(&mut self, link: crate::Link, ui: &mut Ui, cache: &mut CommonMarkCache) {
+    fn finish_link(
+        &mut self,
+        link: crate::Link,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) {
         if self.text_style.heading.is_some() {
             self.current_heading_links
                 .push((self.current_heading_rich_texts.len(), link));
@@ -9316,7 +9489,7 @@ impl CommonMarkViewerInternal {
             block.links.push((block.texts.len(), link));
         } else {
             let glue = (!self.is_table).then_some(self.glue.as_str());
-            link.end_before(ui, cache, glue);
+            link.end_before(ui, cache, glue, Some(self.body_row(ui, options)));
         }
     }
 
@@ -9377,7 +9550,7 @@ impl CommonMarkViewerInternal {
                         options,
                     );
                     if let Some(link) = self.link.take() {
-                        self.finish_link(link, ui, cache);
+                        self.finish_link(link, ui, cache, options);
                     }
                     cursor = range.end;
                     self.glue.clear();
@@ -9604,8 +9777,9 @@ impl CommonMarkViewerInternal {
                     self.footnote_back = Some(true);
                 }
             }
-            pulldown_cmark::Tag::Table(_) => {
+            pulldown_cmark::Tag::Table(alignments) => {
                 self.is_table = true;
+                self.table_alignments = alignments;
             }
             pulldown_cmark::Tag::TableHead => {}
             pulldown_cmark::Tag::TableRow => {}
@@ -9663,7 +9837,12 @@ impl CommonMarkViewerInternal {
                 self.def_list.is_def_list_def = true;
             }
             // Not yet supported
-            pulldown_cmark::Tag::Superscript | pulldown_cmark::Tag::Subscript => {}
+            pulldown_cmark::Tag::Superscript => {
+                self.text_style.script = Some(Script::Super);
+            }
+            pulldown_cmark::Tag::Subscript => {
+                self.text_style.script = Some(Script::Sub);
+            }
         }
     }
 
@@ -9685,7 +9864,7 @@ impl CommonMarkViewerInternal {
                 | pulldown_cmark::TagEnd::Link
                 | pulldown_cmark::TagEnd::Image
         ) {
-            self.close_html_link(ui, cache);
+            self.close_html_link(ui, cache, options);
         }
         match tag {
             pulldown_cmark::TagEnd::Paragraph => {
@@ -9781,13 +9960,28 @@ impl CommonMarkViewerInternal {
                         .map(|piece| leading_run(piece.text()).to_owned())
                         .chain([String::new()])
                         .collect();
+                    let style = self.text_style.clone();
                     let end =
                         ui.scope_builder(egui::UiBuilder::new().max_rect(heading_rect), |ui| {
+                            // The line its links and code stand on.
+                            let mut probe = egui::text::LayoutJob::default();
+                            style.to_richtext_with_options(ui, "x", options).append_to(
+                                &mut probe,
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                ui.text_valign(),
+                            );
+                            let line_height = probe.sections[0].format.line_height;
+                            let row = BodyRow {
+                                line_height: line_height
+                                    .unwrap_or_else(|| body_line_height(ui, options)),
+                                valign: ui.text_valign(),
+                            };
                             for (piece, glue) in pieces.into_iter().zip(&glue) {
                                 let rt = match piece {
                                     HeadingPiece::Text(text) => text,
                                     HeadingPiece::Link(link) => {
-                                        link.end_before(ui, cache, Some(glue));
+                                        link.end_before(ui, cache, Some(glue), Some(row));
                                         continue;
                                     }
                                 };
@@ -9801,7 +9995,8 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                let (response, pos, galley) = add_prose_label(ui, job, Some(glue));
+                                let (response, pos, galley) =
+                                    add_prose_label(ui, job, Some(glue), row);
                                 if heading_noted {
                                     tint_notes(ui, &[0..usize::MAX], pos, &galley, None);
                                 }
@@ -9960,7 +10155,7 @@ impl CommonMarkViewerInternal {
                     // of nothing but a formula in a right-to-left block still
                     // holds the formula (devlog 144).
                     if !link.text.is_empty() || has_math {
-                        self.finish_link(link, ui, cache);
+                        self.finish_link(link, ui, cache, options);
                     }
                 }
             }
@@ -10019,7 +10214,9 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::DefinitionList => self.line.try_insert_end(ui),
             pulldown_cmark::TagEnd::DefinitionListTitle
             | pulldown_cmark::TagEnd::DefinitionListDefinition => {}
-            pulldown_cmark::TagEnd::Superscript | pulldown_cmark::TagEnd::Subscript => {}
+            pulldown_cmark::TagEnd::Superscript | pulldown_cmark::TagEnd::Subscript => {
+                self.text_style.script = None;
+            }
         }
     }
 
@@ -10728,9 +10925,17 @@ impl CommonMarkViewerInternal {
                 return;
             }
             let lower = tag.to_ascii_lowercase();
-            // Like Markdown's own sub- and superscript: the text, unstyled.
-            if matches!(lower.as_str(), "<sub>" | "</sub>" | "<sup>" | "</sup>") {
-                return;
+            // Pairs only (`settle_inline_html`).
+            match lower.as_str() {
+                "<mark>" | "</mark>" => {
+                    self.text_style.marked = lower == "<mark>";
+                    return;
+                }
+                "<u>" | "</u>" => {
+                    self.text_style.underlined = lower == "<u>";
+                    return;
+                }
+                _ => {}
             }
             if let Some(destination) = egui_commonmark_backend_extended::html::hrefs(&tag).pop() {
                 // The words up to `</a>` collect in it, as a Markdown link's.
@@ -10743,7 +10948,7 @@ impl CommonMarkViewerInternal {
                     return;
                 }
             } else if lower == "</a>" {
-                self.close_html_link(ui, cache);
+                self.close_html_link(ui, cache, options);
                 return;
             } else if egui_commonmark_backend_extended::html::is_link_tag(&tag) {
                 // `<a name>` or `<a id>`: a link target, nothing to show. Its
@@ -10756,13 +10961,18 @@ impl CommonMarkViewerInternal {
 
     /// Draw the link an inline `<a href>` opened. One around a picture alone
     /// holds no text and draws nothing more.
-    fn close_html_link(&mut self, ui: &mut Ui, cache: &mut CommonMarkCache) {
+    fn close_html_link(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) {
         if !std::mem::take(&mut self.html_link) {
             return;
         }
         if let Some(link) = self.link.take() {
             if !link.text.is_empty() {
-                self.finish_link(link, ui, cache);
+                self.finish_link(link, ui, cache, options);
             }
         }
     }

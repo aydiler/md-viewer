@@ -5,6 +5,7 @@
 #[doc(hidden)]
 pub mod alerts;
 #[doc(hidden)]
+mod box_lines;
 pub mod details;
 #[doc(hidden)]
 pub mod elements;

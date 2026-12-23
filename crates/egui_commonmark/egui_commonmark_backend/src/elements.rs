@@ -561,7 +561,7 @@ fn line_number_gutter(ui: &mut Ui, lines: usize, format: &egui::TextFormat) {
 pub fn code_block_with_line_numbers(
     ui: &mut Ui,
     text: &str,
-    layout_job: egui::text::LayoutJob,
+    mut layout_job: egui::text::LayoutJob,
     _max_width: f32,
     id: egui::Id,
     line_numbers: bool,
@@ -571,6 +571,8 @@ pub fn code_block_with_line_numbers(
         .flatten();
     let line_count = code_block_line_count(text);
     let text = text.strip_suffix('\n').unwrap_or(text);
+
+    let box_lines = crate::box_lines::take(&mut layout_job);
 
     // Reserve space for background drawing
     let where_to_put_background = ui.painter().add(egui::Shape::Noop);
@@ -591,11 +593,15 @@ pub fn code_block_with_line_numbers(
                 egui::ScrollArea::horizontal()
                     .id_salt(id)
                     .show(ui, |ui| {
-                        ui.add(
+                        let label = ui.add(
                             egui::Label::new(layout_job)
                                 .selectable(true)
                                 .wrap_mode(egui::TextWrapMode::Extend),
-                        )
+                        );
+                        if let Some(lines) = box_lines {
+                            lines.paint(ui, label.rect.min);
+                        }
+                        label
                     })
                     .inner
             };

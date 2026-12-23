@@ -319,6 +319,16 @@ pub struct Style {
     pub strikethrough: bool,
     pub quote: bool,
     pub code: bool,
+    pub script: Option<Script>,
+    pub marked: bool,
+    pub underlined: bool,
+}
+
+/// Text above or below the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Super,
+    Sub,
 }
 
 impl Style {
@@ -467,6 +477,27 @@ impl Style {
             // heading size when code is inside a heading) so code keeps the
             // monospace family + code background but aligns with adjacent text.
             rich_text = rich_text.code().size(selected_font_size);
+        }
+
+        if self.underlined {
+            rich_text = rich_text.underline();
+        }
+
+        if self.marked {
+            rich_text = rich_text.background_color(if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(96, 76, 16)
+            } else {
+                egui::Color32::from_rgb(255, 236, 153)
+            });
+        }
+
+        if let Some(script) = self.script {
+            // Its own, lower line, at the top or the bottom of the row; the
+            // caller aligns a subscript.
+            rich_text = rich_text.size(selected_font_size * 0.75).line_height(None);
+            if script == Script::Super {
+                rich_text = rich_text.raised();
+            }
         }
 
         rich_text
@@ -1509,22 +1540,24 @@ pub struct Link {
 
 impl Link {
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache) {
-        self.end_before(ui, cache, Some(""));
+        self.end_before(ui, cache, Some(""), None);
     }
 
     /// [`Self::end`], keeping its last word on a row with `glue`, the text
     /// that follows without a space (md-viewer devlog 243). `None` in a table
     /// cell, see [`crate::glue::layout_label`].
     #[doc(hidden)]
-    pub fn end_before(self, ui: &mut Ui, cache: &mut CommonMarkCache, glue: Option<&str>) {
+    pub fn end_before(
+        self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        glue: Option<&str>,
+        body: Option<crate::glue::BodyRow>,
+    ) {
         let Self { destination, text } = self;
 
-        // Top-aligned. A link has no extra line height (removed below), and
-        // body text puts its extra height below the baseline, so in a row as
-        // tall as the text both baselines are the font's ascent below the
-        // row's top only when the link is top-aligned. This used to read
-        // `Align::LEFT`, the same value. After a tall inline image the text is
-        // top-aligned too, so a link stays on its line there (devlog 150).
+        // Top-aligned, then lowered onto the line of the text around it
+        // (`body`): a link has no extra line height (removed below).
         let mut layout_job = LayoutJob::default();
         for t in text {
             t.append_to(
@@ -1545,8 +1578,14 @@ impl Link {
         }
 
         // Use clickable label to preserve our custom underline styling
-        let (pos, galley, response) =
-            crate::glue::layout_label(ui, layout_job, Some(egui::Sense::click()), false, glue);
+        let (pos, galley, response) = crate::glue::layout_label(
+            ui,
+            layout_job,
+            Some(egui::Sense::click()),
+            false,
+            glue,
+            body,
+        );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
         });

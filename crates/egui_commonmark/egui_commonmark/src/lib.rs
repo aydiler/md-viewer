@@ -966,7 +966,13 @@ impl List {
             });
         }
         if let Some(item) = self.items.last_mut() {
-            ui.label(" ".repeat((len - 1) * options.indentation_spaces));
+            // A nested list starts at its parent's text already.
+            let indent = if len > 1 {
+                options.indentation_spaces
+            } else {
+                0
+            };
+            ui.label(" ".repeat(indent));
 
             // The marker's box must match the item text's line box, and the
             // text's line height is resolved against the font size. Resolving

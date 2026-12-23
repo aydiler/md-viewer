@@ -159,9 +159,10 @@ fn a_table_lays_out_the_same_with_width_bounds() {
             .is_some_and(|n| n >= ROWS / 2)),
         "the last frame painted no row near the end of the table"
     );
-    // Most cells are settled by their bounds.
+    // Half of the cells are settled by their bounds. The ones with a `<br>`,
+    // a line break since devlog 248, never are.
     assert!(
-        bounded_shapes * 2 < all_shapes,
+        bounded_shapes * 10 < all_shapes * 6,
         "shaped {bounded_shapes} texts with bounds, {all_shapes} without"
     );
 }

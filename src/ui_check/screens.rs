@@ -492,6 +492,31 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.press(Key::P, Modifiers::CTRL);
         b.type_text("l");
     }),
+    ("new tab", false, |b| {
+        b.click("New tab");
+        b.spot("Browse Files… Ctrl+O");
+        let tabs = b.app.tabs.len();
+        b.type_text("list");
+        b.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(b.app.tabs.len(), tabs + 1);
+        b.press(Key::T, Modifiers::CTRL);
+    }),
+    ("new tab nothing", false, |b| {
+        b.press(Key::T, Modifiers::CTRL);
+        b.type_text("qqqqq");
+        b.spot("Browse Files… Ctrl+O");
+    }),
+    ("explorer file menu", false, |b| {
+        b.app.outline_in_front = false;
+        b.app.sidebar_asked = true;
+        b.settle();
+        let at = b.spot("list.md");
+        let tabs = b.app.tabs.len();
+        b.click_at(at, egui::PointerButton::Middle);
+        assert_eq!(b.app.tabs.len(), tabs + 1);
+        b.click_at(at, egui::PointerButton::Secondary);
+        b.spot("Open in New Tab Ctrl+Click");
+    }),
     ("quick open nothing", false, |b| {
         b.press(Key::P, Modifiers::CTRL);
         b.type_text("qqqqq");
@@ -560,6 +585,12 @@ const ACCEPTED: &[(Kind, &str, &str, &str)] = &[
         Kind::PartContrast,
         "Go to a file by name",
         "quick open",
+        "the whole palette is the field, and it always has the caret",
+    ),
+    (
+        Kind::PartContrast,
+        "New tab: a file's name",
+        "new tab",
         "the whole palette is the field, and it always has the caret",
     ),
     (

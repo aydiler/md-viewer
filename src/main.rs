@@ -434,7 +434,7 @@ fn path_from_picker_output(stdout: Vec<u8>) -> Option<PathBuf> {
 /// Use Python's Tk binding as a fallback file picker on Linux desktops where
 /// xdg-desktop-portal is not available.
 #[cfg(target_os = "linux")]
-fn pick_file_with_tkinter(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn pick_files_with_tkinter(initial_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     const SCRIPT: &str = r#"
 import os
 import sys
@@ -455,9 +455,9 @@ try:
     }
     if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
         options["initialdir"] = sys.argv[1]
-    selected = filedialog.askopenfilename(**options)
+        selected = filedialog.askopenfilenames(**options)
     if selected:
-        sys.stdout.buffer.write(os.fsencode(selected))
+        sys.stdout.buffer.write(b"\0".join(map(os.fsencode, selected)))
 finally:
     root.destroy()
 "#;
@@ -486,8 +486,12 @@ finally:
         });
     }
 
-    let selected = path_from_picker_output(output.stdout);
-    if let Some(path) = &selected {
+    let selected: Vec<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|path| path_from_picker_output(path.to_vec()))
+        .collect();
+    for path in &selected {
         if !path.is_file() {
             return Err(format!(
                 "File picker returned a file that does not exist: {}",
@@ -498,7 +502,8 @@ finally:
     Ok(selected)
 }
 
-fn pick_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+/// Ask for the files to open: none when the dialog was cancelled.
+fn pick_files(initial_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     let mut dialog = rfd::FileDialog::new()
         .add_filter("Markdown", &["md", "markdown"])
         .add_filter("Text", &["txt"])
@@ -510,16 +515,16 @@ fn pick_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "linux")]
     {
         if portal_file_chooser_available() {
-            return Ok(dialog.pick_file());
+            return Ok(dialog.pick_files().unwrap_or_default());
         }
 
         log::info!("XDG Desktop Portal FileChooser is unavailable; using the Tkinter file picker");
-        pick_file_with_tkinter(initial_dir)
+        pick_files_with_tkinter(initial_dir)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(dialog.pick_file())
+        Ok(dialog.pick_files().unwrap_or_default())
     }
 }
 
@@ -796,6 +801,12 @@ fn zoomed(current: f32, factor: f32) -> f32 {
         return current.clamp(ZOOM_MIN, ZOOM_MAX);
     }
     (current * factor).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// The zoom in whole steps of 5 %, so that a touch of the wheel or an old
+/// state file does not leave it at 98 %, where text is a little uneven.
+fn stepped_zoom(zoom: f32) -> f32 {
+    ((zoom * 20.0).round() / 20.0).clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
 /// A recently opened file, for the welcome page's "Recent" list.
@@ -2676,6 +2687,9 @@ fn append_marked(
 #[derive(Default)]
 struct QuickOpenState {
     is_open: bool,
+    /// Opened with + or Ctrl+T (devlog 248): the choice gets a tab of its
+    /// own, and a button leads to the file dialog.
+    for_new_tab: bool,
     query: String,
     /// Row selected among the ranked matches.
     selected: usize,
@@ -2774,6 +2788,8 @@ impl QuickOpenState {
 /// What the palette asks for, applied after it is drawn.
 enum QuickOpenAction {
     Close,
+    /// Pick files with the system's dialog instead.
+    Browse,
     Open {
         target: QuickOpenTarget,
         new_tab: bool,
@@ -2787,7 +2803,8 @@ struct ExplorerAction {
     /// it replaces the active document or opens a tab from the Ctrl modifier.
     file_to_open: Option<PathBuf>,
     /// File to close (middle-click on open file)
-    file_to_close: Option<PathBuf>,
+    /// A file for a tab of its own (a middle click, or the row's menu).
+    file_for_new_tab: Option<PathBuf>,
     /// Directory to toggle expansion (deferred to avoid clone)
     dir_to_toggle: Option<PathBuf>,
 }
@@ -8331,7 +8348,8 @@ struct MarkdownApp {
     /// The Explorer lists a folder, so its rows have a chevron column.
     explorer_has_folders: bool,
     /// The tab last scrolled into view in the tab strip.
-    revealed_tab: Option<egui::Id>,
+    /// And the width of the bar then: a narrower one can hide it again.
+    revealed_tab: Option<(egui::Id, u32)>,
     // File explorer state
     file_explorer: FileExplorer,
     show_explorer: bool,
@@ -8361,6 +8379,8 @@ struct MarkdownApp {
     last_applied_dark_mode: Option<bool>,
     // Last zoom level handed to set_zoom_factor; skips redundant writes
     last_applied_zoom_level: Option<f32>,
+    /// The zoom the wheel asked for, before `stepped_zoom`.
+    wheel_zoom: f32,
     last_window_title: String,
     selftest_frames: usize,
     title_dirty: bool,
@@ -8446,8 +8466,12 @@ impl MarkdownApp {
         // selection workaround that re-applied every wheel delta on top of
         // egui's own scrolling; egui 0.37 removed the API it used. Keeping the
         // speed users know (devlog 089). Trackpad pixel deltas stay 1x.
-        cc.egui_ctx
-            .options_mut(|opt| opt.input_options.line_scroll_speed = WHEEL_LINE_SCROLL_SPEED);
+        cc.egui_ctx.options_mut(|opt| {
+            opt.input_options.line_scroll_speed = WHEEL_LINE_SCROLL_SPEED;
+            // egui derives Ctrl+wheel's zoom from the same distance: at this
+            // speed a notch went from 100 % to 223 %. Now it is 10 %.
+            opt.input_options.scroll_zoom_speed = 1.1_f32.ln() / WHEEL_LINE_SCROLL_SPEED;
+        });
 
         // Set constant styles once at init (never changes at runtime)
         cc.egui_ctx.all_styles_mut(|style| {
@@ -8513,7 +8537,7 @@ impl MarkdownApp {
         let dark_mode = persisted
             .dark_mode
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
-        let zoom_level = persisted.zoom_level.unwrap_or(1.0).clamp(0.5, 3.0);
+        let zoom_level = stepped_zoom(persisted.zoom_level.unwrap_or(1.0));
         let show_outline = persisted.show_outline.unwrap_or(true);
         let show_tab_bar = persisted.show_tab_bar.unwrap_or(true);
         let code_line_numbers = persisted.code_line_numbers.unwrap_or(false);
@@ -8738,6 +8762,7 @@ impl MarkdownApp {
             egui_ctx: cc.egui_ctx.clone(),
             last_applied_dark_mode: None,
             last_applied_zoom_level: None,
+            wheel_zoom: zoom_level,
             last_window_title: String::new(),
             selftest_frames: 0,
             title_dirty: true,
@@ -8910,9 +8935,12 @@ impl MarkdownApp {
             .map(Path::to_path_buf)
             .or_else(|| self.file_explorer.root.clone());
 
-        match pick_file(initial_dir.as_deref()) {
-            Ok(Some(path)) => self.open_in_new_tab(path),
-            Ok(None) => {}
+        match pick_files(initial_dir.as_deref()) {
+            Ok(paths) => {
+                for path in paths {
+                    self.open_in_new_tab(path);
+                }
+            }
             Err(error) => {
                 log::error!("Unable to open file picker: {error}");
                 self.error_message = Some(format!("Unable to open file picker: {error}"));
@@ -10778,8 +10806,10 @@ impl MarkdownApp {
 
         // A tab that became the active one is scrolled into view.
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
-        let reveal = active_id != self.revealed_tab;
-        self.revealed_tab = active_id;
+        let width = ui.available_width().round() as u32;
+        let shown = active_id.map(|id| (id, width));
+        let reveal = shown != self.revealed_tab;
+        self.revealed_tab = shown;
 
         ui.horizontal(|ui| {
             // Scrollable tab area, less the room of the + button.
@@ -10885,20 +10915,15 @@ impl MarkdownApp {
             }
 
             // Opening a file is what creates a new tab; there is no empty-tab state.
-            let new_tab_btn = icons::button(ui, Icon::Plus, "Open File in New Tab")
-                .on_hover_text("Open File in New Tab... (Ctrl+T)");
+            let new_tab_btn =
+                icons::button(ui, Icon::Plus, "New tab").on_hover_text("New tab (Ctrl+T)");
 
             // Collect the open-file action for MCP.
             #[cfg(feature = "mcp")]
-            widget_data.push((
-                "Open File in New Tab".to_string(),
-                "button",
-                new_tab_btn.rect,
-                None,
-            ));
+            widget_data.push(("New Tab".to_string(), "button", new_tab_btn.rect, None));
 
             if new_tab_btn.clicked() {
-                self.open_file_dialog();
+                self.open_new_tab_palette();
             }
         });
 
@@ -12465,8 +12490,9 @@ impl MarkdownApp {
         if let Some(clicked_link) = tab.check_link_hooks() {
             // With unsaved edits (devlogs 213, 214) a link to another
             // document opens in a new tab, so this tab keeps the edits.
+            let middle = ui.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
             let ctrl_held =
-                ctrl_held || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
+                ctrl_held || middle || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
             let web_wikilink = document_url
                 .as_deref()
                 .filter(|_| wikilink_target(&clicked_link).is_some());
@@ -12817,8 +12843,8 @@ impl MarkdownApp {
                             if row_action.file_to_open.is_some() {
                                 action.file_to_open = row_action.file_to_open;
                             }
-                            if row_action.file_to_close.is_some() {
-                                action.file_to_close = row_action.file_to_close;
+                            if row_action.file_for_new_tab.is_some() {
+                                action.file_for_new_tab = row_action.file_for_new_tab;
                             }
                             if row_action.dir_to_toggle.is_some() {
                                 action.dir_to_toggle = row_action.dir_to_toggle;
@@ -12928,14 +12954,19 @@ impl MarkdownApp {
                 if response.clicked() {
                     action.file_to_open = Some(path.clone());
                 }
-                // Middle-click to close tab (only if file is open)
-                if response.middle_clicked() && is_open {
-                    action.file_to_close = Some(path.clone());
+                if response.middle_clicked() {
+                    action.file_for_new_tab = Some(path.clone());
                 }
 
                 // Context menu for file actions
                 response.context_menu(|ui| {
                     menu_rows(ui);
+                    let new_tab = egui::Button::new("Open in New Tab").shortcut_text("Ctrl+Click");
+                    if ui.add(new_tab).clicked() {
+                        action.file_for_new_tab = Some(path.clone());
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Copy Contents").clicked() {
                         if let Ok(contents) = fs::read_to_string(path) {
                             ui.ctx().copy_text(contents);
@@ -13248,6 +13279,16 @@ impl MarkdownApp {
     /// are walked in the background if they are not listed yet, and the
     /// palette's list fills in when the walk lands (devlog 158).
     fn open_quick_open(&mut self) {
+        self.open_palette(false);
+    }
+
+    /// A new tab: the files to choose from, in the palette.
+    fn open_new_tab_palette(&mut self) {
+        self.open_palette(true);
+    }
+
+    fn open_palette(&mut self, for_new_tab: bool) {
+        self.quick_open.for_new_tab = for_new_tab;
         self.folder_search.is_open = false;
         self.file_explorer.request_folder_notes();
         self.quick_open.is_open = true;
@@ -13560,6 +13601,7 @@ impl MarkdownApp {
         self.quick_open.is_open = false;
         match action {
             QuickOpenAction::Close => {}
+            QuickOpenAction::Browse => self.open_file_dialog(),
             // As an Explorer click does: the current tab, or a new one with
             // Ctrl.
             // The current document opens as no change.
@@ -13748,7 +13790,11 @@ impl MarkdownApp {
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_open.query)
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
-                            .hint_text("Go to a file by name, or # and a heading")
+                            .hint_text(if self.quick_open.for_new_tab {
+                                "New tab: a file's name, or # and a heading"
+                            } else {
+                                "Go to a file by name, or # and a heading"
+                            })
                             .desired_width(f32::INFINITY),
                     );
                     #[cfg(feature = "mcp")]
@@ -13832,6 +13878,7 @@ impl MarkdownApp {
                                 }
                                 let response = ui.add(
                                     palette_row(ui, selected, job)
+                                        .truncate()
                                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                                 );
                                 #[cfg(feature = "mcp")]
@@ -13852,7 +13899,7 @@ impl MarkdownApp {
                                     action = quick_open.target(row).map(|target| {
                                         QuickOpenAction::Open {
                                             target,
-                                            new_tab: ctrl_held,
+                                            new_tab: ctrl_held || quick_open.for_new_tab,
                                         }
                                     });
                                 }
@@ -13866,7 +13913,20 @@ impl MarkdownApp {
                     } else if truncated {
                         ui.weak("The folder is large: only part of it was searched");
                     }
-                    if rows > 0 {
+                    if quick_open.for_new_tab {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new("Browse Files…").shortcut_text("Ctrl+O"))
+                                .clicked()
+                            {
+                                action = Some(QuickOpenAction::Browse);
+                            }
+                            if rows > 0 {
+                                ui.weak("Enter: open in a new tab");
+                            }
+                        });
+                    } else if rows > 0 {
                         ui.separator();
                         ui.weak(PALETTE_HINT);
                     }
@@ -15187,6 +15247,10 @@ impl eframe::App for MarkdownApp {
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         quick_open_enter = Some(m.ctrl || m.command);
                     }
+                    if self.quick_open.for_new_tab && chord(egui::Key::O, |m| m.ctrl && !m.shift) {
+                        close_quick_open = true;
+                        open_dialog = true;
+                    }
                     return;
                 }
                 // Ctrl+P: quick open
@@ -15420,7 +15484,12 @@ impl eframe::App for MarkdownApp {
         } // end lightbox guard
 
         if let Some(factor) = wheel_zoom {
-            self.set_zoom(zoomed(self.zoom_level, factor));
+            // The wheel's small steps add up until they make a whole one.
+            if (self.wheel_zoom / self.zoom_level - 1.0).abs() > 0.06 {
+                self.wheel_zoom = self.zoom_level;
+            }
+            self.wheel_zoom = zoomed(self.wheel_zoom, factor);
+            self.set_zoom(stepped_zoom(self.wheel_zoom));
         }
 
         if add_comment {
@@ -15448,6 +15517,7 @@ impl eframe::App for MarkdownApp {
         }
         if let Some(new_tab) = quick_open_enter {
             if let Some(target) = self.quick_open.target(self.quick_open.selected) {
+                let new_tab = new_tab || self.quick_open.for_new_tab;
                 self.apply_quick_open(QuickOpenAction::Open { target, new_tab });
             }
         }
@@ -15466,7 +15536,10 @@ impl eframe::App for MarkdownApp {
             }
         }
 
-        if open_dialog || new_tab {
+        if new_tab {
+            self.open_new_tab_palette();
+        }
+        if open_dialog {
             self.open_file_dialog();
         }
         if toggle_review {
@@ -15651,8 +15724,16 @@ impl eframe::App for MarkdownApp {
                     self.toggle_explorer();
                 }
                 top_menu(ui, "File", |ui| {
+                                        if ui
+                        .add(egui::Button::new("New Tab...").shortcut_text("Ctrl+T"))
+                        .clicked()
+                    {
+                        self.open_new_tab_palette();
+                        ui.close();
+                    }
+
                     if ui
-                        .add(egui::Button::new("Open File in New Tab...").shortcut_text("Ctrl+T"))
+                        .add(egui::Button::new("Open Files...").shortcut_text("Ctrl+O"))
                         .clicked()
                     {
                         self.open_file_dialog();
@@ -16586,10 +16667,17 @@ impl eframe::App for MarkdownApp {
                                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
                         }
                         // In a small window the changes need its room.
-                        let room = changes == 0 && waiting == 0
+                                                let room = changes == 0 && waiting == 0
                             || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
-                        if let Some((text, hover)) =
-                            word_count_label(tab.word_count).filter(|_| room)
+                        // Nor does it go over the menus, as at a high zoom.
+                        let fits = |text: &str| {
+                            let font = egui::TextStyle::Small.resolve(ui.style());
+                            let color = egui::Color32::WHITE;
+                            let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+                            galley.size().x <= ui.available_width()
+                        };
+                        if let Some((text, hover)) = word_count_label(tab.word_count)
+                            .filter(|(text, _)| room && fits(text))
                         {
                             let label = ui
                                 .add(
@@ -16736,11 +16824,8 @@ impl eframe::App for MarkdownApp {
             }
         }
 
-        // Close tab from explorer (middle-click on open file)
-        if let Some(path) = explorer_action.file_to_close {
-            if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
-                self.close_tab(idx);
-            }
+        if let Some(path) = explorer_action.file_for_new_tab {
+            self.open_in_new_tab(path);
         }
 
         // Outline sidebar (right) - at top level for proper layout

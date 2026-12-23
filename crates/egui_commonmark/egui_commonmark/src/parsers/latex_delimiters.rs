@@ -101,8 +101,8 @@ pub fn parse_events(
 }
 
 /// Call `visit` with every event `parse_events` would read from `text`, in
-/// order, as pulldown-cmark gives them (wikilinks settled, adjacent text not
-/// joined, ranges not mapped back): for a reader that looks at events and
+/// order, as pulldown-cmark gives them (wikilinks settled, inline HTML not,
+/// adjacent text not joined, ranges not mapped back): for a reader that looks at events and
 /// keeps none, without making each one owned (devlog 224).
 pub(crate) fn visit_events(
     text: &str,
@@ -163,12 +163,14 @@ fn parse_stream(
     EventStream::new(source, |source| {
         // A metadata block counts only as the first block (#390).
         let events = parse_with_front_matter(source, options);
-        if wikilinks_enabled {
+        let mut events = if wikilinks_enabled {
             // Before coalescing, so a `[[…]]` that stays text joins its prose.
             coalesce_adjacent_text(source, super::wikilinks::settle_wikilinks(events))
         } else {
             coalesce_adjacent_text(source, events)
-        }
+        };
+        super::inline_html::settle_inline_html(&mut events);
+        events
     })
 }
 
@@ -470,11 +472,13 @@ pub(crate) mod tests {
             let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
             let events = parse_with_front_matter(text, options)
                 .map(|(event, range)| (event.into_static(), range));
-            if wikilinks_enabled {
+            let mut events = if wikilinks_enabled {
                 owned_coalesce(super::super::wikilinks::settle_wikilinks(events))
             } else {
                 owned_coalesce(events)
-            }
+            };
+            super::super::inline_html::settle_inline_html(&mut events);
+            events
         }
         let Some((normalized, map)) = normalized(text, math_enabled) else {
             return parse_owned(text, math_enabled, frontmatter_enabled, wikilinks_enabled);
@@ -767,8 +771,11 @@ pub(crate) mod tests {
                     (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 let mut visited = Vec::new();
                 visit_events(text, math, frontmatter, wikilinks, |event| {
-                    visited.push(event.into_static());
+                    visited.push((event.into_static(), 0..0));
                 });
+                // The visitor gives inline HTML as it was written.
+                super::super::inline_html::settle_inline_html(&mut visited);
+                let visited = visited.into_iter().map(|(event, _)| event);
                 let kept = parse_events(text, math, frontmatter, wikilinks)
                     .into_iter()
                     .map(|(event, _)| event);

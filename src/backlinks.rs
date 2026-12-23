@@ -19,10 +19,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use pulldown_cmark::{Event, LinkType, Tag};
+use regex::Regex;
 
 use crate::folder_search::{excerpt_with, shown_path};
 use crate::{
@@ -915,6 +916,31 @@ fn fit_name<'a>(name: &'a str, max_width: f32, width_of: impl Fn(&str) -> f32) -
     Cow::Owned(format!("{kept}…"))
 }
 
+/// A piece of a line as it reads in the document: links as their words, and
+/// no signs for bold, italic, code or a heading (devlog 248).
+fn without_markup(text: &str) -> String {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"!?\[\[(?:[^\]|]*\|)?([^\]]*)\]\]|!?\[([^\]]*)\]\([^)]*\)").unwrap()
+    });
+    static START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:#{1,6}|>|[-*+](?: \[[ xX]\])?) ").unwrap());
+    let text = START.replace(text, "");
+    let text = LINK.replace_all(&text, "$1$2");
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    let mut before = ' ';
+    while let Some(c) = rest.next() {
+        let after = rest.peek().copied().unwrap_or(' ');
+        // Not the star of `3 * 4`.
+        let sign = c == '`' || c == '*' && !(before == ' ' && after == ' ');
+        if !sign {
+            plain.push(c);
+        }
+        before = c;
+    }
+    plain
+}
+
 /// A row's text: the note's name and the line, then the excerpt, smaller and
 /// weak, the link in the normal text colour. With `reserved` room for
 /// buttons at the end of the first line, the name is cut to stop before it.
@@ -955,17 +981,17 @@ fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJ
     job.append(&format!("{line}\n"), 0.0, first(visuals.weak_text_color()));
     let mark = link.mark.clone();
     job.append(
-        &link.excerpt[..mark.start],
+        &without_markup(&link.excerpt[..mark.start]),
         0.0,
         format(&small, visuals.weak_text_color()),
     );
     job.append(
-        &link.excerpt[mark.clone()],
+        &without_markup(&link.excerpt[mark.clone()]),
         0.0,
         format(&small, visuals.text_color()),
     );
     job.append(
-        &link.excerpt[mark.end..],
+        &without_markup(&link.excerpt[mark.end..]),
         0.0,
         format(&small, visuals.weak_text_color()),
     );
@@ -975,6 +1001,15 @@ fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_excerpt_reads_like_the_document() {
+        let plain = without_markup("- [x] The **new** [list](a.md), `x` and [[Note|it]] 3 * 4");
+        assert_eq!(plain, "The new list, x and it 3 * 4");
+        assert_eq!(without_markup("## [[Note]]"), "Note");
+        // Cut in the middle.
+        assert_eq!(without_markup("*still…"), "still…");
+    }
 
     fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Vec<PathBuf>) {
         let root =
