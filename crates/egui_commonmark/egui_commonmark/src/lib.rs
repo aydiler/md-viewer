@@ -397,6 +397,14 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Keep `points` free right of the text, for what the app draws beside
+    /// it. The column stays centred in the pane while there is room for both,
+    /// else it moves left and then gets narrower. Only for `show_scrollable`.
+    pub fn side_room(mut self, points: f32) -> Self {
+        self.options.side_room = points;
+        self
+    }
+
     /// Let the checkboxes of task items take clicks. Off by default. The
     /// viewer does not change the text: read the clicked marker's place from
     /// [`CommonMarkCache::take_clicked_task`] after the pass, and change it.

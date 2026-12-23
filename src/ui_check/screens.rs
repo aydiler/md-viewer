@@ -396,6 +396,26 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         let path = b.tab_path();
         assert_eq!(b.app.comments.waiting(&path), 3);
     }),
+    ("comments crowded", false, |b| {
+        b.comment("new shop", "Which one?");
+        b.comment("Prices", "In euros, with the old ones struck through.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.comment("First", "First what?");
+        b.comment("Second", "And this one?");
+        b.spot("Copy for AI");
+    }),
+    ("comments opened", true, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment(
+            "Photos for the front page",
+            &format!("Which ones? {LONG}{LONG}{LONG}"),
+        );
+        let window = b.frame(vec![]);
+        if window.find("Show All of comment 1").is_some() {
+            b.click("Show All of comment 1");
+            b.spot("Show Less of comment 1");
+        }
+    }),
     ("comments changed", false, |b| {
         b.comment("Second", "Third, not second.");
         b.comment("Photos for the front page", "Which ones?");

@@ -21,7 +21,7 @@ use crate::{
     icons::{self, Icon},
     link_preview::plain_text,
     reload_diff::TextChange,
-    theme, MarkdownApp, Tab, ViewMode,
+    theme, MarkdownApp, PageWidth, Tab, ViewMode,
 };
 
 /// Documents whose comments are kept.
@@ -40,6 +40,19 @@ const COPIED_SECONDS: f64 = 2.5;
 /// What makes an agent fetch the comments.
 const ASK_TO_READ: &str = "read my comments";
 const BOX_WIDTH: f32 = 320.0;
+/// How wide notes beside the text are, where there is room.
+const NOTE_WIDTH: f32 = 300.0;
+const NARROWEST_NOTE: f32 = 230.0;
+/// Between the text and the notes; the bars at commented text stand in it.
+const NOTE_GAP: f32 = 30.0;
+/// The text gets no narrower than this for the notes.
+const NARROWEST_TEXT: f32 = 500.0;
+/// Right of the notes: the scrollbar's.
+const NOTE_EDGE: f32 = 16.0;
+/// Between two notes.
+const BETWEEN_NOTES: f32 = 14.0;
+/// Rows of a note or an answer beside the text until it is opened.
+const NOTE_ROWS: usize = 4;
 /// About how tall the box is.
 const BOX_HEIGHT: f32 = 130.0;
 
@@ -121,12 +134,90 @@ pub(crate) struct Comments {
     pub(crate) link: AgentLink,
     /// The comment an answer just came for: the list shows it.
     fresh: Option<String>,
+    /// How wide the comments stand beside the text, if they do (devlog 256).
+    pub(crate) beside: Option<f32>,
+    /// The note that stands right at its text; the others make room.
+    front: Option<usize>,
+    /// The note shown in full.
+    opened: Option<usize>,
+    /// Each note's height, and what it is the height of.
+    heights: Vec<(u64, f32)>,
+    /// What a button beside the text asked for.
+    asked: Option<Action>,
+}
+
+/// Where the notes beside the text stand.
+pub(crate) struct Beside {
+    /// The text's width.
+    pub(crate) column: f32,
+    /// What the text has to leave free at its right, 0 if it does anyway.
+    pub(crate) room: f32,
+    pub(crate) x: egui::Rangef,
+}
+
+impl Beside {
+    /// The width of notes beside the text of a pane this wide, if there is
+    /// room for them.
+    fn width(pane: f32, page: PageWidth) -> Option<f32> {
+        let free = pane - NOTE_EDGE - NOTE_GAP;
+        let text = page.column().map_or(f32::INFINITY, |width| width as f32);
+        let width = (free - text).clamp(NARROWEST_NOTE, NOTE_WIDTH);
+        (free - width >= NARROWEST_TEXT).then_some(width)
+    }
+
+    pub(crate) fn new(pane: egui::Rect, page: PageWidth, width: f32) -> Self {
+        let taken = NOTE_GAP + width;
+        let free = pane.width() - NOTE_EDGE - taken;
+        let (side, column) = crate::editor_column(pane.width(), page);
+        if side + column <= free {
+            // The margin is wide enough as it is.
+            let left = pane.left() + side + column + NOTE_GAP;
+            return Self {
+                column,
+                room: 0.0,
+                x: egui::Rangef::new(left, left + width),
+            };
+        }
+        let left = pane.left() + free + NOTE_GAP;
+        Self {
+            column: column.min(free),
+            room: taken,
+            x: egui::Rangef::new(left, left + width),
+        }
+    }
+}
+
+/// Where notes go that should stand at `notes`' tops, with those heights, in
+/// a document `room` high: none over another, and the one in `front` where
+/// it should be.
+fn stack(notes: &[(f32, f32)], front: Option<usize>, room: f32) -> Vec<f32> {
+    let mut ys: Vec<f32> = notes.iter().map(|note| note.0).collect();
+    let front = front.filter(|&front| front < notes.len()).unwrap_or(0);
+    for index in front + 1..notes.len() {
+        ys[index] = ys[index].max(ys[index - 1] + notes[index - 1].1 + BETWEEN_NOTES);
+    }
+    for index in (0..front).rev() {
+        ys[index] = ys[index].min(ys[index + 1] - notes[index].1 - BETWEEN_NOTES);
+    }
+    let mut limit = room;
+    for (y, note) in ys.iter_mut().zip(notes).rev() {
+        *y = y.min(limit - note.1);
+        limit = *y - BETWEEN_NOTES;
+    }
+    let mut from = 0.0;
+    for (y, note) in ys.iter_mut().zip(notes) {
+        *y = y.max(from);
+        from = *y + note.1 + BETWEEN_NOTES;
+    }
+    ys
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Go(usize),
     Edit(usize),
+    /// Show a note beside the text in full, or no longer.
+    Open,
     Delete(usize),
     Clear,
     ClearChanged,
@@ -364,6 +455,18 @@ fn lines_of(content: &str, range: &Range<usize>) -> (usize, usize) {
 }
 
 impl Comment {
+    /// About how high it is beside the text.
+    fn height_beside(&self, width: f32) -> f32 {
+        let rows = |text: &str| {
+            let rows = text
+                .lines()
+                .map(|line| 1 + (line.chars().count() as f32 * 7.5 / width) as usize);
+            rows.sum::<usize>().min(NOTE_ROWS)
+        };
+        let answers = self.answers.iter().map(|text| rows(text)).sum::<usize>();
+        44.0 + 21.0 * (rows(&self.note) + answers) as f32
+    }
+
     /// Bring what the list shows up to date.
     fn show(&mut self, content: &str) {
         if let Some(place) = &self.place {
@@ -448,6 +551,7 @@ impl Comments {
     /// Put `comments` in place of `path`'s, in the order of their places.
     fn set(&mut self, path: &Path, mut comments: Vec<Comment>) {
         self.entries.retain(|entry| entry.path != path);
+        (self.front, self.opened) = (None, None);
         if comments.is_empty() {
             return;
         }
@@ -579,6 +683,9 @@ impl Comments {
             .map(|place| place.range.clone())
             .collect();
         tab.cache.set_note_marks(marks);
+        // The notes stand where the bars would.
+        tab.cache
+            .set_note_bars(self.beside.is_none() || tab.view_mode != ViewMode::Preview);
     }
 
     /// After a preview pass in `pane`: see which text the reader selects.
@@ -695,6 +802,262 @@ impl Comments {
     }
 }
 
+impl Comments {
+    /// The notes beside the text, over the preview's `pane` just drawn, in
+    /// which the document is `height` high.
+    pub(crate) fn show_beside(
+        &mut self,
+        ui: &egui::Ui,
+        tab: &Tab,
+        pane: egui::Rect,
+        height: f32,
+        beside: &Beside,
+    ) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let ctx = ui.ctx();
+        let style = ctx.global_style();
+        let comments = self
+            .entries
+            .iter()
+            .find(|entry| entry.path == tab.path)
+            .map_or(&[][..], |entry| &entry.comments);
+        // An answer is shown where it belongs; nothing moves for it.
+        self.fresh = None;
+        let page = egui::Rect::from_x_y_ranges(beside.x, pane.y_range());
+        let area = page.expand2(egui::vec2(NOTE_GAP, 0.0)).intersect(pane);
+        let child = |rect: egui::Rect, id: egui::Id, hidden: bool| {
+            let mut builder = egui::UiBuilder::new()
+                .id_salt(id)
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .style(style.clone());
+            if hidden {
+                builder = builder.invisible();
+            }
+            builder
+        };
+        let mut layer = egui::Ui::new(
+            ctx.clone(),
+            tab.id.with("notes"),
+            egui::UiBuilder::new()
+                .layer_id(ui.layer_id())
+                .max_rect(area),
+        );
+        layer.set_clip_rect(area.intersect(ui.clip_rect()));
+
+        // Where each should stand; a place not laid out yet has none.
+        let view = tab.scroll_offset..tab.scroll_offset + pane.height();
+        let ahead = tab
+            .cache
+            .shows_place_ahead(tab.id)
+            .then(|| tab.cache.measured_units(tab.id, view));
+        let top_of = |comment: &Comment| {
+            let Some(place) = &comment.place else {
+                return Some(crate::DOCUMENT_TOP_PADDING);
+            };
+            let at = place.range.start;
+            match &ahead {
+                Some(units) => units
+                    .iter()
+                    .find(|unit| unit.source.contains(&at))
+                    .map(|unit| unit.top),
+                None => tab.cache.measured_unit_top(tab.id, at),
+            }
+        };
+        let font = egui::TextStyle::Button.resolve(&style).size;
+        self.heights.resize(comments.len(), (0, 0.0));
+        let mut shown = Vec::new();
+        let mut places = Vec::new();
+        for (index, comment) in comments.iter().enumerate() {
+            let Some(top) = top_of(comment) else {
+                continue;
+            };
+            let open = self.opened == Some(index);
+            let mut key = DefaultHasher::new();
+            open.hash(&mut key);
+            (&comment.note, &comment.answers, comment.changed).hash(&mut key);
+            (comment.unanswered(), comment.lines).hash(&mut key);
+            ((page.width() as i32), (font * 10.0) as i32).hash(&mut key);
+            (ctx.pixels_per_point() * 100.0)
+                .round()
+                .to_bits()
+                .hash(&mut key);
+            let key = key.finish();
+            let known = &mut self.heights[index];
+            if known.0 != key {
+                let id = egui::Id::unique(("note height", index));
+                let mut hidden = layer.new_child(child(page, id, true));
+                show_note(&mut hidden, index, comment, open);
+                *known = (key, hidden.min_rect().height());
+            }
+            shown.push(index);
+            places.push((top, known.1));
+        }
+        let front = self
+            .front
+            .and_then(|front| shown.iter().position(|&index| index == front));
+        let ys = stack(&places, front, height.max(pane.height()));
+
+        let line = style.visuals.hyperlink_color;
+        for ((&index, y), (top, height)) in shown.iter().zip(ys).zip(places) {
+            let on_screen = |y: f32| pane.top() + y - tab.scroll_offset;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(page.left(), on_screen(y)),
+                egui::vec2(page.width(), height),
+            );
+            if !rect.intersects(pane) {
+                continue;
+            }
+            let id = egui::Id::unique(("note", index));
+            // Under its buttons and text: a click brings it to its text.
+            let whole = layer.interact(rect, tab.id.with(id), egui::Sense::click());
+            if whole.clicked() {
+                self.front = Some(index);
+                ctx.request_repaint();
+            }
+            let pointed = whole.contains_pointer();
+            let mut note = layer.new_child(child(rect, id, false));
+            let open = self.opened == Some(index);
+            match show_note(&mut note, index, &comments[index], open) {
+                Some(Action::Open) => {
+                    self.opened = (!open).then_some(index);
+                    self.front = Some(index);
+                    ctx.request_repaint();
+                }
+                action => self.asked = action.or(self.asked),
+            }
+            let used = note.min_rect().height();
+            if (used - height).abs() > 0.5 {
+                self.heights[index].1 = used;
+                ctx.request_repaint();
+            }
+            if !pointed {
+                continue;
+            }
+            let color = if comments[index].changed {
+                style.visuals.weak_text_color()
+            } else {
+                line
+            };
+            let stroke = egui::Stroke::new(1.5, color);
+            let x = rect.left() - 10.0;
+            layer.painter().vline(x, rect.y_range(), stroke);
+            // Where its text is, for one that had to make room.
+            if comments[index].place.is_some() {
+                let row = on_screen(top) + 12.0;
+                let from = egui::pos2(page.left() - NOTE_GAP + 8.0, row);
+                let to = egui::pos2(x, row.clamp(rect.top(), rect.bottom()));
+                layer.painter().line_segment([from, to], stroke);
+            }
+        }
+    }
+}
+
+/// A comment beside the text.
+fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> Option<Action> {
+    let mut action = None;
+    let number = index + 1;
+    small_text(ui);
+    let quiet = |ui: &mut egui::Ui, text: String| {
+        let text = egui::RichText::new(text).small();
+        ui.add(egui::Button::new(text).frame_when_inactive(false).small())
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
+        if comment.place.is_some() {
+            // Without a frame its words start where the note's do.
+            let line = egui::RichText::new(comment.about()).small();
+            let go = ui
+                .add(egui::Button::new(line).frame(false))
+                .on_hover_text("Go to this text");
+            if go.has_focus() || go.hovered() {
+                let color = ui.visuals().hyperlink_color;
+                let line = egui::Stroke::new(1.5, color);
+                ui.painter()
+                    .hline(go.rect.x_range(), go.rect.bottom() - 2.0, line);
+            }
+            if go.clicked() {
+                action = Some(Action::Go(index));
+            }
+        } else {
+            ui.label(egui::RichText::new(comment.about()).small());
+        }
+        if comment.changed {
+            ui.add_space(6.0);
+            theme::changed_badge(ui, "Changed")
+                .on_hover_text("This text was changed or removed since your comment");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (name, asks) in [
+                ("Delete", Action::Delete(index)),
+                ("Edit", Action::Edit(index)),
+            ] {
+                let button = quiet(ui, name.to_owned());
+                button
+                    .clone()
+                    .accessible_name(format!("{name} comment {number}"));
+                if button.clicked() {
+                    action = Some(asks);
+                }
+            }
+        });
+    });
+    let mut cut = false;
+    let mut long = false;
+    let mut text = |ui: &mut egui::Ui, text: &str| {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+            ui.available_width(),
+        );
+        if !open {
+            job.wrap.max_rows = NOTE_ROWS;
+        }
+        let galley = ui.painter().layout_job(job);
+        cut |= galley.elided;
+        long |= galley.rows.len() > NOTE_ROWS;
+        ui.add(egui::Label::new(galley));
+    };
+    text(ui, &comment.note);
+    if comment.unanswered() {
+        ui.weak("Sent, no answer yet");
+    }
+    for answer in &comment.answers {
+        ui.add_space(4.0);
+        let color = ui.visuals().hyperlink_color;
+        let block = egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("AI:").small().strong().color(color));
+                text(ui, answer);
+            });
+        let rect = block.response.rect;
+        ui.painter().vline(
+            rect.left() + 1.0,
+            rect.y_range(),
+            egui::Stroke::new(2.0, color),
+        );
+    }
+    if cut || long {
+        let name = if cut { "Show All" } else { "Show Less" };
+        let label = egui::RichText::new(name)
+            .small()
+            .color(ui.visuals().hyperlink_color);
+        let more = ui.add(egui::Button::new(label).small());
+        more.clone()
+            .accessible_name(format!("{name} of comment {number}"));
+        if more.clicked() {
+            action = Some(Action::Open);
+        }
+    }
+    action
+}
+
 /// The interface's letters, not the document's.
 fn small_text(ui: &mut egui::Ui) {
     let size = egui::TextStyle::Button.resolve(ui.style()).size + 1.0;
@@ -751,6 +1114,9 @@ impl MarkdownApp {
     /// The Comment button at a selection, and the box a comment is written
     /// in: over the document, after it was drawn.
     pub(crate) fn render_comment_box(&mut self, ctx: &egui::Context) {
+        if let Some(action) = self.comments.asked.take() {
+            self.comment_action(action, ctx);
+        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
@@ -892,13 +1258,33 @@ impl MarkdownApp {
     /// The list of comments under the document.
     pub(crate) fn render_comments(&mut self, ui: &mut egui::Ui) {
         self.comments.poll_link(ui.ctx());
+        self.comments.beside = None;
         if !self.comments.open {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let fresh = self.comments.fresh.take();
+        // Beside the text where there is room for all of them, else in a
+        // list below it (devlog 256).
+        let mut pane = ui.available_width()
+            - f32::from(crate::CONTENT_SIDE_MARGIN + crate::CONTENT_SIDE_MARGIN / 2);
+        if self.look.has_sheet() && !self.reading {
+            pane -= 2.0 * f32::from(crate::SHEET_GAP);
+        }
+        let comments = self.comments.get(&tab.path);
+        let beside = Beside::width(pane, self.page_width)
+            .filter(|_| tab.view_mode == ViewMode::Preview && !comments.is_empty())
+            .filter(|&width| {
+                let height = |comment: &Comment| comment.height_beside(width) + BETWEEN_NOTES;
+                let room = tab.last_content_height.max(tab.last_viewport_height);
+                comments.iter().map(height).sum::<f32>() <= room
+            });
+        self.comments.beside = beside;
+        let fresh = match beside {
+            Some(_) => None,
+            None => self.comments.fresh.take(),
+        };
         let comments = self.comments.get(&tab.path);
         let fresh = fresh.filter(|id| comments.iter().any(|comment| comment.sent == *id));
         let height = ui.available_height();
@@ -917,6 +1303,10 @@ impl MarkdownApp {
             egui::Panel::bottom("no comments")
                 .resizable(false)
                 .exact_size(40.0)
+        } else if beside.is_some() {
+            egui::Panel::bottom("comments beside")
+                .resizable(false)
+                .exact_size(62.0)
         } else {
             let most = (height * 0.65).max(91.0);
             egui::Panel::bottom("comments")
@@ -960,7 +1350,7 @@ impl MarkdownApp {
                     copied,
                     unsaved,
                     &sessions,
-                    fresh.as_deref(),
+                    (beside.is_none(), fresh.as_deref()),
                 )
             });
         crate::paint_panel_edge(ui, "comments", panel.response.rect);
@@ -984,6 +1374,7 @@ impl MarkdownApp {
         };
         match action {
             Action::Close => self.comments.open = false,
+            Action::Open => {}
             Action::Whole => {
                 self.comments.picked = None;
                 self.add_comment(ctx);
@@ -992,6 +1383,7 @@ impl MarkdownApp {
                 let Some(comment) = comments.get(index) else {
                     return;
                 };
+                self.comments.front = Some(index);
                 if let Some(place) = &comment.place {
                     if !tab.shows_preview() {
                         tab.set_view_mode(ViewMode::Preview);
@@ -1089,7 +1481,8 @@ fn show_list(
     copied: bool,
     unsaved: bool,
     (sessions, clear): &(Vec<Session>, bool),
-    fresh: Option<&str>,
+    // With the rows, and which of them to scroll to.
+    (rows, fresh): (bool, Option<&str>),
 ) -> Option<Action> {
     let mut action = None;
     let changed = comments.iter().filter(|comment| comment.changed).count();
@@ -1213,11 +1606,14 @@ fn show_list(
         let hint = if unsaved {
             "Save first (Ctrl+S): your AI reads the file, not this window."
         } else if sessions.is_empty() {
-            "Paste them into your AI chat. Comments whose text changes are marked here."
+            "Paste them into your AI chat. A comment is marked Changed when its text changes."
         } else {
             "Claude Code is connected. Its answers appear at each comment."
         };
         ui.label(egui::RichText::new(hint).small().weak());
+    }
+    if !rows {
+        return action;
     }
     ui.add_space(4.0);
     small_text(ui);
@@ -1462,6 +1858,44 @@ mod tests {
         assert!(Comments::from_saved(restored.saved(), |_| false)
             .saved()
             .is_empty());
+    }
+
+    #[test]
+    fn notes_beside_the_text_make_room_for_each_other() {
+        // Apart, each at its text.
+        assert_eq!(
+            stack(&[(0.0, 50.0), (200.0, 50.0)], None, 900.0),
+            [0.0, 200.0]
+        );
+        let close = [(100.0, 50.0), (110.0, 50.0), (400.0, 50.0)];
+        assert_eq!(stack(&close, None, 900.0), [100.0, 164.0, 400.0]);
+        // The one in front at its text, the one before it further up.
+        assert_eq!(stack(&close, Some(1), 900.0), [46.0, 110.0, 400.0]);
+        // None below the end of the document or above its start.
+        assert_eq!(stack(&close, None, 420.0), [100.0, 164.0, 370.0]);
+        assert_eq!(
+            stack(&[(0.0, 50.0), (0.0, 50.0)], Some(1), 900.0),
+            [0.0, 64.0]
+        );
+        assert!(stack(&[], Some(3), 900.0).is_empty());
+    }
+
+    #[test]
+    fn notes_take_the_margin_and_only_then_the_texts_room() {
+        let pane =
+            |width| egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(width, 500.0));
+        assert_eq!(Beside::width(700.0, PageWidth::Normal), None);
+        // Room enough beside a centred column: it stays.
+        let wide = Beside::new(pane(1600.0), PageWidth::Normal, NOTE_WIDTH);
+        assert_eq!((wide.room, wide.column), (0.0, 672.0));
+        assert_eq!(wide.x.min, 10.0 + 464.0 + 672.0 + NOTE_GAP);
+        // The column moves, then narrows.
+        for (width, column) in [(1100.0, 672.0), (900.0, 624.0)] {
+            let note = Beside::width(width, PageWidth::Normal).unwrap();
+            let beside = Beside::new(pane(width), PageWidth::Normal, note);
+            assert_eq!((beside.column, beside.room), (column, note + NOTE_GAP));
+            assert!(beside.x.max <= 10.0 + width - NOTE_EDGE);
+        }
     }
 
     #[test]

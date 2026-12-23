@@ -4332,6 +4332,8 @@ struct Tab {
     /// Where a zoom step keeps the reader until the new zoom is in effect
     /// (#375, devlog 191).
     pending_zoom_anchor: Option<ZoomAnchor>,
+    /// The room right of the text its last pass left (devlog 256).
+    side_room: f32,
     /// The scroll offset when `settle_change_jump` last asked for one, and
     /// how many times it has: a jump near the end is clamped against an
     /// extent that may still grow, so it asks again until the offset holds.
@@ -4719,6 +4721,7 @@ impl Tab {
             reviews: review::Reviews::default(),
             pending_change_jump: None,
             pending_zoom_anchor: None,
+            side_room: 0.0,
             change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
@@ -5042,6 +5045,24 @@ impl Tab {
             self.cache.reset_scroll_anchor(self.id);
         }
         changed
+    }
+
+    /// Preview mode, before the preview's pass: `room` points right of the
+    /// text go to the notes (devlog 256). When that moves or narrows the
+    /// column, the text at the top of the pane stays there, and the layout
+    /// from before is kept for the way back.
+    fn keep_side_room(&mut self, room: f32) {
+        if std::mem::replace(&mut self.side_room, room) == room {
+            return;
+        }
+        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
+            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
+                anchor: ScrollAnchor::Source { source, delta },
+                base: None,
+            });
+        }
+        self.cache.reset_scroll_anchor(self.id);
+        self.cache.park_layout_on_resize(self.id);
     }
 
     /// Whether a scroll or a jump waits for the preview: an offset (a key,
@@ -12388,7 +12409,20 @@ impl MarkdownApp {
                     if in_place {
                         tab.watch_presses(ui.ctx());
                     }
-                    let column = editor_column(content_rect.width(), self.page_width).1;
+                    // Notes beside the text (devlog 256).
+                    let beside = self
+                        .comments
+                        .beside
+                        .filter(|_| mode == ViewMode::Preview)
+                        .map(|width| comments::Beside::new(content_rect, self.page_width, width));
+                    let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
+                    if mode == ViewMode::Preview {
+                        tab.keep_side_room(side_room);
+                    }
+                    let column = beside.as_ref().map_or_else(
+                        || editor_column(content_rect.width(), self.page_width).1,
+                        |beside| beside.column,
+                    );
                     let code_theme = if ui.visuals().dark_mode {
                         &code_theme_dark
                     } else {
@@ -12443,6 +12477,7 @@ impl MarkdownApp {
                             .text_clicks(in_place && self.click_to_edit)
                             .block_gap(block_gap)
                             .top_padding(DOCUMENT_TOP_PADDING)
+                            .side_room(side_room)
                             .inline_code_color(self.code_text_color)
                             .inline_code_scale(if folio { 0.88 } else { 1.0 })
                             .show_alt_text_on_hover(true)
@@ -12474,7 +12509,11 @@ impl MarkdownApp {
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
                         }
-                        self.comments.watch_selection(ui, tab, so.inner_rect);
+                        let mut text = so.inner_rect;
+                        if let Some(beside) = &beside {
+                            text.max.x = text.max.x.min(beside.x.min);
+                        }
+                        self.comments.watch_selection(ui, tab, text);
                         if in_place {
                             let pane = so.inner_rect;
                             tab.block_edit_pass(
@@ -12489,6 +12528,11 @@ impl MarkdownApp {
                                 let name = format!("Insert: {name}");
                                 self.mcp_bridge.register_widget(&name, "button", &row, None);
                             }
+                        }
+                        if let Some(beside) = &beside {
+                            let height = so.content_size.y;
+                            self.comments
+                                .show_beside(ui, tab, so.inner_rect, height, beside);
                         }
                     }
                 }
@@ -27238,6 +27282,54 @@ mod tests {
         assert!(app.settings_open);
         app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
         assert!(!app.settings_open);
+    }
+
+    /// Comments stand beside the text, which stays where the reader was
+    /// (devlog 256).
+    #[test]
+    fn comments_beside_the_text_keep_the_place() {
+        use egui::{Key, Modifiers};
+        let text: String = (0..200)
+            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
+            .collect();
+        let (_, ctx, mut app) = in_place_app("comments-beside", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        app.page_width = PageWidth::Full;
+        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
+        settle(&mut app);
+        let top = |app: &MarkdownApp| {
+            let source = app.tabs[0].preview_top().unwrap().0;
+            text[..source].matches("Paragraph").count()
+        };
+        let before = top(&app);
+        assert!(before > 80);
+        app_frame(&ctx, &mut app, press(Key::M, Modifiers::CTRL));
+        app_frame(&ctx, &mut app, typed_keys("shorter"));
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        settle(&mut app);
+        assert!(app.comments.beside.is_some() && app.tabs[0].side_room > 0.0);
+        assert_eq!(top(&app), before);
+        app_frame(
+            &ctx,
+            &mut app,
+            press(Key::M, Modifiers::CTRL | Modifiers::SHIFT),
+        );
+        settle(&mut app);
+        assert!(app.comments.beside.is_none() && app.tabs[0].side_room == 0.0);
+        assert_eq!(top(&app), before);
+        // The editor has no room beside it: they are listed below.
+        app_frame(
+            &ctx,
+            &mut app,
+            press(Key::M, Modifiers::CTRL | Modifiers::SHIFT),
+        );
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        settle(&mut app);
+        assert!(app.comments.open && app.comments.beside.is_none());
     }
 
     /// An open tooltip goes when something covers the page, and comes back

@@ -14,6 +14,7 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A new look, Folio** (View → Theme): the page is a sheet with round corners in a warm frame, set in the book face Literata, with blue links. In light and dark. A font you picked yourself stays.
 - **Find any command by typing (F1).** A few letters ("pdf", "dark", "fold") find what the menus and settings do, with its shortcut beside it, and Enter runs it. In Quick Open, `>` leads there too. Only what works right now is listed.
 - Quick Open takes the file for what you typed when Enter follows very quickly; it took the one found before.
+- **Comments stand beside the text.** In a window with room for it, each comment and its AI answer is in the margin next to the text it is about, instead of in the list below the document. Notes make room for each other; click one to bring it to its text. The list stays for narrow windows, Edit and Split mode, and for more comments than fit.
 - Fractions in running text are 20 % larger, in the HTML and PDF export too. Those in a formula of their own stay as they are.
 - The description of a picture, or any other tooltip, closes when Quick Open, the folder search or the question about unsaved edits opens over it.
 - **Tables and italics in Folio.** Tables have a fine line under each row instead of a frame around every cell, and italic text is set in Literata's own italic instead of slanted letters.

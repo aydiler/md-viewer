@@ -5478,6 +5478,7 @@ fn compute_layout_signature(ui: &egui::Ui, options: &CommonMarkOptions) -> u64 {
     // Formula size changes rendered formula extents, so split_points measured
     // at the old scale are stale. Quantized like the heights above.
     ((options.math_scale * 100.0).round() as i32).hash(&mut h);
+    (options.side_room.round() as i32).hash(&mut h);
     h.finish()
 }
 
@@ -7011,7 +7012,7 @@ impl CommonMarkViewerInternal {
         scroll_source: Option<egui::scroll_area::ScrollSource>,
     ) -> egui::scroll_area::ScrollAreaOutput<()> {
         self.source_id = Some(source_id);
-        self.scrollbar_gutter = floating_scrollbar_reach(&ui.spacing().scroll);
+        self.scrollbar_gutter = floating_scrollbar_reach(&ui.spacing().scroll) + options.side_room;
         let available_size = ui.available_size();
         let scroll_id = source_id.with("_scroll_area");
         let layout_sig = compute_layout_signature(ui, options);
@@ -7916,7 +7917,7 @@ impl CommonMarkViewerInternal {
                 );
             }
 
-            if !cache.note_marks().is_empty() {
+            if cache.note_bars() && !cache.note_marks().is_empty() {
                 let blocks = scroll_cache(cache, &source_id)
                     .view_layout()
                     .measured_blocks(viewport.min.y..viewport.max.y);

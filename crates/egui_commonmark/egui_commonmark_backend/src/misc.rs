@@ -139,6 +139,9 @@ pub struct CommonMarkOptions<'f> {
     pub block_gap: Option<crate::pulldown::BlockGap>,
     /// Empty space above the document's first block.
     pub top_padding: f32,
+    /// Points a scrollable viewer keeps free right of the column, beside the
+    /// scrollbar's (md-viewer devlog 256).
+    pub side_room: f32,
     /// The text colour of inline code (#389). `None` keeps the text's own
     /// colour. Its background is egui's `Visuals::code_bg_color`.
     pub inline_code_color: Option<egui::Color32>,
@@ -189,6 +192,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("text_clicks", &self.text_clicks)
             .field("block_gap", &self.block_gap)
             .field("top_padding", &self.top_padding)
+            .field("side_room", &self.side_room)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
     }
@@ -231,6 +235,7 @@ impl Default for CommonMarkOptions<'_> {
             text_clicks: false,
             block_gap: None,
             top_padding: 0.0,
+            side_room: 0.0,
             inline_code_color: None,
             inline_code_scale: 1.0,
         }
@@ -4394,6 +4399,8 @@ pub struct CommonMarkCache {
     active_change: Option<std::ops::Range<usize>>,
     /// Text the reader commented on.
     note_marks: Vec<std::ops::Range<usize>>,
+    /// Whether bars mark them too, beside the colour of their text.
+    no_note_bars: bool,
     /// Links show no tooltip and no preview.
     quiet_links: bool,
     /// Active match — gets a stronger highlight color.
@@ -4510,6 +4517,7 @@ impl Default for CommonMarkCache {
             change_marks: Vec::new(),
             active_change: None,
             note_marks: Vec::new(),
+            no_note_bars: false,
             quiet_links: false,
             active_search_range: None,
             active_search_y: None,
@@ -5122,6 +5130,17 @@ impl CommonMarkCache {
     /// overlaps, in the link colour.
     pub fn set_note_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
         self.note_marks = marks;
+    }
+
+    /// Whether the marks of [`set_note_marks`](Self::set_note_marks) have
+    /// bars. Without them only their text is coloured: for an app that shows
+    /// its notes where the bars would be (md-viewer devlog 256).
+    pub fn set_note_bars(&mut self, bars: bool) {
+        self.no_note_bars = !bars;
+    }
+
+    pub fn note_bars(&self) -> bool {
+        !self.no_note_bars
     }
 
     /// Whether links show nothing when pointed at, as while something the
