@@ -15,6 +15,11 @@ mermaid's own colours, and some could not be read at all.
   board. Without a fill SVG draws black: the names were black on black, the
   connections missing. Looking at all 22 kinds at once showed it; the two known
   ones had hidden the others.
+- Class diagrams had no rules either: their relations were lines without a colour.
+  Mermaid shortens a line for its arrowhead and merman does not, so the heads lay
+  under the boxes until their reference point moved to the tip (`refX`).
+- A browser draws HTML in `<foreignObject>` only with its namespace; requirement
+  diagrams lack it.
 - A dark page turns the lightness of every pixel round, so white text on a fill
   became dark text on a dark fill. Fills that hold text are pale now and their
   text dark, which reads both ways round.
@@ -28,5 +33,7 @@ mermaid's own colours, and some could not be read at all.
 ## Limits
 
 - More than eight parts repeat colours.
-- C4, architecture, packet and block diagrams keep mermaid's colours.
+- C4, architecture and packet diagrams keep mermaid's colours.
+- merman's layout stays: overlapping type names in C4, tiny Gantt text, no
+  arrowhead at a composite state, shapes other than boxes in block diagrams.
 - A text that was removed has no mark; its note says Changed.

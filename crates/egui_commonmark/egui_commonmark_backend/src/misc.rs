@@ -2326,7 +2326,7 @@ pub fn mermaid_svg(source: &str) -> Option<String> {
 }
 
 #[cfg(feature = "mermaid")]
-fn fix_double_escaped_xml_entities(svg: &str) -> String {
+pub(crate) fn fix_double_escaped_xml_entities(svg: &str) -> String {
     // merman's escape_xml_text double-escapes text that mermaid has already
     // entity-escaped for HTML foreignObject content.
     // e.g. "a > b" → mermaid "a &gt; b" → escape_xml_text "a &amp;gt; b"

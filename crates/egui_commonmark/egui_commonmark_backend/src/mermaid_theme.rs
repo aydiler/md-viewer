@@ -179,9 +179,20 @@ impl DiagramTheme {
     pub fn apply(&self, svg: &str, source: &str) -> String {
         let source = source.to_ascii_lowercase();
         let kind = attribute(svg, "aria-roledescription").unwrap_or_default();
-        let mut svg = svg.to_owned();
+        let mut svg = labels_as_html(svg);
+        match kind.as_str() {
+            "class" => svg = relation_ends(&svg),
+            // `<<name>>` loses its end where the label is drawn as text.
+            "requirement" => {
+                for name in STEREOTYPES {
+                    let cut = format!("&lt;&lt;{name}<");
+                    svg = svg.replace(&cut, &format!("&lt;&lt;{name}&gt;&gt;<"));
+                }
+            }
+            _ => {}
+        }
         // merman gives these the same colours, or none, with a theme too.
-        let fixed = ["pie", "gitGraph", "kanban"].contains(&kind.as_str());
+        let fixed = ["pie", "gitGraph", "kanban", "block", "class"].contains(&kind.as_str());
         let own_theme = source.contains("themevariables") && !fixed;
         if !own_theme {
             if kind == "pie" {
@@ -216,11 +227,18 @@ impl DiagramTheme {
             }
         }
         svg = self.accented(&svg, &source);
-        if !own_theme {
-            if let Some(end) = svg.find("</style>") {
-                let id = attribute(&svg, "id").unwrap_or_default();
-                svg.insert_str(end, &self.rules(&kind, &id));
+        if let Some(end) = svg.find("</style>") {
+            let id = attribute(&svg, "id").unwrap_or_default();
+            // A browser's letters are wider than the boxes merman measured.
+            // Some kinds leave out the rules for the HTML of their labels.
+            let mut rules = format!(
+                "#{id} foreignObject{{overflow:visible;}}#{id} p{{margin:0;}}\
+                 #{id} foreignObject div{{font-family:\"trebuchet ms\",verdana,arial,sans-serif;}}"
+            );
+            if !own_theme {
+                rules.push_str(&self.rules(&kind, &id));
             }
+            svg.insert_str(end, &rules);
         }
         svg
     }
@@ -383,6 +401,7 @@ impl DiagramTheme {
                         ),
                         format!("fill:{fill};"),
                     );
+                    rule(&format!(".section-{section} span"), format!("color:{ink};"));
                     rule(&format!(".section-{section} text"), format!("fill:{ink};"));
                     rule(
                         &format!(".section-{section} line"),
@@ -407,6 +426,50 @@ impl DiagramTheme {
                     rule(
                         &format!(".edge-depth-{depth}"),
                         format!("stroke-width:{width};"),
+                    );
+                }
+            }
+            "block" => {
+                // merman measures nothing here: a label starts at the middle.
+                rule(
+                    ".label foreignObject div",
+                    "transform:translate(-50%,-50%);".to_owned(),
+                );
+                let color = self.series(0);
+                let (fill, line) = (self.tint(color, 0.12), self.tint(color, 0.45));
+                let shapes: Vec<_> = ["rect", "circle", "ellipse", "polygon", "path"]
+                    .iter()
+                    .map(|shape| format!(".node {shape}"))
+                    .collect();
+                rule(&shapes.join(","), format!("fill:{fill};stroke:{line};"));
+                rule(".label rect", "fill:none;stroke:none;".to_owned());
+                rule(
+                    ".edgePath path,.flowchart-link,.edgePaths path",
+                    format!("fill:none;stroke:{ink};"),
+                );
+                rule(".arrowMarkerPath", format!("fill:{ink};stroke:{ink};"));
+            }
+            "class" => {
+                rule(
+                    ".relation",
+                    format!("fill:none;stroke:{ink};stroke-width:1;"),
+                );
+                rule(
+                    ".dashed-line,.edge-pattern-dashed",
+                    "stroke-dasharray:3;".to_owned(),
+                );
+                rule(".edge-pattern-dotted", "stroke-dasharray:2;".to_owned());
+                // Hollow where the kind of relation is.
+                for (marker, fill) in [
+                    ("extension", &page),
+                    ("aggregation", &page),
+                    ("lollipop", &page),
+                    ("composition", &ink),
+                    ("dependency", &ink),
+                ] {
+                    rule(
+                        &format!(".{marker},.{marker} path,.{marker} circle"),
+                        format!("fill:{fill};stroke:{ink};stroke-width:1;stroke-dasharray:0;"),
                     );
                 }
             }
@@ -487,6 +550,66 @@ fn replace(svg: &str, source: &str, own: &str, themed: &str) -> String {
     svg
 }
 
+/// The kinds of requirements, elements and relations.
+const STEREOTYPES: [&str; 14] = [
+    "Element",
+    "Requirement",
+    "Functional Requirement",
+    "Interface Requirement",
+    "Performance Requirement",
+    "Physical Requirement",
+    "Design Constraint",
+    "contains",
+    "copies",
+    "derives",
+    "satisfies",
+    "verifies",
+    "refines",
+    "traces",
+];
+
+/// merman leaves out the namespace of some labels, without which a browser
+/// does not draw them.
+fn labels_as_html(svg: &str) -> String {
+    let mut parts = svg.split("<foreignObject");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str("<foreignObject");
+        let label = part.find("<div").map(|at| at + "<div".len());
+        let own = label.and_then(|at| Some(&part[at..at + part[at..].find('>')?]));
+        match (label, own) {
+            (Some(at), Some(own)) if !own.contains("xmlns=") => {
+                out.push_str(&part[..at]);
+                out.push_str(" xmlns=\"http://www.w3.org/1999/xhtml\"");
+                out.push_str(&part[at..]);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// The arrowheads of a class diagram with their tips at the ends of their
+/// lines. Mermaid cuts the lines short for them, merman does not, and the
+/// boxes covered the heads.
+fn relation_ends(svg: &str) -> String {
+    let mut svg = svg.to_owned();
+    for kind in ["extension", "aggregation", "composition", "dependency"] {
+        for (end, tip) in [("Start", "1"), ("End", "18")] {
+            let Some(at) = svg.find(&format!("-{kind}{end}\" class=\"marker")) else {
+                continue;
+            };
+            let Some(from) = svg[at..].find("refX=\"").map(|found| at + found + 6) else {
+                continue;
+            };
+            if let Some(length) = svg[from..].find('"') {
+                svg.replace_range(from..from + length, tip);
+            }
+        }
+    }
+    svg
+}
+
 /// The value of the first `name="…"` in `text`.
 fn attribute(text: &str, name: &str) -> Option<String> {
     let from = text.find(&format!(" {name}=\""))? + name.len() + 3;
@@ -513,6 +636,7 @@ mod tests {
             .render_svg_readable_sync(source)
             .unwrap()
             .unwrap();
+        let svg = crate::misc::fix_double_escaped_xml_entities(&svg);
         theme(dark).apply(&svg, source)
     }
 
@@ -551,6 +675,24 @@ mod tests {
         assert!(git.contains(&format!(".arrow1{{stroke:{line};}}")));
         let board = drawn("kanban\n  Todo\n    [Write]\n", false);
         assert!(board.contains(".cluster rect{fill:#"));
+    }
+
+    #[test]
+    fn relations_and_blocks_are_drawn() {
+        let classes = drawn("classDiagram\n    Animal <|-- Duck\n", false);
+        assert!(classes.contains(".relation{fill:none;stroke:#"));
+        let start = classes.find("-extensionStart\"").unwrap();
+        assert_eq!(
+            attribute(&classes[start..], "refX").as_deref(),
+            Some("1"),
+            "the tip is at the end of the line"
+        );
+        let blocks = drawn("block-beta\n  a[\"One\"]\n", false);
+        assert!(blocks.contains(".node rect"));
+        let source = "requirementDiagram\n    element app {\n    type: program\n    }\n";
+        assert!(drawn(source, false).contains("&lt;&lt;Element&gt;&gt;"));
+        let html = "<foreignObject width=\"1\"><div class=\"a\">x</div></foreignObject>";
+        assert!(labels_as_html(html).contains("<div xmlns="));
     }
 
     #[test]
