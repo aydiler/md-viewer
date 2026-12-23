@@ -4313,6 +4313,8 @@ pub struct NoteMark {
     /// The text was changed since: coloured as changes are, and underlined
     /// (md-viewer devlog 257).
     pub changed: bool,
+    /// The comment is being written: underlined in the notes' colour.
+    pub active: bool,
 }
 
 /// A cache used for storing content such as images.

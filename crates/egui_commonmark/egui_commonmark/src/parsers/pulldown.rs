@@ -2197,7 +2197,12 @@ fn tint_piece(
     if marks.is_empty() || source.len() != bytes.len() {
         return;
     }
-    for crate::NoteMark { range, changed } in marks {
+    for crate::NoteMark {
+        range,
+        changed,
+        active,
+    } in marks
+    {
         let color = note_color(ui, *changed);
         let (from, to) = (range.start.max(source.start), range.end.min(source.end));
         if from >= to {
@@ -2210,7 +2215,7 @@ fn tint_piece(
             let rect = rect.translate(pos.to_vec2());
             ui.painter()
                 .rect_filled(rect, 2.0, color.gamma_multiply(0.22));
-            if *changed {
+            if *changed || *active {
                 let line = egui::Stroke::new(1.5, color);
                 ui.painter().hline(rect.x_range(), rect.bottom(), line);
             }
@@ -10265,6 +10270,7 @@ if let Some((galley, rect, pieces)) = placed {
                         Some(crate::NoteMark {
                             range: 0..usize::MAX,
                             changed: mark.changed,
+                            active: mark.active,
                         })
                     });
                     // The heading's pieces in order, and the text of each, to

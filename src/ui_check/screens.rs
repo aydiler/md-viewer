@@ -401,9 +401,27 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     }),
     ("comment box", true, |b| {
         b.select("Second");
+        let line = |b: &mut Bench| b.frame(vec![]).find("Second").unwrap().center().y;
+        let before = line(b);
         b.click("Comment");
         b.type_text("Third, not second.");
+        // Making room does not move the text it is about.
+        let now = line(b);
+        assert!((now - before).abs() < 2.0, "{before} {now}");
         b.spot("Add Comment");
+    }),
+    ("comment box among notes", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.select("Prices");
+        b.press(Key::M, Modifiers::CTRL);
+        b.type_text("In euros, please.");
+        b.spot("Add Comment");
+    }),
+    ("comment box on document", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.press(Key::M, Modifiers::CTRL);
+        b.spot("About the whole document");
     }),
     ("comments", true, |b| {
         b.comment("Second", "Third, not second.");

@@ -5147,14 +5147,23 @@ impl Tab {
 
     /// Preview mode, before the preview's pass: `room` points right of the
     /// text go to the notes (devlog 256). When that moves or narrows the
-    /// column, the text at the top of the pane stays there, and the layout
+    /// column, the text at `kept`, else at the top of the pane, stays where it
+    /// is on screen, and the layout
     /// from before is kept for the way back.
-    fn keep_side_room(&mut self, room: f32) {
+    fn keep_side_room(&mut self, room: f32, kept: Option<usize>) {
         if std::mem::replace(&mut self.side_room, room) == room {
             return;
         }
-        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
-            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
+        // In view, where the offsets are the whole document's (devlog 231).
+        let view = self.scroll_offset..self.scroll_offset + self.last_viewport_height;
+        let kept = kept
+            .filter(|_| !self.cache.shows_place_ahead(self.id))
+            .and_then(|at| Some((at, self.cache.measured_unit_top(self.id, at)?)))
+            .filter(|(_, top)| view.contains(top))
+            .map(|(at, top)| (at, self.scroll_offset - top));
+        if self.reload_anchor.is_none() && (kept.is_some() || self.scroll_offset >= 0.5) {
+            let place = kept.or_else(|| self.preview_top());
+            self.reload_anchor = place.map(|(source, delta)| ReloadAnchor {
                 anchor: ScrollAnchor::Source { source, delta },
                 base: None,
             });
@@ -12669,7 +12678,8 @@ impl MarkdownApp {
                     }
                     let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
                     if mode == ViewMode::Preview {
-                        tab.keep_side_room(side_room);
+                        let kept = self.comments.kept_place(&tab.path);
+                        tab.keep_side_room(side_room, kept);
                     }
                     let column = beside.as_ref().map_or_else(
                         || editor_column(content_rect.width(), self.page_width).1,
@@ -27700,6 +27710,56 @@ mod tests {
         app.tabs[0].set_view_mode(ViewMode::Edit);
         settle(&mut app);
         assert!(app.comments.open && app.comments.beside.is_none());
+    }
+
+    /// A new comment is written beside the text, where it will stand, and
+    /// leaving it puts the page back (devlog 260).
+    #[test]
+    fn a_comment_is_written_where_it_will_stand() {
+        use egui::{Key, Modifiers};
+        let text: String = (0..200)
+            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
+            .collect();
+        let (_, ctx, mut app) = in_place_app("comment-written", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        let write = |app: &mut MarkdownApp, words: &str| {
+            app_frame(&ctx, app, press(Key::M, Modifiers::CTRL));
+            app_frame(&ctx, app, typed_keys(words));
+            settle(app);
+            let id = egui::Id::unique("comment box");
+            ctx.memory(|memory| memory.area_rect(id)).unwrap()
+        };
+        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
+        settle(&mut app);
+        let page = app.text_column.unwrap().x;
+        let top = app.tabs[0].preview_top().unwrap().0;
+
+        let at = write(&mut app, "shorter");
+        let column = app.text_column.unwrap().x;
+        assert!(at.left() > column.max, "{at:?} {column:?}");
+        assert!(app.document_rect.contains_rect(at));
+        assert!(!app.comments.open);
+        assert_eq!(app.tabs[0].preview_top().unwrap().0, top);
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        settle(&mut app);
+        assert!(app.comments.beside.is_none());
+        assert_eq!(app.text_column.unwrap().x, page);
+        assert_eq!(app.tabs[0].preview_top().unwrap().0, top);
+
+        write(&mut app, "shorter");
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        settle(&mut app);
+        assert!(app.comments.open);
+        assert_eq!(app.text_column.unwrap().x, column);
+
+        // The editor has no margin for it.
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        let at = write(&mut app, "friendlier");
+        assert!(at.left() < app.text_column.unwrap().x.max);
     }
 
     /// An open tooltip goes when something covers the page, and comes back

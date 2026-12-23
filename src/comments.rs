@@ -103,10 +103,13 @@ struct Draft {
     note: String,
     /// The comment it replaces.
     edits: Option<usize>,
+    /// Where the box goes without room beside the text.
     at: egui::Pos2,
     /// The document's size when `at` was set.
     pane: egui::Vec2,
     focused: bool,
+    /// A frame was laid out with room for it.
+    seen: bool,
 }
 
 /// Selected text a comment can be put on.
@@ -148,9 +151,10 @@ pub(crate) struct Comments {
     heights: Vec<(u64, f32)>,
     /// What a button beside the text asked for.
     asked: Option<Action>,
-    /// Where the note being edited stands beside the text, and the height of
-    /// the box over it.
+    /// Where the box to write in stands beside the text, and its height.
     edit_spot: Option<egui::Rect>,
+    /// See [`Self::kept_place`].
+    kept: Option<usize>,
     box_height: f32,
 }
 
@@ -699,6 +703,17 @@ impl Comments {
                 .is_some_and(|picked| picked.path == path)
     }
 
+    /// The place in `path`'s text that stays where it is on screen when room
+    /// is made for the box, and when that is taken back.
+    pub(crate) fn kept_place(&mut self, path: &Path) -> Option<usize> {
+        let draft = self.draft.as_ref().filter(|draft| draft.path == path);
+        let Some(draft) = draft else {
+            return self.kept.take();
+        };
+        self.kept = draft.place.as_ref().map(|place| place.range.start);
+        self.kept
+    }
+
     pub(crate) fn stop_writing(&mut self) {
         self.draft = None;
     }
@@ -754,17 +769,18 @@ impl Comments {
         let marks: Vec<_> = self
             .get(&tab.path)
             .iter()
-            .filter_map(|comment| Some((comment.place.as_ref()?, comment.changed)))
+            .filter_map(|comment| Some((comment.place.as_ref()?, comment.changed, false)))
             .chain(
                 self.draft
                     .iter()
                     .filter(|draft| draft.path == tab.path)
-                    .filter_map(|draft| Some((draft.place.as_ref()?, false))),
+                    .filter_map(|draft| Some((draft.place.as_ref()?, false, true))),
             )
-            .filter(|(place, _)| !place.range.is_empty())
-            .map(|(place, changed)| NoteMark {
+            .filter(|(place, ..)| !place.range.is_empty())
+            .map(|(place, changed, active)| NoteMark {
                 range: place.range.clone(),
                 changed,
+                active,
             })
             .collect();
         tab.cache.set_note_marks(marks);
@@ -844,7 +860,9 @@ impl Comments {
             at,
             pane: egui::Vec2::ZERO,
             focused: false,
+            seen: false,
         });
+        self.box_height = BOX_HEIGHT;
         self.known = Some((tab.path.clone(), tab.content.clone()));
     }
 
@@ -935,9 +953,9 @@ impl Comments {
         let ahead = tab
             .cache
             .shows_place_ahead(tab.id)
-            .then(|| tab.cache.measured_units(tab.id, view));
-        let top_of = |comment: &Comment| {
-            let Some(place) = &comment.place else {
+            .then(|| tab.cache.measured_units(tab.id, view.clone()));
+        let top_of = |place: &Option<Place>| {
+            let Some(place) = place else {
                 return Some(crate::DOCUMENT_TOP_PADDING);
             };
             let at = place.range.start;
@@ -949,17 +967,19 @@ impl Comments {
                 None => tab.cache.measured_unit_top(tab.id, at),
             }
         };
-        let edited = self
-            .draft
-            .as_ref()
-            .filter(|draft| draft.path == tab.path)
-            .and_then(|draft| draft.edits);
+        let draft = self.draft.as_ref().filter(|draft| draft.path == tab.path);
+        let edited = draft.and_then(|draft| draft.edits);
         let font = egui::TextStyle::Button.resolve(&style).size;
         self.heights.resize(comments.len(), (0, 0.0));
+        // Each note's number, `None` for the box to write in, with its top
+        // and height.
         let mut shown = Vec::new();
-        let mut places = Vec::new();
         for (index, comment) in comments.iter().enumerate() {
-            let Some(top) = top_of(comment) else {
+            // The box stands in for the note it edits.
+            if edited == Some(index) {
+                continue;
+            }
+            let Some(top) = top_of(&comment.place) else {
                 continue;
             };
             let open = self.opened == Some(index);
@@ -980,31 +1000,44 @@ impl Comments {
                 show_note(&mut hidden, index, comment, open);
                 *known = (key, hidden.min_rect().height());
             }
-            let height = if edited == Some(index) {
-                self.box_height
-            } else {
-                known.1
-            };
-            shown.push(index);
-            places.push((top, height));
+            shown.push((Some(index), (top, known.1)));
         }
-        let front = self
-            .front
-            .and_then(|front| shown.iter().position(|&index| index == front));
+        let mut written = None;
+        if let Some(draft) = draft {
+            written = draft.place.as_ref().and(top_of(&draft.place));
+            // It stays in view, and the notes make room for it there.
+            let top = top_of(&draft.place)
+                .unwrap_or(tab.scroll_offset + draft.at.y - pane.top())
+                .min(view.end - self.box_height - 8.0)
+                .max(view.start + 8.0);
+            shown.push((None, (top, self.box_height)));
+            shown.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+        }
+        let front = if draft.is_some() { None } else { self.front };
+        let front = shown.iter().position(|(index, _)| *index == front);
+        let places: Vec<_> = shown.iter().map(|(_, place)| *place).collect();
         let ys = stack(&places, front, height.max(pane.height()));
 
         let line = style.visuals.hyperlink_color;
-        for ((&index, y), (top, height)) in shown.iter().zip(ys).zip(places) {
+        for ((index, (top, height)), y) in shown.into_iter().zip(ys) {
             let on_screen = |y: f32| pane.top() + y - tab.scroll_offset;
             let rect = egui::Rect::from_min_size(
                 egui::pos2(page.left(), on_screen(y)),
                 egui::vec2(page.width(), height),
             );
-            if edited == Some(index) {
-                // The box stands here (`render_comment_box`).
+            let Some(index) = index else {
+                // `render_comment_box` draws it.
                 self.edit_spot = Some(rect);
+                let row = written.map(|top| on_screen(top) + 12.0);
+                if let Some(row) = row.filter(|row| pane.y_range().contains(*row)) {
+                    let from = egui::pos2(page.left() - NOTE_GAP + 8.0, row);
+                    let to = row.clamp(rect.top() + 12.0, rect.bottom() - 12.0);
+                    let to = egui::pos2(rect.left(), to);
+                    let stroke = egui::Stroke::new(1.5, line);
+                    layer.painter().line_segment([from, to], stroke);
+                }
                 continue;
-            }
+            };
             if !rect.intersects(pane) {
                 continue;
             }
@@ -1268,6 +1301,11 @@ impl MarkdownApp {
         let Some(draft) = self.comments.draft.as_mut() else {
             return;
         };
+        if !draft.seen {
+            // The page was laid out before it began.
+            ctx.request_repaint();
+            return;
+        }
         let size = ctx.content_rect().size();
         if draft.pane != size {
             // The text moved with the window: go to it again.
@@ -1290,11 +1328,8 @@ impl MarkdownApp {
             draft.pane = size;
         }
         let (mut add, mut cancel) = (false, false);
-        // A note beside the text is edited where it stands.
-        let spot = self
-            .comments
-            .edit_spot
-            .filter(|_| draft.edits.is_some() && self.comments.beside.is_some());
+        // Beside the text it is written where it will stand.
+        let spot = self.comments.edit_spot;
         let (at, width) = match spot {
             Some(spot) => (spot.min, spot.width() - 26.0),
             None => (draft.at, BOX_WIDTH.min(pane.width() - 26.0)),
@@ -1378,12 +1413,15 @@ impl MarkdownApp {
         self.comments.poll_link(ui.ctx());
         self.comments.beside = None;
         self.comments.edit_spot = None;
-        if !self.comments.open {
-            return;
-        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
+        let draft = self.comments.draft.as_mut();
+        let draft = draft.filter(|draft| draft.path == tab.path);
+        let writing = draft.map(|draft| draft.seen = true).is_some();
+        if !self.comments.open && !writing {
+            return;
+        }
         // Beside the text where there is room for all of them, else in a
         // list below it (devlog 256).
         let mut pane = ui.available_width()
@@ -1393,13 +1431,16 @@ impl MarkdownApp {
         }
         let comments = self.comments.get(&tab.path);
         let beside = Beside::width(pane, self.page_width)
-            .filter(|_| tab.view_mode == ViewMode::Preview && !comments.is_empty())
+            .filter(|_| tab.view_mode == ViewMode::Preview && (writing || !comments.is_empty()))
             .filter(|&width| {
                 let height = |comment: &Comment| comment.height_beside(width) + BETWEEN_NOTES;
                 let room = tab.last_content_height.max(tab.last_viewport_height);
                 comments.iter().map(height).sum::<f32>() <= room
             });
         self.comments.beside = beside;
+        if !self.comments.open {
+            return;
+        }
         let fresh = match beside {
             Some(_) => None,
             None => self.comments.fresh.take(),
@@ -1519,6 +1560,7 @@ impl MarkdownApp {
                         at: at + egui::vec2(0.0, 90.0),
                         pane: egui::Vec2::ZERO,
                         focused: false,
+                        seen: false,
                     });
                 }
             }
