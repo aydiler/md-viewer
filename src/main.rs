@@ -33,6 +33,7 @@ mod backlinks;
 mod block_edit;
 mod bookmarks;
 mod code_theme;
+mod commands;
 mod comments;
 mod desktop_launch;
 mod edit_text;
@@ -2728,6 +2729,7 @@ struct PendingHeadingScan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QuickOpenTarget {
     File(PathBuf),
+    Command(commands::Command),
     /// A heading: its file, its position in the file's outline when the
     /// index read it, and its title, which finds it if the file changed.
     Heading {
@@ -2801,6 +2803,9 @@ struct QuickOpenState {
     /// `ranked` indexes `headings`, not `entries`: the query starts with
     /// `#` (devlog 166).
     heading_mode: bool,
+    /// The query starts with `>`: `ranked` indexes `commands` (devlog 254).
+    command_mode: bool,
+    commands: Vec<commands::CommandRow>,
     headings: Vec<QuickOpenHeading>,
     /// The `heading_index_version` the headings were built from.
     headings_key: Option<u64>,
@@ -2815,13 +2820,19 @@ struct QuickOpenState {
 impl QuickOpenState {
     /// How many rows the palette shows.
     fn rows(&self) -> usize {
+        if self.command_mode {
+            return self.ranked.len();
+        }
         self.ranked.len().min(QUICK_OPEN_ROWS)
     }
 
     /// Row `row`'s title and detail.
     fn row_text(&self, row: usize) -> Option<(&str, &str)> {
         let index = *self.ranked.get(row)?;
-        if self.heading_mode {
+        if self.command_mode {
+            let command = self.commands.get(index)?;
+            Some((command.label, command.detail))
+        } else if self.heading_mode {
             let heading = self.headings.get(index)?;
             Some((&heading.title, &heading.detail))
         } else {
@@ -2830,10 +2841,21 @@ impl QuickOpenState {
         }
     }
 
+    /// The keys of the command in row `row`.
+    fn row_keys(&self, row: usize) -> &'static str {
+        let command = self.ranked.get(row).filter(|_| self.command_mode);
+        command
+            .and_then(|&index| self.commands.get(index))
+            .map_or("", |command| command.keys)
+    }
+
     /// Where row `row` leads.
     fn target(&self, row: usize) -> Option<QuickOpenTarget> {
         let index = *self.ranked.get(row)?;
-        if self.heading_mode {
+        if self.command_mode {
+            let command = self.commands.get(index)?;
+            Some(QuickOpenTarget::Command(command.command))
+        } else if self.heading_mode {
             let heading = self.headings.get(index)?;
             Some(QuickOpenTarget::Heading {
                 path: heading.path.clone(),
@@ -2850,17 +2872,28 @@ impl QuickOpenState {
     fn rank(&mut self) {
         let query = self.query.clone();
         self.heading_mode = heading_query(&query).is_some();
-        if let Some(text) = heading_query(&query) {
+        let command = commands::command_query(&query);
+        self.command_mode = command.is_some();
+        if let Some(text) = command {
+            self.ranked = commands::rank_commands(text, &self.commands);
+        } else if let Some(text) = heading_query(&query) {
             self.ranked = quick_open_heading_rank(text, &self.headings);
         } else {
             self.ranked = quick_open_rank(&query, &self.entries);
         }
-        let chars = quick_open_query_chars(heading_query(&query).unwrap_or(&query));
+        let typed = command.or(heading_query(&query)).unwrap_or(&query);
+        let chars = quick_open_query_chars(typed);
         self.marks = (0..self.rows())
             .map(|row| {
                 let index = self.ranked[row];
                 if chars.is_empty() {
                     RowMarks::default()
+                } else if self.command_mode {
+                    RowMarks {
+                        title: marked_ranges(&chars, self.commands[index].label)
+                            .unwrap_or_default(),
+                        detail: Vec::new(),
+                    }
                 } else if self.heading_mode {
                     RowMarks {
                         title: marked_ranges(&chars, &self.headings[index].title)
@@ -8427,6 +8460,7 @@ struct MarkdownApp {
     code_text_color: Option<egui::Color32>,
     /// The Settings dialog (devlog 252) and the page of it shown.
     settings_open: bool,
+    last_command: Option<commands::Command>,
     settings_page: settings::Page,
     // Document body/heading font. `None` = auto-detected system sans-serif.
     selected_font_family: Option<String>,
@@ -8874,6 +8908,7 @@ impl MarkdownApp {
             last_applied_code_bg_color: code_bg_color,
             code_text_color,
             settings_open: false,
+            last_command: None,
             settings_page: settings::Page::default(),
             // Already applied in `new` (base set, then the full set now or
             // from `pending_full_fonts`); last_applied starts in sync so
@@ -13385,6 +13420,31 @@ impl MarkdownApp {
         self.open_palette(true);
     }
 
+    /// The palette with the sign for headings or commands typed already.
+    fn open_palette_with(&mut self, sign: &str) {
+        self.open_palette(false);
+        self.quick_open.query.push_str(sign);
+    }
+
+    fn toggle_watching(&mut self) {
+        if self.watcher.is_some() {
+            self.stop_watching();
+            self.watch_enabled = false;
+        } else {
+            self.watch_enabled = true;
+            self.start_watching();
+        }
+    }
+
+    /// Show the AI's files at the bottom of the explorer, or close them.
+    fn toggle_ai_memory(&mut self) {
+        let shown = self.show_explorer && !self.explorer_covered();
+        self.ai_memory.open = !(shown && self.ai_memory.open);
+        if !shown {
+            self.toggle_explorer();
+        }
+    }
+
     fn open_palette(&mut self, for_new_tab: bool) {
         self.quick_open.for_new_tab = for_new_tab;
         self.folder_search.is_open = false;
@@ -13695,16 +13755,21 @@ impl MarkdownApp {
         }
     }
 
-    fn apply_quick_open(&mut self, action: QuickOpenAction) {
+    fn apply_quick_open(&mut self, action: QuickOpenAction, ctx: &egui::Context) {
         self.quick_open.is_open = false;
         match action {
             QuickOpenAction::Close => {}
             QuickOpenAction::Browse => self.open_file_dialog(),
+            QuickOpenAction::Open {
+                target: QuickOpenTarget::Command(command),
+                ..
+            } => self.run_command(command, ctx),
             // As an Explorer click does: the current tab, or a new one with
             // Ctrl.
             // The current document opens as no change.
             QuickOpenAction::Open { target, new_tab } => {
                 let (path, heading) = match target {
+                    QuickOpenTarget::Command(_) => return,
                     QuickOpenTarget::File(path) => (path, None),
                     QuickOpenTarget::Heading { path, index, title } => (path, Some((index, title))),
                 };
@@ -13840,6 +13905,9 @@ impl MarkdownApp {
             }
         }
         if self.quick_open.ranked_query.as_deref() != Some(self.quick_open.query.as_str()) {
+            if commands::command_query(&self.quick_open.query).is_some() {
+                self.quick_open.commands = self.commands();
+            }
             self.quick_open.rank();
         }
     }
@@ -13852,7 +13920,16 @@ impl MarkdownApp {
         }
         self.refresh_quick_open();
         let screen = ctx.content_rect();
+        // In line with the rows' own text.
+        let hint = |ui: &mut egui::Ui, text: &str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(ui.spacing().button_padding.x);
+                ui.weak(text);
+            });
+        };
         let mut action = None;
+        // The field above the list and the hint below it stay in the window.
+        let list_room = (screen.height() - 170.0).clamp(90.0, 360.0);
         egui::Area::new(egui::Id::unique("quick_open_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -13891,7 +13968,7 @@ impl MarkdownApp {
                             .hint_text(if self.quick_open.for_new_tab {
                                 "New tab: a file's name, or # and a heading"
                             } else {
-                                "Go to a file by name, or # and a heading"
+                                "Go to a file by name, # heading, > command"
                             })
                             .desired_width(f32::INFINITY),
                     );
@@ -13901,6 +13978,14 @@ impl MarkdownApp {
                     if self.quick_open.focus_requested {
                         input.request_focus();
                         self.quick_open.focus_requested = false;
+                        // Behind the sign a command opened it with, not where
+                        // the caret was the last time.
+                        let end = egui::text::CCursor::new(self.quick_open.query.chars().count());
+                        let mut state =
+                            egui::TextEdit::load_state(ui.ctx(), input.id).unwrap_or_default();
+                        let caret = egui::text::CCursorRange::one(end);
+                        state.cursor.set_char_range(Some(caret));
+                        state.store(ui.ctx(), input.id);
                     } else if !input.has_focus() && action.is_none() {
                         // Typing goes to the field even after a row click
                         // took the focus.
@@ -13910,7 +13995,9 @@ impl MarkdownApp {
                     let quick_open = &mut self.quick_open;
                     let rows = quick_open.rows();
                     if rows == 0 {
-                        let message = if quick_open.heading_mode {
+                        let message = if quick_open.command_mode {
+                            "No matching command"
+                        } else if quick_open.heading_mode {
                             if reading_headings || walking {
                                 "Reading headings…"
                             } else {
@@ -13923,7 +14010,7 @@ impl MarkdownApp {
                         } else {
                             "No matching file"
                         };
-                        ui.weak(message);
+                        hint(ui, message);
                     }
                     // Sized for the rows up front: a scroll area otherwise
                     // takes its height from the previous frame's content, and
@@ -13932,9 +14019,16 @@ impl MarkdownApp {
                         + 2.0 * ui.spacing().button_padding.y)
                         .max(ui.spacing().interact_size.y)
                         + ui.spacing().item_spacing.y;
-                    let list_height = (rows as f32 * row_height).min(360.0);
+                    // Whole rows: half a one looks like a faint command.
+                    let list_room = (list_room / row_height).floor().max(2.0) * row_height;
+                    let scrolls = rows as f32 * row_height > list_room;
+                    let list_height = (rows as f32 * row_height).min(list_room);
+                    // Shows that there is more below.
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.dormant_handle_opacity = 0.6;
+                    scroll.dormant_background_opacity = 0.2;
                     egui::ScrollArea::vertical()
-                        .max_height(360.0)
+                        .max_height(list_room)
                         .min_scrolled_height(list_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -13946,6 +14040,10 @@ impl MarkdownApp {
                             // selection's text colour, underlined.
                             let mark = ui.visuals().hyperlink_color;
                             let selected_mark = ui.visuals().selection.stroke.color;
+                            if scrolls {
+                                // Clear of the scroll bar.
+                                ui.set_max_width(ui.available_width() - 12.0);
+                            }
                             for row in 0..rows {
                                 let Some((title, detail)) = quick_open.row_text(row) else {
                                     continue;
@@ -13974,8 +14072,17 @@ impl MarkdownApp {
                                         mark,
                                     );
                                 }
+                                let keys = quick_open.row_keys(row);
+                                let mut button = palette_row(ui, selected, job);
+                                if !keys.is_empty() {
+                                    let mut text = egui::RichText::new(keys).small();
+                                    if selected {
+                                        text = text.color(selected_mark);
+                                    }
+                                    button = button.shortcut_text(text);
+                                }
                                 let response = ui.add(
-                                    palette_row(ui, selected, job)
+                                    button
                                         .truncate()
                                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                                 );
@@ -14004,14 +14111,26 @@ impl MarkdownApp {
                             }
                             quick_open.scroll_to_selected = false;
                         });
-                    if reading_headings && rows > 0 {
-                        ui.weak("Reading headings…");
+                    if quick_open.command_mode {
+                        ui.separator();
+                        hint(
+                            ui,
+                            if rows > 0 {
+                                "Enter: run  ·  delete > to go to a file"
+                            } else {
+                                "Esc: close  ·  delete > to go to a file"
+                            },
+                        );
+                    } else if reading_headings && rows > 0 {
+                        hint(ui, "Reading headings…");
                     } else if walking && rows > 0 {
-                        ui.weak("Searching the folder…");
+                        hint(ui, "Searching the folder…");
                     } else if truncated {
-                        ui.weak("The folder is large: only part of it was searched");
+                        hint(ui, "The folder is large: only part of it was searched");
                     }
-                    if quick_open.for_new_tab {
+                    if quick_open.command_mode {
+                        // Said above.
+                    } else if quick_open.for_new_tab {
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui
@@ -14026,7 +14145,7 @@ impl MarkdownApp {
                         });
                     } else if rows > 0 {
                         ui.separator();
-                        ui.weak(PALETTE_HINT);
+                        hint(ui, PALETTE_HINT);
                     }
                 });
             });
@@ -15134,6 +15253,7 @@ impl eframe::App for MarkdownApp {
         let editing_block = self.tabs.get(self.active_tab).is_some_and(Tab::edits_block);
         let mut save_request = false;
         let mut open_quick_open = false;
+        let mut open_commands = false;
         let mut print_request = false;
         let mut add_bookmark = false;
         let mut edit_block = false;
@@ -15233,6 +15353,9 @@ impl eframe::App for MarkdownApp {
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         quick_open_enter = Some(m.ctrl || m.command);
                     }
+                    if chord(egui::Key::F1, |m| m.is_none()) {
+                        open_commands = true;
+                    }
                     if self.quick_open.for_new_tab && chord(egui::Key::O, |m| m.ctrl && !m.shift) {
                         close_quick_open = true;
                         open_dialog = true;
@@ -15241,6 +15364,9 @@ impl eframe::App for MarkdownApp {
                 }
                 if chord(egui::Key::Comma, |m| m.ctrl) {
                     toggle_settings = true;
+                }
+                if chord(egui::Key::F1, |m| m.is_none()) {
+                    open_commands = true;
                 }
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
@@ -15504,6 +15630,13 @@ impl eframe::App for MarkdownApp {
         if open_quick_open {
             self.open_quick_open();
         }
+        if open_commands {
+            if self.quick_open.is_open && self.quick_open.command_mode {
+                self.quick_open.is_open = false;
+            } else {
+                self.open_palette_with(">");
+            }
+        }
         if close_quick_open {
             self.quick_open.is_open = false;
         }
@@ -15516,9 +15649,11 @@ impl eframe::App for MarkdownApp {
             }
         }
         if let Some(new_tab) = quick_open_enter {
+            // The letters of the last frame may not be ranked yet.
+            self.refresh_quick_open();
             if let Some(target) = self.quick_open.target(self.quick_open.selected) {
                 let new_tab = new_tab || self.quick_open.for_new_tab;
-                self.apply_quick_open(QuickOpenAction::Open { target, new_tab });
+                self.apply_quick_open(QuickOpenAction::Open { target, new_tab }, ctx);
             }
         }
         if open_folder_search {
@@ -15552,13 +15687,7 @@ impl eframe::App for MarkdownApp {
             self.jump_to_change(forward, ctx);
         }
         if toggle_watch {
-            if self.watcher.is_some() {
-                self.stop_watching();
-                self.watch_enabled = false;
-            } else {
-                self.watch_enabled = true;
-                self.start_watching();
-            }
+            self.toggle_watching();
         }
         if toggle_dark {
             self.follow_system_theme = false;
@@ -15759,6 +15888,12 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
+                    let commands = egui::Button::new("Find a Command...").shortcut_text("F1");
+                    if ui.add(commands).clicked() {
+                        self.open_palette_with(">");
+                        ui.close();
+                    }
+
                     let open_url = ui.button("Open URL...");
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
@@ -15868,13 +16003,7 @@ impl eframe::App for MarkdownApp {
                         .add(egui::Button::new(watch_text).shortcut_text("F5"))
                         .clicked()
                     {
-                        if is_watching {
-                            self.stop_watching();
-                            self.watch_enabled = false;
-                        } else {
-                            self.watch_enabled = true;
-                            self.start_watching();
-                        }
+                        self.toggle_watching();
                         ui.close();
                     }
 
@@ -16040,7 +16169,6 @@ impl eframe::App for MarkdownApp {
                         }
                     }
                                         ui.separator();
-                    let shown = self.show_explorer && !self.explorer_covered();
                     let memory = ui
                         .add_enabled(
                             self.file_explorer.root.is_some(),
@@ -16055,10 +16183,7 @@ impl eframe::App for MarkdownApp {
                         None,
                     );
                     if memory.clicked() {
-                        self.ai_memory.open = !(shown && self.ai_memory.open);
-                        if !shown {
-                            self.toggle_explorer();
-                        }
+                        self.toggle_ai_memory();
                         ui.close();
                     }
                     ui.separator();
@@ -16850,7 +16975,7 @@ impl eframe::App for MarkdownApp {
         // Document font picker window
         // Quick-open palette (Ctrl+P)
         if let Some(action) = self.render_quick_open(ctx) {
-            self.apply_quick_open(action);
+            self.apply_quick_open(action, ctx);
         }
         // Search in Folder (Ctrl+Shift+F)
         if let Some(action) = self.render_folder_search(ctx) {
@@ -27095,6 +27220,49 @@ mod tests {
         assert!(app.settings_open);
         app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
         assert!(!app.settings_open);
+    }
+
+    /// F1, a few letters and Enter run a command (devlog 254).
+    #[test]
+    fn f1_finds_and_runs_a_command() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, _) = editing_app("commands", "# One\n\nText\n");
+        let run = |app: &mut MarkdownApp, query: &str| {
+            app_frame(&ctx, app, press(Key::F1, Modifiers::NONE));
+            app_frame(&ctx, app, Vec::new());
+            app_frame(&ctx, app, typed_keys(query));
+            app_frame(&ctx, app, press(Key::Enter, Modifiers::NONE));
+            assert!(!app.quick_open.is_open, "{query}");
+        };
+        app.follow_system_theme = true;
+        app.dark_mode = false;
+        run(&mut app, "dunkel");
+        assert!(app.dark_mode && !app.follow_system_theme);
+        run(&mut app, "folio");
+        assert_eq!(app.look, theme::Look::Folio);
+        run(&mut app, "settings code");
+        assert!(app.settings_open);
+        assert_eq!(app.settings_page, settings::Page::Code);
+
+        // The one used last comes first, and F1 again closes the list.
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        assert_eq!(app.quick_open.row_text(0), Some(("Settings: Code", "")));
+        assert_eq!(app.quick_open.rows(), app.commands().len());
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        assert!(!app.quick_open.is_open);
+
+        // Without the sign it is Quick Open again.
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        app_frame(&ctx, &mut app, Vec::new());
+        app_frame(&ctx, &mut app, press(Key::Backspace, Modifiers::NONE));
+        app_frame(&ctx, &mut app, Vec::new());
+        assert!(app.quick_open.is_open && !app.quick_open.command_mode);
+
+        // Nothing for a document when none is open.
+        app.tabs.clear();
+        let there = |command| app.commands().iter().any(|row| row.command == command);
+        assert!(!there(commands::Command::ExportPdf) && !there(commands::Command::AddComment));
+        assert!(there(commands::Command::OpenFiles));
     }
 
     #[test]

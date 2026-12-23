@@ -530,6 +530,16 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.press(Key::P, Modifiers::CTRL);
         b.type_text("qqqqq");
     }),
+    ("commands", false, |b| b.press(Key::F1, Modifiers::NONE)),
+    ("commands typed", false, |b| {
+        b.press(Key::F1, Modifiers::NONE);
+        b.type_text("theme");
+        b.press(Key::ArrowDown, Modifiers::NONE);
+    }),
+    ("commands nothing", false, |b| {
+        b.press(Key::F1, Modifiers::NONE);
+        b.type_text("qqqqq");
+    }),
     ("search in folder", false, |b| {
         b.press(Key::F, Modifiers::CTRL | Modifiers::SHIFT);
         b.type_text("open");
@@ -611,6 +621,12 @@ const ACCEPTED: &[(Kind, &str, &str, &str)] = &[
         Kind::PartContrast,
         "Go to a file by name",
         "quick open",
+        "the whole palette is the field, and it always has the caret",
+    ),
+    (
+        Kind::PartContrast,
+        "Go to a file by name",
+        "commands",
         "the whole palette is the field, and it always has the caret",
     ),
     (

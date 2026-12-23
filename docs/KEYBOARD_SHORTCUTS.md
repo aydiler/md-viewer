@@ -67,6 +67,15 @@ Click a paragraph, heading, list or other block to edit its Markdown where it st
 
 With nothing typed, the palette lists recent files (the one before the current document first), then the folder's files. A query that starts with `#` lists headings instead: the current document's first, then those of every file in the folder. The letters that matched are marked.
 
+## Command Search
+
+| Shortcut | Action |
+|----------|--------|
+| F1 | Find a command by name, and run it with Enter (again: close) |
+| `>` in Quick Open | The same |
+
+↑, ↓ and Esc work as in Quick Open. The command used last comes first.
+
 ## Navigation
 
 | Shortcut | Action |
