@@ -404,6 +404,16 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.comment("Second", "And this one?");
         b.spot("Copy for AI");
     }),
+    ("comments crowded edit", false, |b| {
+        b.comment("new shop", "Which one?");
+        b.comment("Prices", "In euros, with the old ones struck through.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.comment("First", "First what?");
+        b.comment("Second", "And this one?");
+        b.spot("Copy for AI");
+        b.click("Edit comment 2");
+        b.spot("Save Comment");
+    }),
     ("comments opened", true, |b| {
         b.comment("Second", "Third, not second.");
         b.comment(

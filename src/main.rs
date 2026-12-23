@@ -104,11 +104,11 @@ const OUTLINE_DEFAULT_WIDTH: f32 = 208.0; // 200 + 8 margins
 const PANEL_SEPARATORS: f32 = 16.0;
 const OPTIMAL_WINDOW_HEIGHT: f32 = 750.0;
 const SIDEBAR_MIN_WIDTH: f32 = 70.0;
-/// A narrower window draws one sidebar at a time: two left each 80 points
-/// (devlog 243).
-const BOTH_SIDEBARS_MIN_WIDTH: f32 = 600.0;
+/// A narrower window draws one sidebar at a time: two leave the text
+/// too little room (devlogs 243, 258).
+const BOTH_SIDEBARS_MIN_WIDTH: f32 = 900.0;
 /// A narrower window draws a sidebar only once the reader opens it there.
-const SIDEBAR_WINDOW_MIN_WIDTH: f32 = 500.0;
+const SIDEBAR_WINDOW_MIN_WIDTH: f32 = 600.0;
 const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 3.0;
 const EXPLORER_RIGHT_RESIZE_GUTTER: i8 = 12;
 const CONTENT_RIGHT_RESIZE_GUTTER: i8 = 10;
@@ -11158,12 +11158,12 @@ impl MarkdownApp {
             .get(self.active_tab)
             .is_some_and(|tab| tab.view_mode == ViewMode::Split);
         let both = if split {
-            900.0
+            1200.0
         } else {
             BOTH_SIDEBARS_MIN_WIDTH
         };
         let any = if split {
-            700.0
+            900.0
         } else {
             SIDEBAR_WINDOW_MIN_WIDTH
         };
@@ -16710,14 +16710,24 @@ impl eframe::App for MarkdownApp {
                         .map_or(0, |tab| self.comments.waiting(&tab.path));
                     if comments > 0
                         && !self.comments.open
-                        && ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH
+                        && (changes == 0 && waiting == 0
+                            || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH)
                     {
                         let text = match comments {
                             1 => "1 comment".to_owned(),
                             count => format!("{count} comments"),
                         };
                         let button = ui
-                            .add(egui::Button::new(egui::RichText::new(&text).small()).small())
+                            .add(
+                                egui::Button::new(egui::RichText::new(&text).small())
+                                    .fill(ui.visuals().widgets.hovered.weak_bg_fill)
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        ui.visuals().hyperlink_color,
+                                    ))
+                                    .frame(true)
+                                    .small(),
+                            )
                             .on_hover_text("Show the comments for your AI (Ctrl+Shift+M)");
                         #[cfg(feature = "mcp")]
                         self.mcp_bridge.register_widget("Comments", "button", &button, None);
@@ -16737,8 +16747,8 @@ impl eframe::App for MarkdownApp {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
                         }
-                        // In a small window the changes need its room.
-                                                let room = changes == 0 && waiting == 0
+                        // In a small window the changes and comments need its room.
+                        let room = changes == 0 && waiting == 0 && (comments == 0 || self.comments.open)
                             || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
                         // Nor does it go over the menus, as at a high zoom.
                         let fits = |text: &str| {
@@ -26946,6 +26956,12 @@ mod tests {
         app.toggle_explorer();
         app.size_up_window(1000.0);
         assert_eq!(drawn(&app), (true, true));
+        app.tabs[0].set_view_mode(ViewMode::Split);
+        app.size_up_window(1000.0);
+        assert_ne!(drawn(&app), (true, true), "two panes need more room");
+        app.size_up_window(760.0);
+        assert_eq!(drawn(&app), (false, false));
+        app.tabs[0].set_view_mode(ViewMode::Preview);
         app.size_up_window(420.0);
         assert_eq!(drawn(&app), (false, false), "the document comes first");
         app.toggle_outline();

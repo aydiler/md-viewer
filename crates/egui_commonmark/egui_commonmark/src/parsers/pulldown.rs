@@ -1284,6 +1284,51 @@ fn render_rtl_block(
         return placed;
     }
     record_rtl_link_spans(&galley.job.text, &link_spans);
+    // One galley is one widget: each link gets a stop for the keyboard and
+    // for screen readers. The mouse stays with the text (md-viewer devlog 258).
+    for (index, (span, destination)) in link_spans.iter().enumerate() {
+        let byte = |at: usize| {
+            let text = galley.text();
+            text.char_indices()
+                .nth(at)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        let bytes = byte(span.start)..byte(span.end);
+        let rows: Vec<egui::Rect> = letter_rects(&galley, &bytes)
+            .into_iter()
+            .map(|(row, x)| {
+                let y = galley.rows[row].rect().y_range();
+                egui::Rect::from_x_y_ranges(x, y).translate(galley_pos.to_vec2())
+            })
+            .collect();
+        let Some(whole) = rows.iter().copied().reduce(|a, b| a.union(b)) else {
+            continue;
+        };
+        let stop = ui.interact(
+            whole,
+            response.id.with(("link", index)),
+            egui::Sense::focusable_noninteractive(),
+        );
+        let name = &galley.text()[bytes];
+        stop.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
+        let asked = |i: &egui::InputState| {
+            i.has_accesskit_action_request(stop.id, egui::accesskit::Action::Click)
+        };
+        let keys = |i: &egui::InputState| {
+            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+        };
+        if stop.has_focus() {
+            for row in rows {
+                let ring = ui.visuals().selection.stroke;
+                let ring = egui::Stroke::new(1.5, ring.color);
+                ui.painter()
+                    .rect_stroke(row.expand(1.0), 3.0, ring, egui::StrokeKind::Outside);
+            }
+        }
+        if ui.input(asked) || stop.has_focus() && ui.input(keys) {
+            egui_commonmark_backend_extended::misc::follow_link(ui, cache, destination);
+        }
+    }
     let hovered_link = response.hover_pos().and_then(|pointer| {
         let local = pointer - galley_pos;
         // Only a pointer over a row's glyphs can be on a link.
@@ -1713,7 +1758,7 @@ enum CellPlace {
 }
 
 /// Where a cell's text goes for its column's alignment. A cell that wraps and
-/// holds a link, a formula or a picture stays at the left.
+/// holds a formula or a picture stays at the left.
 fn cell_place(
     ui: &Ui,
     cell: &[(pulldown_cmark::Event, Range<usize>)],
@@ -1730,7 +1775,7 @@ fn cell_place(
     };
     let body = egui::TextStyle::Body.resolve(ui.style());
     let code_size = body.size * options.inline_code_scale;
-    let (mut strong, mut emphasis, mut link) = (false, false, false);
+    let (mut strong, mut emphasis) = (false, false);
     let mut width = 0.0;
     for (event, _) in cell {
         let (text, family) = match event {
@@ -1748,10 +1793,6 @@ fn cell_place(
             }
             Event::End(TagEnd::Emphasis) => {
                 emphasis = false;
-                continue;
-            }
-            Event::Start(Tag::Link { .. }) => {
-                link = true;
                 continue;
             }
             Event::Start(Tag::Image { .. }) => return start,
@@ -1784,8 +1825,8 @@ fn cell_place(
     }
     // A little for the rounding of positions.
     let room = column_width - width - 0.25;
-    if room >= 0.0 || link {
-        return CellPlace::After((room * share).max(0.0));
+    if room >= 0.0 {
+        return CellPlace::After(room * share);
     }
     CellPlace::Rows(if share < 1.0 {
         egui::Align::Center
@@ -3941,18 +3982,25 @@ fn paint_change_marks(
 /// `marks` touches. `origin` is the screen y of content y 0.
 fn paint_note_marks(
     ui: &Ui,
-    marks: &[crate::NoteMark],
+    cache: &CommonMarkCache,
     blocks: &[MeasuredBlock],
-    right: f32,
+    content_left: f32,
     origin: f32,
 ) {
+    let right = content_left - CHANGE_BAR_GAP;
+    let marks = cache.note_marks();
     let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
     for block in blocks {
         let source = &block.source;
         let mut touching = marks
             .iter()
             .filter(|mark| mark.range.start < source.end && mark.range.end > source.start);
-        if let Some(first) = touching.next() {
+        // The bar of a change stands in the same place.
+        let has_bar = cache
+            .change_marks()
+            .iter()
+            .any(|mark| mark.start < source.end && mark.end > source.start);
+        if let Some(first) = touching.next().filter(|_| !has_bar) {
             let changed = first.changed && touching.all(|mark| mark.changed);
             let bottom = (block.bottom - half_row).max(block.top + half_row);
             let rect = egui::Rect::from_x_y_ranges(
@@ -7940,9 +7988,7 @@ impl CommonMarkViewerInternal {
                 let blocks = scroll_cache(cache, &source_id)
                     .view_layout()
                     .measured_blocks(viewport.min.y..viewport.max.y);
-                let right = (content_left + max_width + CHANGE_BAR_GAP + CHANGE_BAR_WIDTH)
-                    .min(ui.max_rect().right());
-                paint_note_marks(ui, cache.note_marks(), &blocks, right, ui.max_rect().top());
+                paint_note_marks(ui, cache, &blocks, content_left, ui.max_rect().top());
             }
 
             // Progressive measurement: spend this frame's budget measuring on

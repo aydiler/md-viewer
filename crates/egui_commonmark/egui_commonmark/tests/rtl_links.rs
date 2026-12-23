@@ -108,3 +108,31 @@ fn clicking_plain_rtl_text_does_not_follow_the_link() {
     // 'ל' occurs only outside the link (in שלום and עולם).
     assert_eq!(click_glyph('ל'), Some(false));
 }
+
+/// A block drawn as one galley keeps its links in reach of the Tab key.
+#[test]
+fn the_keyboard_reaches_a_link_inside_an_rtl_paragraph() {
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    cache.add_link_hook("other.md");
+    let press = |key| {
+        [true, false].map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        })
+    };
+    for _ in 0..3 {
+        frame(&ctx, &mut cache, vec![]);
+    }
+    for _ in 0..6 {
+        frame(&ctx, &mut cache, press(egui::Key::Tab).to_vec());
+        frame(&ctx, &mut cache, press(egui::Key::Enter).to_vec());
+        if cache.get_link_hook("other.md") == Some(true) {
+            return;
+        }
+    }
+    panic!("no Tab stop follows the link");
+}

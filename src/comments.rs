@@ -148,6 +148,10 @@ pub(crate) struct Comments {
     heights: Vec<(u64, f32)>,
     /// What a button beside the text asked for.
     asked: Option<Action>,
+    /// Where the note being edited stands beside the text, and the height of
+    /// the box over it.
+    edit_spot: Option<egui::Rect>,
+    box_height: f32,
 }
 
 /// Where the notes beside the text stand.
@@ -515,6 +519,7 @@ fn lines_of(content: &str, range: &Range<usize>) -> (usize, usize) {
 impl Comment {
     /// About how high it is beside the text.
     fn height_beside(&self, width: f32) -> f32 {
+        let quote = if self.was().is_some() { 21.0 } else { 0.0 };
         let rows = |text: &str| {
             let rows = text
                 .lines()
@@ -522,7 +527,7 @@ impl Comment {
             rows.sum::<usize>().min(NOTE_ROWS)
         };
         let answers = self.answers.iter().map(|text| rows(text)).sum::<usize>();
-        44.0 + 21.0 * (rows(&self.note) + answers) as f32
+        44.0 + quote + 21.0 * (rows(&self.note) + answers) as f32
     }
 
     /// Bring what the list shows up to date.
@@ -538,6 +543,12 @@ impl Comment {
             None => "Whole document".to_owned(),
             Some(_) => line_label(self.lines),
         }
+    }
+
+    /// For a changed one: the text it was about, which no longer stands there.
+    fn was(&self) -> Option<String> {
+        let place = self.place.as_ref().filter(|_| self.changed)?;
+        Some(format!("Was: “{}”", place.shown()))
     }
 
     /// It waits to be sent.
@@ -926,6 +937,11 @@ impl Comments {
                 None => tab.cache.measured_unit_top(tab.id, at),
             }
         };
+        let edited = self
+            .draft
+            .as_ref()
+            .filter(|draft| draft.path == tab.path)
+            .and_then(|draft| draft.edits);
         let font = egui::TextStyle::Button.resolve(&style).size;
         self.heights.resize(comments.len(), (0, 0.0));
         let mut shown = Vec::new();
@@ -952,8 +968,13 @@ impl Comments {
                 show_note(&mut hidden, index, comment, open);
                 *known = (key, hidden.min_rect().height());
             }
+            let height = if edited == Some(index) {
+                self.box_height
+            } else {
+                known.1
+            };
             shown.push(index);
-            places.push((top, known.1));
+            places.push((top, height));
         }
         let front = self
             .front
@@ -967,6 +988,11 @@ impl Comments {
                 egui::pos2(page.left(), on_screen(y)),
                 egui::vec2(page.width(), height),
             );
+            if edited == Some(index) {
+                // The box stands here (`render_comment_box`).
+                self.edit_spot = Some(rect);
+                continue;
+            }
             if !rect.intersects(pane) {
                 continue;
             }
@@ -1065,6 +1091,10 @@ fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> 
             }
         });
     });
+    if let Some(was) = comment.was() {
+        let was = egui::RichText::new(was).small().weak();
+        ui.add(egui::Label::new(was).truncate());
+    }
     let mut cut = false;
     let mut long = false;
     let mut text = |ui: &mut egui::Ui, text: &str| {
@@ -1248,15 +1278,24 @@ impl MarkdownApp {
             draft.pane = size;
         }
         let (mut add, mut cancel) = (false, false);
-        egui::Area::new(egui::Id::unique("comment box"))
+        // A note beside the text is edited where it stands.
+        let spot = self
+            .comments
+            .edit_spot
+            .filter(|_| draft.edits.is_some() && self.comments.beside.is_some());
+        let (at, width) = match spot {
+            Some(spot) => (spot.min, spot.width() - 26.0),
+            None => (draft.at, BOX_WIDTH.min(pane.width() - 26.0)),
+        };
+        let area = egui::Area::new(egui::Id::unique("comment box"))
             .order(egui::Order::Middle)
-            .fixed_pos(draft.at)
+            .fixed_pos(at)
             .constrain_to(pane)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.set_width(BOX_WIDTH.min(pane.width() - 26.0));
+                        ui.set_width(width);
                         small_text(ui);
                         let about = match &draft.place {
                             Some(place) => format!("“{}”", place.shown()),
@@ -1300,6 +1339,11 @@ impl MarkdownApp {
                         });
                     });
             });
+        let height = area.response.rect.height();
+        if spot.is_some() && (self.comments.box_height - height).abs() > 0.5 {
+            self.comments.box_height = height;
+            ctx.request_repaint();
+        }
         add &= !draft.note.trim().is_empty();
         if cancel {
             self.comments.stop_writing();
@@ -1321,6 +1365,7 @@ impl MarkdownApp {
     pub(crate) fn render_comments(&mut self, ui: &mut egui::Ui) {
         self.comments.poll_link(ui.ctx());
         self.comments.beside = None;
+        self.comments.edit_spot = None;
         if !self.comments.open {
             return;
         }
@@ -1792,7 +1837,10 @@ fn show_comment(ui: &mut egui::Ui, index: usize, comment: &Comment) -> Option<Ac
             |ui| {
                 ui.set_min_width(room);
                 if comment.place.is_some() {
-                    let quote = egui::RichText::new(format!("“{}”", comment.shown)).weak();
+                    let quote = comment
+                        .was()
+                        .unwrap_or_else(|| format!("“{}”", comment.shown));
+                    let quote = egui::RichText::new(quote).weak();
                     ui.add(egui::Label::new(quote).truncate());
                 }
             },
