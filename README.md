@@ -17,7 +17,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **LaTeX Math** - Inline `$…$` and display `$$…$$` equations rendered via typst + mitex — fractions, sub/superscripts, `\boxed`, accents, matrices, and more — sized and baseline-aligned to the surrounding text
 - **Syntax Highlighting** - 200+ languages via syntect with beautiful color schemes
 - **Mermaid Diagrams** - Flowcharts, sequence diagrams, and more rendered natively via [merman](https://github.com/Latias94/merman) (click to enlarge)
-- **Tables that fill the pane** - Columns stretch proportionally to the available width and re-fit whenever the window, the Full Width setting or a sidebar changes size; cell text wraps instead of clipping, and you can drag the dividers to override
+- **Tables that fill the pane** - Columns stretch proportionally to the available width and re-fit whenever the window, the Page Width setting or a sidebar changes size; cell text wraps instead of clipping, and you can drag the dividers to override
 - **HTML Tables** - Rendered as formatted grids with proper cell padding
 - **YAML Frontmatter** - A leading `---` block renders as a key/value table instead of raw text
 - **Images & SVG** - Embedded and remote image support (PNG, JPEG, GIF, SVG, HTTP URLs); remote images can be set to ask first or be blocked (View → Remote Images)
@@ -67,7 +67,8 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
 - **Three Looks** - Slate (cool greys, bold headings), Paper (warm greys, serif headings) or Forest (green panels), each in light and dark (View → Theme)
 - **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
-- **Reading Column or Full Width** - A centred reading column by default in a new install; Ctrl+Shift+W switches to the full pane and back, and prose and tables follow it together. An existing install keeps the setting it had
+- **Page Width** - Normal (a centred reading column), Wide for large screens, or Full; Ctrl+Shift+W goes through them, and prose and tables follow together
+- **Reading Mode** - F9 hides everything but the page; F9 or Esc brings it back
 - **Formula Size** - Scale rendered math from 100% to 150% (View → Formula Size), independent of UI zoom
 - **Tab Bar** - Hide it with View → Show Tab Bar; it comes back while a tab is in Edit mode
 - **Keyboard Scrolling** - Scroll documents with ↑/↓ by line or Page Up/Page Down by page when the find bar is closed
@@ -80,7 +81,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
 - **Smooth Text Rendering** - Optional toggle (View → Smooth Text Rendering) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels
 
-*Full Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker all live in the View menu*
+*Page Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker all live in the View menu*
 
 ![The View menu](screenshots/view-menu.png)
 
@@ -153,7 +154,8 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 | Shortcut | Action |
 |----------|--------|
 | Ctrl+D | Toggle dark/light mode |
-| Ctrl+Shift+W | Toggle full width / reading column |
+| Ctrl+Shift+W | Page width: Normal, Wide, Full |
+| F9 | Reading mode |
 | Ctrl+Shift+E | Toggle file explorer |
 | Ctrl+Shift+O | Toggle outline sidebar |
 | Ctrl++ / Ctrl+= | Zoom in |

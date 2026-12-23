@@ -406,6 +406,7 @@ impl Style {
             // H1: 32px, H2: 26px, H3: 20px, H4: 18px, H5: 16px, H6: 14px at a
             // 16px body.
             let size = heading_font_size(ui, level);
+
             let is_bold = level <= 3;
 
             rich_text = rich_text.size(size);
@@ -2021,6 +2022,7 @@ impl CodeBlock {
                 self.content.hash(&mut h);
                 self.lang.hash(&mut h);
                 ui.style().visuals.dark_mode.hash(&mut h);
+                ui.visuals().extreme_bg_color.hash(&mut h);
                 #[cfg(feature = "better_syntax_highlighting")]
                 options.curr_theme(ui).hash(&mut h);
                 mono_font_size.to_bits().hash(&mut h);
@@ -2258,10 +2260,55 @@ pub fn mermaid_dark_pixel(rgb: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     out
 }
 
+/// A diagram's default colours in the hue of the theme's accent (md-viewer
+/// devlog 250): mermaid's own are purple and yellow whatever the page looks
+/// like. Colours the `source` names itself stay. All in the light palette,
+/// which [`mermaid_dark_pixel`] turns dark.
+#[cfg(feature = "mermaid")]
+fn mermaid_in_theme(svg: &str, source: &str, accent: egui::Color32) -> String {
+    let hue = egui::ecolor::Hsva::from(accent);
+    // `amount` of the hue in white, or for a line a dark shade of it.
+    let shade = |saturation: f32, value: f32| {
+        let color = egui::Color32::from(egui::ecolor::Hsva::new(hue.h, saturation, value, 1.0));
+        format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+    };
+    let strength = hue.s.min(0.8);
+    let replaced = [
+        // Boxes and their edges.
+        ("#ECECFF", shade(strength * 0.08, 0.97)),
+        ("#9370DB", shade(strength * 0.45, 0.52)),
+        // Groups, notes and active parts, and their edges.
+        ("#ffffde", shade(strength * 0.04, 0.985)),
+        ("#fff5ad", shade(strength * 0.18, 0.95)),
+        ("#EDF2AE", shade(strength * 0.18, 0.95)),
+        ("#aaaa33", shade(strength * 0.35, 0.72)),
+        // Behind a line's label.
+        ("rgba(232,232,232,0.8)", "#ffffff".to_owned()),
+        ("rgba(232, 232, 232, 0.8)", "#ffffff".to_owned()),
+        ("rgba(232, 232, 232, 0.5)", "#ffffff".to_owned()),
+    ];
+    let mut svg = svg.to_owned();
+    let source = source.to_ascii_lowercase();
+    for (own, themed) in replaced {
+        if source.contains(&own.to_ascii_lowercase()) {
+            continue;
+        }
+        for own in [
+            own.to_owned(),
+            own.to_ascii_lowercase(),
+            own.to_ascii_uppercase(),
+        ] {
+            svg = svg.replace(&own, &themed);
+        }
+    }
+    svg
+}
+
 #[cfg(feature = "mermaid")]
 fn rasterize_mermaid_svg(
     svg_bytes: &[u8],
-    dark_background: Option<[u8; 3]>,
+    background: [u8; 3],
+    dark: bool,
 ) -> Option<(egui::ColorImage, egui::Vec2)> {
     let opts = resvg::usvg::Options {
         fontdb: Arc::clone(&MERMAID_FONTDB),
@@ -2296,9 +2343,14 @@ fn rasterize_mermaid_svg(
                 (chunk[1] as f32 / a).min(255.0) as u8,
                 (chunk[2] as f32 / a).min(255.0) as u8,
             ];
-            let rgb = match dark_background {
-                Some(background) => mermaid_dark_pixel(rgb, background),
-                None => rgb,
+            let rgb = if dark {
+                mermaid_dark_pixel(rgb, background)
+            } else {
+                // The diagram's white becomes the frame's colour.
+                [0, 1, 2].map(|i| {
+                    let share = f32::from(background[i]) / 255.0;
+                    (f32::from(rgb[i]) * share).round() as u8
+                })
             };
             rgba.extend_from_slice(&rgb);
         } else {
@@ -2326,13 +2378,15 @@ impl CodeBlock {
         // In dark mode the rendering is recoloured onto the code-block
         // background (`mermaid_dark_pixel`), so the theme and that colour are
         // part of the diagram's identity: toggling the theme renders it again.
-        let dark_background = ui.visuals().dark_mode.then(|| {
+        let frame = {
             let c = ui.visuals().extreme_bg_color;
-            [c.r(), c.g(), c.b()]
-        });
+            ([c.r(), c.g(), c.b()], ui.visuals().dark_mode)
+        };
         let mut hasher = DefaultHasher::new();
         self.content.hash(&mut hasher);
-        dark_background.hash(&mut hasher);
+        frame.hash(&mut hasher);
+        let accent = ui.visuals().hyperlink_color;
+        accent.hash(&mut hasher);
         let hash = hasher.finish();
 
         // Poll for completed background renders
@@ -2378,7 +2432,7 @@ impl CodeBlock {
             cache.mermaid_states.insert(hash, MermaidState::Rendering);
 
             if cache.mermaid_rendering.is_none() {
-                Self::spawn_mermaid_render(hash, &self.content, dark_background, cache);
+                Self::spawn_mermaid_render(hash, &self.content, frame, accent, cache);
             }
         }
 
@@ -2390,7 +2444,7 @@ impl CodeBlock {
             Some(MermaidState::Rendering)
         ) && cache.mermaid_rendering.is_none()
         {
-            Self::spawn_mermaid_render(hash, &self.content, dark_background, cache);
+            Self::spawn_mermaid_render(hash, &self.content, frame, accent, cache);
         }
 
         // Display based on current state
@@ -2417,13 +2471,35 @@ impl CodeBlock {
             }
             Some(MermaidState::Ready { texture, size }) => {
                 let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
-                let response = ui
-                    .add(
-                        egui::Image::new(egui::ImageSource::Texture(sized_texture))
+                // In a frame like a code block's, as wide as the column.
+                let margin = egui::Margin::symmetric(14, 10);
+                let column = options
+                    .max_width(ui)
+                    .min(max_width)
+                    .min(ui.available_width())
+                    - margin.sum().x;
+                let response = egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .corner_radius(ui.style().noninteractive().corner_radius)
+                    .inner_margin(margin)
+                    .show(ui, |ui| {
+                        let column = column.max(1.0);
+                        let image = egui::Image::new(egui::ImageSource::Texture(sized_texture))
                             .fit_to_original_size(1.0)
-                            .max_width(options.max_width(ui).min(max_width))
-                            .sense(egui::Sense::click()),
-                    )
+                            .max_width(column)
+                            .sense(egui::Sense::click());
+                        let height = size.y * (column / size.x).min(1.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column, height),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(column);
+                                ui.add(image)
+                            },
+                        )
+                        .inner
+                    })
+                    .inner
                     .accessible_name("Diagram");
                 crate::elements::paint_focus_ring(ui, &response);
                 if response.hovered() {
@@ -2451,7 +2527,8 @@ impl CodeBlock {
     fn spawn_mermaid_render(
         hash: u64,
         content: &str,
-        dark_background: Option<[u8; 3]>,
+        (background, dark): ([u8; 3], bool),
+        accent: egui::Color32,
         cache: &mut CommonMarkCache,
     ) {
         cache.mermaid_rendering = Some(hash);
@@ -2466,9 +2543,10 @@ impl CodeBlock {
                     let svg_string = CodeBlock::sanitize_svg_font_family(&svg_string);
                     let svg_string = CodeBlock::strip_stroke_text(&svg_string);
                     let svg_string = CodeBlock::wrap_fallback_text(&svg_string);
+                    let svg_string = mermaid_in_theme(&svg_string, &content, accent);
                     let svg_bytes = svg_string.into_bytes();
 
-                    match rasterize_mermaid_svg(&svg_bytes, dark_background) {
+                    match rasterize_mermaid_svg(&svg_bytes, background, dark) {
                         Some((image, size)) => Ok(MermaidRendered { image, size }),
                         None => Err("Failed to rasterize SVG".to_string()),
                     }
@@ -4006,6 +4084,18 @@ fn highlighted_job(
     if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
         let mut job = egui::text::LayoutJob::default();
         let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
+        // The default themes' comments are too pale to read. A theme the
+        // reader chose stays as its author made it.
+        let own = [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
+        let background = ui.visuals().extreme_bg_color;
+        let color_of = |color| {
+            let color = syntect_color_to_egui(color);
+            if own {
+                crate::alerts::readable_on(color, background)
+            } else {
+                color
+            }
+        };
 
         for line in LinesWithEndings::from(text) {
             let ranges = h.highlight_line(line, &cache.ps).unwrap();
@@ -4013,7 +4103,7 @@ fn highlighted_job(
                 let front = v.0.foreground;
                 let mut format = egui::TextFormat::simple(
                     TextStyle::Monospace.resolve(ui.style()),
-                    syntect_color_to_egui(front),
+                    color_of(front),
                 );
                 // Apply code line height if configured
                 if let Some(line_height) = code_line_height {
@@ -5500,8 +5590,8 @@ mod mermaid_dark_tests {
     #[test]
     fn rasterizing_recolours_only_in_dark_mode() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#ffffff"/></svg>"##;
-        let (light, _) = rasterize_mermaid_svg(svg, None).expect("light raster");
-        let (dark, _) = rasterize_mermaid_svg(svg, Some(BG)).expect("dark raster");
+        let (light, _) = rasterize_mermaid_svg(svg, [255; 3], false).expect("light raster");
+        let (dark, _) = rasterize_mermaid_svg(svg, BG, true).expect("dark raster");
         let px = |img: &egui::ColorImage| img.pixels[5].to_array();
         assert_eq!(px(&light), [255, 255, 255, 255]);
         assert_eq!(px(&dark), [BG[0], BG[1], BG[2], 255]);

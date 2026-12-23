@@ -355,7 +355,10 @@ impl Window {
         for (index, text, ink, size) in self.texts() {
             let clip = self.items[index].clip;
             let shown = ink.intersect(clip);
-            let window = clip.contains_rect(self.screen.shrink(1.0));
+            // In reading mode the page's own scroll area is that large.
+            let page = |rect: &Rect| rect.contains_rect(self.screen.shrink(24.0));
+            let window =
+                clip.contains_rect(self.screen.shrink(1.0)) && !self.scrolls.iter().any(page);
             let outside = window && !self.screen.contains_rect(ink.shrink(1.0));
             if !outside && !(shown.is_positive() && self.seen(index, shown.center())) {
                 continue;

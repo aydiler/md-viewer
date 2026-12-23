@@ -56,7 +56,42 @@ pub fn soft_break(ui: &mut Ui) {
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    match EDGE.with(std::cell::Cell::take) {
+        Some(QuoteEdge::Top) => {}
+        Some(QuoteEdge::Bottom) => {
+            let row = RichText::new("\n").size(1.0);
+            ui.label(row.line_height(Some(f32::from(QUOTE_PAD))));
+        }
+
+        None => {
+            ui.label("\n");
+        }
+    }
+}
+
+/// The room between a quote's edge and its text, in place of the empty row
+/// other blocks have there: inside the bar it looked like a gap (md-viewer
+/// devlog 250).
+const QUOTE_PAD: i8 = 10;
+
+#[derive(Clone, Copy, Debug)]
+pub enum QuoteEdge {
+    /// `blockquote_frame` has the room.
+    Top,
+    Bottom,
+}
+
+thread_local! {
+    /// The edge the next [`newline`] is at.
+    static EDGE: std::cell::Cell<Option<QuoteEdge>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `add_contents`, whose first [`newline`] is at `edge`.
+pub fn at_quote_edge<R>(edge: Option<QuoteEdge>, add_contents: impl FnOnce() -> R) -> R {
+    EDGE.with(|cell| cell.set(edge));
+    let result = add_contents();
+    EDGE.with(|cell| cell.set(None));
+    result
 }
 
 /// One reserved list-marker slot. `List::start_item` reserves these before any
@@ -759,50 +794,42 @@ impl egui::Widget for ImmutableCheckbox<'_> {
 
 pub fn blockquote(ui: &mut Ui, accent: egui::Color32, add_contents: impl FnOnce(&mut Ui)) {
     let start = ui.painter().add(egui::Shape::Noop);
-    let response = blockquote_frame().show(ui, add_contents).response;
-    paint_blockquote_bar(
-        ui,
-        start,
-        response.rect,
-        accent,
-        BLOCKQUOTE_BAR_INSET,
-        BLOCKQUOTE_BAR_INSET,
-    );
+    let response = blockquote_frame(true).show(ui, add_contents).response;
+    paint_blockquote_bar(ui, start, response.rect, accent);
 }
 
-/// How far the bar stays inside the quote's top and bottom edges.
-pub const BLOCKQUOTE_BAR_INSET: f32 = 12.0;
-
-/// The frame a blockquote's content is laid out in.
-pub fn blockquote_frame() -> egui::Frame {
+/// The frame a blockquote's content is laid out in. A pass that starts
+/// further in the quote (devlog 136) is not `from_start` and has no room above.
+pub fn blockquote_frame(from_start: bool) -> egui::Frame {
     egui::Frame::new()
+        .inner_margin(egui::Margin {
+            top: if from_start { QUOTE_PAD } else { 0 },
+            ..Default::default()
+        })
         // offset the frame so that we can use the space for the horizontal line and other stuff
         // By not using a separator we have better control
         .outer_margin(egui::Margin {
             left: 10,
+
             ..Default::default()
         })
 }
 
 /// Paint a blockquote's bar into the `start` placeholder, along the left edge
-/// of the frame's `rect`. A pass that lays out only part of a quote (devlog
-/// 136) passes an inset of 0 where it begins or stops inside the quote, so its
-/// part of the bar joins the next one's.
+/// of the frame's `rect`.
 pub fn paint_blockquote_bar(
     ui: &Ui,
     start: egui::layers::ShapeIdx,
     rect: egui::Rect,
     accent: egui::Color32,
-    top_inset: f32,
-    bottom_inset: f32,
 ) {
     // FIXME: Add some rounding
     ui.painter().set(
         start,
         egui::epaint::Shape::line_segment(
             [
-                egui::pos2(rect.left_top().x, rect.left_top().y + top_inset),
-                egui::pos2(rect.left_bottom().x, rect.left_bottom().y - bottom_inset),
+                egui::pos2(rect.left_top().x, rect.left_top().y),
+                egui::pos2(rect.left_bottom().x, rect.left_bottom().y),
             ],
             egui::Stroke::new(3.0_f32, accent),
         ),

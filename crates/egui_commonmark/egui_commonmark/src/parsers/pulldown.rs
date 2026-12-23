@@ -11,9 +11,9 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
-    blockquote, blockquote_frame, footnote_number, footnote_reference, heading_end_spacing,
-    heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule,
-    task_box_clicked, ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
+    at_quote_edge, blockquote, blockquote_frame, footnote_number, footnote_reference,
+    heading_end_spacing, heading_start_spacing, newline, paint_blockquote_bar,
+    paragraph_end_spacing, rule, task_box_clicked, ImmutableCheckbox, QuoteEdge,
 };
 use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece};
 use egui_commonmark_backend_extended::html_table::HtmlCell;
@@ -1946,6 +1946,20 @@ fn piece_span(text: &str, piece: &str, span: &Range<usize>) -> Option<Range<usiz
 }
 
 const CODE_CHIP_RADIUS: f32 = 4.0;
+
+/// What a heading keeps clear above itself besides the empty row, so that it
+/// belongs to the text below it (md-viewer devlog 250).
+const HEADING_LEAD: f32 = 10.0;
+
+/// [`HEADING_LEAD`] for the heading at `source_start`, but not at the top of
+/// the document. By its source, so that a pass that starts at it agrees.
+fn heading_lead(source_start: usize) -> f32 {
+    if source_start == 0 {
+        0.0
+    } else {
+        HEADING_LEAD
+    }
+}
 
 /// Whether `job` is one piece of inline code, as `emit_text` makes them; its
 /// background is then taken off, so the label does not fill its whole line
@@ -4743,7 +4757,8 @@ struct OpenQuote {
     /// Placeholder for the bar, painted behind the content once the frame
     /// closes and its height is known.
     bar: egui::layers::ShapeIdx,
-    top_inset: f32,
+    /// Nothing of the quote was laid out yet.
+    at_start: bool,
     /// Tags open inside the quote: 0 between two of its top-level blocks.
     depth: usize,
 }
@@ -4838,6 +4853,10 @@ pub struct CommonMarkViewerInternal {
     is_list_item: bool,
     def_list: DefinitionList,
     is_table: bool,
+    /// A `$$…$$` formula was the last thing drawn.
+    after_display_math: bool,
+    /// The open heading's [`heading_lead`].
+    current_heading_lead: f32,
     /// Of the table being drawn, by column.
     table_alignments: Vec<pulldown_cmark::Alignment>,
     is_blockquote: bool,
@@ -4965,6 +4984,8 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             html_link: false,
             is_table: false,
+            after_display_math: false,
+            current_heading_lead: 0.0,
             table_alignments: Vec::new(),
             is_blockquote: false,
             in_footnote: false,
@@ -5103,18 +5124,19 @@ impl CommonMarkViewerInternal {
     /// blocks: reopen its frame, whose bar runs on from the pass's top
     /// without an inset (devlog 136).
     fn resume_quote(&mut self, ui: &mut Ui) {
-        self.open_quote_frame(ui, 0.0);
+        self.open_quote_frame(ui, false);
     }
 
-    fn open_quote_frame(&mut self, ui: &mut Ui, top_inset: f32) {
+    /// `from_start`: at the quote's first block, not further in.
+    fn open_quote_frame(&mut self, ui: &mut Ui, from_start: bool) {
         let bar = ui.painter().add(egui::Shape::Noop);
-        let prepared = blockquote_frame().begin(ui);
+        let prepared = blockquote_frame(from_start).begin(ui);
         self.is_blockquote = true;
         self.text_style.quote = true;
         self.open_quote = Some(OpenQuote {
             prepared,
             bar,
-            top_inset,
+            at_start: from_start,
             depth: 0,
         });
     }
@@ -5128,8 +5150,7 @@ impl CommonMarkViewerInternal {
         };
         let accent = ui.visuals().weak_text_color();
         let rect = quote.prepared.end(ui).rect;
-        let bottom_inset = if ended { BLOCKQUOTE_BAR_INSET } else { 0.0 };
-        paint_blockquote_bar(ui, quote.bar, rect, accent, quote.top_inset, bottom_inset);
+        paint_blockquote_bar(ui, quote.bar, rect, accent);
         self.text_style.quote = false;
         if !ended {
             self.is_blockquote = false;
@@ -5192,14 +5213,17 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
         )
         .then_some(src_span.start);
-        self.event(
-            &mut quote.prepared.content_ui,
-            event,
-            src_span,
-            cache,
-            options,
-            max_width,
-        );
+        let edge = quote_edge(std::mem::take(&mut quote.at_start), events.peek());
+        at_quote_edge(edge, || {
+            self.event(
+                &mut quote.prepared.content_ui,
+                event,
+                src_span,
+                cache,
+                options,
+                max_width,
+            )
+        });
         // A table is `table()`'s, as in `process_event`: it takes the
         // table's events, its `End(Table)` included, draws it and leaves
         // table mode. Without it the cells were drawn as one run of text and
@@ -5233,6 +5257,25 @@ impl CommonMarkViewerInternal {
             self.is_blockquote = false;
         }
     }
+}
+
+/// The edge of its quote an event is at: its first one, or the one before
+/// `next`, the quote's end.
+fn quote_edge(first: bool, next: Option<&EventIteratorItem<'_>>) -> Option<QuoteEdge> {
+    if first {
+        return Some(QuoteEdge::Top);
+    }
+    matches!(
+        next,
+        Some((
+            _,
+            (
+                pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_)),
+                _
+            )
+        ))
+    )
+    .then_some(QuoteEdge::Bottom)
 }
 
 /// How far a floating scrollbar reaches into a scroll area's content: the
@@ -8118,7 +8161,8 @@ impl CommonMarkViewerInternal {
         let rect = if heading {
             // In a child of its own, as `end_tag` draws a heading: egui
             // centres such a child's row on the cursor's, which moves it up.
-            let place = ui.available_rect_before_wrap();
+            let mut place = ui.available_rect_before_wrap();
+            place.min.y += heading_lead(src_span.start);
             ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
                 let at = ui.cursor().min;
                 ui.allocate_rect(egui::Rect::from_min_size(at, size), egui::Sense::hover())
@@ -8322,7 +8366,7 @@ impl CommonMarkViewerInternal {
             {
                 self.line.try_insert_start(ui);
                 self.line.should_not_start_newline_forced = false;
-                self.open_quote_frame(ui, BLOCKQUOTE_BAR_INSET);
+                self.open_quote_frame(ui, true);
                 return;
             }
             let mut collected_events = delayed_events(events, |tag| {
@@ -8971,6 +9015,16 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if std::mem::take(&mut self.after_display_math) {
+            match event {
+                pulldown_cmark::Event::SoftBreak => {
+                    self.after_display_math = true;
+                    return;
+                }
+                pulldown_cmark::Event::End(_) => {}
+                _ => ui.end_row(),
+            }
+        }
         match event {
             pulldown_cmark::Event::Start(tag) => {
                 let rtl = matches!(
@@ -9260,7 +9314,9 @@ impl CommonMarkViewerInternal {
                 // preceding text (`obeys\n$$…$$`). Without the breaks it flows to
                 // the right of that text and, being taller than a line, gets
                 // pushed down by the row's bottom-alignment.
-                newline(ui);
+                if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                    ui.end_row();
+                }
                 #[cfg(feature = "math")]
                 {
                     crate::render_math(ui, cache, &tex, false, options);
@@ -9269,7 +9325,9 @@ impl CommonMarkViewerInternal {
                 if let Some(math_fn) = options.math_fn {
                     math_fn(ui, &tex, false);
                 }
-                newline(ui);
+                // What follows in the paragraph starts a row of its own; the
+                // paragraph's end does already.
+                self.after_display_math = true;
             }
         }
     }
@@ -9689,6 +9747,7 @@ impl CommonMarkViewerInternal {
                 self.line.try_insert_start(ui);
             }
             pulldown_cmark::Tag::Heading { level, .. } => {
+                self.current_heading_lead = heading_lead(source_start);
                 // End current row to ensure heading starts at left edge
                 ui.end_row();
                 // Record position BEFORE spacing for scroll navigation
@@ -9892,10 +9951,11 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::Heading { .. } => {
                 // The fold toggle's row (devlog 195): the heading font's
                 // height, at the top of the heading's first row.
+                let lead = std::mem::take(&mut self.current_heading_lead);
                 let fold_row = self.fold_heading.is_some().then(|| {
                     let probe = self.text_style.to_richtext_with_options(ui, "x", options);
                     let height = ui.fonts_mut(|fonts| probe.font_height(fonts, ui.style()));
-                    (ui.available_rect_before_wrap().top(), height)
+                    (ui.available_rect_before_wrap().top() + lead, height)
                 });
                 let mut fold_spot: Option<FoldSpot> = None;
                 // Render all accumulated heading fragments at once, positioned at left edge
@@ -9928,10 +9988,10 @@ impl CommonMarkViewerInternal {
                     let available = ui.available_rect_before_wrap();
                     let left_edge = ui.min_rect().left();
                     let heading_rect = egui::Rect::from_min_size(
-                        egui::pos2(left_edge, available.top()),
+                        egui::pos2(left_edge, available.top() + lead),
                         egui::vec2(
                             available.width() + (available.left() - left_edge),
-                            available.height(),
+                            available.height() - lead,
                         ),
                     );
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
@@ -10300,7 +10360,13 @@ impl CommonMarkViewerInternal {
                     self.scrollbar_gutter > 0.0,
                 )
             });
-            let code = block.end(ui, cache, options, max_width, id);
+            // In a list no empty row keeps the block clear of the text above
+            // and below it.
+            let gap = if self.list.is_inside_a_list() { 6 } else { 0 };
+            let code = egui::Frame::new()
+                .outer_margin(egui::Margin::symmetric(0, gap))
+                .show(ui, |ui| block.end(ui, cache, options, max_width, id))
+                .inner;
             if let (Some(code), Some(lines)) = (&code, &self.code_lines) {
                 note_code_click(ui, code, &block.content, lines);
             }
@@ -10509,7 +10575,11 @@ impl CommonMarkViewerInternal {
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
             )
             .then_some(src_span.start);
-            self.event(ui, event, src_span, cache, options, max_width);
+            // An alert's title comes before its first block.
+            let edge = quote_edge(count && index == 0, events.peek());
+            at_quote_edge(edge, || {
+                self.event(ui, event, src_span, cache, options, max_width)
+            });
             // As in `quote_event` (devlog 229). The collected events end
             // with the quote's own `End(BlockQuote)`, so `table()` never sees
             // them run out and leaves the document's newline rules alone.

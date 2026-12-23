@@ -1,4 +1,4 @@
-use crate::elements::{blockquote, newline};
+use crate::elements::blockquote;
 use egui::Ui;
 use std::collections::HashMap;
 
@@ -18,7 +18,6 @@ pub struct Alert {
 pub fn alert_ui(alert: &Alert, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     let accent = accent_on_page(ui, alert.accent_color);
     blockquote(ui, accent, |ui| {
-        newline(ui);
         if GFM_ICONS.contains(&(alert.identifier.as_str(), alert.icon)) {
             paint_gfm_icon(ui, &alert.identifier, accent);
         } else {
@@ -50,6 +49,23 @@ fn accent_on_page(ui: &Ui, accent: egui::Color32) -> egui::Color32 {
 }
 
 /// Relative luminance (WCAG 2).
+/// `color`, moved away from `background` until text in it reads: 4.5:1.
+pub(crate) fn readable_on(color: egui::Color32, background: egui::Color32) -> egui::Color32 {
+    let below = luminance(background);
+    let away = if below < 0.2 {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    (0..=20)
+        .map(|step| color.lerp_to_gamma(away, step as f32 * 0.05))
+        .find(|color| {
+            let text = luminance(*color);
+            (text.max(below) + 0.05) / (text.min(below) + 0.05) >= 4.6
+        })
+        .unwrap_or(away)
+}
+
 fn luminance(color: egui::Color32) -> f32 {
     let linear = egui::Rgba::from(color);
     0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()

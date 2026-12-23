@@ -184,16 +184,61 @@ fn with_folding<'f>(viewer: CommonMarkViewer<'f>, document: &Path) -> CommonMark
         .fold_scope(document)
 }
 
-fn content_default_width(full_width_content: bool) -> Option<usize> {
-    if full_width_content {
-        None
-    } else {
-        Some(CONTENT_OPTIMAL_WIDTH as usize)
+/// How wide the document's column gets (View → Page Width, devlog 250).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum PageWidth {
+    /// About 80 characters a line.
+    #[default]
+    Normal,
+    /// A quarter wider, about 100 characters, for a large screen.
+    Wide,
+    /// All the room there is.
+    Full,
+}
+
+impl PageWidth {
+    const ALL: [Self; 3] = [Self::Normal, Self::Wide, Self::Full];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Wide => "Wide",
+            Self::Full => "Full",
+        }
+    }
+
+    fn column(self) -> Option<usize> {
+        match self {
+            Self::Normal => Some(CONTENT_OPTIMAL_WIDTH as usize),
+            Self::Wide => Some(CONTENT_OPTIMAL_WIDTH as usize * 5 / 4),
+            Self::Full => None,
+        }
+    }
+
+    /// Split mode's panes are narrow enough to be used in full.
+    fn in_pane(self, split: bool) -> Self {
+        if split {
+            Self::Full
+        } else {
+            self
+        }
+    }
+
+    /// Ctrl+Shift+W.
+    fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Wide,
+            Self::Wide => Self::Full,
+            Self::Full => Self::Normal,
+        }
     }
 }
 
 /// The document's left margin; a heading's fold toggle fits in it.
 const CONTENT_LEFT_MARGIN: i8 = 20;
+
+/// Room on both sides of the page's text in a window wide enough for it.
+const CONTENT_SIDE_MARGIN: i8 = 32;
 
 /// Empty space above a document, which scrolls away with it.
 const DOCUMENT_TOP_PADDING: f32 = 24.0;
@@ -211,19 +256,19 @@ fn find_bar_width(document: f32) -> f32 {
 }
 
 /// Whether the find bar, at the right edge of a pane `pane` points wide,
-/// reaches over the text column (`full`: the text fills the pane).
-fn find_bar_covers_text(pane: f32, full: bool) -> bool {
-    let (left, width) = editor_column(pane, full);
+/// reaches over the text column.
+fn find_bar_covers_text(pane: f32, page: PageWidth) -> bool {
+    let (left, width) = editor_column(pane, page);
     left + width > pane - find_bar_width(pane) - 20.0
 }
 
 /// The editor's left margin and text width in a pane `pane` points wide: the
-/// reading column's, or with `full` the pane's.
-fn editor_column(pane: f32, full: bool) -> (f32, f32) {
+/// reading column's, or on a full page the pane's.
+fn editor_column(pane: f32, page: PageWidth) -> (f32, f32) {
     /// Keeps the text clear of the scrollbar.
     const RIGHT: f32 = 16.0;
     let room = (pane - RIGHT).max(1.0);
-    let column = content_default_width(full).map_or(f32::INFINITY, |width| width as f32);
+    let column = page.column().map_or(f32::INFINITY, |width| width as f32);
     let width = room.min(column);
     (((pane - width) * 0.5).clamp(0.0, room - width), width)
 }
@@ -314,9 +359,9 @@ impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for ChromeButto
     }
 }
 
-fn content_width_limit(full_width_content: bool, available_width: f32) -> usize {
+fn content_width_limit(page: PageWidth, available_width: f32) -> usize {
     let available_width = available_width.max(0.0) as usize;
-    content_default_width(full_width_content)
+    page.column()
         .map_or(available_width, |preferred| preferred.min(available_width))
 }
 
@@ -1160,7 +1205,9 @@ struct PersistedState {
     /// syntect theme or a `.tmTheme` file's stem. `None` is the default.
     code_theme_dark: Option<String>,
     code_theme_light: Option<String>,
+    /// What `page_width` was until devlog 250: full or not.
     full_width_content: Option<bool>,
+    page_width: Option<PageWidth>,
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
     /// RGBA bytes (`Color32`'s canonical representation — see `Color32::r/g/b/a`
@@ -8336,7 +8383,12 @@ struct MarkdownApp {
     click_to_edit: bool,
     /// The code colour themes and the ones to choose from (devlog 197).
     code_themes: code_theme::CodeThemes,
-    full_width_content: bool,
+    page_width: PageWidth,
+    /// Only the page: no bars, no panels (F9, devlog 250). Not kept for the
+    /// next start.
+    reading: bool,
+    /// Until when the note on how to leave it shows.
+    reading_note_until: f64,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
     highlight_color: Option<egui::Color32>,
@@ -8630,9 +8682,14 @@ impl MarkdownApp {
         code_themes.rescan();
         // The reading column, except for an install that has used Full
         // Width, the default until devlog 237.
-        let full_width_content = persisted
+        let full = persisted
             .full_width_content
             .unwrap_or(persisted.dark_mode.is_some());
+        let page_width = persisted.page_width.unwrap_or(if full {
+            PageWidth::Full
+        } else {
+            PageWidth::Normal
+        });
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
             .highlight_color
@@ -8778,7 +8835,9 @@ impl MarkdownApp {
             code_line_numbers,
             click_to_edit: persisted.click_to_edit.unwrap_or(true),
             code_themes,
-            full_width_content,
+            page_width,
+            reading: false,
+            reading_note_until: 0.0,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
             // starts at None), so this just avoids a spurious second rebuild
@@ -11127,7 +11186,30 @@ impl MarkdownApp {
         };
         self.one_sidebar = width < both;
         self.sidebar_asked &= width < any;
-        self.no_sidebar = width < any && !self.sidebar_asked;
+        self.no_sidebar = self.reading || width < any && !self.sidebar_asked;
+    }
+
+    /// Hide everything but the page, or bring it back.
+    fn toggle_reading(&mut self, ctx: &egui::Context) {
+        const NOTE_SECONDS: f64 = 3.0;
+        self.reading = !self.reading;
+        self.reading_note_until = ctx.input(|i| i.time) + NOTE_SECONDS;
+        ctx.request_repaint_after(Duration::from_secs_f64(NOTE_SECONDS + 0.1));
+    }
+
+    fn render_reading_note(&self, ctx: &egui::Context) {
+        if !self.reading || ctx.input(|i| i.time) > self.reading_note_until {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("reading_note"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label("Reading mode: F9 or Esc to leave");
+                });
+            });
     }
 
     /// The outline is on, but the explorer has the only room.
@@ -11143,6 +11225,7 @@ impl MarkdownApp {
     /// Open or close the outline; one the explorer covers comes to the front.
     fn toggle_outline(&mut self) {
         self.show_outline = !self.show_outline || self.outline_covered();
+        self.reading = false;
         self.outline_in_front = self.show_outline;
         self.sidebar_asked = self.show_outline;
     }
@@ -11150,6 +11233,7 @@ impl MarkdownApp {
     /// Open or close the explorer; one the outline covers comes to the front.
     fn toggle_explorer(&mut self) {
         self.show_explorer = !self.show_explorer || self.explorer_covered();
+        self.reading = false;
         self.outline_in_front = !self.show_explorer;
         self.sidebar_asked = self.show_explorer;
     }
@@ -12048,11 +12132,20 @@ impl MarkdownApp {
         let load_remote_images = remote_images.allows(tab.remote_images_allowed);
 
         // Content area (no inner CentralPanel needed - we're already in one)
+        let roomy = ui.available_width() >= 700.0;
         // Left margin for breathing room, right margin prevents scrollbar/resize-handle overlap jitter
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: CONTENT_LEFT_MARGIN,
-                right: CONTENT_RIGHT_RESIZE_GUTTER,
+                left: if roomy {
+                    CONTENT_SIDE_MARGIN
+                } else {
+                    CONTENT_LEFT_MARGIN
+                },
+                right: if roomy {
+                    CONTENT_SIDE_MARGIN / 2
+                } else {
+                    CONTENT_RIGHT_RESIZE_GUTTER
+                },
                 ..Default::default()
             })
             .show(ui, |ui| {
@@ -12061,7 +12154,7 @@ impl MarkdownApp {
                 if self.search.is_open
                     && find_bar_covers_text(
                         ui.available_width(),
-                        self.full_width_content || tab.view_mode == ViewMode::Split,
+                        self.page_width.in_pane(tab.view_mode == ViewMode::Split),
                     )
                 {
                     ui.add_space(FIND_BAR_ROOM);
@@ -12162,7 +12255,7 @@ impl MarkdownApp {
                                 // preview's (devlog 237).
                                 let (side, width) = editor_column(
                                     content_rect.width(),
-                                    self.full_width_content || split,
+                                    self.page_width.in_pane(split),
                                 );
                                 ui.add_space(DOCUMENT_TOP_PADDING);
                                 ui.horizontal_top(|ui| {
@@ -12305,9 +12398,8 @@ impl MarkdownApp {
                     // a fresh anchor carries the new layout signature.
                     tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
                     let (pending, measure_target) = tab.take_scroll_requests();
-                    let default_width = content_default_width(self.full_width_content);
-                    let content_width =
-                        content_width_limit(self.full_width_content, content_rect.width());
+                    let default_width = self.page_width.column();
+                    let content_width = content_width_limit(self.page_width, content_rect.width());
                     // Line heights follow the emulated viewer (GitHub 1.5/1.45,
                     // VS Code preview 1.6/1.36); the font preset owns the metrics.
                     let (preset_line_height, preset_code_line_height) =
@@ -12321,7 +12413,7 @@ impl MarkdownApp {
                     if in_place {
                         tab.watch_presses(ui.ctx());
                     }
-                    let column = editor_column(content_rect.width(), self.full_width_content).1;
+                    let column = editor_column(content_rect.width(), self.page_width).1;
                     let code_theme = if ui.visuals().dark_mode {
                         &code_theme_dark
                     } else {
@@ -14967,7 +15059,8 @@ impl eframe::App for MarkdownApp {
             click_to_edit: Some(self.click_to_edit),
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
-            full_width_content: Some(self.full_width_content),
+            full_width_content: Some(self.page_width == PageWidth::Full),
+            page_width: Some(self.page_width),
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
             link_color: self.link_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -15233,6 +15326,7 @@ impl eframe::App for MarkdownApp {
         // F8 opens or closes the review; its own keys while it is open
         // (devlog 244).
         let mut toggle_review = false;
+        let mut toggle_reading = false;
         let mut review_action: Option<review::ReviewAction> = None;
         // Ctrl+M comments on the selection, Ctrl+Shift+M shows the list
         // (devlog 245). Esc ends the comment being written before anything
@@ -15513,6 +15607,17 @@ impl eframe::App for MarkdownApp {
                 {
                     change_jump = Some(!m.shift);
                 }
+                if chord(egui::Key::F9, |m| m.is_none())
+                    || self.reading
+                        && !typing
+                        && !popup_open
+                        && !reviewing
+                        && !self.search.is_open
+                        && !self.comments.open
+                        && chord(egui::Key::Escape, |m| m.is_none())
+                {
+                    toggle_reading = true;
+                }
                 if chord(egui::Key::F8, |m| m.is_none()) {
                     toggle_review = true;
                 }
@@ -15705,7 +15810,10 @@ impl eframe::App for MarkdownApp {
             self.toggle_explorer();
         }
         if toggle_full_width {
-            self.full_width_content = !self.full_width_content;
+            self.page_width = self.page_width.next();
+        }
+        if toggle_reading {
+            self.toggle_reading(ctx);
         }
         if let Some(mode) = toggle_view_mode {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -15842,8 +15950,11 @@ impl eframe::App for MarkdownApp {
         let one_row = ctx.content_rect().width() >= ONE_ROW_MIN_WIDTH;
         let mut tab_to_close: Option<usize> = None;
         let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
+            .fill(theme::side_fill(&ctx.global_style().visuals))
             .inner_margin(egui::Margin::symmetric(8, 5));
-        egui::Panel::top("menu_bar").frame(top_frame).show(ui, |ui| {
+        let menu_bar = egui::Panel::top("menu_bar").frame(top_frame);
+        let menu_bar = (!self.reading).then_some(menu_bar);
+        menu_bar.map(|bar| bar.show(ui, |ui| {
             egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
                 let explorer_btn = icons::button(ui, Icon::Explorer, "Toggle file explorer")
                     .on_hover_text("File explorer (Ctrl+Shift+E)");
@@ -16466,20 +16577,28 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
-                    let full_width_text = menu_check(ui, self.full_width_content, "Full Width");
-                    let full_width_btn =
-                        ui.add(egui::Button::new(full_width_text).shortcut_text("Ctrl+Shift+W"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Full Width",
-                        "button",
-                        &full_width_btn,
-                        Some(if self.full_width_content { "on" } else { "off" }),
-                    );
-                    if full_width_btn.clicked() {
-                        self.full_width_content = !self.full_width_content;
+                                        let reading = menu_check(ui, self.reading, "Reading Mode");
+                    if ui
+                        .add(egui::Button::new(reading).shortcut_text("F9"))
+                        .on_hover_text("Only the page, without bars and panels")
+                        .clicked()
+                    {
+                        self.toggle_reading(ui.ctx());
                         ui.close();
                     }
+
+                    ui.menu_button(menu_check(ui, false, "Page Width"), |ui| {
+                        menu_rows(ui);
+                        for width in PageWidth::ALL {
+                            let text = menu_check(ui, self.page_width == width, width.label());
+                            if ui.button(text).clicked() {
+                                self.page_width = width;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.weak("Ctrl+Shift+W: the next one");
+                    });
 
                     let highlight_btn = ui.add(egui::Button::new(menu_check(ui, false, "Colors…")));
                     #[cfg(feature = "mcp")]
@@ -16883,7 +17002,7 @@ impl eframe::App for MarkdownApp {
                     }
                 });
             });
-        });
+        }));
 
         // Handle navigation button clicks (must be after menu bar UI)
         if go_back {
@@ -16935,7 +17054,8 @@ impl eframe::App for MarkdownApp {
             .tabs
             .get(self.active_tab)
             .is_some_and(|tab| tab.is_editing());
-        if !one_row && tab_bar_visible(self.show_tab_bar, editing) {
+        self.render_reading_note(ctx);
+        if !self.reading && !one_row && tab_bar_visible(self.show_tab_bar, editing) {
             egui::Panel::top("tab_bar").frame(top_frame).show(ui, |ui| {
                 ui.scope(|ui| {
                     top_bar_style(ui.style_mut());
@@ -18240,23 +18360,23 @@ mod tests {
 
     #[test]
     fn capped_content_width_uses_optimal_width() {
-        assert_eq!(content_default_width(false), Some(672));
+        assert_eq!(PageWidth::Normal.column(), Some(672));
     }
 
     #[test]
     fn full_width_content_uses_available_width() {
-        assert_eq!(content_default_width(true), None);
+        assert_eq!(PageWidth::Full.column(), None);
     }
 
     #[test]
     fn capped_content_applies_the_same_limit_to_tables() {
-        assert_eq!(content_width_limit(false, 900.0), 672);
-        assert_eq!(content_width_limit(false, 480.0), 480);
+        assert_eq!(content_width_limit(PageWidth::Normal, 900.0), 672);
+        assert_eq!(content_width_limit(PageWidth::Normal, 480.0), 480);
     }
 
     #[test]
     fn full_width_tables_use_the_available_content_width() {
-        assert_eq!(content_width_limit(true, 900.0), 900);
+        assert_eq!(content_width_limit(PageWidth::Full, 900.0), 900);
     }
 
     #[cfg(target_os = "linux")]
@@ -22456,10 +22576,10 @@ mod tests {
 
     #[test]
     fn the_find_bar_takes_room_only_over_the_text() {
-        assert!(find_bar_covers_text(1000.0, false));
-        assert!(find_bar_covers_text(420.0, false));
-        assert!(!find_bar_covers_text(1700.0, false));
-        assert!(find_bar_covers_text(1700.0, true));
+        assert!(find_bar_covers_text(1000.0, PageWidth::Normal));
+        assert!(find_bar_covers_text(420.0, PageWidth::Normal));
+        assert!(!find_bar_covers_text(1700.0, PageWidth::Normal));
+        assert!(find_bar_covers_text(1700.0, PageWidth::Full));
     }
 
     #[test]
@@ -22478,11 +22598,11 @@ mod tests {
 
     #[test]
     fn the_editors_column_is_the_reading_column() {
-        let (side, width) = editor_column(1032.0, false);
+        let (side, width) = editor_column(1032.0, PageWidth::Normal);
         assert_eq!((side, width), (180.0, CONTENT_OPTIMAL_WIDTH));
-        assert_eq!(editor_column(1032.0, true), (0.0, 1016.0));
-        assert_eq!(editor_column(432.0, false), (0.0, 416.0));
-        assert!(editor_column(0.0, false).1 >= 1.0);
+        assert_eq!(editor_column(1032.0, PageWidth::Full), (0.0, 1016.0));
+        assert_eq!(editor_column(432.0, PageWidth::Normal), (0.0, 416.0));
+        assert!(editor_column(0.0, PageWidth::Normal).1 >= 1.0);
     }
 
     #[test]
@@ -26868,7 +26988,7 @@ mod tests {
                 },
             ]
         };
-        let column = editor_column(app.document_rect.width(), false).1;
+        let column = editor_column(app.document_rect.width(), PageWidth::Normal).1;
         let text = egui::pos2(app.document_rect.center().x - column / 2.0 + 10.0, at.y);
         app_frame(&ctx, &mut app, button(text, true));
         for x in [600.0, 500.0, 400.0] {

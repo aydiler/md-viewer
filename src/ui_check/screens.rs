@@ -298,6 +298,15 @@ type Setup = fn(&mut Bench);
 /// A name, whether Tab is walked through it, and how to get there.
 const SCREENS: &[(&str, bool, Setup)] = &[
     ("preview", true, |_| {}),
+    ("reading mode", true, |b| {
+        b.press(Key::F9, Modifiers::NONE);
+        b.spot("Reading mode: F9 or Esc to leave");
+    }),
+    ("page width", false, |b| {
+        b.click("View");
+        b.click("Page Width");
+        b.spot("Wide");
+    }),
     ("preview end", false, |b| {
         b.press(Key::End, Modifiers::NONE);
     }),
