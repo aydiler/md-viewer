@@ -656,10 +656,10 @@ impl BacklinksState {
             .is_some_and(|results| !results.links.is_empty() || !results.mentions.is_empty())
     }
 
-    /// Whether the section is shown: a folder is open and the document is a
-    /// file.
+    /// Whether the section is shown: with nothing to list it would only take
+    /// room from the headings (devlog 252).
     pub(crate) fn visible(&self) -> bool {
-        self.current.is_some()
+        self.has_rows()
     }
 
     /// The height to give the section's panel: what it took last frame.
@@ -689,24 +689,15 @@ impl BacklinksState {
             None => "Linked from".to_owned(),
         };
         let mut clicked = None;
-        egui::CollapsingHeader::new(header_text(ui, title))
-            .id_salt("backlinks")
-            .icon(crate::icons::disclosure)
-            .default_open(true)
-            .show(ui, |ui| {
-                let Some(results) = results else {
-                    ui.weak(egui::RichText::new("Searching…").text_style(egui::TextStyle::Button));
-                    return;
-                };
-                if results.links.is_empty() {
-                    ui.weak(
-                        egui::RichText::new("No notes link here")
-                            .text_style(egui::TextStyle::Button),
-                    );
-                    return;
-                }
-                clicked = rows_list(ui, "backlinks_list", &results.links, false);
-            });
+        if let Some(results) = results.filter(|results| !results.links.is_empty()) {
+            egui::CollapsingHeader::new(header_text(ui, title))
+                .id_salt("backlinks")
+                .icon(crate::icons::disclosure)
+                .default_open(true)
+                .show(ui, |ui| {
+                    clicked = rows_list(ui, "backlinks_list", &results.links, false);
+                });
+        }
         // Notes that name the document without a link (devlog 197), closed
         // at first: they are leads, not links.
         if let Some(results) = results.filter(|results| !results.mentions.is_empty()) {

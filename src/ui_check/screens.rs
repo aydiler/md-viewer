@@ -544,8 +544,25 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         let at = b.spot("plan.md");
         b.click_at(at, egui::PointerButton::Secondary);
     }),
-    ("colors", true, |b| b.app.show_color_settings_dialog = true),
-    ("fonts", true, |b| b.app.show_font_dialog = true),
+    ("settings", true, |b| {
+        b.press(Key::Comma, Modifiers::CTRL);
+        b.spot("Close Settings");
+    }),
+    ("settings text", true, |b| {
+        b.press(Key::Comma, Modifiers::CTRL);
+        b.click("Text");
+        b.spot("Search fonts");
+    }),
+    ("settings code", true, |b| {
+        b.press(Key::Comma, Modifiers::CTRL);
+        b.click("Code");
+        b.spot("Line numbers");
+    }),
+    ("settings general", true, |b| {
+        b.press(Key::Comma, Modifiers::CTRL);
+        b.click("General");
+        b.spot("Click to edit");
+    }),
     ("open url", true, |b| b.app.open_url_dialog.open = true),
     ("unsaved question", true, |b| {
         b.tab().content.push_str("more\n");
@@ -611,14 +628,8 @@ const ACCEPTED: &[(Kind, &str, &str, &str)] = &[
     (
         Kind::FocusBehind,
         "",
-        "colors",
-        "stays open beside the document, and can be moved",
-    ),
-    (
-        Kind::FocusBehind,
-        "",
-        "fonts",
-        "stays open beside the document, and can be moved",
+        "settings",
+        "stays open beside the document, over the outline",
     ),
 ];
 
@@ -673,7 +684,7 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
         }
         if name == "menu view" && size == LAPTOP {
             // Rows a menu scrolls out of view are no fault, but here they fit.
-            let last = window.find("Remote Images");
+            let last = window.find("Settings… Ctrl+,");
             assert!(
                 last.is_some_and(|row| row.height() > 10.0),
                 "{name}: {last:?}"

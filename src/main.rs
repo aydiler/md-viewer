@@ -47,6 +47,7 @@ mod one_window;
 mod print_pdf;
 mod reload_diff;
 mod review;
+mod settings;
 mod system_fonts;
 mod system_theme;
 mod theme;
@@ -8398,7 +8399,7 @@ struct MarkdownApp {
     /// active tab is in Edit mode, because it holds the Preview|Edit toggle
     /// and the unsaved-changes marker.
     show_tab_bar: bool,
-    /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
+    /// Number the lines of code blocks (Settings → Code, devlog 189).
     code_line_numbers: bool,
     /// A click on a block in Preview opens it for editing in place (devlog
     /// 241).
@@ -8424,7 +8425,9 @@ struct MarkdownApp {
     last_applied_code_bg_color: Option<egui::Color32>,
     // Inline code text colour override (#389). `None` = the text's colour.
     code_text_color: Option<egui::Color32>,
-    show_color_settings_dialog: bool,
+    /// The Settings dialog (devlog 252) and the page of it shown.
+    settings_open: bool,
+    settings_page: settings::Page,
     // Document body/heading font. `None` = auto-detected system sans-serif.
     selected_font_family: Option<String>,
     // Body-font families the picker offers, scanned in a background thread
@@ -8438,7 +8441,6 @@ struct MarkdownApp {
     // config is the one it was built for; a result for an older config is
     // dropped.
     pending_full_fonts: Option<Receiver<(FontConfig, egui::FontDefinitions)>>,
-    show_font_dialog: bool,
     // Transient UI-only search text for the font picker (not persisted).
     font_filter: String,
     // Disables egui's glyph pixel-snapping when true. Applied unconditionally
@@ -8451,7 +8453,7 @@ struct MarkdownApp {
     font_preset: FontPreset,
     // Shared text-size class across all presets.
     text_size_class: TextSizeClass,
-    /// Colours and heading face (View → Theme, devlog 238).
+    /// Colours and heading face (Settings → Appearance, devlog 238).
     look: theme::Look,
     last_applied_look: Option<theme::Look>,
     watch_enabled: bool,
@@ -8528,7 +8530,7 @@ struct MarkdownApp {
     last_applied_dark_mode: Option<bool>,
     // Last zoom level handed to set_zoom_factor; skips redundant writes
     last_applied_zoom_level: Option<f32>,
-    /// View → Open Files in This Window (devlog 249).
+    /// Settings → General (devlog 249).
     one_window: bool,
     /// Listens for them while that is on.
     other_starts: Option<one_window::OneWindow>,
@@ -8871,7 +8873,8 @@ impl MarkdownApp {
             code_bg_color,
             last_applied_code_bg_color: code_bg_color,
             code_text_color,
-            show_color_settings_dialog: false,
+            settings_open: false,
+            settings_page: settings::Page::default(),
             // Already applied in `new` (base set, then the full set now or
             // from `pending_full_fonts`); last_applied starts in sync so
             // update() doesn't redundantly reload fonts on frame 1.
@@ -8884,7 +8887,6 @@ impl MarkdownApp {
             selected_font_family,
             font_families: FontFamilyList::default(),
             pending_full_fonts: None,
-            show_font_dialog: false,
             font_filter: String::new(),
             smooth_text_rendering,
             remote_images,
@@ -10687,104 +10689,6 @@ impl MarkdownApp {
 
     /// Open `path` in a text editor (devlog 180): on a thread, since finding
     /// the system's editor starts `xdg-mime` and a launcher is waited for.
-    /// View → Code Theme (devlog 197): a submenu per mode listing the
-    /// bundled themes, then the themes folder's, and the folder itself.
-    fn render_code_theme_menu(&mut self, ui: &mut egui::Ui) {
-        for dark in [true, false] {
-            let label = if dark { "Dark Mode" } else { "Light Mode" };
-            ui.menu_button(label, |ui| {
-                menu_rows(ui);
-                let bundled = self.code_themes.bundled().to_vec();
-                let custom = self.code_themes.custom_names().to_vec();
-                if bundled.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Reading themes…")
-                            .text_style(egui::TextStyle::Button)
-                            .weak(),
-                    );
-                }
-                let mut chosen = None;
-                for (index, name) in bundled.iter().chain(custom.iter()).enumerate() {
-                    if index == bundled.len() && !custom.is_empty() {
-                        ui.separator();
-                    }
-                    let current = if dark {
-                        &self.code_themes.dark
-                    } else {
-                        &self.code_themes.light
-                    };
-                    let text = menu_check(ui, name == current, name);
-                    let btn = ui.add(egui::Button::new(text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        &format!("Menu: Code Theme {label} → {name}"),
-                        "button",
-                        &btn,
-                        Some(if name == current { "on" } else { "off" }),
-                    );
-                    if btn.clicked() {
-                        chosen = Some(name.clone());
-                    }
-                }
-                if let Some(name) = chosen {
-                    if dark {
-                        self.code_themes.dark = name;
-                    } else {
-                        self.code_themes.light = name;
-                    }
-                    ui.close();
-                }
-            });
-        }
-        ui.separator();
-        let skipped = self.code_themes.skipped();
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped
-                .iter()
-                .map(|(name, reason)| format!("{name}.tmTheme: {reason}"))
-                .collect();
-            ui.label(
-                egui::RichText::new(format!("{} theme file(s) not loaded", skipped.len()))
-                    .text_style(egui::TextStyle::Button)
-                    .weak(),
-            )
-            .on_hover_text(names.join("\n"));
-        }
-        let folder_btn = ui
-            .add(egui::Button::new("Open Themes Folder"))
-            .on_hover_text("Put .tmTheme files here; they show up the next time this menu opens");
-        #[cfg(feature = "mcp")]
-        self.mcp_bridge
-            .register_widget("Menu: Open Themes Folder", "button", &folder_btn, None);
-        if folder_btn.clicked() {
-            ui.close();
-            match code_theme::themes_dir() {
-                Some(dir) => match std::fs::create_dir_all(&dir) {
-                    Ok(()) => {
-                        self.launch_in_background(dir, ui.ctx(), "in the file manager", |path| {
-                            vec![desktop_launch::default_app_launch(
-                                path,
-                                desktop_launch::DesktopPlatform::current(),
-                            )]
-                        })
-                    }
-                    Err(error) => {
-                        let _ = self
-                            .launch_errors
-                            .0
-                            .send(format!("Unable to create {}: {error}", dir.display()));
-                    }
-                },
-                None => {
-                    let _ = self
-                        .launch_errors
-                        .0
-                        .send("No folder for themes: the home folder is unknown".to_owned());
-                }
-            }
-        }
-    }
-
     fn open_in_editor(&self, path: PathBuf, ctx: &egui::Context) {
         self.launch_in_background(path, ctx, "in an editor", |path| {
             let platform = desktop_launch::DesktopPlatform::current();
@@ -12142,7 +12046,7 @@ impl MarkdownApp {
                 }
                 let always = ui
                     .small_button("Always load")
-                    .on_hover_text("View → Remote Images → Load automatically");
+                    .on_hover_text("Settings (Ctrl+,) → General → Load automatically");
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge.register_widget(
                     "Remote Images: Always Load",
@@ -13402,74 +13306,7 @@ impl MarkdownApp {
         None
     }
 
-    fn render_color_settings(&mut self, ctx: &egui::Context) {
-        if !self.show_color_settings_dialog {
-            return;
-        }
-
-        let mut open = true;
-        // Set inside the window closure, applied after `.show()` returns —
-        // same one-shot-flag pattern the font/tab-close deferred actions use
-        // elsewhere in this file. Each row is independently resettable, so
-        // each gets its own flag.
-        let mut new_highlight_color: Option<Option<egui::Color32>> = None;
-        let mut new_link_color: Option<Option<egui::Color32>> = None;
-        let mut new_code_bg_color: Option<Option<egui::Color32>> = None;
-        let mut new_code_text_color: Option<Option<egui::Color32>> = None;
-
-        dialog(ctx, "Colors", 320.0, false, &mut open, |ui| {
-            // Read the currently *effective* colours (override or theme
-            // default — update() already applied Visuals for this frame)
-            // rather than re-deriving egui's own defaults by hand.
-            let highlight = ui.visuals().selection.bg_fill;
-            if let Some(change) = self.color_row(
-                ui,
-                "Highlight Color",
-                highlight,
-                self.highlight_color.is_some(),
-            ) {
-                new_highlight_color = Some(change);
-            }
-            let link = ui.visuals().hyperlink_color;
-            if let Some(change) = self.color_row(ui, "Link Color", link, self.link_color.is_some())
-            {
-                new_link_color = Some(change);
-            }
-
-            // Inline code (#389). The background may be made fully
-            // transparent with the picker's alpha.
-            let code_bg = ui.visuals().code_bg_color;
-            if let Some(change) =
-                self.color_row(ui, "Code Background", code_bg, self.code_bg_color.is_some())
-            {
-                new_code_bg_color = Some(change);
-            }
-            let code_text = self
-                .code_text_color
-                .unwrap_or_else(|| ui.visuals().text_color());
-            if let Some(change) =
-                self.color_row(ui, "Code Text", code_text, self.code_text_color.is_some())
-            {
-                new_code_text_color = Some(change);
-            }
-        });
-
-        self.show_color_settings_dialog = open;
-        if let Some(color) = new_highlight_color {
-            self.highlight_color = color;
-        }
-        if let Some(color) = new_link_color {
-            self.link_color = color;
-        }
-        if let Some(color) = new_code_bg_color {
-            self.code_bg_color = color;
-        }
-        if let Some(color) = new_code_text_color {
-            self.code_text_color = color;
-        }
-    }
-
-    /// One row of the Colors dialog: `label`, a colour button showing
+    /// One row of colours in the settings: `label`, a colour button showing
     /// `current` and a Reset button enabled while an override is set.
     /// Returns `Some(Some(colour))` for a pick, `Some(None)` for Reset.
     fn color_row(
@@ -13516,7 +13353,10 @@ impl MarkdownApp {
             if color_btn.changed() {
                 change = Some(Some(color));
             }
-            let reset_btn = ui.add_enabled(overridden, egui::Button::new("Reset"));
+            if !overridden {
+                return;
+            }
+            let reset_btn = ui.button("Reset");
             #[cfg(feature = "mcp")]
             self.mcp_bridge.register_widget(
                 &format!("Colors Dialog: {label} Reset"),
@@ -14191,177 +14031,6 @@ impl MarkdownApp {
         action
     }
 
-    fn render_font_settings(&mut self, ctx: &egui::Context) {
-        if !self.show_font_dialog {
-            return;
-        }
-        // The family list is only needed here, so scan on first open rather
-        // than at every startup (devlog 109).
-        self.font_families.request(spawn_font_family_scan);
-
-        let mut open = true;
-        // Set inside the window closure, applied after `.show()` returns —
-        // the list rows borrow `font_families.names` while the closure
-        // runs, so a picked name can't mutate `self` in place.
-        let mut new_selection: Option<Option<String>> = None;
-
-        // Single font dialog: preset, text size, and family picker in one
-        // place. Handlers only mutate state — the `last_applied_font_config`
-        // diff gate in update() rebuilds the font chains once per change.
-        dialog(ctx, "Fonts", 360.0, false, &mut open, |ui| {
-            // Markdown font presets. Missing preset faces degrade to the
-            // app's own fallback chain.
-            ui.label("Preset");
-            ui.horizontal_wrapped(|ui| {
-                for preset in FontPreset::ALL {
-                    let active = self.font_preset == preset;
-                    let preset_btn = ui
-                        .selectable_label(active, preset.label())
-                        .on_hover_text(preset.description());
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        &format!("Font Dialog: Preset: {}", preset.label()),
-                        "button",
-                        &preset_btn,
-                        Some(if active { "selected" } else { "" }),
-                    );
-                    if preset_btn.clicked() && !active {
-                        self.font_preset = preset;
-                    }
-                }
-            });
-            if self.selected_font_family.is_some() {
-                ui.small(
-                    "A picked family leads the body chain; presets still \
-                         set the code font and line heights.",
-                );
-            }
-
-            // Shared text-size classes: one scale for every preset.
-            ui.add_space(2.0);
-            ui.label("Text Size");
-            ui.horizontal_wrapped(|ui| {
-                for size in TextSizeClass::ALL {
-                    let active = self.text_size_class == size;
-                    let size_btn = ui
-                        .selectable_label(active, size.label())
-                        .on_hover_text("Base text size; headings and code scale with it");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        &format!("Font Dialog: Size: {}", size.label()),
-                        "button",
-                        &size_btn,
-                        Some(if active { "selected" } else { "" }),
-                    );
-                    if size_btn.clicked() && !active {
-                        self.text_size_class = size;
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.separator();
-            ui.label("Family");
-
-            ui.horizontal(|ui| {
-                ui.label("Search:");
-                let filter_edit = outlined_field(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.font_filter).desired_width(f32::INFINITY),
-                )
-                .accessible_name("Search fonts");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge.register_widget(
-                    "Font Dialog: Search",
-                    "textbox",
-                    &filter_edit,
-                    None,
-                );
-                #[cfg(not(feature = "mcp"))]
-                let _ = filter_edit;
-            });
-
-            // One canonical name per body-capable family, scanned once in
-            // the background when the dialog first opens. While the scan is
-            // running, only "System Default" is offered.
-            if self.font_families.scanning() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Scanning installed fonts…");
-                });
-            }
-
-            // Only the empty-filter (common) case avoids allocating: it
-            // reuses `font_families.names` directly. A non-empty
-            // filter needs one Vec<usize> of matching indices, built from
-            // the precomputed lowercase names (no per-name allocation).
-            let filter = self.font_filter.to_ascii_lowercase();
-            let filtered_indices: Option<Vec<usize>> = if filter.is_empty() {
-                None
-            } else {
-                Some(
-                    self.font_families
-                        .names_lower
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, lower)| lower.contains(&filter))
-                        .map(|(i, _)| i)
-                        .collect(),
-                )
-            };
-            let match_count = filtered_indices
-                .as_ref()
-                .map_or(self.font_families.names.len(), Vec::len);
-
-            let row_height = ui.spacing().interact_size.y;
-            // auto_shrink_x = false: egui's default (TRUE) shrinks the
-            // area to its widest row, which paints the floating scrollbar
-            // mid-dialog instead of at the window's right edge.
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height(300.0)
-                .show_rows(
-                    ui,
-                    row_height,
-                    match_count + 1, // + 1 for the pinned "System Default" row
-                    |ui, rows| {
-                        for row in rows {
-                            if row == 0 {
-                                let default_selected = self.selected_font_family.is_none();
-                                let default_btn =
-                                    ui.selectable_label(default_selected, "System Default");
-                                #[cfg(feature = "mcp")]
-                                self.mcp_bridge.register_widget(
-                                    "Font Dialog: System Default",
-                                    "button",
-                                    &default_btn,
-                                    Some(if default_selected { "selected" } else { "" }),
-                                );
-                                if default_btn.clicked() {
-                                    new_selection = Some(None);
-                                }
-                                continue;
-                            }
-                            let font_index = filtered_indices
-                                .as_ref()
-                                .map_or(row - 1, |indices| indices[row - 1]);
-                            let name = &self.font_families.names[font_index];
-                            let is_selected =
-                                self.selected_font_family.as_deref() == Some(name.as_str());
-                            if ui.selectable_label(is_selected, name).clicked() {
-                                new_selection = Some(Some(name.clone()));
-                            }
-                        }
-                    },
-                );
-        });
-
-        self.show_font_dialog = open;
-        if let Some(choice) = new_selection {
-            self.selected_font_family = choice;
-        }
-    }
-
     fn render_lightbox(&mut self, ctx: &egui::Context) {
         let Some(lightbox) = &mut self.lightbox else {
             return;
@@ -14869,19 +14538,65 @@ fn dialog(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let window = ctx.content_rect();
+    let place = egui::pos2(window.center().x, (window.height() * 0.12).min(80.0));
+    let (pivot, fixed) = (egui::Align2::CENTER_TOP, false);
+    dialog_at(
+        ctx,
+        title,
+        width,
+        modal,
+        open,
+        (place, pivot, fixed),
+        add_contents,
+    );
+}
+
+/// A dialog at the right edge of the window, or in the middle of one too
+/// narrow for text beside it. It does not move: its pages differ in height,
+/// and their buttons should stay under the pointer.
+fn side_dialog(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let window = ctx.content_rect();
+    let place = if window.width() < 800.0 {
+        let place = egui::pos2(window.center().x, 44.0);
+        (place, egui::Align2::CENTER_TOP, true)
+    } else {
+        let place = egui::pos2(window.right() - 8.0, 44.0);
+        (place, egui::Align2::RIGHT_TOP, true)
+    };
+    dialog_at(ctx, title, width, false, open, place, add_contents);
+}
+
+fn dialog_at(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    modal: bool,
+    open: &mut bool,
+    (place, pivot, fixed): (egui::Pos2, egui::Align2, bool),
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let window = ctx.content_rect();
     let size = window.size();
     let size_id = egui::Id::unique(("dialog", title));
     let known = ctx.data(|data| data.get_temp::<egui::Vec2>(size_id));
     ctx.data_mut(|data| data.insert_temp(size_id, size));
-    let place = egui::pos2(window.center().x, (size.y * 0.12).min(80.0));
     let mut dialog = egui::Window::new(title)
         .title_bar(false)
         .resizable(false)
-        .pivot(egui::Align2::CENTER_TOP)
+        .pivot(pivot)
         .default_pos(place);
+    if fixed {
+        dialog = dialog.fixed_pos(place);
+    }
     // Back to the middle when the window gets another size: it would lie at
     // the side of a larger one, or outside a smaller one.
-    if known.is_some_and(|known| known != size) {
+    if !fixed && known.is_some_and(|known| known != size) {
         dialog = dialog.current_pos(place);
     }
     dialog.show(ctx, |ui| {
@@ -15367,6 +15082,7 @@ impl eframe::App for MarkdownApp {
         // (devlog 244).
         let mut toggle_review = false;
         let mut toggle_reading = false;
+        let mut toggle_settings = false;
         let mut review_action: Option<review::ReviewAction> = None;
         // Ctrl+M comments on the selection, Ctrl+Shift+M shows the list
         // (devlog 245). Esc ends the comment being written before anything
@@ -15520,6 +15236,9 @@ impl eframe::App for MarkdownApp {
                         open_dialog = true;
                     }
                     return;
+                }
+                if chord(egui::Key::Comma, |m| m.ctrl) {
+                    toggle_settings = true;
                 }
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
@@ -15851,6 +15570,9 @@ impl eframe::App for MarkdownApp {
         }
         if toggle_full_width {
             self.page_width = self.page_width.next();
+        }
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
         }
         if toggle_reading {
             self.toggle_reading(ctx);
@@ -16513,49 +16235,30 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
-                    let tab_bar_text = menu_check(ui, self.show_tab_bar, "Show Tab Bar");
-                    let tab_bar_btn = ui.add(egui::Button::new(tab_bar_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Show Tab Bar",
-                        "button",
-                        &tab_bar_btn,
-                        Some(if self.show_tab_bar { "on" } else { "off" }),
-                    );
-                    if tab_bar_btn.clicked() {
-                        self.show_tab_bar = !self.show_tab_bar;
+                    let reading = menu_check(ui, self.reading, "Reading Mode");
+                    if ui
+                        .add(egui::Button::new(reading).shortcut_text("F9"))
+                        .on_hover_text("Only the page, without bars and panels")
+                        .clicked()
+                    {
+                        self.toggle_reading(ui.ctx());
                         ui.close();
                     }
 
-                                        if cfg!(unix) {
-                        let text = menu_check(ui, self.one_window, "Open Files in This Window");
-                        let hover = "A file opened in the file manager or the terminal gets a tab here";
-                        if ui.button(text).on_hover_text(hover).clicked() {
-                            self.one_window = !self.one_window;
-                            ui.close();
-                        }
-                    }
-
-                    let line_numbers_text = menu_check(ui, self.code_line_numbers, "Code Line Numbers");
-                    let line_numbers_btn = ui.add(egui::Button::new(line_numbers_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Code Line Numbers",
-                        "button",
-                        &line_numbers_btn,
-                        Some(if self.code_line_numbers { "on" } else { "off" }),
-                    );
-                    if line_numbers_btn.clicked() {
-                        self.code_line_numbers = !self.code_line_numbers;
-                        ui.close();
-                    }
-
-                    // Code colours per light and dark mode (devlog 197).
-                    ui.menu_button(menu_check(ui, false, "Code Theme"), |ui| {
+                    ui.menu_button(menu_check(ui, false, "Page Width"), |ui| {
                         menu_rows(ui);
-                        self.code_themes.menu_shown();
-                        self.render_code_theme_menu(ui);
+                        for width in PageWidth::ALL {
+                            let text = menu_check(ui, self.page_width == width, width.label());
+                            if ui.button(text).clicked() {
+                                self.page_width = width;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.weak("Ctrl+Shift+W: the next one");
                     });
+
+                    ui.separator();
 
                     // Edit Mode and Split Editor (devlog 213): each is
                     // checked in its own mode and toggles it on or off.
@@ -16603,91 +16306,6 @@ impl eframe::App for MarkdownApp {
                         self.edit_top_block();
                         ui.close();
                     }
-                    let click_to_edit_text = menu_check(ui, self.click_to_edit, "Click to Edit");
-                    let click_to_edit_btn = ui
-                        .add(egui::Button::new(click_to_edit_text))
-                        .on_hover_text("Click a block in the preview to change it there");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Click to Edit",
-                        "button",
-                        &click_to_edit_btn,
-                        Some(if self.click_to_edit { "on" } else { "off" }),
-                    );
-                    if click_to_edit_btn.clicked() {
-                        self.click_to_edit = !self.click_to_edit;
-                        ui.close();
-                    }
-
-                                        let reading = menu_check(ui, self.reading, "Reading Mode");
-                    if ui
-                        .add(egui::Button::new(reading).shortcut_text("F9"))
-                        .on_hover_text("Only the page, without bars and panels")
-                        .clicked()
-                    {
-                        self.toggle_reading(ui.ctx());
-                        ui.close();
-                    }
-
-                    ui.menu_button(menu_check(ui, false, "Page Width"), |ui| {
-                        menu_rows(ui);
-                        for width in PageWidth::ALL {
-                            let text = menu_check(ui, self.page_width == width, width.label());
-                            if ui.button(text).clicked() {
-                                self.page_width = width;
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.weak("Ctrl+Shift+W: the next one");
-                    });
-
-                    let highlight_btn = ui.add(egui::Button::new(menu_check(ui, false, "Colors…")));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Colors",
-                        "button",
-                        &highlight_btn,
-                        None,
-                    );
-                    if highlight_btn.clicked() {
-                        self.show_color_settings_dialog = true;
-                        ui.close();
-                    }
-
-                    // Single font entry point: opens the Fonts dialog, which
-                    // holds the preset, the text size, and the family picker.
-                    let fonts_btn = ui.add(egui::Button::new(menu_check(ui, false, "Fonts…")));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Fonts",
-                        "button",
-                        &fonts_btn,
-                        self.selected_font_family.as_deref(),
-                    );
-                    if fonts_btn.clicked() {
-                        self.show_font_dialog = true;
-                        ui.close();
-                    }
-
-                    let smooth_text_text = menu_check(ui, self.smooth_text_rendering, "Smooth Text Rendering");
-                    let smooth_text_btn = ui.add(egui::Button::new(smooth_text_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Smooth Text Rendering",
-                        "button",
-                        &smooth_text_btn,
-                        Some(if self.smooth_text_rendering {
-                            "on"
-                        } else {
-                            "off"
-                        }),
-                    );
-                    if smooth_text_btn.clicked() {
-                        self.smooth_text_rendering = !self.smooth_text_rendering;
-                        ui.close();
-                    }
-
                     ui.separator();
 
                     let zoom_in_btn = ui.add(egui::Button::new(menu_check(ui, false, "Zoom In")).shortcut_text("Ctrl++"));
@@ -16730,54 +16348,14 @@ impl eframe::App for MarkdownApp {
                     }
 
                     ui.separator();
-                    // Distinct from zoom: zoom scales the whole UI, leaving
-                    // formulas and prose in the same ratio. This changes only
-                    // the formulas, relative to the text around them.
-                    ui.menu_button(menu_check(ui, false, "Formula Size"), |ui| {
-                        menu_rows(ui);
-                        for (label, scale) in [
-                            ("100%", 1.0f32),
-                            ("110%", 1.1),
-                            ("125%", 1.25),
-                            ("150%", 1.5),
-                        ] {
-                            let selected = (self.math_scale - scale).abs() < 0.001;
-                            let text = menu_check(ui, selected, label);
-                            let btn = ui.add(egui::Button::new(text));
-                            #[cfg(feature = "mcp")]
-                            self.mcp_bridge.register_widget(
-                                &format!("Menu: View → Formula Size → {label}"),
-                                "button",
-                                &btn,
-                                Some(if selected { "selected" } else { "unselected" }),
-                            );
-                            if btn.clicked() {
-                                self.math_scale = scale;
-                                ui.close();
-                            }
-                        }
-                    });
-                    // Images with an http(s) URI are the only thing a
-                    // document can make md-viewer fetch (#289).
-                    ui.menu_button(menu_check(ui, false, "Remote Images"), |ui| {
-                        menu_rows(ui);
-                        for policy in RemoteImages::ALL {
-                            let selected = self.remote_images == policy;
-                            let text = menu_check(ui, selected, policy.label());
-                            let btn = ui.add(egui::Button::new(text));
-                            #[cfg(feature = "mcp")]
-                            self.mcp_bridge.register_widget(
-                                &format!("Menu: View → Remote Images → {}", policy.label()),
-                                "button",
-                                &btn,
-                                Some(if selected { "selected" } else { "unselected" }),
-                            );
-                            if btn.clicked() {
-                                self.remote_images = policy;
-                                ui.close();
-                            }
-                        }
-                    });
+                    let settings = menu_check(ui, self.settings_open, "Settings…");
+                    if ui
+                        .add(egui::Button::new(settings).shortcut_text("Ctrl+,"))
+                        .clicked()
+                    {
+                        self.settings_open = true;
+                        ui.close();
+                    }
                 });
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
@@ -17266,9 +16844,8 @@ impl eframe::App for MarkdownApp {
         self.render_unsaved_prompt(ctx);
 
         // Highlight color picker window
-        self.render_color_settings(ctx);
+        self.render_settings(ctx);
         // Document font picker window
-        self.render_font_settings(ctx);
         // Quick-open palette (Ctrl+P)
         if let Some(action) = self.render_quick_open(ctx) {
             self.apply_quick_open(action);
@@ -27509,18 +27086,13 @@ mod tests {
     }
 
     #[test]
-    fn esc_closes_the_fonts_and_the_colors_dialog() {
+    fn esc_closes_the_settings_and_ctrl_comma_opens_them() {
         use egui::{Key, Modifiers};
         let (ctx, mut app, _) = editing_app("esc-dialogs", "Text\n");
-        app.show_font_dialog = true;
-        app_frame(&ctx, &mut app, vec![]);
-        assert!(app.show_font_dialog);
+        app_frame(&ctx, &mut app, press(Key::Comma, Modifiers::CTRL));
+        assert!(app.settings_open);
         app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
-        assert!(!app.show_font_dialog);
-        app.show_color_settings_dialog = true;
-        app_frame(&ctx, &mut app, vec![]);
-        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
-        assert!(!app.show_color_settings_dialog);
+        assert!(!app.settings_open);
     }
 
     #[test]

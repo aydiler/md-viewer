@@ -1,6 +1,6 @@
 //! Code block colour themes (devlog 197): syntect's bundled themes and the
 //! `.tmTheme` files in md-viewer's themes folder, chosen per light and dark
-//! mode under View → Code Theme.
+//! mode under Settings → Code.
 //!
 //! The folder is read on a `code-theme-scan` thread, at startup and each time
 //! the menu opens; each file is parsed there once, and a tab's cache gets a

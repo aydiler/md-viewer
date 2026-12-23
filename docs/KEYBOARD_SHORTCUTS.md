@@ -45,7 +45,7 @@ Click a checkbox in the preview to tick it. In Preview the file is saved at once
 
 ## Editing in the Preview
 
-Click a paragraph, heading, list or other block to edit its Markdown where it stands (View → Click to Edit turns this off). The keys above work there too.
+Click a paragraph, heading, list or other block to edit its Markdown where it stands (Settings → General turns this off). The keys above work there too.
 
 | Shortcut | Action |
 |----------|--------|
@@ -139,6 +139,7 @@ The find bar also has on-screen `↑` and `↓` buttons next to the match count 
 | Ctrl+Shift+O | Toggle outline sidebar |
 | Ctrl+Shift+W | Page width: Normal, Wide, Full |
 | F9 | Reading mode: only the page (F9 or Esc to leave) |
+| Ctrl+, | Settings |
 | Ctrl++ / Ctrl+= | Zoom in |
 | Ctrl+- | Zoom out |
 | Ctrl+0 | Reset zoom to 100% |

@@ -20,7 +20,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Tables that fill the pane** - Columns stretch proportionally to the available width and re-fit whenever the window, the Page Width setting or a sidebar changes size; cell text wraps instead of clipping, and you can drag the dividers to override
 - **HTML Tables** - Rendered as formatted grids with proper cell padding
 - **YAML Frontmatter** - A leading `---` block renders as a key/value table instead of raw text
-- **Images & SVG** - Embedded and remote image support (PNG, JPEG, GIF, SVG, HTTP URLs); remote images can be set to ask first or be blocked (View → Remote Images)
+- **Images & SVG** - Embedded and remote image support (PNG, JPEG, GIF, SVG, HTTP URLs); remote images can be set to ask first or be blocked (Settings → General)
 - **Right-to-Left Text** - Paragraphs, headings, list items and table cells in Arabic, Hebrew and other right-to-left scripts are right-aligned, and lines that mix directions read in the correct order (not in `cargo install` builds; see [Cargo](#cargo-cratesio--slower-builds-from-source))
 - **Unicode Support** - Installed system fonts are picked per script for CJK and other non-Latin text; a monochrome emoji font is bundled and a color one is used when installed
 - **Viewport Rendering** - Only the visible part of a long document is painted each frame
@@ -69,19 +69,19 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
 - **Page Width** - Normal (a centred reading column), Wide for large screens, or Full; Ctrl+Shift+W goes through them, and prose and tables follow together
 - **Reading Mode** - F9 hides everything but the page; F9 or Esc brings it back
-- **Formula Size** - Scale rendered math from 100% to 150% (View → Formula Size), independent of UI zoom
-- **Tab Bar** - Hide it with View → Show Tab Bar; it comes back while a tab is in Edit mode
+- **Formula Size** - Scale rendered math from 100% to 150% (Settings → Text), independent of UI zoom
+- **Tab Bar** - Hide it in Settings → General; it comes back while a tab is in Edit mode
 - **Keyboard Scrolling** - Scroll documents with ↑/↓ by line or Page Up/Page Down by page when the find bar is closed
 - **Live Reload** - Auto-refresh on file changes (enabled by default); the text you are reading stays in place, the view follows text appended at the end, and a bar marks what changed; F7 goes to the next change (the count beside LIVE and dots in the outline show where they are), and a dot marks the tabs that changed in the background
 - **Review Changes** - See the old and new text of everything an AI agent or another program changed (F8), and keep each change or put the old text back
 - **Comments for Your AI** - Select text, press Ctrl+M and write what should change; Copy for AI puts all comments on the clipboard as one message (Ctrl+Shift+M shows the list)
 - **AI Memory** - The instructions and notes an AI reads for the open folder (`CLAUDE.md`, `AGENTS.md`, rules, Claude's own notes …), gathered below the file explorer to read and correct (Navigate → AI Memory)
 - **Send to AI** (trial) - Send your comments to a running Claude Code session and read its answers at each comment. Set up once with `claude mcp add md-viewer -- md-viewer --agent-link`, then tell Claude Code "read my comments"
-- **Custom Colors** - Customize highlight and link text colors (View → Colors…)
+- **Custom Colors** - Customize highlight and link text colors (Settings → Appearance)
 - **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
-- **Smooth Text Rendering** - Optional toggle (View → Smooth Text Rendering) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels
+- **Smooth Text Rendering** - Optional toggle (Settings → Text) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels
 
-*Page Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker all live in the View menu*
+*Page Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker are all in the settings (Ctrl+,)*
 
 ![The View menu](screenshots/view-menu.png)
 
@@ -98,7 +98,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 | ![Paper, light](screenshots/look-paper.png) | ![Forest, dark](screenshots/look-forest.png) |
 
 ### Editing
-- **Edit in the Preview** - Click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes. View → Click to Edit turns it off
+- **Edit in the Preview** - Click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes. Settings → General → Click to edit turns it off
 - **Edit Mode** - The whole file as text (Ctrl+E), with headings, bold, links and code shown as such; save with Ctrl+S
 - **Split Mode** - The editor beside the live preview, scrolling together (Ctrl+Alt+E); drag the divider to give one more room
 - **Quick Formatting** - Ctrl+B, Ctrl+I, Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of blocks
@@ -156,6 +156,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 | Ctrl+D | Toggle dark/light mode |
 | Ctrl+Shift+W | Page width: Normal, Wide, Full |
 | F9 | Reading mode |
+| Ctrl+, | Settings |
 | Ctrl+Shift+E | Toggle file explorer |
 | Ctrl+Shift+O | Toggle outline sidebar |
 | Ctrl++ / Ctrl+= | Zoom in |

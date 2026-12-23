@@ -33,7 +33,7 @@ pub struct ExportInput {
     /// The file each `[[wikilink]]` resolved to, keyed by its destination
     /// (`Tab::wikilink_paths`).
     pub wikilinks: HashMap<String, PathBuf>,
-    /// The code themes chosen under View → Code Theme (devlog 201); `None`
+    /// The code themes chosen under Settings → Code (devlog 201); `None`
     /// writes the default ones.
     pub code_colours: Option<CodeColours>,
 }
