@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -43,6 +43,7 @@ mod heading_slug;
 mod icons;
 mod link_preview;
 mod md_edit;
+mod one_window;
 mod print_pdf;
 mod reload_diff;
 mod review;
@@ -52,6 +53,22 @@ mod theme;
 #[cfg(test)]
 mod ui_check;
 mod url_fetch;
+#[cfg(target_os = "linux")]
+mod wayland_raise;
+#[cfg(not(target_os = "linux"))]
+mod wayland_raise {
+    pub(crate) struct Raise;
+
+    impl Raise {
+        pub(crate) fn new<W>(_: &W) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn with_token(&self, _: &str) -> Result<(), std::fmt::Error> {
+            Ok(())
+        }
+    }
+}
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
     FontScope, TextSizeClass,
@@ -1123,6 +1140,11 @@ fn tab_bar_visible(show_tab_bar: bool, active_tab_editing: bool) -> bool {
 /// Persisted state saved between sessions
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedState {
+    /// Files opened from outside go to the open window (devlog 249); `None`
+    /// in older state means yes.
+    #[serde(default)]
+    one_window: Option<bool>,
+
     dark_mode: Option<bool>,
     follow_system_theme: Option<bool>,
     zoom_level: Option<f32>,
@@ -7679,6 +7701,8 @@ fn any_header_has_children(headers: &[Header]) -> bool {
     false
 }
 
+use wayland_raise::Raise;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -7694,8 +7718,14 @@ struct Args {
     /// Relative links and images in Markdown read from standard input resolve
     /// against the current directory; in a web document, against its address.
     /// GitHub file pages and gists are read from their raw text.
+    /// More files open in tabs beside the first. Files and web addresses go to
+    /// the window that is open already, if there is one.
     #[arg(value_name = "PATH")]
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
+
+    /// Open a window of its own, even if one is open already
+    #[arg(long)]
+    new_window: bool,
 
     /// Disable live reload (watching is enabled by default)
     #[arg(long)]
@@ -7703,7 +7733,7 @@ struct Args {
 
     /// Serve a Claude Code session on standard input and output, so comments
     /// can be sent to it (an MCP server; no window opens)
-    #[arg(long, conflicts_with = "file")]
+    #[arg(long, conflicts_with = "files")]
     agent_link: bool,
 
     /// Keep the GUI process attached to the terminal for debugging/logs
@@ -7713,6 +7743,37 @@ struct Args {
     /// Internal marker used by the detached child process to avoid respawn loops
     #[arg(long, hide = true)]
     no_detach: bool,
+}
+
+impl Args {
+    fn file(&self) -> Option<&Path> {
+        self.files.first().map(PathBuf::as_path)
+    }
+
+    /// What the window that is open already can take over: files that exist
+    /// and web addresses, unless this start asks for something of its own.
+    fn for_open_window(&self) -> Option<one_window::Request> {
+        if self.new_window || self.no_watch || self.foreground || self.no_detach {
+            return None;
+        }
+        let open: Option<Vec<String>> = self
+            .files
+            .iter()
+            .map(|path| match path.to_str() {
+                Some(url) if url_fetch::is_web_url(url) => Some(url.trim().to_owned()),
+                _ if path.is_file() => {
+                    let path = std::path::absolute(path).ok()?;
+                    path.to_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+        Some(one_window::Request {
+            open: open.filter(|open| !open.is_empty())?,
+            token: token.filter(|token| !token.is_empty()),
+        })
+    }
 }
 
 /// File → Open URL…'s dialog (devlog 212).
@@ -7934,12 +7995,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if args
+        .for_open_window()
+        .is_some_and(|request| one_window::hand_over(&request))
+    {
+        return Ok(());
+    }
+
     // `-` reads the whole document while still attached to the terminal: a
     // detached child must not read a terminal the shell has taken back, and
     // a read error still reaches the user. The child is handed the text.
     let stdin_markdown = args
-        .file
-        .as_deref()
+        .file()
         .is_some_and(is_stdin_arg)
         .then(read_stdin_markdown);
 
@@ -7980,13 +8047,21 @@ fn run_native_once(args: &Args, stdin_markdown: Option<String>) -> eframe::Resul
         ..Default::default()
     };
 
-    let target = startup_target(args.file.as_deref(), stdin_markdown);
+    let target = startup_target(args.file(), stdin_markdown);
+    let others = args.files.get(1..).unwrap_or_default().to_vec();
     let watch = !args.no_watch;
 
     eframe::run_native(
         "md-viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(MarkdownApp::new(cc, target, watch)))),
+        Box::new(move |cc| {
+            let mut app = MarkdownApp::new(cc, target, watch);
+            app.raise = Raise::new(cc).map(|raise| Arc::new(Mutex::new(Some(raise))));
+            for path in others {
+                app.open_from_outside(&path.to_string_lossy(), &cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -8379,6 +8454,12 @@ struct MarkdownApp {
     last_applied_dark_mode: Option<bool>,
     // Last zoom level handed to set_zoom_factor; skips redundant writes
     last_applied_zoom_level: Option<f32>,
+    /// View → Open Files in This Window (devlog 249).
+    one_window: bool,
+    /// Listens for them while that is on.
+    other_starts: Option<one_window::OneWindow>,
+    /// Shared with the thread that listens; empty once the window closes.
+    raise: Option<Arc<Mutex<Option<Raise>>>>,
     /// The zoom the wheel asked for, before `stepped_zoom`.
     wheel_zoom: f32,
     last_window_title: String,
@@ -8762,6 +8843,9 @@ impl MarkdownApp {
             egui_ctx: cc.egui_ctx.clone(),
             last_applied_dark_mode: None,
             last_applied_zoom_level: None,
+            one_window: persisted.one_window.unwrap_or(true),
+            other_starts: None,
+            raise: None,
             wheel_zoom: zoom_level,
             last_window_title: String::new(),
             selftest_frames: 0,
@@ -9248,6 +9332,46 @@ impl MarkdownApp {
 
     /// Open the web documents read since the last frame, and report those
     /// that could not be: the tab clicked in keeps its document then.
+    /// Open what a second start handed over, and come to the front.
+    fn poll_other_starts(&mut self, ctx: &egui::Context) {
+        if !self.one_window {
+            self.other_starts = None;
+            return;
+        }
+        if self.other_starts.is_none() && !cfg!(test) {
+            let raise = self.raise.clone();
+            self.other_starts = one_window::OneWindow::new(ctx, move |token| {
+                let raise = raise.as_ref().and_then(|raise| raise.lock().ok());
+                if let Some(raise) = raise.as_ref().and_then(|raise| raise.as_ref()) {
+                    if let Err(error) = raise.with_token(token) {
+                        log::warn!("The window stays where it is: {error}");
+                    }
+                }
+            });
+        }
+        while let Some(request) = self.other_starts.as_ref().and_then(|starts| starts.poll()) {
+            for target in &request.open {
+                self.open_from_outside(target, ctx);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if request.token.is_none() {
+                // Where the desktop does not let it come to the front.
+                let kind = egui::UserAttentionType::Informational;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+            }
+        }
+    }
+
+    /// A file or web address given to a start of the program, in a new tab.
+    fn open_from_outside(&mut self, target: &str, ctx: &egui::Context) {
+        if url_fetch::is_web_url(target) {
+            let request = url_fetch::FetchRequest::new(target, url_fetch::FetchTarget::NewTab);
+            self.start_url_fetch(request, ctx);
+        } else {
+            self.open_in_new_tab(PathBuf::from(target));
+        }
+    }
+
     fn poll_url_fetches(&mut self, ctx: &egui::Context) {
         for done in self.url_fetches.poll() {
             let markdown = match done.result {
@@ -14753,6 +14877,14 @@ fn reload_tabs_showing(
 }
 
 impl eframe::App for MarkdownApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.other_starts = None;
+        // Its surface goes with the window.
+        if let Some(mut raise) = self.raise.as_ref().and_then(|raise| raise.lock().ok()) {
+            *raise = None;
+        }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(feature = "mcp")]
         {
@@ -14831,6 +14963,7 @@ impl eframe::App for MarkdownApp {
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
+            one_window: Some(self.one_window),
             click_to_edit: Some(self.click_to_edit),
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
@@ -14926,6 +15059,7 @@ impl eframe::App for MarkdownApp {
 
         // Web documents read in the background (devlog 212).
         self.poll_url_fetches(ctx);
+        self.poll_other_starts(ctx);
 
         // Poll for an export (devlogs 181, 196).
         if let Some((kind, rx)) = &self.export_rx {
@@ -16240,6 +16374,15 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
 
+                                        if cfg!(unix) {
+                        let text = menu_check(ui, self.one_window, "Open Files in This Window");
+                        let hover = "A file opened in the file manager or the terminal gets a tab here";
+                        if ui.button(text).on_hover_text(hover).clicked() {
+                            self.one_window = !self.one_window;
+                            ui.close();
+                        }
+                    }
+
                     let line_numbers_text = menu_check(ui, self.code_line_numbers, "Code Line Numbers");
                     let line_numbers_btn = ui.add(egui::Button::new(line_numbers_text));
                     #[cfg(feature = "mcp")]
@@ -17493,7 +17636,7 @@ mod tests {
         use clap::CommandFactory;
 
         let help = Args::command().render_long_help().to_string();
-        assert!(help.contains("[PATH]"), "{help}");
+        assert!(help.contains("[PATH]..."), "{help}");
         assert!(help.contains("folder"), "{help}");
         assert!(
             help.contains("`-` to read Markdown from standard input"),
@@ -17509,8 +17652,8 @@ mod tests {
             vec!["md-viewer", "--", "-"],
         ] {
             let args = Args::try_parse_from(&argv).unwrap();
-            assert_eq!(args.file.as_deref(), Some(Path::new("-")), "{argv:?}");
-            assert!(is_stdin_arg(args.file.as_deref().unwrap()));
+            assert_eq!(args.file(), Some(Path::new("-")), "{argv:?}");
+            assert!(is_stdin_arg(args.file().unwrap()));
             // Piped stdin with stdout on the terminal is a terminal launch.
             assert!(should_detach(&args, true), "{argv:?}");
         }
@@ -17523,7 +17666,7 @@ mod tests {
         let child =
             Args::try_parse_from(std::iter::once(OsString::from("md-viewer")).chain(child_args))
                 .unwrap();
-        assert_eq!(child.file.as_deref(), Some(Path::new("-")));
+        assert_eq!(child.file(), Some(Path::new("-")));
         assert!(!should_detach(&child, true));
     }
 

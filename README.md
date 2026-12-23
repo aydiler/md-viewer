@@ -270,6 +270,12 @@ md-viewer --foreground README.md
 # Disable live reload
 md-viewer README.md --no-watch
 
+# Open several files; they go to the window that is open already, if any
+md-viewer notes.md plan.md
+
+# Open a window of its own
+md-viewer --new-window notes.md
+
 # Open a folder in the file explorer, with its README if it has one
 md-viewer docs/
 

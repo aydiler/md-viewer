@@ -142,13 +142,13 @@ if [ "$OS" = "Linux" ]; then
 [Desktop Entry]
 Name=Markdown Viewer
 Comment=View markdown files with live reload
-Exec=md-viewer %f
+Exec=md-viewer %F
 Icon=text-markdown
 Terminal=false
 Type=Application
 Categories=Utility;TextEditor;Viewer;
 MimeType=text/markdown;text/x-markdown;
-StartupNotify=false
+StartupNotify=true
 StartupWMClass=md-viewer
 EOF
     command -v update-desktop-database >/dev/null 2>&1 \

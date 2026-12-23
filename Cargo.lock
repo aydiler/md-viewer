@@ -3489,6 +3489,7 @@ dependencies = [
  "notify-debouncer-mini",
  "percent-encoding",
  "pulldown-cmark 0.13.4",
+ "raw-window-handle",
  "regex",
  "rfd",
  "serde",
@@ -3497,6 +3498,8 @@ dependencies = [
  "sys-locale",
  "ttf-parser",
  "url",
+ "wayland-client",
+ "wayland-protocols",
  "winit",
  "zbus",
 ]
