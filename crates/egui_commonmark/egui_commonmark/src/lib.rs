@@ -96,6 +96,7 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 pub use egui_commonmark_backend_extended::details;
 pub use egui_commonmark_backend_extended::elements::{set_task_fill, COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::html;
+pub use egui_commonmark_backend_extended::misc::paint_page_fades;
 #[cfg(feature = "better_syntax_highlighting")]
 pub use egui_commonmark_backend_extended::misc::{
     bundled_syntax_themes, parse_syntax_theme, SyntaxTheme,
@@ -402,6 +403,13 @@ impl<'f> CommonMarkViewer<'f> {
     /// else it moves left and then gets narrower. Only for `show_scrollable`.
     pub fn side_room(mut self, points: f32) -> Self {
         self.options.side_room = points;
+        self
+    }
+
+    /// Fade out at the top and bottom only in this range across the screen,
+    /// for a page narrower than the viewer. Only for `show_scrollable`.
+    pub fn fade_x(mut self, x: Option<egui::Rangef>) -> Self {
+        self.options.fade_x = x;
         self
     }
 

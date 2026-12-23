@@ -7548,7 +7548,12 @@ impl CommonMarkViewerInternal {
         let requested_offset = pending_scroll_offset;
         let mut anchor_target = None;
 
+        let fade = ui.spacing().scroll.fade;
+        if options.fade_x.is_some() {
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+        }
         let out = make_scroll_area(pending_scroll_offset).show_viewport(ui, |ui, viewport| {
+            ui.spacing_mut().scroll.fade = fade;
             // The cursor inside show_viewport is viewport-relative; adding
             // this offset recovers content-relative heading/search positions.
             cache.set_scroll_offset(viewport.min.y);
@@ -8161,6 +8166,10 @@ impl CommonMarkViewerInternal {
                 ui.set_height((target_abs - cursor_top).max(0.0));
             }
         });
+        if let Some(x) = options.fade_x {
+            ui.spacing_mut().scroll.fade = fade;
+            egui_commonmark_backend_extended::misc::paint_page_fades(ui, &out, &fade, x);
+        }
         // The absolutely positioned slice preserves the bootstrap content extent.
 
         // Scroll-overshoot clamp. The bound must be the extent the frame actually

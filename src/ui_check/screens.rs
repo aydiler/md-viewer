@@ -279,8 +279,9 @@ impl Bench {
             .top
             - tab.scroll_offset;
         let page = self.app.document_rect;
+        let column = self.app.text_column.expect("a document").x;
         self.click_at(
-            Pos2::new(page.left() + 75.0, page.top() + top + 10.0),
+            Pos2::new(column.min + 40.0, page.top() + top + 10.0),
             egui::PointerButton::Primary,
         );
         assert!(self.tab().edits_block(), "{text}");
@@ -306,6 +307,27 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.click("View");
         b.click("Page Width");
         b.spot("Wide");
+    }),
+    ("page dragged", false, |b| {
+        if b.size.x < 700.0 {
+            return;
+        }
+        let text = b.app.text_column.unwrap().x;
+        let page = b.app.document_rect;
+        let edge = Pos2::new(text.min - 32.0, page.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let to = edge + vec2(60.0, 0.0);
+        b.frame(vec![egui::Event::PointerMoved(edge)]);
+        b.frame(vec![button(edge, true)]);
+        b.frame(vec![egui::Event::PointerMoved(to)]);
+        b.settle();
+        let now = b.app.text_column.unwrap().x;
+        assert!(now.span() < text.span() - 20.0, "{text:?} {now:?}");
     }),
     ("preview end", false, |b| {
         b.press(Key::End, Modifiers::NONE);

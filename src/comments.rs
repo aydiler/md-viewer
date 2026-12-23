@@ -44,8 +44,8 @@ const BOX_WIDTH: f32 = 320.0;
 /// How wide notes beside the text are, where there is room.
 const NOTE_WIDTH: f32 = 300.0;
 const NARROWEST_NOTE: f32 = 230.0;
-/// Between the text and the notes; the bars at commented text stand in it.
-const NOTE_GAP: f32 = 30.0;
+/// Between the text and the notes: the page's margin and a little more.
+const NOTE_GAP: f32 = crate::CONTENT_SIDE_MARGIN as f32 + 14.0;
 /// The text gets no narrower than this for the notes.
 const NARROWEST_TEXT: f32 = 500.0;
 /// Right of the notes: the scrollbar's.
@@ -164,12 +164,24 @@ pub(crate) struct Beside {
 }
 
 impl Beside {
+    /// What notes this wide take of the pane, with the gap to the text.
+    pub(crate) fn taken(width: f32) -> f32 {
+        NOTE_GAP + width
+    }
+
+    /// Where the text ends.
+    pub(crate) fn text_right(&self) -> f32 {
+        self.x.min - NOTE_GAP
+    }
+
     /// The width of notes beside the text of a pane this wide, if there is
     /// room for them.
     fn width(pane: f32, page: PageWidth) -> Option<f32> {
         let free = pane - NOTE_EDGE - NOTE_GAP;
         let text = page.column().map_or(f32::INFINITY, |width| width as f32);
-        let width = (free - text).clamp(NARROWEST_NOTE, NOTE_WIDTH);
+        // As wide as fits beside text in the middle, so it moves least.
+        let beside = (pane - text) / 2.0 - NOTE_EDGE - NOTE_GAP;
+        let width = beside.clamp(NARROWEST_NOTE, NOTE_WIDTH);
         (free - width >= NARROWEST_TEXT).then_some(width)
     }
 
@@ -2045,7 +2057,7 @@ mod tests {
         assert_eq!((wide.room, wide.column), (0.0, 672.0));
         assert_eq!(wide.x.min, 10.0 + 464.0 + 672.0 + NOTE_GAP);
         // The column moves, then narrows.
-        for (width, column) in [(1100.0, 672.0), (900.0, 624.0)] {
+        for (width, column) in [(1100.0, 672.0), (900.0, 608.0)] {
             let note = Beside::width(width, PageWidth::Normal).unwrap();
             let beside = Beside::new(pane(width), PageWidth::Normal, note);
             assert_eq!((beside.column, beside.room), (column, note + NOTE_GAP));

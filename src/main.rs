@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui;
 use egui_commonmark_extended::{
-    header_position_key, set_task_fill, wikilink_destinations, wikilink_target, CommonMarkCache,
-    CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
+    header_position_key, paint_page_fades, set_task_fill, wikilink_destinations, wikilink_target,
+    CommonMarkCache, CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
 };
 use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
@@ -196,6 +196,10 @@ enum PageWidth {
     Wide,
     /// All the room there is.
     Full,
+    /// The text's width as the reader dragged it, saved as `page_column`: a
+    /// version that does not know this one could not read the settings.
+    #[serde(skip)]
+    Custom(u16),
 }
 
 impl PageWidth {
@@ -206,6 +210,7 @@ impl PageWidth {
             Self::Normal => "Normal",
             Self::Wide => "Wide",
             Self::Full => "Full",
+            Self::Custom(_) => "Your Own",
         }
     }
 
@@ -214,7 +219,23 @@ impl PageWidth {
             Self::Normal => Some(CONTENT_OPTIMAL_WIDTH as usize),
             Self::Wide => Some(CONTENT_OPTIMAL_WIDTH as usize * 5 / 4),
             Self::Full => None,
+            Self::Custom(width) => Some(usize::from(width)),
         }
+    }
+
+    /// The nearest of the named widths.
+    fn named(self) -> Self {
+        match self {
+            Self::Custom(width) if width > 756 => Self::Wide,
+            Self::Custom(_) => Self::Normal,
+            named => named,
+        }
+    }
+
+    fn restored(self, column: Option<u16>) -> Self {
+        column.map_or(self, |width| {
+            Self::Custom(width.clamp(NARROWEST_COLUMN as u16, 4000))
+        })
     }
 
     /// Split mode's panes are narrow enough to be used in full.
@@ -231,13 +252,69 @@ impl PageWidth {
         match self {
             Self::Normal => Self::Wide,
             Self::Wide => Self::Full,
-            Self::Full => Self::Normal,
+            Self::Full | Self::Custom(_) => Self::Normal,
         }
     }
 }
 
+/// How round the sheet's corners are.
+const SHEET_CORNER: f32 = 12.0;
+
 /// Between the sheet and the panels, in a look that has one.
 const SHEET_GAP: i8 = 8;
+
+/// The text is dragged no narrower than this.
+const NARROWEST_COLUMN: f32 = 360.0;
+
+/// Less room than this beside the page is part of it.
+const LEAST_PAGE_GAP: f32 = 24.0;
+
+/// Where a document's text is across the screen, for the page around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextColumn {
+    x: egui::Rangef,
+    /// The widest it could be.
+    room: f32,
+    /// Its right edge stays where it is, for the comments beside it.
+    pinned: bool,
+}
+
+impl TextColumn {
+    /// The page around the text, in the document area `area`.
+    fn page(&self, area: egui::Rangef) -> egui::Rangef {
+        let margin = f32::from(CONTENT_SIDE_MARGIN);
+        let (left, right) = (self.x.min - margin, self.x.max + margin);
+        egui::Rangef::new(
+            if left - area.min < LEAST_PAGE_GAP {
+                area.min
+            } else {
+                left
+            },
+            if area.max - right < LEAST_PAGE_GAP {
+                area.max
+            } else {
+                right
+            },
+        )
+    }
+
+    /// The width to give the text for a page edge dragged to `x`; both edges
+    /// move, unless the right one is pinned.
+    fn dragged(&self, x: f32) -> PageWidth {
+        let margin = f32::from(CONTENT_SIDE_MARGIN);
+        let width = if self.pinned {
+            self.x.max - x - margin
+        } else {
+            2.0 * ((x - self.x.center()).abs() - margin)
+        };
+        let sides = if self.pinned { 1.0 } else { 2.0 };
+        if width > self.room - sides * LEAST_PAGE_GAP {
+            PageWidth::Full
+        } else {
+            PageWidth::Custom(width.max(NARROWEST_COLUMN) as u16)
+        }
+    }
+}
 
 /// The document's left margin; a heading's fold toggle fits in it.
 const CONTENT_LEFT_MARGIN: i8 = 20;
@@ -1232,6 +1309,9 @@ struct PersistedState {
     /// What `page_width` was until devlog 250: full or not.
     full_width_content: Option<bool>,
     page_width: Option<PageWidth>,
+    /// The width the reader dragged the text to (devlog 259).
+    #[serde(default)]
+    page_column: Option<u16>,
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
     /// RGBA bytes (`Color32`'s canonical representation — see `Color32::r/g/b/a`
@@ -4431,6 +4511,7 @@ struct Tab {
     /// so an anchor still landing when either changes goes on under the new
     /// layout (`keep_preview_anchor`, devlog 231).
     preview_geometry: Option<(f32, f32)>,
+    preview_column: Option<f32>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -4756,6 +4837,7 @@ impl Tab {
 
             split_widths: None,
             preview_geometry: None,
+            preview_column: None,
             saved_content,
             save_flash: None,
             pending_edit_scroll: None,
@@ -5045,6 +5127,22 @@ impl Tab {
             self.cache.reset_scroll_anchor(self.id);
         }
         changed
+    }
+
+    /// Preview mode, before the preview's pass: the text is `width` wide. The
+    /// row at the top of the pane stays there when that changes.
+    fn keep_column(&mut self, width: f32) {
+        let last = self.preview_column.replace(width);
+        if last.is_none_or(|last| last == width) {
+            return;
+        }
+        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
+            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
+                anchor: ScrollAnchor::Source { source, delta },
+                base: None,
+            });
+        }
+        self.cache.reset_scroll_anchor(self.id);
     }
 
     /// Preview mode, before the preview's pass: `room` points right of the
@@ -8537,6 +8635,10 @@ struct MarkdownApp {
     /// 0.33's `Context::available_rect()` returned it after the panels were
     /// laid out, and egui 0.37 removed that method.
     document_rect: egui::Rect,
+    /// The document's text this frame, `None` in Split mode and without one.
+    text_column: Option<TextColumn>,
+    /// The sheet's right edge, in a look that has one.
+    sheet_right: Option<f32>,
     // File watcher state (inotify for local, poll for GVFS/remote)
     watcher: Option<FileWatcher>,
     watcher_rx: Option<Receiver<Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>>>,
@@ -8710,6 +8812,9 @@ impl MarkdownApp {
             // A quiet handle, stronger under the pointer (devlog 237).
             style.spacing.scroll.active_handle_opacity = 0.25;
             style.spacing.scroll.interact_handle_opacity = 0.6;
+            // It can stand beside the page, where a track would be a stripe.
+            style.spacing.scroll.active_background_opacity = 0.0;
+            style.spacing.scroll.interact_background_opacity = 0.0;
             style.url_in_tooltip = true;
             use egui::{FontId, TextStyle};
             style
@@ -8769,6 +8874,7 @@ impl MarkdownApp {
         } else {
             PageWidth::Normal
         });
+        let page_width = page_width.restored(persisted.page_column);
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
             .highlight_color
@@ -8961,6 +9067,8 @@ impl MarkdownApp {
             export_done: None,
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
+            text_column: None,
+            sheet_right: None,
             watcher: None,
             watcher_rx: None,
             watcher_retry_count: 0,
@@ -10489,7 +10597,10 @@ impl MarkdownApp {
         egui::Area::new(egui::Id::unique("search_bar"))
             .order(egui::Order::Middle)
             .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(document.right_top() + egui::vec2(-20.0, 10.0))
+            .fixed_pos(egui::pos2(
+                self.sheet_right.unwrap_or(document.right()) - 20.0,
+                document.top() + 10.0,
+            ))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(width);
@@ -11193,6 +11304,96 @@ impl MarkdownApp {
                     ui.label("Reading mode: F9 or Esc to leave");
                 });
             });
+    }
+
+    /// The page's edges in the document area `area`: dragged, they set how
+    /// wide the text is, and both move. A double-click brings the normal
+    /// width back.
+    fn page_edges(&mut self, ui: &mut egui::Ui, area: egui::Rect, sheet: bool) {
+        const GRAB: f32 = 4.0;
+        const STEP: f32 = 16.0;
+        let Some(text) = self.text_column else {
+            return;
+        };
+        if self.reading || text.room < NARROWEST_COLUMN + 2.0 * LEAST_PAGE_GAP {
+            return;
+        }
+        let page = text.page(area.x_range());
+        // Without a sheet the sidebar's own handle is at the area's edge.
+        let inset = if sheet { 0.0 } else { 2.0 * GRAB };
+        let edges = [
+            (page.min.max(area.left() + inset), "left"),
+            (page.max.min(area.right() - inset), "right"),
+        ];
+        let id = egui::Id::unique("page edge");
+        let mut lit = false;
+        for (x, side) in edges {
+            if side == "right" && text.pinned {
+                continue;
+            }
+            let handle = egui::Rect::from_x_y_ranges(x - GRAB..=x + GRAB, area.y_range());
+            // One stop for the keyboard is enough.
+            let sense = if side == "left" {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::CLICK | egui::Sense::DRAG
+            };
+            let edge = ui.interact(handle, id.with(side), sense);
+            if side == "left" {
+                edge.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Page width")
+                });
+            }
+            #[cfg(feature = "mcp")]
+            self.mcp_bridge.register_widget(
+                &format!("Page: {side} edge"),
+                "splitter",
+                &edge,
+                Some(self.page_width.label()),
+            );
+            let mut wanted = self.page_width;
+            if edge.double_clicked() {
+                wanted = PageWidth::Normal;
+            } else if edge.dragged() {
+                if let Some(pointer) = edge.interact_pointer_pos() {
+                    wanted = text.dragged(pointer.x);
+                }
+            } else if edge.has_focus() {
+                // The arrows move it instead of the focus.
+                let filter = egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                };
+                ui.memory_mut(|m| m.set_focus_lock_filter(edge.id, filter));
+                let steps = ui.input(|i| {
+                    i.num_presses(egui::Key::ArrowLeft) as f32
+                        - i.num_presses(egui::Key::ArrowRight) as f32
+                });
+                if steps != 0.0 {
+                    let margin = f32::from(CONTENT_SIDE_MARGIN);
+                    wanted = text.dragged(text.x.min - margin - steps * STEP);
+                }
+            }
+            if wanted != self.page_width {
+                self.page_width = wanted;
+                ui.ctx().request_repaint();
+            }
+            if edge.hovered() || edge.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            lit |= edge.hovered() || edge.dragged() || edge.has_focus();
+        }
+        if lit {
+            // Both, as both move.
+            let stroke = egui::Stroke::new(2.0, ui.visuals().hyperlink_color);
+            let corner = if sheet { SHEET_CORNER } else { 0.0 };
+            let y = area.y_range().shrink(corner);
+            for (x, side) in edges {
+                if side == "left" || !text.pinned {
+                    ui.painter().vline(x, y, stroke);
+                }
+            }
+        }
     }
 
     /// The outline is on, but the explorer has the only room.
@@ -12000,6 +12201,8 @@ impl MarkdownApp {
     ) -> Option<(PathBuf, Option<String>)> {
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
         let mut navigation_error = None;
+        let page_area = ui.max_rect().x_range();
+        self.text_column = None;
 
         // Snapshot search state before taking a mutable borrow on the active tab
         let search_is_open = self.search.is_open;
@@ -12120,10 +12323,24 @@ impl MarkdownApp {
 
         // Content area (no inner CentralPanel needed - we're already in one)
         let roomy = ui.available_width() >= 700.0;
+        // The scrollbar needs less than the text's margin. The same at both
+        // sides puts the text in the middle, where its margin is kept anyway.
+        let preview_notes = self
+            .comments
+            .beside
+            .filter(|_| tab.view_mode == ViewMode::Preview)
+            .map_or(0.0, comments::Beside::taken);
+        let page_width = self.page_width.in_pane(tab.view_mode == ViewMode::Split);
+        let centred = page_width.column().is_some_and(|column| {
+            let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
+            column as f32 + margins + preview_notes <= ui.available_width()
+        });
         // Left margin for breathing room, right margin prevents scrollbar/resize-handle overlap jitter
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: if roomy {
+                left: if roomy && centred {
+                    CONTENT_SIDE_MARGIN / 2
+                } else if roomy {
                     CONTENT_SIDE_MARGIN
                 } else {
                     CONTENT_LEFT_MARGIN
@@ -12143,10 +12360,11 @@ impl MarkdownApp {
                 // Keep the document's first lines clear of the find bar where it
                 // reaches over them: at the top they cannot be scrolled away.
                 if self.search.is_open
-                    && find_bar_covers_text(
-                        ui.available_width(),
-                        self.page_width.in_pane(tab.view_mode == ViewMode::Split),
-                    )
+                    && (self.sheet_right.is_some()
+                        || find_bar_covers_text(
+                            ui.available_width(),
+                            self.page_width.in_pane(tab.view_mode == ViewMode::Split),
+                        ))
                 {
                     ui.add_space(FIND_BAR_ROOM);
                 }
@@ -12186,6 +12404,38 @@ impl MarkdownApp {
                     // zoom.
                     tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
                 }
+                // Notes beside the text (devlog 256).
+                let beside = self
+                    .comments
+                    .beside
+                    .filter(|_| mode == ViewMode::Preview)
+                    .map(|width| comments::Beside::new(content_rect, self.page_width, width));
+                self.text_column = (!split).then(|| {
+                    let (side, width) = editor_column(content_rect.width(), self.page_width);
+                    let left = content_rect.left() + side;
+                    let room = editor_column(content_rect.width(), PageWidth::Full).1;
+                    let centred = TextColumn {
+                        x: egui::Rangef::new(left, left + width),
+                        room,
+                        pinned: false,
+                    };
+                    beside
+                        .as_ref()
+                        .filter(|beside| beside.room > 0.0)
+                        .map_or(centred, |beside| {
+                            let right = beside.text_right();
+                            TextColumn {
+                                x: egui::Rangef::new(right - beside.column, right),
+                                room: right - content_rect.left(),
+                                pinned: true,
+                            }
+                        })
+                });
+                // The page ends where its text does; the scroll area does not.
+                let fade_x = self
+                    .text_column
+                    .filter(|_| self.look.has_sheet() && !self.reading)
+                    .map(|text| text.page(page_area).shrink(SHEET_CORNER));
                 // Split mode: the pane the reader points at or scrolls with
                 // leads the scroll sync (devlog 213). Only input moves the
                 // lead, so a pointer resting on a pane does not take it back
@@ -12237,6 +12487,10 @@ impl MarkdownApp {
                     }
                     let mut assisted = false;
                     let editor_text = &mut self.editor_text;
+                    let fade = ui.spacing().scroll.fade;
+                    if fade_x.is_some() {
+                        ui.spacing_mut().scroll.fade.strength = 0.0;
+                    }
                     let edit_out = edit_area
                         .auto_shrink(false)
                         .max_width(content_rect.width())
@@ -12344,6 +12598,10 @@ impl MarkdownApp {
                             }
                         }
                     }
+                    if let Some(x) = fade_x {
+                        ui.spacing_mut().scroll.fade = fade;
+                        paint_page_fades(ui, &edit_out, &fade, x);
+                    }
                     tab.edit_focus.keep_through_scrollbar_press(
                         ui,
                         edit_response.id,
@@ -12409,12 +12667,6 @@ impl MarkdownApp {
                     if in_place {
                         tab.watch_presses(ui.ctx());
                     }
-                    // Notes beside the text (devlog 256).
-                    let beside = self
-                        .comments
-                        .beside
-                        .filter(|_| mode == ViewMode::Preview)
-                        .map(|width| comments::Beside::new(content_rect, self.page_width, width));
                     let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
                     if mode == ViewMode::Preview {
                         tab.keep_side_room(side_room);
@@ -12423,6 +12675,9 @@ impl MarkdownApp {
                         || editor_column(content_rect.width(), self.page_width).1,
                         |beside| beside.column,
                     );
+                    if mode == ViewMode::Preview {
+                        tab.keep_column(column);
+                    }
                     let code_theme = if ui.visuals().dark_mode {
                         &code_theme_dark
                     } else {
@@ -12478,6 +12733,7 @@ impl MarkdownApp {
                             .block_gap(block_gap)
                             .top_padding(DOCUMENT_TOP_PADDING)
                             .side_room(side_room)
+                            .fade_x(fade_x)
                             .inline_code_color(self.code_text_color)
                             .inline_code_scale(if folio { 0.88 } else { 1.0 })
                             .show_alt_text_on_hover(true)
@@ -14998,7 +15254,11 @@ impl eframe::App for MarkdownApp {
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
             full_width_content: Some(self.page_width == PageWidth::Full),
-            page_width: Some(self.page_width),
+            page_width: Some(self.page_width.named()),
+            page_column: match self.page_width {
+                PageWidth::Custom(width) => Some(width),
+                _ => None,
+            },
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
             link_color: self.link_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -16436,7 +16696,8 @@ impl eframe::App for MarkdownApp {
 
                     ui.menu_button(menu_check(ui, false, "Page Width"), |ui| {
                         menu_rows(ui);
-                        for width in PageWidth::ALL {
+                        let own = matches!(self.page_width, PageWidth::Custom(_));
+                        for width in PageWidth::ALL.into_iter().chain(own.then_some(self.page_width)) {
                             let text = menu_check(ui, self.page_width == width, width.label());
                             if ui.button(text).clicked() {
                                 self.page_width = width;
@@ -16940,19 +17201,39 @@ impl eframe::App for MarkdownApp {
         } else {
             around
         };
-        let mut page = egui::Frame::NONE;
-        if sheet {
-            page = page
-                .fill(visuals.panel_fill)
-                .stroke(visuals.window_stroke)
-                .corner_radius(12);
-        }
         let central = egui::CentralPanel::default().frame(around).show(ui, |ui| {
-            page.show(ui, |ui| {
+            // The sheet is as wide as its text (devlog 259), which is known
+            // only once that is laid out; what is on it asks for its colour.
+            let under = ui.painter().add(egui::Shape::Noop);
+            let area = ui.available_rect_before_wrap();
+            let paper = egui::UiStackInfo::new(egui::UiKind::Frame)
+                .with_frame(egui::Frame::NONE.fill(visuals.panel_fill));
+            // Off the sheet's outline.
+            let inside = area.shrink2(egui::vec2(0.0, if sheet { 1.0 } else { 0.0 }));
+            let builder = egui::UiBuilder::new().max_rect(inside).ui_stack_info(paper);
+            let page = ui.scope_builder(builder, |ui| {
                 ui.set_min_size(ui.available_size());
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
-            })
-            .response
+            });
+            if sheet {
+                let x = self
+                    .text_column
+                    .map_or(area.x_range(), |text| text.page(area.x_range()));
+                ui.painter().set(
+                    under,
+                    egui::epaint::RectShape::new(
+                        egui::Rect::from_x_y_ranges(x, area.y_range()),
+                        SHEET_CORNER,
+                        visuals.panel_fill,
+                        visuals.window_stroke,
+                        egui::StrokeKind::Inside,
+                    ),
+                );
+            }
+            let right = sheet.then_some(self.text_column).flatten();
+            self.sheet_right = right.map(|text| text.page(area.x_range()).max);
+            self.page_edges(ui, area, sheet);
+            page.response
         });
         let page_rect = if sheet {
             central.inner.rect
@@ -27298,6 +27579,79 @@ mod tests {
         assert!(app.settings_open);
         app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
         assert!(!app.settings_open);
+    }
+
+    /// A page edge under the pointer sets the text's width, on both sides
+    /// (devlog 259).
+    #[test]
+    fn the_page_is_as_wide_as_its_edges_are_dragged() {
+        let text = |left: f32, right: f32, pinned| TextColumn {
+            x: egui::Rangef::new(left, right),
+            room: 1000.0,
+            pinned,
+        };
+        let area = egui::Rangef::new(100.0, 1164.0);
+        let page = text(300.0, 964.0, false).page(area);
+        assert_eq!((page.min, page.max), (268.0, 996.0));
+        let page = text(150.0, 1114.0, false).page(area);
+        assert_eq!((page.min, page.max), (100.0, 1164.0), "no thin strips");
+
+        let centred = text(300.0, 964.0, false);
+        assert_eq!(centred.dragged(268.0), PageWidth::Custom(664));
+        assert_eq!(centred.dragged(996.0), PageWidth::Custom(664));
+        assert_eq!(centred.dragged(318.0), PageWidth::Custom(564));
+        assert_eq!(centred.dragged(632.0), PageWidth::Custom(360));
+        assert_eq!(centred.dragged(100.0), PageWidth::Full);
+        let pinned = text(300.0, 964.0, true);
+        assert_eq!(pinned.dragged(318.0), PageWidth::Custom(614));
+
+        // An older version reads one of the names it knows.
+        let own = PageWidth::Custom(800);
+        assert_eq!(own.named(), PageWidth::Wide);
+        assert_eq!(own.named().restored(Some(800)), own);
+        assert_eq!(PageWidth::Full.restored(None), PageWidth::Full);
+        assert_eq!(own.next(), PageWidth::Normal);
+    }
+
+    #[test]
+    fn a_dragged_page_keeps_the_text_at_its_top() {
+        let text: String = (0..200)
+            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
+            .collect();
+        let (_, ctx, mut app) = in_place_app("page-dragged", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
+        settle(&mut app);
+        let top = |app: &MarkdownApp| {
+            let source = app.tabs[0].preview_top().unwrap().0;
+            text[..source].matches("Paragraph").count()
+        };
+        let before = top(&app);
+        assert!(before > 80);
+        let column = app.text_column.unwrap().x;
+        let edge = egui::pos2(column.max + 32.0, 400.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: edge,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(edge)]);
+        app_frame(&ctx, &mut app, vec![button(true)]);
+        for step in 1..=5 {
+            let at = edge - egui::vec2(20.0 * step as f32, 0.0);
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        }
+        app_frame(&ctx, &mut app, vec![button(false)]);
+        settle(&mut app);
+        let now = app.text_column.unwrap().x;
+        assert_eq!(now.span(), column.span() - 200.0);
+        assert!((now.center() - column.center()).abs() < 1.0);
+        assert_eq!(top(&app), before);
     }
 
     /// Comments stand beside the text, which stays where the reader was

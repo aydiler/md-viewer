@@ -20,6 +20,7 @@ All notable changes to markdown-viewer will be documented in this file.
 - Windows below 900 points show one sidebar, below 600 none until you open one. Split counts both panes: one sidebar below 1200, none below 900.
 - A comment beside the text is edited where it stands, and one marked Changed says what the text was. With the comments closed, their count in the top bar is a button. The bars beside commented text stand left of it, where those of changes are.
 - Table cells that wrap and hold a link follow their column's alignment. Links in them, and in right-to-left text, can be reached with Tab.
+- **The page is as wide as its text.** Drag its left or right edge and both move; a double-click brings the normal width back, and dragged all the way out it fills the room. In Folio the sheet stands in the middle with the same margin on both sides instead of filling what the sidebars leave, and comments stand beside it.
 - Fractions in running text are 20 % larger, in the HTML and PDF export too. Those in a formula of their own stay as they are.
 - The description of a picture, or any other tooltip, closes when Quick Open, the folder search or the question about unsaved edits opens over it.
 - **Tables and italics in Folio.** Tables have a fine line under each row instead of a frame around every cell, and italic text is set in Literata's own italic instead of slanted letters.

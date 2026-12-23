@@ -171,7 +171,10 @@ impl MarkdownApp {
     fn text_settings(&mut self, ui: &mut egui::Ui, height: f32) {
         heading(ui, "Page width (Ctrl+Shift+W)");
         let widths = PageWidth::ALL.map(|width| (width, width.label(), ""));
-        choice(ui, &mut self.page_width, widths);
+        let own = matches!(self.page_width, PageWidth::Custom(_))
+            .then(|| (self.page_width, self.page_width.label(), ""));
+        choice(ui, &mut self.page_width, widths.into_iter().chain(own));
+        ui.weak("Or drag the left or right edge of the page.");
 
         // At least six fonts, and in a high window what the rest leaves.
         self.font_settings(ui, (height - 400.0).max(168.0));

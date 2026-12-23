@@ -142,6 +142,9 @@ pub struct CommonMarkOptions<'f> {
     /// Points a scrollable viewer keeps free right of the column, beside the
     /// scrollbar's (md-viewer devlog 256).
     pub side_room: f32,
+    /// Where across the screen a scrollable viewer fades out at its top and
+    /// bottom, `None` for its whole width (md-viewer devlog 259).
+    pub fade_x: Option<egui::Rangef>,
     /// The text colour of inline code (#389). `None` keeps the text's own
     /// colour. Its background is egui's `Visuals::code_bg_color`.
     pub inline_code_color: Option<egui::Color32>,
@@ -193,6 +196,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("block_gap", &self.block_gap)
             .field("top_padding", &self.top_padding)
             .field("side_room", &self.side_room)
+            .field("fade_x", &self.fade_x)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
     }
@@ -236,6 +240,7 @@ impl Default for CommonMarkOptions<'_> {
             block_gap: None,
             top_padding: 0.0,
             side_room: 0.0,
+            fade_x: None,
             inline_code_color: None,
             inline_code_scale: 1.0,
         }
@@ -267,6 +272,37 @@ impl CommonMarkOptions<'_> {
             (default_width as f32).min(available_width)
         } else {
             available_width
+        }
+    }
+}
+
+/// egui's fades at the top and bottom of a scroll area just shown in `ui`, only
+/// `x` wide: for one that reaches past the page its text is on. The scroll
+/// area's own are turned off with `scroll.fade.strength`.
+pub fn paint_page_fades<R>(
+    ui: &Ui,
+    area: &egui::scroll_area::ScrollAreaOutput<R>,
+    fade: &egui::style::ScrollFadeStyle,
+    x: egui::Rangef,
+) {
+    if fade.strength <= 0.0 {
+        return;
+    }
+    let color = ui.stack().bg_color();
+    let above = area.state.unclamped_offset().y;
+    let below = area.content_size.y - area.inner_rect.height() - above;
+    let y = area.inner_rect.y_range();
+    for (hidden, from, to, direction) in [
+        (above, y.min, y.min + fade.size, egui::Direction::TopDown),
+        (below, y.max - fade.size, y.max, egui::Direction::BottomUp),
+    ] {
+        if hidden > 0.0 {
+            let strength = (hidden / fade.size).min(1.0) * fade.strength;
+            ui.painter().add(egui::Shape::gradient_rect(
+                egui::Rect::from_x_y_ranges(x, from..=to),
+                direction,
+                [color.gamma_multiply(strength), egui::Color32::TRANSPARENT],
+            ));
         }
     }
 }
