@@ -38,7 +38,7 @@ git log --oneline main..origin/main
 
 If the last command shows commits, main is behind remote. Update main first:
 ```bash
-git -C ~/dev/apps/markdown-viewer/.bare fetch origin main:main
+git -C ~/dev/apps/markdown-viewer/worktrees/main pull --ff-only origin main
 ```
 
 Devlog MUST exist before any commits. Infrastructure and "phase work" still require devlogs.
