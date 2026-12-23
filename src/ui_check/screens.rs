@@ -847,6 +847,14 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
             let before = edit(bench.frame(vec![]));
             bench.point_at_note("Edit comment 2");
             assert_eq!(edit(bench.frame(vec![])), before, "{name}");
+            // The next comment can still be pointed at, left of them.
+            if let Some(buttons) = before.filter(|_| bench.size.x >= 1000.0) {
+                let next = buttons.left_center() - egui::vec2(60.0, 0.0);
+                bench.frame(vec![egui::Event::PointerMoved(next)]);
+                let now = edit(bench.frame(vec![]));
+                assert_ne!(now, before, "{name}: the buttons stayed");
+                bench.point_at_note("Edit comment 2");
+            }
         }
         let window = bench.frame_drawn(vec![], true);
         if edits && size == LAPTOP {

@@ -34,6 +34,10 @@ Everything else in a block's layout is in its own events or those before it, and
 
 The first version left 9 pt between notes: with a line of 24 pt each further note stood 4 to 6 pt lower than its line. With 4 pt a one-row note is as high as a line in every look. A faint line beside each note tells it from the next, and leads to the text of one that had to move more than 8 pt. An independent review found this, the empty row kept for hidden buttons, and that the bars of tables faded too.
 
+### A nested item stands inside a block
+
+A comment asks for its line's place with `measured_unit_top`, and a one-row item of a nested list gave that of the item around it: rows were recorded only for text of two or more. The faint line made the old fault visible. `ParagraphRows::nested` records one row there too.
+
 ### The scroll bar's width stays
 
 A bar that is thin until pointed at would be quieter still, but one that grows makes the pointer flicker beside a panel's edge (`scripts/hover-stability.sh`). It fades instead.

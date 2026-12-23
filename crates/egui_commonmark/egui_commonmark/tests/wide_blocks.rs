@@ -217,3 +217,24 @@ fn footnotes_at_the_end_stand_apart() {
     let ruled = gap("[^a] [^b]\n\nText.\n\n---\n\n[^a]: First.\n");
     assert!((ruled - apart).abs() < 12.0, "{ruled} {apart}");
 }
+
+/// Each item of a nested list has a place of its own, one row or more
+/// (md-viewer devlog 262).
+#[test]
+fn a_nested_item_is_found_where_it_stands() {
+    let md = "Text.\n\n- Outer\n  - Inner one\n  - Inner two\n    - Deep\n- Last\n\n  Later.\n";
+    let ctx = Context::default();
+    let mut cache = CommonMarkCache::default();
+    let mut painted = None;
+    for _ in 0..4 {
+        painted = Some(render(&ctx, &mut cache, md, 900.0, false, None, 0.0));
+    }
+    let painted = painted.unwrap();
+    for word in ["Outer", "Inner one", "Inner two", "Deep", "Last", "Later."] {
+        let top = cache
+            .measured_unit_top("doc", md.find(word).unwrap())
+            .unwrap();
+        let y = painted.at(word).1;
+        assert!((top - y).abs() < 16.0, "{word}: {top} {y}");
+    }
+}

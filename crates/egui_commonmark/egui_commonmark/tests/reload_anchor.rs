@@ -1399,16 +1399,27 @@ fn a_long_list_item_keeps_the_row_being_read() {
 }
 
 /// A tight list of one-row items records nothing: each item is a unit
-/// already.
+/// already. Only a nested one, inside another's block, has its row recorded
+/// (devlog 262).
 #[test]
 fn a_list_of_short_items_keeps_its_units() {
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
-    let md = "- One.\n- Two.\n  - Nested.\n- Three.\n";
+    let md = "- One.\n- Two.\n- Three.\n";
     render(&ctx, &mut cache, md, ONE_SHOT);
     let units = cache.measured_units("doc", 0.0..f32::INFINITY);
     let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
     assert_eq!(units, blocks);
+
+    let mut cache = CommonMarkCache::default();
+    let md = "- One.\n- Two.\n  - Nested.\n- Three.\n";
+    render(&ctx, &mut cache, md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let texts: Vec<_> = units
+        .iter()
+        .map(|unit| md[unit.source.clone()].trim())
+        .collect();
+    assert_eq!(texts, ["- One.", "- Two.", "Nested.", "- Three."]);
 }
 
 /// `measured_unit_top` answers the top of the unit holding a byte: a

@@ -2018,6 +2018,9 @@ struct ParagraphRows {
     rows: Vec<(f32, usize)>,
     /// The lowest row bottom so far, on screen.
     bottom: f32,
+    /// It stands inside a block of the page (a nested item, an item's later
+    /// paragraph): even one row says where (devlog 262).
+    nested: bool,
 }
 
 impl ParagraphRows {
@@ -9566,6 +9569,7 @@ if let Some((galley, rect, pieces)) = placed {
                             end: src_span.end,
                             rows: Vec::new(),
                             bottom: f32::NEG_INFINITY,
+                            nested: self.list.depth() > usize::from(item),
                         });
                     }
                 }
@@ -10829,7 +10833,7 @@ if let Some((galley, rect, pieces)) = placed {
             rows.end = rows.end.min(end);
             rows.rows.retain(|&(_, at)| at < end);
         }
-        if rows.rows.len() < 2 {
+        if rows.rows.len() < if rows.nested { 1 } else { 2 } {
             return;
         }
         let (origin, slice_start) = (self.render_origin_y, self.slice_start_y);

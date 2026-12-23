@@ -161,8 +161,9 @@ pub(crate) struct Comments {
     asked: Option<Action>,
     /// Where the box to write in stands beside the text, and its height.
     edit_spot: Option<egui::Rect>,
-    /// The comment pointed at, if its buttons show below it.
-    buttons_below: Option<usize>,
+    /// The comment pointed at, if its buttons show below it, and where they
+    /// are from its top left corner.
+    buttons_below: Option<(usize, egui::Rect)>,
     /// See [`Self::kept_place`].
     kept: Option<usize>,
     box_height: f32,
@@ -1162,18 +1163,20 @@ impl Comments {
         // The comment pointed at stays it while the pointer is on its buttons
         // below, and comes last: those lie over the next note.
         let below = std::mem::take(&mut self.buttons_below);
-        let reach = |note: Note, rect: egui::Rect| match below {
-            Some(held) if note == Note::Comment(held) => {
-                egui::Rect::from_min_max(rect.min, rect.max + egui::vec2(0.0, BUTTONS_BELOW))
-            }
-            _ => rect,
-        };
+        let held = |note: Note| below.filter(|(held, _)| note == Note::Comment(*held));
         let pointed_at = drawn
             .iter()
             .filter(|(note, ..)| matches!(note, Note::Comment(_)))
-            .filter(|(note, _, rect)| layer.rect_contains_pointer(reach(*note, *rect)))
-            .max_by_key(|(note, ..)| below.map(Note::Comment) == Some(*note))
-            .map(|(note, ..)| *note);
+            .filter_map(|(note, _, rect)| {
+                // Only the buttons themselves, so the next note can be
+                // pointed at beside them.
+                let on_buttons = held(*note).is_some_and(|(_, buttons)| {
+                    layer.rect_contains_pointer(buttons.translate(rect.min.to_vec2()))
+                });
+                (on_buttons || layer.rect_contains_pointer(*rect)).then_some((on_buttons, note))
+            })
+            .max_by_key(|(on_buttons, _)| *on_buttons)
+            .map(|(_, note)| *note);
         drawn.sort_by_key(|(note, ..)| Some(*note) == pointed_at);
         for (note, top, rect) in drawn {
             let index = match note {
@@ -1235,7 +1238,7 @@ impl Comments {
             }
             let id = egui::Id::unique(("note", index));
             // Under its buttons and text: a click brings it to its text.
-            let whole = layer.interact(reach(note, rect), tab.id.with(id), egui::Sense::click());
+            let whole = layer.interact(rect, tab.id.with(id), egui::Sense::click());
             if whole.clicked() {
                 self.front = Some(Note::Comment(index));
                 ctx.request_repaint();
@@ -1244,8 +1247,9 @@ impl Comments {
             let mut note = layer.new_child(child(rect, id, false));
             let open = self.opened == Some(index);
             let (action, below) = show_note(&mut note, index, &comments[index], open, pointed);
-            if below {
-                self.buttons_below = Some(index);
+            if let Some(buttons) = below {
+                let buttons = buttons.translate(-rect.min.to_vec2());
+                self.buttons_below = Some((index, buttons));
             }
             match action {
                 Some(Action::Open) => {
@@ -1286,14 +1290,14 @@ impl Comments {
     }
 }
 
-/// A comment beside the text. Also whether its buttons show below it.
+/// A comment beside the text. Also where its buttons are if they show below it.
 fn show_note(
     ui: &mut egui::Ui,
     index: usize,
     comment: &Comment,
     open: bool,
     pointed: bool,
-) -> (Option<Action>, bool) {
+) -> (Option<Action>, Option<egui::Rect>) {
     let mut action = None;
     let number = index + 1;
     small_text(ui);
@@ -1393,11 +1397,8 @@ fn show_note(
     (asked.or(action), below)
 }
 
-/// How far the buttons of a comment without room for them reach below it.
-const BUTTONS_BELOW: f32 = 22.0;
-
 /// Edit and Delete of the note just laid out, beside its last row `end`, or
-/// below it, over what follows, if that is full (then true). They show while
+/// below it, over what follows, if that is full (then where). They show while
 /// the note is `pointed` at or one of them has the keyboard; no room is kept
 /// for them.
 fn note_buttons(
@@ -1405,7 +1406,7 @@ fn note_buttons(
     index: usize,
     end: egui::Rect,
     pointed: bool,
-) -> (Option<Action>, bool) {
+) -> (Option<Action>, Option<egui::Rect>) {
     const HEIGHT: f32 = 18.0;
     let texts = ["Edit", "Delete"].map(|name| {
         let text = egui::RichText::new(name).small();
@@ -1444,7 +1445,7 @@ fn note_buttons(
             pass + 1 >= now && by != index && at.expand(6.0).intersects(place)
         })
     {
-        return (None, false);
+        return (None, None);
     }
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
     row.spacing_mut().item_spacing.x = 2.0;
@@ -1478,7 +1479,9 @@ fn note_buttons(
         ui.data_mut(|data| data.insert_temp(held, focus));
         ui.ctx().request_repaint();
     }
-    (action, below)
+    // From the note's last row on, without a gap between.
+    let around = place.expand2(egui::vec2(3.0, 2.0));
+    (action, below.then_some(around))
 }
 
 /// The interface's letters, not the document's.
