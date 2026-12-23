@@ -1267,7 +1267,7 @@ fn render_rtl_block(
             if let Some(preview) = cache.link_preview(&destination).cloned() {
                 response.on_hover_ui_at_pointer(|ui| show_link_preview(ui, &preview));
             }
-        } else {
+        } else if !cache.quiet_links() {
             response.on_hover_text_at_pointer(destination);
         }
     }
@@ -1876,6 +1876,50 @@ fn code_chip_rects(galley: &egui::Galley) -> impl Iterator<Item = egui::Rect> + 
                     .translate(row.pos.to_vec2())
             })
     })
+}
+
+/// Tint the letters of a painted label that `marks` cover, if each of its
+/// letters is one of `source`; without a source, all of them.
+fn tint_notes(
+    ui: &Ui,
+    marks: &[Range<usize>],
+    pos: Pos2,
+    galley: &egui::Galley,
+    source: Option<&Range<usize>>,
+) {
+    let text = galley.text();
+    let source = source.cloned().unwrap_or(0..text.len());
+    if marks.is_empty() || source.len() != text.len() {
+        return;
+    }
+    let color = ui.visuals().hyperlink_color.gamma_multiply(0.22);
+    for mark in marks {
+        let (from, to) = (mark.start.max(source.start), mark.end.min(source.end));
+        if from >= to {
+            continue;
+        }
+        let letters = |at: usize| {
+            let before = text.char_indices().take_while(|(byte, _)| *byte < at);
+            before.count()
+        };
+        let (from, to) = (letters(from - source.start), letters(to - source.start));
+        let mut index = 0;
+        for row in &galley.rows {
+            let length: usize = row.char_count_excluding_newline().into();
+            let (first, last) = (from.max(index), to.min(index + length));
+            if first < last {
+                let x = |at: usize| pos.x + row.pos.x + row.x_offset((at - index).into());
+                let (left, right) = (x(first), x(last));
+                let top = pos.y + row.pos.y;
+                let rect = egui::Rect::from_x_y_ranges(
+                    left.min(right)..=left.max(right),
+                    top..=top + row.size.y,
+                );
+                ui.painter().rect_filled(rect, 2.0, color);
+            }
+            index += usize::from(row.char_count_including_newline());
+        }
+    }
 }
 
 /// A piece of a heading, which is drawn when the heading ends.
@@ -3601,6 +3645,33 @@ fn paint_change_marks(
     }
 }
 
+/// A bar that ends at `right` beside each block on screen that one of
+/// `marks` touches. `origin` is the screen y of content y 0.
+fn paint_note_marks(
+    ui: &Ui,
+    marks: &[Range<usize>],
+    blocks: &[MeasuredBlock],
+    right: f32,
+    origin: f32,
+) {
+    let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
+    let color = ui.visuals().hyperlink_color;
+    for block in blocks {
+        let source = &block.source;
+        if marks
+            .iter()
+            .any(|mark| mark.start < source.end && mark.end > source.start)
+        {
+            let bottom = (block.bottom - half_row).max(block.top + half_row);
+            let rect = egui::Rect::from_x_y_ranges(
+                right - CHANGE_BAR_WIDTH..=right,
+                origin + block.top..=origin + bottom,
+            );
+            ui.painter().rect_filled(rect, 1.0, color);
+        }
+    }
+}
+
 /// Cap for measuring toward a scroll anchor on a bootstrap pass. The
 /// block-count test hook scales by the same ratio as the time budget.
 fn anchor_budget(options: &CommonMarkOptions) -> MeasureBudget {
@@ -4629,6 +4700,8 @@ pub struct CommonMarkViewerInternal {
     /// keeps a row (md-viewer devlog 167); `None` when they are recorded
     /// already or not recorded for this paragraph.
     paragraph_rows: Option<ParagraphRows>,
+    /// Text with a comment, tinted where it is painted (devlog 245).
+    note_marks: Vec<Range<usize>>,
 
     /// Only populated if the html_fn option has been set
     html_block: String,
@@ -4759,6 +4832,7 @@ impl CommonMarkViewerInternal {
             code_block: None,
             code_lines: None,
             paragraph_rows: None,
+            note_marks: Vec::new(),
             html_block: String::new(),
             html_link: false,
             is_table: false,
@@ -7366,6 +7440,7 @@ impl CommonMarkViewerInternal {
                 )
             });
             cache.set_block_gap_rect(None);
+            self.note_marks = cache.note_marks().to_vec();
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -7508,6 +7583,15 @@ impl CommonMarkViewerInternal {
                     content_left,
                     ui.max_rect().top(),
                 );
+            }
+
+            if !cache.note_marks().is_empty() {
+                let blocks = scroll_cache(cache, &source_id)
+                    .view_layout()
+                    .measured_blocks(viewport.min.y..viewport.max.y);
+                let right = (content_left + max_width + CHANGE_BAR_GAP + CHANGE_BAR_WIDTH)
+                    .min(ui.max_rect().right());
+                paint_note_marks(ui, cache.note_marks(), &blocks, right, ui.max_rect().top());
             }
 
             // Progressive measurement: spend this frame's budget measuring on
@@ -9129,6 +9213,7 @@ impl CommonMarkViewerInternal {
             // Wraps: the cell's ui sets that wrap mode.
             // Its row height was measured without glue.
             let (response, pos, galley) = add_prose_label(ui, job, None);
+            tint_notes(ui, &self.note_marks, pos, &galley, source.as_ref());
             note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
@@ -9150,6 +9235,7 @@ impl CommonMarkViewerInternal {
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
             let (response, galley_pos, galley) = add_prose_label(ui, job, Some(glue));
+            tint_notes(ui, &self.note_marks, galley_pos, &galley, source.as_ref());
             note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
@@ -9671,6 +9757,13 @@ impl CommonMarkViewerInternal {
                     );
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
                     let links = std::mem::take(&mut self.current_heading_links);
+                    // Its pieces have no source: a comment tints all of them.
+                    let heading_noted = self.current_heading_source_start.is_some_and(|start| {
+                        let end = start + self.current_heading_text.len();
+                        self.note_marks
+                            .iter()
+                            .any(|mark| mark.start <= end && mark.end > start)
+                    });
                     // The heading's pieces in order, and the text of each, to
                     // keep a word with what follows it (devlog 243).
                     let mut pieces = Vec::with_capacity(rich_texts.len() + links.len());
@@ -9709,6 +9802,9 @@ impl CommonMarkViewerInternal {
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
                                 let (response, pos, galley) = add_prose_label(ui, job, Some(glue));
+                                if heading_noted {
+                                    tint_notes(ui, &[0..usize::MAX], pos, &galley, None);
+                                }
                                 note_text_click(ui, &response, pos, &galley, None);
                             }
                             // The end of the heading's last row.

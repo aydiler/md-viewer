@@ -278,6 +278,18 @@ pub(crate) fn added(visuals: &egui::Visuals) -> (Color32, Color32) {
     }
 }
 
+/// A small label on the colour of added text.
+pub(crate) fn changed_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    egui::Frame::new()
+        .fill(added(ui.visuals()).1)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().strong())
+        })
+        .response
+}
+
 /// egui's visuals in md-viewer's colours, before the user's own.
 pub(crate) fn visuals(look: Look, dark: bool) -> egui::Visuals {
     let p = palette(look, dark);

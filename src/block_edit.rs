@@ -388,6 +388,17 @@ impl Tab {
         self.close_block_with();
     }
 
+    /// The text field that has the keyboard, and where its text starts in
+    /// `content`: the open block's, or the editor's.
+    pub(crate) fn editor_with_keyboard(&self, ctx: &egui::Context) -> Option<(egui::Id, usize)> {
+        let (id, start) = match &self.in_place.block {
+            Some(block) => (block.id, block.range.start),
+            None if self.is_editing() => (self.editor_id?, 0),
+            None => return None,
+        };
+        ctx.memory(|m| m.has_focus(id)).then_some((id, start))
+    }
+
     pub(crate) fn edits_block(&self) -> bool {
         self.in_place.block.is_some()
     }

@@ -1603,7 +1603,7 @@ impl Link {
                 if let Some(preview) = cache.link_preview(&destination).cloned() {
                     response.on_hover_ui(|ui| show_link_preview(ui, &preview));
                 }
-            } else {
+            } else if !cache.quiet_links() {
                 response.on_hover_text(&destination);
             }
         }
@@ -4153,6 +4153,10 @@ pub struct CommonMarkCache {
     change_marks: Vec<std::ops::Range<usize>>,
     /// The mark being looked at; the others step back.
     active_change: Option<std::ops::Range<usize>>,
+    /// Text the reader commented on.
+    note_marks: Vec<std::ops::Range<usize>>,
+    /// Links show no tooltip and no preview.
+    quiet_links: bool,
     /// Active match — gets a stronger highlight color.
     active_search_range: Option<std::ops::Range<usize>>,
     /// Content-relative y position recorded by the renderer when the active match
@@ -4266,6 +4270,8 @@ impl Default for CommonMarkCache {
             search_ranges: Vec::new(),
             change_marks: Vec::new(),
             active_change: None,
+            note_marks: Vec::new(),
+            quiet_links: false,
             active_search_range: None,
             active_search_y: None,
             layout_revision: 0,
@@ -4872,6 +4878,27 @@ impl CommonMarkCache {
         self.active_change = None;
     }
 
+    /// Mark the parts of the text that have a comment (md-viewer devlog 245):
+    /// a scrollable viewer paints a bar right of each measured block one
+    /// overlaps, in the link colour.
+    pub fn set_note_marks(&mut self, marks: Vec<std::ops::Range<usize>>) {
+        self.note_marks = marks;
+    }
+
+    /// Whether links show nothing when pointed at, as while something the
+    /// app draws over the document would be covered (md-viewer devlog 245).
+    pub fn set_quiet_links(&mut self, quiet: bool) {
+        self.quiet_links = quiet;
+    }
+
+    pub fn quiet_links(&self) -> bool {
+        self.quiet_links
+    }
+
+    pub fn note_marks(&self) -> &[std::ops::Range<usize>] {
+        &self.note_marks
+    }
+
     pub fn change_marks(&self) -> &[std::ops::Range<usize>] {
         &self.change_marks
     }
@@ -5265,7 +5292,7 @@ impl CommonMarkCache {
     pub fn link_preview(&self, destination: &str) -> Option<&LinkPreview> {
         self.link_preview
             .as_ref()
-            .filter(|(shown, _)| shown == destination)
+            .filter(|(shown, _)| shown == destination && !self.quiet_links)
             .map(|(_, preview)| preview)
     }
 

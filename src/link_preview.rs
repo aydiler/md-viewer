@@ -121,7 +121,7 @@ pub(crate) fn summarize(content: &str, file_name: &str, fragment: Option<&str>) 
 /// a preview: prose, inline code and formulas, as a footnote's preview
 /// reads them. Code blocks, HTML, front matter, image text and the heading
 /// that starts at byte `skip_heading` are left out.
-fn plain_text(markdown: &str, skip_heading: Option<usize>) -> String {
+pub(crate) fn plain_text(markdown: &str, skip_heading: Option<usize>) -> String {
     let mut text = String::new();
     // Inside a code block, front matter, an image or the skipped heading.
     let mut hidden = 0usize;

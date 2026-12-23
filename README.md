@@ -73,6 +73,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Keyboard Scrolling** - Scroll documents with ↑/↓ by line or Page Up/Page Down by page when the find bar is closed
 - **Live Reload** - Auto-refresh on file changes (enabled by default); the text you are reading stays in place, the view follows text appended at the end, and a bar marks what changed; F7 goes to the next change (the count beside LIVE and dots in the outline show where they are), and a dot marks the tabs that changed in the background
 - **Review Changes** - See the old and new text of everything an AI agent or another program changed (F8), and keep each change or put the old text back
+- **Comments for Your AI** - Select text, press Ctrl+M and write what should change; Copy for AI puts all comments on the clipboard as one message (Ctrl+Shift+M shows the list)
 - **Custom Colors** - Customize highlight and link text colors (View → Colors…)
 - **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
 - **Smooth Text Rendering** - Optional toggle (View → Smooth Text Rendering) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels

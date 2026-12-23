@@ -171,6 +171,41 @@ impl Bench {
         &mut self.app.tabs[0]
     }
 
+    fn tab_path(&mut self) -> PathBuf {
+        self.tab().path.clone()
+    }
+
+    /// Drag over the text `text`, one label of the preview.
+    fn select(&mut self, text: &str) {
+        let at = self.tab().content.find(text).unwrap();
+        self.tab().jump_to_source(at);
+        self.settle();
+        let window = self.frame(vec![]);
+        let label = window.find(text).unwrap();
+        let (from, to) = (
+            label.left_center() + vec2(1.0, 0.0),
+            label.right_center() - vec2(1.0, 0.0),
+        );
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        self.frame(vec![egui::Event::PointerMoved(to)]);
+        self.frame(vec![button(to, false)]);
+        self.settle();
+    }
+
+    fn comment(&mut self, on: &str, note: &str) {
+        self.select(on);
+        self.press(Key::M, Modifiers::CTRL);
+        self.type_text(note);
+        self.press(Key::Enter, Modifiers::NONE);
+    }
+
     /// Another program changes the document shown.
     fn agent_writes(&mut self, change: impl Fn(&str) -> String) {
         let path = self.tab().path.clone();
@@ -280,6 +315,58 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     }),
     ("review waits", false, |b| {
         b.agent_writes(|text| text.replacen("We open", "We will open", 1));
+    }),
+    ("comment button", false, |b| {
+        b.select("Second");
+        b.spot("Comment");
+    }),
+    ("comment box", true, |b| {
+        b.select("Second");
+        b.click("Comment");
+        b.type_text("Third, not second.");
+        b.spot("Add Comment");
+    }),
+    ("comments", true, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment(
+            "Photos for the front page",
+            &format!("Which ones? {LONG}{LONG}"),
+        );
+        b.press(Key::M, Modifiers::CTRL);
+        b.type_text("Shorter and friendlier, please.");
+        b.press(Key::Enter, Modifiers::NONE);
+        b.spot("Copy for AI");
+        let path = b.tab_path();
+        assert_eq!(b.app.comments.waiting(&path), 3);
+    }),
+    ("comments changed", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.comment("Photos for the front page", "Which ones?");
+        b.click("Copy for AI");
+        b.agent_writes(|text| text.replacen("2. Second", "2. Third", 1));
+        b.spot("Changed");
+        b.spot("Clear Changed");
+    }),
+    ("comments edit", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.click("Edit comment 1");
+        b.spot("Save Comment");
+    }),
+    ("comments removed", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.click("Clear All");
+        b.spot("1 removed");
+        b.spot("Undo");
+    }),
+    ("comments closed", false, |b| {
+        b.comment("Second", "Third, not second.");
+        b.click("Close comments");
+        b.spot("1 comment");
+    }),
+    ("comments none", false, |b| {
+        b.press(Key::M, Modifiers::CTRL | Modifiers::SHIFT);
+        let row = b.spot("Select text, then click Comment (Ctrl+M).");
+        assert!(b.app.document_rect.bottom() < row.y && row.y < b.size.y);
     }),
     ("find", true, |b| {
         b.press(Key::F, Modifiers::CTRL);

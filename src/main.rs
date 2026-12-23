@@ -31,6 +31,7 @@ mod backlinks;
 mod block_edit;
 mod bookmarks;
 mod code_theme;
+mod comments;
 mod desktop_launch;
 mod edit_text;
 mod export_html;
@@ -345,12 +346,12 @@ fn paint_sidebar_resize_affordance(
     );
 }
 
-/// The edge the review's panel is resized by, shown while it is pointed at,
+/// The edge the panel `name` under the document is resized by, shown while it is pointed at,
 /// dragged or has the keyboard.
-fn paint_review_edge(ui: &egui::Ui, panel: egui::Rect) {
+fn paint_panel_edge(ui: &egui::Ui, name: &str, panel: egui::Rect) {
     let id = ui
         .scope_id()
-        .with_salt(egui::IdSalt::new("review"))
+        .with_salt(egui::IdSalt::new(name))
         .with("__resize");
     let Some(edge) = ui.ctx().read_response(id) else {
         return;
@@ -1177,6 +1178,8 @@ struct PersistedState {
     /// Bookmarked lines per document (devlog 211), most recently used
     /// first; `None` in older state.
     bookmarks: Option<Vec<bookmarks::BookmarkEntry>>,
+    /// Comments per document (devlog 245); `None` in older state.
+    comments: Option<Vec<comments::CommentEntry>>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -4206,6 +4209,8 @@ struct Tab {
     words_dirty: bool,
     /// When the editor last changed `content` (egui's `input.time`).
     words_edited_at: f64,
+    /// The editor's text field, once shown.
+    editor_id: Option<egui::Id>,
     /// What Edit mode's last `count_words` took, in seconds: the pause it
     /// waits for grows with it (`word_count_pause`).
     word_count_cost: f64,
@@ -4577,6 +4582,7 @@ impl Tab {
             word_count: stats.words,
             words_dirty: false,
             words_edited_at: f64::NEG_INFINITY,
+            editor_id: None,
             word_count_cost: 0.0,
             local_links,
             wikilink_paths: HashMap::new(),
@@ -8364,6 +8370,8 @@ struct MarkdownApp {
     fold_memory: fold_memory::FoldMemory,
     /// Bookmarked lines per document (devlog 211).
     bookmarks: bookmarks::BookmarkMemory,
+    /// Comments for an AI agent (devlog 245).
+    comments: comments::Comments,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -8402,6 +8410,8 @@ impl MarkdownApp {
             look,
             FontScope::Base,
         );
+        cc.egui_ctx
+            .add_plugin(comments::SettledSelection::default());
         install_fonts(&cc.egui_ctx, base_fonts.clone(), text_size_class);
 
         // Clear stale egui widget data loaded from disk (scroll offsets, panel sizes, etc.)
@@ -8732,6 +8742,10 @@ impl MarkdownApp {
             editor_text: edit_text::EditorText::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
+            comments: comments::Comments::from_saved(
+                persisted.comments.unwrap_or_default(),
+                |path| is_gvfs_path(path) || path.exists(),
+            ),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -9353,6 +9367,7 @@ impl MarkdownApp {
     fn toggle_review(&mut self, ctx: &egui::Context) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if tab.toggle_review() {
+                self.comments.open &= !tab.reviews.open;
                 ctx.request_repaint();
             }
         }
@@ -9415,7 +9430,7 @@ impl MarkdownApp {
                     .inner_margin(egui::Margin::symmetric(14, 2)),
             )
             .show(ui, |ui| tab.render_review(ui));
-        paint_review_edge(ui, action.response.rect);
+        paint_panel_edge(ui, "review", action.response.rect);
         let action = action.inner;
         if let Some(action) = action {
             self.review(action, ui.ctx());
@@ -12034,6 +12049,7 @@ impl MarkdownApp {
                         ui.ctx().request_repaint();
                     }
                     let edit_response = &editor.response.response;
+                    tab.editor_id = Some(edit_response.id);
                     assisted |= tab.edit_assist.after(
                         ui,
                         &md_edit::EditorPass {
@@ -12146,6 +12162,10 @@ impl MarkdownApp {
                         line_height: ui.text_style_height(&egui::TextStyle::Monospace)
                             * preset_code_line_height,
                     };
+                    self.comments.mark(tab, ui.input(|i| i.time));
+                    // A link's tooltip would cover what is written.
+                    let quiet = self.comments.busy(&tab.path);
+                    tab.cache.set_quiet_links(quiet);
                     let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
                     // In Split mode on a document slow to lay out, the text
                     // as of the last pause in typing (devlog 215).
@@ -12214,6 +12234,7 @@ impl MarkdownApp {
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
                         }
+                        self.comments.watch_selection(ui, tab, so.inner_rect);
                         if in_place {
                             let pane = so.inner_rect;
                             tab.block_edit_pass(
@@ -14742,6 +14763,7 @@ impl eframe::App for MarkdownApp {
             search_options: Some(self.search.options()),
             fold_states: Some(self.fold_memory.saved()),
             bookmarks: Some(self.bookmarks.saved()),
+            comments: Some(self.comments.saved()),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -14974,6 +14996,19 @@ impl eframe::App for MarkdownApp {
         // (devlog 244).
         let mut toggle_review = false;
         let mut review_action: Option<review::ReviewAction> = None;
+        // Ctrl+M comments on the selection, Ctrl+Shift+M shows the list
+        // (devlog 245). Esc ends the comment being written before anything
+        // else hears it.
+        let mut add_comment = false;
+        let mut toggle_comments = false;
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| self.comments.writing(&tab.path))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.comments.stop_writing();
+        }
         let reviewing = self
             .tabs
             .get(self.active_tab)
@@ -15239,6 +15274,18 @@ impl eframe::App for MarkdownApp {
                 if chord(egui::Key::F8, |m| m.is_none()) {
                     toggle_review = true;
                 }
+                if chord(egui::Key::M, |m| m.ctrl && !m.alt && !m.shift) {
+                    add_comment = true;
+                }
+                if chord(egui::Key::M, |m| m.ctrl && !m.alt && m.shift)
+                    || self.comments.open
+                        && !typing
+                        && !self.search.is_open
+                        && !popup_open
+                        && chord(egui::Key::Escape, |m| m.is_none())
+                {
+                    toggle_comments = true;
+                }
                 if reviewing && !typing {
                     if chord(egui::Key::K, |m| m.alt && !m.ctrl) {
                         review_action = Some(review::ReviewAction::Keep);
@@ -15332,6 +15379,12 @@ impl eframe::App for MarkdownApp {
             self.set_zoom(zoomed(self.zoom_level, factor));
         }
 
+        if add_comment {
+            self.add_comment(ctx);
+        }
+        if toggle_comments {
+            self.toggle_comments(ctx);
+        }
         if add_bookmark {
             self.add_bookmark();
         }
@@ -15847,6 +15900,37 @@ impl eframe::App for MarkdownApp {
                                 tab.fold_all(open);
                             }
                             ui.ctx().request_repaint();
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let has_document = !self.tabs.is_empty();
+                    let list = if self.comments.open {
+                        "Close Comments"
+                    } else {
+                        "Show Comments"
+                    };
+                    for (label, keys, adds) in [
+                        ("Add Comment", "Ctrl+M", true),
+                        (list, "Ctrl+Shift+M", false),
+                    ] {
+                        let row = ui.add_enabled(
+                            has_document,
+                            egui::Button::new(label).shortcut_text(keys),
+                        );
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget(
+                            &format!("Menu: Navigate → {label}"),
+                            "button",
+                            &row,
+                            None,
+                        );
+                        if row.clicked() {
+                            if adds {
+                                self.add_comment(ui.ctx());
+                            } else {
+                                self.toggle_comments(ui.ctx());
+                            }
                             ui.close();
                         }
                     }
@@ -16402,6 +16486,28 @@ impl eframe::App for MarkdownApp {
                         }
                     }
 
+                    let comments = self
+                        .tabs
+                        .get(self.active_tab)
+                        .map_or(0, |tab| self.comments.waiting(&tab.path));
+                    if comments > 0
+                        && !self.comments.open
+                        && ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH
+                    {
+                        let text = match comments {
+                            1 => "1 comment".to_owned(),
+                            count => format!("{count} comments"),
+                        };
+                        let button = ui
+                            .add(egui::Button::new(egui::RichText::new(&text).small()).small())
+                            .on_hover_text("Show the comments for your AI (Ctrl+Shift+M)");
+                        #[cfg(feature = "mcp")]
+                        self.mcp_bridge.register_widget("Comments", "button", &button, None);
+                        if button.clicked() {
+                            self.toggle_comments(ui.ctx());
+                        }
+                    }
+
                     if self.watcher.is_some() {
                         live_label(ui);
                     }
@@ -16574,6 +16680,7 @@ impl eframe::App for MarkdownApp {
         // Outline sidebar (right) - at top level for proper layout
         self.render_outline(ui);
         self.render_review(ui);
+        self.render_comments(ui);
 
         // Main content area
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
@@ -16593,6 +16700,7 @@ impl eframe::App for MarkdownApp {
                 ctx.request_repaint();
             }
         }
+        self.render_comment_box(ctx);
         if let Some(id) = save_tab {
             // Nothing to write unless the editor changed the text.
             self.save_tab_edits(id, ctx);
@@ -16838,7 +16946,7 @@ mod tests {
 
     /// In-memory stand-in for eframe's key/value storage so persistence
     /// roundtrips run through the same RON encode/decode path as the app.
-    struct MemoryStorage(HashMap<String, String>);
+    pub(crate) struct MemoryStorage(pub(crate) HashMap<String, String>);
 
     impl eframe::Storage for MemoryStorage {
         fn get_string(&self, key: &str) -> Option<String> {
