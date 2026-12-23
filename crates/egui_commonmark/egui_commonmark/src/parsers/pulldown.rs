@@ -12,7 +12,7 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
     at_quote_edge, blockquote, blockquote_frame, footnote_number, footnote_reference,
-    heading_end_spacing, heading_start_spacing, newline, paint_blockquote_bar,
+    footnote_rule, heading_end_spacing, heading_start_spacing, newline, paint_blockquote_bar,
     paragraph_end_spacing, rule, task_box_clicked, ImmutableCheckbox, QuoteEdge,
 };
 use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece};
@@ -4205,6 +4205,8 @@ fn region_starts(
 ///   in one text's `closed` list and not the other's: a fold that changed,
 ///   or one whose body moved.
 ///
+/// - the footnotes a text ends with, when only one of the two does.
+///
 /// It also lies at or before the first event that mentions a link hook in
 /// `changed_hooks`, which the caller registered or removed since the layout
 /// was measured.
@@ -4245,6 +4247,12 @@ fn reusable_prefix(
             .unwrap_or(first_change - 1)
     };
     let mut limit = usize::MAX;
+    // The line above the last footnotes comes and goes with the text after
+    // them (devlog 262).
+    let apart = [old, new].map(egui_commonmark_backend_extended::misc::footnotes_apart);
+    if apart[0] != apart[1] {
+        limit = apart.into_iter().flatten().min().unwrap_or(limit);
+    }
     let old_details = sc.details_map.as_ref();
     for map in [old_details, new_details] {
         for (region, start) in map.regions.iter().zip(region_starts(map)) {
@@ -7648,8 +7656,11 @@ impl CommonMarkViewerInternal {
         if options.fade_x.is_some() {
             ui.spacing_mut().scroll.fade.strength = 0.0;
         }
+        let bar_opacity = ui.spacing().scroll.active_handle_opacity;
+        ui.spacing_mut().scroll.active_handle_opacity *= options.bar_opacity;
         let out = make_scroll_area(pending_scroll_offset).show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().scroll.fade = fade;
+            ui.spacing_mut().scroll.active_handle_opacity = bar_opacity;
             // The cursor inside show_viewport is viewport-relative; adding
             // this offset recovers content-relative heading/search positions.
             cache.set_scroll_offset(viewport.min.y);
@@ -8904,8 +8915,9 @@ impl CommonMarkViewerInternal {
                     .get_or_insert_with(|| markdown_table_digest(table_rows)),
                 None => markdown_table_digest(table_rows),
             };
-            // One that needs more than the text's width reaches past it on
-            // both sides (md-viewer devlog 261).
+            // One that needs more than the text's width takes all the room
+            // past it, so it ends where wide pictures and diagrams do
+            // (md-viewer devlogs 261, 262).
             let column = table_bound;
             let table_bound = match self.wide_here(ui, options, max_width) {
                 wide if wide > 0.0 => {
@@ -8918,7 +8930,11 @@ impl CommonMarkViewerInternal {
                     )
                     .2;
                     let needed = column - spare + desired_widths.iter().sum::<f32>();
-                    needed.ceil().clamp(column, column + wide)
+                    if needed > column + 0.5 {
+                        column + wide
+                    } else {
+                        column
+                    }
                 }
                 _ => column,
             };
@@ -9031,8 +9047,24 @@ impl CommonMarkViewerInternal {
             // the full pane while prose keeps the reading width. Anchor at
             // the current cursor, not max_rect, or the table would repaint on
             // top of everything above it.
-            let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
+            // Widths fitted for another font are as wrong as for another pane:
+            // capped at the new one's needs, they came out short of the bound
+            // (devlog 262).
+            let look = {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut look = DefaultHasher::new();
+                egui::TextStyle::Body.resolve(ui.style()).hash(&mut look);
+                options.table_lines_only.hash(&mut look);
+                look.finish()
+            };
+            let look_id = id.with("_last_table_look");
+            let last_look = ui.data(|data| data.get_temp::<u64>(look_id));
+            let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0)
+                || last_look.is_some_and(|last| last != look);
             store_table_bound(ui, id, table_bound);
+            if ui.is_visible() {
+                ui.data_mut(|data| data.insert_temp(look_id, look));
+            }
 
             // Column widths persist across stable panes, but reflow and scale
             // when the display or pane width changes (window resize, full width toggle,
@@ -9505,6 +9537,14 @@ if let Some((galley, rect, pieces)) = placed {
                 // A Markdown link would replace one an inline `<a>` left open.
                 if matches!(tag, pulldown_cmark::Tag::Link { .. }) {
                     self.close_html_link(ui, cache, options);
+                }
+                if matches!(tag, pulldown_cmark::Tag::FootnoteDefinition(_)) {
+                    if cache.footnotes().apart == Some(src_span.start) {
+                        self.line.try_insert_start(ui);
+                        footnote_rule(ui, self.line.can_insert_end());
+                        // Nor does a slice begin with the footnote now.
+                        self.line.should_not_start_newline_forced = false;
+                    }
                 }
                 self.start_tag(ui, tag, src_span.clone(), options);
                 if let (Some(label), Some(true)) = (back_label, self.footnote_back.take()) {

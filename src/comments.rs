@@ -50,9 +50,11 @@ const NOTE_GAP: f32 = crate::CONTENT_SIDE_MARGIN as f32 + 14.0;
 /// The text gets no narrower than this for the notes.
 const NARROWEST_TEXT: f32 = 500.0;
 /// Right of the notes: the scrollbar's.
-const NOTE_EDGE: f32 = 16.0;
+const NOTE_EDGE: f32 = 22.0;
 /// Between two notes.
-const BETWEEN_NOTES: f32 = 14.0;
+const BETWEEN_NOTES: f32 = 4.0;
+/// The room a wide table or picture keeps from the notes above and below it.
+const AROUND_BLOCKS: f32 = 9.0;
 /// Rows of a note or an answer beside the text until it is opened.
 const NOTE_ROWS: usize = 4;
 /// About how tall the box is.
@@ -159,6 +161,8 @@ pub(crate) struct Comments {
     asked: Option<Action>,
     /// Where the box to write in stands beside the text, and its height.
     edit_spot: Option<egui::Rect>,
+    /// The comment pointed at, if its buttons show below it.
+    buttons_below: Option<usize>,
     /// See [`Self::kept_place`].
     kept: Option<usize>,
     box_height: f32,
@@ -241,9 +245,9 @@ fn clear_of(ys: &mut [f32], heights: &[f32], blocks: &[(f32, f32)]) {
     for (y, height) in ys.iter_mut().zip(heights) {
         *y = y.max(from);
         for (top, bottom) in blocks {
-            if *y < bottom + BETWEEN_NOTES && *y + height > top - BETWEEN_NOTES {
-                let above = top - BETWEEN_NOTES - height;
-                let below = bottom + BETWEEN_NOTES;
+            if *y < bottom + AROUND_BLOCKS && *y + height > top - AROUND_BLOCKS {
+                let above = top - AROUND_BLOCKS - height;
+                let below = bottom + AROUND_BLOCKS;
                 let nearer = above >= from && *y - above <= below - *y;
                 *y = if nearer { above } else { below };
             }
@@ -577,6 +581,7 @@ impl Comment {
     /// About how high it is beside the text.
     fn height_beside(&self, width: f32) -> f32 {
         let quote = if self.was().is_some() { 21.0 } else { 0.0 };
+        let head = if self.has_head() { 24.0 } else { 0.0 };
         let rows = |text: &str| {
             let rows = text
                 .lines()
@@ -584,7 +589,7 @@ impl Comment {
             rows.sum::<usize>().min(NOTE_ROWS)
         };
         let answers = self.answers.iter().map(|text| rows(text)).sum::<usize>();
-        44.0 + quote + 21.0 * (rows(&self.note) + answers) as f32
+        10.0 + head + quote + 21.0 * (rows(&self.note) + answers) as f32
     }
 
     /// Bring what the list shows up to date.
@@ -593,6 +598,11 @@ impl Comment {
             self.lines = lines_of(content, &place.range);
             self.shown = place.shown();
         }
+    }
+
+    /// Whether a line above it says what it is about, beside the text.
+    fn has_head(&self) -> bool {
+        self.changed || self.place.is_none()
     }
 
     fn about(&self) -> String {
@@ -1082,10 +1092,11 @@ impl Comments {
             if known.0 != key {
                 let id = egui::Id::unique(("note height", index));
                 let mut hidden = layer.new_child(child(page, id, true));
-                show_note(&mut hidden, index, comment, open);
+                show_note(&mut hidden, index, comment, open, false);
                 *known = (key, hidden.min_rect().height());
             }
-            shown.push((Note::Comment(index), (top, known.1)));
+            // Its first row in line with the text's.
+            shown.push((Note::Comment(index), (top + 4.0, known.1)));
         }
         if self.footnotes_beside {
             for (index, note) in self.footnotes.notes.iter().enumerate() {
@@ -1138,12 +1149,33 @@ impl Comments {
         let over_text = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
         let mut lit = None;
         let mut asked = None;
-        for ((note, (top, height)), y) in shown.into_iter().zip(ys) {
-            let on_screen = |y: f32| pane.top() + y - tab.scroll_offset;
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(page.left(), on_screen(y)),
-                egui::vec2(page.width(), height),
-            );
+        let on_screen = |y: f32| pane.top() + y - tab.scroll_offset;
+        let mut drawn: Vec<_> = shown
+            .into_iter()
+            .zip(ys)
+            .map(|((note, (top, height)), y)| {
+                let at = egui::pos2(page.left(), on_screen(y));
+                let size = egui::vec2(page.width(), height);
+                (note, top, egui::Rect::from_min_size(at, size))
+            })
+            .collect();
+        // The comment pointed at stays it while the pointer is on its buttons
+        // below, and comes last: those lie over the next note.
+        let below = std::mem::take(&mut self.buttons_below);
+        let reach = |note: Note, rect: egui::Rect| match below {
+            Some(held) if note == Note::Comment(held) => {
+                egui::Rect::from_min_max(rect.min, rect.max + egui::vec2(0.0, BUTTONS_BELOW))
+            }
+            _ => rect,
+        };
+        let pointed_at = drawn
+            .iter()
+            .filter(|(note, ..)| matches!(note, Note::Comment(_)))
+            .filter(|(note, _, rect)| layer.rect_contains_pointer(reach(*note, *rect)))
+            .max_by_key(|(note, ..)| below.map(Note::Comment) == Some(*note))
+            .map(|(note, ..)| *note);
+        drawn.sort_by_key(|(note, ..)| Some(*note) == pointed_at);
+        for (note, top, rect) in drawn {
             let index = match note {
                 Note::Comment(index) => index,
                 Note::Footnote(index) => {
@@ -1155,7 +1187,7 @@ impl Comments {
                     let note = &self.footnotes.notes[index];
                     let was = self.footnotes.lit == Some(note.at);
                     let (response, click) = note.show(&mut ui, id, was);
-                    let pointed = response.contains_pointer();
+                    let pointed = response.contains_pointer() && pointed_at.is_none();
                     if pointed || from_text == Some(note.at) {
                         lit = Some(note.at);
                         // From under the reference along its row, then to
@@ -1203,15 +1235,19 @@ impl Comments {
             }
             let id = egui::Id::unique(("note", index));
             // Under its buttons and text: a click brings it to its text.
-            let whole = layer.interact(rect, tab.id.with(id), egui::Sense::click());
+            let whole = layer.interact(reach(note, rect), tab.id.with(id), egui::Sense::click());
             if whole.clicked() {
                 self.front = Some(Note::Comment(index));
                 ctx.request_repaint();
             }
-            let pointed = whole.contains_pointer();
+            let pointed = Some(note) == pointed_at;
             let mut note = layer.new_child(child(rect, id, false));
             let open = self.opened == Some(index);
-            match show_note(&mut note, index, &comments[index], open) {
+            let (action, below) = show_note(&mut note, index, &comments[index], open, pointed);
+            if below {
+                self.buttons_below = Some(index);
+            }
+            match action {
                 Some(Action::Open) => {
                     self.opened = (!open).then_some(index);
                     self.front = Some(Note::Comment(index));
@@ -1220,24 +1256,23 @@ impl Comments {
                 action => self.asked = action.or(self.asked),
             }
             let used = note.min_rect().height();
-            if (used - height).abs() > 0.5 {
+            if (used - rect.height()).abs() > 0.5 {
                 self.heights[index].1 = used;
                 ctx.request_repaint();
             }
-            if !pointed {
-                continue;
-            }
-            let color = if comments[index].changed {
-                theme::CHANGED
-            } else {
-                line
+            // A faint line tells one from the next.
+            let faint = style.visuals.widgets.noninteractive.bg_stroke.color;
+            let stroke = match (pointed, comments[index].changed) {
+                (false, _) => egui::Stroke::new(1.0, faint),
+                (true, true) => egui::Stroke::new(1.5, theme::CHANGED),
+                (true, false) => egui::Stroke::new(1.5, line),
             };
-            let stroke = egui::Stroke::new(1.5, color);
             let x = rect.left() - 10.0;
             layer.painter().vline(x, rect.y_range(), stroke);
-            // Where its text is, for one that had to make room.
-            if comments[index].place.is_some() {
-                let row = on_screen(top) + 12.0;
+            // Where its text is, for one pointed at or that had to make room.
+            let moved = (on_screen(top) - rect.top()).abs() > 8.0;
+            if comments[index].place.is_some() && (pointed || moved) {
+                let row = on_screen(top) + 8.0;
                 let from = egui::pos2(page.left() - NOTE_GAP + 8.0, row);
                 let to = egui::pos2(x, row.clamp(rect.top(), rect.bottom()));
                 layer.painter().line_segment([from, to], stroke);
@@ -1251,62 +1286,56 @@ impl Comments {
     }
 }
 
-/// A comment beside the text.
-fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> Option<Action> {
+/// A comment beside the text. Also whether its buttons show below it.
+fn show_note(
+    ui: &mut egui::Ui,
+    index: usize,
+    comment: &Comment,
+    open: bool,
+    pointed: bool,
+) -> (Option<Action>, bool) {
     let mut action = None;
     let number = index + 1;
     small_text(ui);
-    let quiet = |ui: &mut egui::Ui, text: String| {
-        let text = egui::RichText::new(text).small();
-        ui.add(egui::Button::new(text).frame_when_inactive(false).small())
-    };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
-        if comment.place.is_some() {
-            // Without a frame its words start where the note's do.
-            let line = egui::RichText::new(comment.about()).small();
-            let go = ui
-                .add(egui::Button::new(line).frame(false))
-                .on_hover_text("Go to this text");
-            if go.has_focus() || go.hovered() {
-                let color = ui.visuals().hyperlink_color;
-                let line = egui::Stroke::new(1.5, color);
-                ui.painter()
-                    .hline(go.rect.x_range(), go.rect.bottom() - 2.0, line);
-            }
-            if go.clicked() {
-                action = Some(Action::Go(index));
-            }
-        } else {
-            ui.label(egui::RichText::new(comment.about()).small());
-        }
-        if comment.changed {
-            ui.add_space(6.0);
-            theme::changed_badge(ui, "Changed")
-                .on_hover_text("This text was changed or removed since your comment");
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (name, asks) in [
-                ("Delete", Action::Delete(index)),
-                ("Edit", Action::Edit(index)),
-            ] {
-                let button = quiet(ui, name.to_owned());
-                button
-                    .clone()
-                    .accessible_name(format!("{name} comment {number}"));
-                if button.clicked() {
-                    action = Some(asks);
+    // One line of text says enough where it stands; more only if that is not
+    // so.
+    if comment.has_head() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
+            if comment.place.is_some() {
+                // Without a frame its words start where the note's do.
+                let line = egui::RichText::new(comment.about()).small();
+                let go = ui
+                    .add(egui::Button::new(line).frame(false))
+                    .on_hover_text("Go to this text");
+                if go.has_focus() || go.hovered() {
+                    let color = ui.visuals().hyperlink_color;
+                    let line = egui::Stroke::new(1.5, color);
+                    ui.painter()
+                        .hline(go.rect.x_range(), go.rect.bottom() - 2.0, line);
                 }
+                if go.clicked() {
+                    action = Some(Action::Go(index));
+                }
+            } else {
+                ui.label(egui::RichText::new(comment.about()).small());
+            }
+            if comment.changed {
+                ui.add_space(6.0);
+                theme::changed_badge(ui, "Changed")
+                    .on_hover_text("This text was changed or removed since your comment");
             }
         });
-    });
+    }
     if let Some(was) = comment.was() {
         let was = egui::RichText::new(was).small().weak();
         ui.add(egui::Label::new(was).truncate());
     }
     let mut cut = false;
     let mut long = false;
+    // The last row, as far as it is used.
+    let mut end;
     let mut text = |ui: &mut egui::Ui, text: &str| {
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
@@ -1320,11 +1349,13 @@ fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> 
         let galley = ui.painter().layout_job(job);
         cut |= galley.elided;
         long |= galley.rows.len() > NOTE_ROWS;
-        ui.add(egui::Label::new(galley));
+        let last = galley.rows.last().map(|row| row.rect());
+        let at = ui.add(egui::Label::new(galley)).rect.min.to_vec2();
+        last.map_or(egui::Rect::NOTHING, |row| row.translate(at))
     };
-    text(ui, &comment.note);
+    end = text(ui, &comment.note);
     if comment.unanswered() {
-        ui.weak("Sent, no answer yet");
+        end = ui.weak("Sent, no answer yet").rect;
     }
     for answer in &comment.answers {
         ui.add_space(4.0);
@@ -1336,7 +1367,7 @@ fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> 
             })
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("AI:").small().strong().color(color));
-                text(ui, answer);
+                end = text(ui, answer);
             });
         let rect = block.response.rect;
         ui.painter().vline(
@@ -1351,13 +1382,103 @@ fn show_note(ui: &mut egui::Ui, index: usize, comment: &Comment, open: bool) -> 
             .small()
             .color(ui.visuals().hyperlink_color);
         let more = ui.add(egui::Button::new(label).small());
+        end = more.rect;
         more.clone()
             .accessible_name(format!("{name} of comment {number}"));
         if more.clicked() {
             action = Some(Action::Open);
         }
     }
-    action
+    let (asked, below) = note_buttons(ui, index, end, pointed);
+    (asked.or(action), below)
+}
+
+/// How far the buttons of a comment without room for them reach below it.
+const BUTTONS_BELOW: f32 = 22.0;
+
+/// Edit and Delete of the note just laid out, beside its last row `end`, or
+/// below it, over what follows, if that is full (then true). They show while
+/// the note is `pointed` at or one of them has the keyboard; no room is kept
+/// for them.
+fn note_buttons(
+    ui: &mut egui::Ui,
+    index: usize,
+    end: egui::Rect,
+    pointed: bool,
+) -> (Option<Action>, bool) {
+    const HEIGHT: f32 = 18.0;
+    let texts = ["Edit", "Delete"].map(|name| {
+        let text = egui::RichText::new(name).small();
+        let size = egui::WidgetText::from(text.clone())
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size();
+        (name, text, size.x)
+    });
+    let pad = ui.spacing().button_padding.x;
+    let width = texts.iter().map(|text| text.2 + 2.0 * pad + 2.0).sum();
+    let right = ui.max_rect().right();
+    let full = end.right() + 6.0 + width > right;
+    let below = full && pointed;
+    let y = if below {
+        ui.min_rect().bottom() + 1.0
+    } else {
+        end.center().y - HEIGHT / 2.0
+    };
+    let place = egui::Rect::from_min_size(egui::pos2(right - width, y), egui::vec2(width, HEIGHT));
+    let held = egui::Id::unique(("note buttons", index));
+    let focused = ui.data(|data| data.get_temp::<bool>(held)).unwrap_or(false);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    // Under those of the note pointed at there are none.
+    let covers = egui::Id::unique("note buttons below");
+    let now = ui.ctx().cumulative_pass_nr();
+    if below {
+        ui.data_mut(|data| data.insert_temp(covers, (now, index, place)));
+    } else if ui
+        .data(|data| data.get_temp::<(u64, usize, egui::Rect)>(covers))
+        .is_some_and(|(pass, by, at)| {
+            pass + 1 >= now && by != index && at.expand(6.0).intersects(place)
+        })
+    {
+        return (None, false);
+    }
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
+    row.spacing_mut().item_spacing.x = 2.0;
+    row.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
+    if !(pointed || focused) {
+        row.set_opacity(0.0);
+    } else if full {
+        let (fill, line) = (
+            ui.visuals().panel_fill,
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+        let around = place.expand2(egui::vec2(3.0, 1.0));
+        row.painter()
+            .rect(around, 4.0, fill, line, egui::StrokeKind::Inside);
+    }
+    let mut action = None;
+    let mut focus = false;
+    for ((name, text, _), asks) in texts
+        .into_iter()
+        .zip([Action::Edit(index), Action::Delete(index)])
+    {
+        let button = egui::Button::new(text).frame_when_inactive(false).small();
+        let button = row.add(button);
+        focus |= button.has_focus();
+        if button.clicked() {
+            action = Some(asks);
+        }
+        button.accessible_name(format!("{name} comment {}", index + 1));
+    }
+    if focus != focused && ui.is_visible() {
+        ui.data_mut(|data| data.insert_temp(held, focus));
+        ui.ctx().request_repaint();
+    }
+    (action, below)
 }
 
 /// The interface's letters, not the document's.
@@ -2257,14 +2378,14 @@ mod tests {
             [0.0, 200.0]
         );
         let close = [(100.0, 50.0), (110.0, 50.0), (400.0, 50.0)];
-        assert_eq!(stack(&close, None, 900.0), [100.0, 164.0, 400.0]);
+        assert_eq!(stack(&close, None, 900.0), [100.0, 154.0, 400.0]);
         // The one in front at its text, the one before it further up.
-        assert_eq!(stack(&close, Some(1), 900.0), [46.0, 110.0, 400.0]);
+        assert_eq!(stack(&close, Some(1), 900.0), [56.0, 110.0, 400.0]);
         // None below the end of the document or above its start.
-        assert_eq!(stack(&close, None, 420.0), [100.0, 164.0, 370.0]);
+        assert_eq!(stack(&close, None, 420.0), [100.0, 154.0, 370.0]);
         assert_eq!(
             stack(&[(0.0, 50.0), (0.0, 50.0)], Some(1), 900.0),
-            [0.0, 64.0]
+            [0.0, 54.0]
         );
         assert!(stack(&[], Some(3), 900.0).is_empty());
     }
@@ -2276,11 +2397,11 @@ mod tests {
         // beside its end goes below, and the next after that.
         let mut ys = [20.0, 170.0, 480.0, 505.0];
         clear_of(&mut ys, &[50.0; 4], &table);
-        assert_eq!(ys, [20.0, 136.0, 514.0, 578.0]);
+        assert_eq!(ys, [20.0, 141.0, 509.0, 563.0]);
         // No room above: below, though that is farther.
         let mut ys = [100.0, 170.0];
         clear_of(&mut ys, &[50.0; 2], &table);
-        assert_eq!(ys, [100.0, 514.0]);
+        assert_eq!(ys, [100.0, 509.0]);
     }
 
     #[test]
@@ -2293,7 +2414,7 @@ mod tests {
         assert_eq!((wide.room, wide.column), (0.0, 672.0));
         assert_eq!(wide.x.min, 10.0 + 464.0 + 672.0 + NOTE_GAP);
         // The column moves, then narrows.
-        for (width, column) in [(1100.0, 672.0), (900.0, 608.0)] {
+        for (width, column) in [(1100.0, 672.0), (900.0, 602.0)] {
             let note = Beside::width(width, PageWidth::Normal).unwrap();
             let beside = Beside::new(pane(width), PageWidth::Normal, note);
             assert_eq!((beside.column, beside.room), (column, note + NOTE_GAP));

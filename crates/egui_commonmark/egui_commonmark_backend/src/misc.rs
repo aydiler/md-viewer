@@ -147,6 +147,8 @@ pub struct CommonMarkOptions<'f> {
     pub wide: [f32; 2],
     /// The first level's headings, against their usual size.
     pub title_scale: f32,
+    /// How visible a scrollable viewer's own bar is while not pointed at.
+    pub bar_opacity: f32,
     /// Where across the screen a scrollable viewer fades out at its top and
     /// bottom, `None` for its whole width (md-viewer devlog 259).
     pub fade_x: Option<egui::Rangef>,
@@ -203,6 +205,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("side_room", &self.side_room)
             .field("wide", &self.wide)
             .field("title_scale", &self.title_scale)
+            .field("bar_opacity", &self.bar_opacity)
             .field("fade_x", &self.fade_x)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
@@ -249,6 +252,7 @@ impl Default for CommonMarkOptions<'_> {
             side_room: 0.0,
             wide: [0.0; 2],
             title_scale: 1.0,
+            bar_opacity: 1.0,
             fade_x: None,
             inline_code_color: None,
             inline_code_scale: 1.0,
@@ -650,6 +654,30 @@ mod tests {
             .collect();
         assert_eq!(index.references["a"], refs);
         assert_eq!(index.references["b"], [doc.find("[^b]").unwrap()]);
+    }
+
+    #[test]
+    fn only_footnotes_a_text_ends_with_stand_apart() {
+        let apart = |doc: &str| {
+            let options = pulldown_cmark::Options::ENABLE_FOOTNOTES;
+            let events: Vec<_> = pulldown_cmark::Parser::new_ext(doc, options)
+                .into_offset_iter()
+                .collect();
+            footnotes_apart(&events).map(|at| doc[at..].chars().take(5).collect::<String>())
+        };
+        let found = |text: &str| Some(text.to_owned());
+        assert_eq!(apart("A[^a]\n\n[^a]: One.\n\n[^b]: Two.\n"), found("[^a]:"));
+        assert_eq!(
+            apart("A\n\n[^a]: One.\n\nMore.\n\n[^b]: Two.\n"),
+            found("[^b]:")
+        );
+        assert_eq!(apart("A\n\n[^a]: One.\n\nMore.\n"), None);
+        assert_eq!(apart("A\n\n---\n\n[^a]: One.\n"), None);
+        assert_eq!(apart("[^a]: One.\n"), None);
+        assert_eq!(
+            apart("A\n\n[^a]: One.\n\n    ---\n\n    Two.\n"),
+            found("[^a]:")
+        );
     }
 
     #[test]
@@ -1930,15 +1958,42 @@ pub struct FootnoteDefinition {
 pub struct FootnoteIndex {
     pub definitions: HashMap<String, FootnoteDefinition>,
     pub references: HashMap<String, Vec<usize>>,
+    /// See [`footnotes_apart`].
+    pub apart: Option<usize>,
+}
+
+/// The source start of the first of the footnotes a document ends with, if
+/// text stands before them: they need a line above them to be told from it,
+/// unless the text has a line of its own there (md-viewer devlog 262).
+pub fn footnotes_apart(
+    events: &[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)],
+) -> Option<usize> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let (mut first, mut inside) = (None, false);
+    for (event, range) in events.iter().rev() {
+        match event {
+            Event::End(TagEnd::FootnoteDefinition) => inside = true,
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                (first, inside) = (Some(range.start), false);
+            }
+            Event::Rule if !inside => return None,
+            _ if !inside => return first,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Collect the footnotes of `events`: the first definition of each label
 /// and every reference.
-pub fn footnote_index<'e>(
-    events: impl IntoIterator<Item = &'e (pulldown_cmark::Event<'e>, std::ops::Range<usize>)>,
+pub fn footnote_index(
+    events: &[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)],
 ) -> FootnoteIndex {
     use pulldown_cmark::{Event, Tag, TagEnd};
-    let mut index = FootnoteIndex::default();
+    let mut index = FootnoteIndex {
+        apart: footnotes_apart(events),
+        ..Default::default()
+    };
     // The definition being read: its label, start and text so far.
     let mut open: Option<(String, usize, NoteText)> = None;
     for (event, range) in events {

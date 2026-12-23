@@ -141,12 +141,9 @@ impl Bench {
         self.frame(vec![])
     }
 
-    fn point_at_footnote(&mut self) {
+    fn point_at_note(&mut self, name: &str) {
         let window = self.frame(vec![]);
-        let note = window
-            .controls
-            .iter()
-            .find(|c| c.name.starts_with("Footnote 1"));
+        let note = window.controls.iter().find(|c| c.name.starts_with(name));
         // The small windows have no room for it.
         assert!(note.is_some() || self.size.x < 1000.0, "no note beside");
         if let Some(note) = note {
@@ -172,6 +169,9 @@ impl Bench {
     }
 
     fn click(&mut self, name: &str) {
+        // Pointing at a comment can move its buttons.
+        let at = self.spot(name);
+        self.frame(vec![egui::Event::PointerMoved(at)]);
         let at = self.spot(name);
         self.click_at(at, egui::PointerButton::Primary);
     }
@@ -334,7 +334,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     ("footnotes at the end", false, |b| {
         b.app.side_notes = false;
     }),
-    // `point_at_footnote`, in each window anew.
+    // `point_at_note`, in each window anew.
     ("footnote pointed at", false, |_| {}),
     ("wide blocks", false, |b| {
         let path = b.tab_path();
@@ -493,7 +493,18 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.comment("Photos for the front page", "Which ones?");
         b.comment("First", "First what?");
         b.comment("Second", "And this one?");
+        b.comment("Ask Ana", "Or Ben, if she is away");
+        b.comment("and its size", "In centimetres, please, not in px");
         b.spot("Copy for AI");
+    }),
+    ("comment pointed at", false, |b| {
+        b.comment(
+            "Prices",
+            "In euros, with the old ones put next to the new ones there.",
+        );
+        b.comment("Photos for the front page", "Which ones?");
+        b.comment("Ask Ana", "Or Ben, if she is away");
+        b.comment("First", "First what?");
     }),
     ("comments crowded edit", false, |b| {
         b.comment("new shop", "Which one?");
@@ -822,7 +833,20 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
             bench.frame(vec![]);
         }
         if name == "footnote pointed at" {
-            bench.point_at_footnote();
+            bench.point_at_note("Footnote 1");
+        }
+        if name == "comment pointed at" {
+            bench.point_at_note("Edit comment 2");
+            // Its last row is full: they went below it, and stay there with
+            // the pointer on them.
+            let edit = |window: Window| {
+                let mut controls = window.controls.into_iter();
+                let edit = controls.find(|c| c.name.starts_with("Edit comment 2"));
+                edit.map(|c| c.seen)
+            };
+            let before = edit(bench.frame(vec![]));
+            bench.point_at_note("Edit comment 2");
+            assert_eq!(edit(bench.frame(vec![])), before, "{name}");
         }
         let window = bench.frame_drawn(vec![], true);
         if edits && size == LAPTOP {

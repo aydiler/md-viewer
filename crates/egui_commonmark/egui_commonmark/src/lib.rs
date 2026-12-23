@@ -421,6 +421,14 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// How visible the document's own scroll bar is while not pointed at,
+    /// from 0 to 1; those of its tables and code are not touched. Only for
+    /// `show_scrollable`.
+    pub fn bar_opacity(mut self, opacity: f32) -> Self {
+        self.options.bar_opacity = opacity;
+        self
+    }
+
     /// Fade out at the top and bottom only in this range across the screen,
     /// for a page narrower than the viewer. Only for `show_scrollable`.
     pub fn fade_x(mut self, x: Option<egui::Rangef>) -> Self {

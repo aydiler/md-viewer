@@ -4436,6 +4436,9 @@ struct Tab {
     side_room: f32,
     /// How far pictures and tables may reach past it.
     wide: [f32; 2],
+    /// Where the page was and when it last moved, for its scroll bar.
+    bar_offset: f32,
+    scrolled_at: f64,
     /// The scroll offset when `settle_change_jump` last asked for one, and
     /// how many times it has: a jump near the end is clamped against an
     /// extent that may still grow, so it asks again until the offset holds.
@@ -4826,6 +4829,8 @@ impl Tab {
             pending_zoom_anchor: None,
             side_room: 0.0,
             wide: [0.0; 2],
+            bar_offset: 0.0,
+            scrolled_at: f64::NEG_INFINITY,
             change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
@@ -5166,6 +5171,21 @@ impl Tab {
             });
         }
         self.cache.reset_scroll_anchor(self.id);
+    }
+
+    /// How visible the scroll bar is: fully while the pointer moves or the
+    /// page scrolls, and for a moment after.
+    fn scroll_bar_shown(&mut self, ctx: &egui::Context) -> f32 {
+        const STAYS: f64 = 1.2;
+        let (now, rests) = ctx.input(|i| (i.time, i.pointer.time_since_last_movement() as f64));
+        if (self.scroll_offset - self.bar_offset).abs() > 0.5 {
+            (self.bar_offset, self.scrolled_at) = (self.scroll_offset, now);
+        }
+        let rests = rests.min(now - self.scrolled_at);
+        if rests < STAYS {
+            ctx.request_repaint_after(Duration::from_secs_f64(STAYS - rests));
+        }
+        ctx.animate_bool_with_time(self.id.with("scroll bar"), rests < STAYS, 0.3)
     }
 
     /// How much larger than usual the title may be on a text `column` wide:
@@ -12706,6 +12726,10 @@ impl MarkdownApp {
                         None => &mut *ui,
                     };
                     let content_rect = if split { preview_rect } else { content_rect };
+                    // Without a panel's edge beside it the bar would stand
+                    // alone: it fades while the pointer and the page rest
+                    // (devlog 262).
+                    let bar_opacity = tab.scroll_bar_shown(ui.ctx());
                     // A jump or scroll asked of the preview (an outline click,
                     // the find bar, F7, a key) makes it lead the sync.
                     if split && tab.preview_scroll_requested() {
@@ -12823,6 +12847,7 @@ impl MarkdownApp {
                             .side_room(side_room)
                             .wide(wide[0], wide[1])
                             .title_scale(title_scale)
+                            .bar_opacity(bar_opacity)
                             .fade_x(fade_x)
                             .inline_code_color(self.code_text_color)
                             .inline_code_scale(if folio { 0.88 } else { 1.0 })

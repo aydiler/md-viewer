@@ -568,6 +568,20 @@ fn a_footnote_definition_appended_for_an_earlier_reference() {
     );
 }
 
+/// The line above the footnotes a text ends with goes when text follows them
+/// (md-viewer devlog 262).
+#[test]
+fn text_after_the_last_footnotes_measures_them_again() {
+    let a = format!(
+        "{}Noted.[^n]\n\n[^n]: A note at the end.\n",
+        document(SECTIONS)
+    );
+    let b = format!("{a}\nMore text.\n\nAnd more.\n");
+    let kept = || Kept::Between(at(&a, "## Section 20"), at(&a, "[^n]: A"));
+    check("text after", &a, &b, kept(), SETUP);
+    check("text gone", &b, &a, kept(), SETUP);
+}
+
 #[test]
 fn a_code_fence_opened_mid_document_keeps_what_is_above_it() {
     let a = document(SECTIONS);

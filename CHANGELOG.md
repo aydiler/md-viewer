@@ -24,6 +24,9 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A new comment is written beside the text**, where it will stand, instead of in a box over it. The other comments make room, and the box stays in view while you scroll. In a narrow window and in Edit and Split it is still a box over the text.
 - **A page without a box.** The text, the side lists and the bars share one ground, the lists are quieter and mark the current row in bold. The title is larger, and pictures, diagrams and tables that need more room than the text reach past it on both sides. Settings → Appearance → Page → Framed brings the former page back.
 - **Footnotes stand beside the text**, next to the line that refers to them, in a window with room for it. Point at one to see where it belongs; its links work there. Wide tables and diagrams keep their room, and the notes make way. They stay at the end of the document too, and Settings → Text has a switch for it.
+- **Comments stand at their lines**, also several close together: each starts with what it says, and Edit and Delete appear when you point at it. Before, a row with the line number pushed the next ones down.
+- A short line sets the footnotes a text ends with apart from it. Tables that need more room than the text end where wide pictures do, and the scroll bar fades while you read.
+- A table keeps filling its width after a change of theme or font.
 - Words in Markdown tables are no longer cut in two while the columns have room for them.
 - Fractions in running text are 20 % larger, in the HTML and PDF export too. Those in a formula of their own stay as they are.
 - The description of a picture, or any other tooltip, closes when Quick Open, the folder search or the question about unsaved edits opens over it.

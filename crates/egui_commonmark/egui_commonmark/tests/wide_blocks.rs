@@ -175,3 +175,45 @@ that the spring did not have when we came by late in the day |\n";
     let rows = painted.rows.iter().find(|(text, _)| text == "Lowerhutte");
     assert_eq!(rows.expect("the cell").1, 1);
 }
+
+/// Fitted for one font and capped by the needs of another, the columns came
+/// out short of the room (md-viewer devlog 262).
+#[test]
+fn a_table_is_fitted_again_for_another_font() {
+    let md = format!("{TABLE}\nAfter.\n");
+    let head = |larger_first: bool| {
+        let ctx = Context::default();
+        let mut cache = CommonMarkCache::default();
+        let mut last = 0.0;
+        for size in [if larger_first { 11.0 } else { 17.0 }, 17.0] {
+            ctx.all_styles_mut(|style| {
+                let font = egui::FontId::proportional(size);
+                style.text_styles.insert(egui::TextStyle::Body, font);
+            });
+            for _ in 0..6 {
+                last = render(&ctx, &mut cache, &md, 900.0, false, None, WIDE)
+                    .at("Head C")
+                    .0;
+            }
+        }
+        last
+    };
+    let (fresh, changed) = (head(false), head(true));
+    assert!((fresh - changed).abs() < 1.5, "{fresh} {changed}");
+}
+
+/// A line stands above the footnotes that follow text, once, and not where the
+/// text has one of its own (md-viewer devlog 262).
+#[test]
+fn footnotes_at_the_end_stand_apart() {
+    let top = |md: &str, word: &str| settled(md, 2000.0, false, 0.0).at(word).1;
+    let gap = |md: &str| top(md, "First.") - top(md, "Text.");
+    let apart = gap("[^a] [^b]\n\nText.\n\n[^a]: First.\n[^b]: Second.\n");
+    let plain = gap("[^a] [^b]\n\nText.\n\nFirst.\n");
+    assert!(apart > plain + 10.0, "{apart} {plain}");
+    // The second follows as before.
+    let two = "[^a] [^b]\n\nText.\n\n[^a]: First.\n\n[^b]: Second.\n";
+    assert!(top(two, "Second.") - top(two, "First.") < apart - 10.0);
+    let ruled = gap("[^a] [^b]\n\nText.\n\n---\n\n[^a]: First.\n");
+    assert!((ruled - apart).abs() < 12.0, "{ruled} {apart}");
+}

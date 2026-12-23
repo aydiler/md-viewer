@@ -49,6 +49,17 @@ pub fn rule(ui: &mut Ui, end_line: bool) {
     }
 }
 
+/// A short line above the footnotes at the end of a text, in a row of its own.
+pub fn footnote_rule(ui: &mut Ui, end_line: bool) {
+    let width = ui.available_width().min(120.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), Sense::hover());
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    if end_line {
+        newline(ui);
+    }
+}
+
 #[inline]
 pub fn soft_break(ui: &mut Ui) {
     ui.label(" ");

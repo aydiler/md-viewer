@@ -2393,3 +2393,8 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** hit-testing a link or label by the cursor's index misses on the right half of its last character, and a one-character label misses half of its clicks.
 **Fix:** when `pos_from_cursor(cursor).left()` is right of the pointer, step one character back. (`src/side_notes.rs`, devlog 261)
+
+### Something drawn before a block in the same event ends its being the first
+
+**Problem:** a viewport slice skips the empty row above its first block (`Newline::should_not_start_newline_forced`), and the flag is cleared after that block's event. A line drawn above the block inside the same event leaves the block without its row, in slices only, so the page moves by 15 pt when it scrolls there.
+**Fix:** clear the flag right after the line. (devlog 262)
