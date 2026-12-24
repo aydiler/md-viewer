@@ -365,16 +365,10 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.settle();
         let text = b.app.text_column.unwrap().x;
         let page = b.app.document_rect;
-        let out = if b.app.has_sheet() {
-            0.0
-        } else {
-            crate::page_line::OUT
-        };
-        // At the window's edge the line stands closer.
-        let edge = Pos2::new(
-            (text.min - 32.0 - out).max(page.left() + 10.0),
-            page.center().y,
-        );
+        let area = page.x_range();
+        let around = b.app.text_column.unwrap().page(area);
+        let [left, _] = crate::page_line::edges(around, text, area, b.app.has_sheet());
+        let edge = Pos2::new(left.x, page.center().y);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

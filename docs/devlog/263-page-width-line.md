@@ -1,24 +1,31 @@
 # 263: The line the page's width is dragged by
 
-**Status:** Trial, one of the designs is to be chosen
+**Status:** Complete
 **Branch:** `trial/page-line`
 **Date:** 2026-12-24
 
 ## Summary
 
-The full-height accent line on both edges is loud for something used now and
-then. `src/page_line.rs` holds six designs; `MDV_LINE_TRIAL=1` shows a bar to
-switch between them: a short faint line that fades at both ends, the same line
-at the pointer's height, one that comes up as the pointer gets near, a grip that
-is always there, one that shows the width and holds at the named ones, and the
-line as before.
+The full-height accent line on both edges was loud for something used now and
+then. Now it is one short line (`src/page_line.rs`) that fades at both ends and
+is level with the pointer. It comes up faintly as the pointer gets within 90
+points and is clear once it can be dragged.
 
 ## Key discoveries
 
-- Wide tables and pictures reach the page's edge, so without a sheet the line
-  stands `OUT` further out.
+- A first version was as faint as a chat app's (2.2 to 1) and showed only over a
+  10 point strip. In an ordinary window with both sidebars that strip lies beside
+  the sidebar's own handle, whose line is full height and 6.5 to 1: a reader looking
+  for the new line never saw it and dragged the sidebar. Try such things at the size
+  the window really has.
+- The strip is now up to 24 points wide (`page_line::edges`), between the sidebar's
+  handle and the text's margin, and leaves the scroll bar alone. It is held where it
+  was taken (`page edge` / `taken`), or the text would jump by twice the distance.
+- Pictures and tables can reach past the line. It has an edge in the page's colour,
+  so it shows on them too.
 
-## Open
+## Limits
 
-- In text narrower than its pictures the line crosses them.
-- In a narrow document area the right line comes close to the scroll bar.
+- With notes beside the text only the left line is there (devlog 259).
+- Without room beside the text the right line stands between the scroll bar and the
+  outline, where the strip is 9 points wide.
