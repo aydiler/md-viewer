@@ -4371,14 +4371,28 @@ fn anchor_target_in(sc: &ScrollableCache, anchor: ScrollAnchor, view_height: f32
         ScrollAnchor::Source { source, delta } => sc
             .measured_unit_span(source)
             .map(|(top, bottom)| top + delta.min(bottom - top)),
-        // Not the extent floor: it is reset with every layout, and the view
-        // would bounce by the trailing padding.
+        // The extent floor has the trailing padding: `leave_room_at_end`.
         ScrollAnchor::End => sc.measure_frontier.is_none().then(|| {
-            sc.page_size
-                .map_or(0.0, |size| (size.y - view_height).max(0.0))
+            sc.page_size.map_or(0.0, |size| {
+                deepest_offset(size.y, sc.observed_extent_bottom, view_height)
+            })
         }),
         _ => None,
     }
+}
+
+/// Give a layout measured to its end the padding below the last block, for a
+/// view that follows the end. The extent floor is reset with every layout and
+/// otherwise learned from a pass that shows the end: the view would stop short
+/// of the padding, or bounce by it (md-viewer devlog 264).
+fn leave_room_at_end(sc: &mut ScrollableCache, padding: f32) {
+    if let (None, Some(size)) = (sc.measure_frontier.as_ref(), sc.page_size) {
+        sc.observed_extent_bottom = sc.observed_extent_bottom.max(size.y + padding);
+    }
+}
+
+fn trailing_padding(ui: &Ui) -> f32 {
+    TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body)
 }
 
 /// Decide the next move of the place `sc` shows (md-viewer devlog 231), for
@@ -8180,6 +8194,10 @@ impl CommonMarkViewerInternal {
                 .anchor
                 .filter(|state| state.active())
             {
+                if matches!(state.anchor, ScrollAnchor::End) {
+                    let padding = trailing_padding(ui);
+                    leave_room_at_end(layout_cache(cache, &source_id, in_place), padding);
+                }
                 anchor_target = anchor_target_in(
                     layout_cache(cache, &source_id, in_place),
                     state.anchor,
@@ -8224,8 +8242,8 @@ impl CommonMarkViewerInternal {
             // can paint the tail deeper than measured; the reported extent must
             // follow the painted reality or the last lines are unreachable. The
             // floor only learns from NON-OVERSHOOT bottom slices, and the
-            // overshoot test is against the bootstrap's `page_size` alone —
-            // never against the mutable floor: the floor grows to bless
+            // overshoot test is against the bootstrap's `page_size` and the
+            // padding alone — never against the mutable floor: the floor grows to bless
             // whatever offset an over-eager scroll reached, and the guard would
             // then accept the next over-scroll too (a ratchet). With the
             // page_size anchor, an over-scroll can raise the extent at most
@@ -8244,8 +8262,10 @@ impl CommonMarkViewerInternal {
                 let sc = layout_cache(cache, &source_id, in_place);
                 page_size_y.max(sc.observed_extent_bottom)
             };
-            if slice_reached_end && !entering && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON {
-                let padding = TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body);
+            // A view that follows the end shows the padding too.
+            let padding = trailing_padding(ui);
+            let deepest = page_size_y + padding + OVERSHOOT_EPSILON;
+            if slice_reached_end && !entering && viewport.max.y <= deepest {
                 let content_bottom = slice_re.response.rect.bottom() - child_origin;
                 let floor = content_bottom + padding;
                 if floor > reported_extent {
