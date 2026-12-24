@@ -2417,3 +2417,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** a texture drawn at about half its size, with mipmaps too, softens small letters, and a horizontal line of one pixel can vanish altogether.
 **Fix:** draw the vector picture at the pixels it takes and put it on whole pixels (`Diagram::texture_at`, `on_pixels`). (devlog 266)
+
+### A font that has a script's letters may not be able to write it
+
+**Problem:** Noto Sans Math has Arabic letters for formulas but no joining rules. Placed before the script fallbacks it counted as covering Arabic, and words fell apart into single letters.
+**Fix:** install the scripts' own faces first, the signs' face after them, the CJK faces last. (`src/system_fonts.rs`, devlog 270)
+
+### A picture taken with the pointer outside the window shows the last hover
+
+**Problem:** moving the pointer off the window does not tell the app; what it was over stays highlighted.
+**Fix:** move it to an empty corner inside the window (`away` in `scripts/readme-screenshots.sh`). (devlog 270)

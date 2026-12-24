@@ -35,7 +35,7 @@ sizes of real monitors, showed what was wrong.
 - A replaced space (`\n`, one byte) breaks a row where we want it; the galley's
   job can be swapped back afterwards, so copying still gives a space.
 - fontconfig's first maths font may be DejaVu Math TeX Gyre, which draws ○
-  filled in epaint. Only Noto Sans Math goes before the script fonts.
+  filled in epaint. Only Noto Sans Math goes before the script fonts (since devlog 270 only before the CJK ones).
 - The interface tests' fonts did not show any of this. Look at the real program
   with real documents.
 

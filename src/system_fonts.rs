@@ -688,9 +688,44 @@ fn install_regular_fonts(
         return installed;
     }
 
-    // Arrows and signs from a plain face before the scripts' own: a CJK font
-    // has them too, but as wide as an ideograph and above the line (devlog
-    // 248). Other maths fonts are drawn for formulas and stay behind.
+    // A script's own face comes before the signs' face, which has Arabic
+    // letters too, but only for formulas: they never join (devlog 270). The
+    // CJK faces come after it: they have arrows as wide as an ideograph and
+    // above the line (devlog 248). Other maths fonts stay behind.
+    let install_scripts = |collection: &mut Collection,
+                           source_cache: &mut SourceCache,
+                           definitions: &mut FontDefinitions,
+                           installed: &mut Vec<InstalledFont>,
+                           loaded_faces: &mut HashSet<(u64, u32)>,
+                           cjk: bool| {
+        for spec in SCRIPT_FALLBACKS {
+            if (spec.name_hint == "CJK") != cjk
+                || installed_fonts_cover(installed, spec.required_glyphs)
+            {
+                continue;
+            }
+            let selected = select_script_fallback(collection, source_cache, spec, locale);
+            if let Some(selected) = selected {
+                install_regular_font(
+                    definitions,
+                    installed,
+                    loaded_faces,
+                    spec.key,
+                    selected,
+                    spec.required_glyphs,
+                    false,
+                );
+            }
+        }
+    };
+    install_scripts(
+        collection,
+        source_cache,
+        definitions,
+        &mut installed,
+        &mut loaded_faces,
+        false,
+    );
     let signs = collection.family_id(SIGNS_FAMILY).and_then(|family| {
         let weight = FontWeight::NORMAL;
         select_from_families(collection, source_cache, &[family], weight, "→", false)
@@ -706,24 +741,14 @@ fn install_regular_fonts(
             false,
         );
     }
-
-    for spec in SCRIPT_FALLBACKS {
-        if installed_fonts_cover(&installed, spec.required_glyphs) {
-            continue;
-        }
-        let Some(selected) = select_script_fallback(collection, source_cache, spec, locale) else {
-            continue;
-        };
-        install_regular_font(
-            definitions,
-            &mut installed,
-            &mut loaded_faces,
-            spec.key,
-            selected,
-            spec.required_glyphs,
-            false,
-        );
-    }
+    install_scripts(
+        collection,
+        source_cache,
+        definitions,
+        &mut installed,
+        &mut loaded_faces,
+        true,
+    );
 
     for &(generic, key, glyphs) in GENERIC_FALLBACKS {
         if installed_fonts_cover(&installed, glyphs) {
@@ -1688,6 +1713,32 @@ mod tests {
                 "no face in the full set draws {c} (U+{:04X})",
                 c as u32
             );
+        }
+    }
+
+    /// Maths fonts have Arabic letters that stand alone; the face that draws
+    /// Arabic text has to have the script's joined forms (devlog 270).
+    #[test]
+    fn arabic_is_drawn_by_a_face_that_joins_its_letters() {
+        let full = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Slate,
+            FontScope::Full,
+        );
+        for (family, keys) in &full.families {
+            let drawing = keys.iter().find_map(|key| {
+                let data = full.font_data.get(key)?;
+                let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
+                face.glyph_index('ب').map(|_| (key, face))
+            });
+            let Some((key, face)) = drawing else { continue };
+            let joins = face.tables().gsub.is_some_and(|gsub| {
+                gsub.scripts
+                    .into_iter()
+                    .any(|script| script.tag == ttf_parser::Tag::from_bytes(b"arab"))
+            });
+            assert!(joins, "{key} draws Arabic letters unjoined in {family:?}");
         }
     }
 

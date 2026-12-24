@@ -11329,13 +11329,15 @@ impl MarkdownApp {
         const NOTE_SECONDS: f64 = 3.0;
         self.reading = !self.reading;
         self.reading_note_until = ctx.input(|i| i.time) + NOTE_SECONDS;
-        ctx.request_repaint_after(Duration::from_secs_f64(NOTE_SECONDS + 0.1));
     }
 
     fn render_reading_note(&self, ctx: &egui::Context) {
-        if !self.reading || ctx.input(|i| i.time) > self.reading_note_until {
+        let left = self.reading_note_until - ctx.input(|i| i.time);
+        if !self.reading || left <= 0.0 {
             return;
         }
+        // Asked for in every frame: the next one forgets it.
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
         egui::Area::new(egui::Id::unique("reading_note"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
