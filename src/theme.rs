@@ -390,40 +390,6 @@ pub(crate) fn row_marker(visuals: &egui::Visuals) -> Option<Color32> {
     palette_of(visuals).marker
 }
 
-/// The background of text a change removed, and of the words in it that are
-/// gone.
-pub(crate) fn removed(visuals: &egui::Visuals) -> (Color32, Color32) {
-    if visuals.dark_mode {
-        (rgb(0x33201F), rgb(0x63302D))
-    } else {
-        (rgb(0xFDF0EE), rgb(0xF8CFC9))
-    }
-}
-
-/// The line from a comment to its changed text, as the bar beside changes.
-pub(crate) const CHANGED: Color32 = rgb(0x46A05A);
-
-/// The background of text a change added, and of the new words in it.
-pub(crate) fn added(visuals: &egui::Visuals) -> (Color32, Color32) {
-    if visuals.dark_mode {
-        (rgb(0x1A2B20), rgb(0x265438))
-    } else {
-        (rgb(0xECF8EF), rgb(0xBFE8CA))
-    }
-}
-
-/// A small label on the colour of added text.
-pub(crate) fn changed_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    egui::Frame::new()
-        .fill(added(ui.visuals()).1)
-        .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).small().strong())
-        })
-        .response
-}
-
 /// egui's visuals in md-viewer's colours, before the user's own.
 pub(crate) fn visuals(look: Look, dark: bool, framed: bool) -> egui::Visuals {
     let p = palette(look, dark, framed);
@@ -559,14 +525,6 @@ mod tests {
                 ] {
                     let ratio = contrast(text, fill);
                     assert!(ratio >= 4.5, "{name} on {layer}: {ratio:.2}");
-                }
-            }
-            for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
-                // The palette's own mode is the one its text can be read in.
-                if (luminance(p.page) < 0.5) == visuals.dark_mode {
-                    for (fill, mark) in [removed(&visuals), added(&visuals)] {
-                        assert!(contrast(p.text, fill) >= 4.5 && contrast(p.text, mark) >= 4.5);
-                    }
                 }
             }
             assert!(contrast(p.text, p.chip) >= 4.5);

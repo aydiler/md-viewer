@@ -84,10 +84,6 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Alt+Right | Forward |
 | F7 | Go to the next change the last live reload marked |
 | Shift+F7 | Go to the previous change |
-| F8 | Review the changes: old and new text, one at a time; again (or Esc) to close |
-| Alt+K / Alt+U | In the review: keep the change / take it back |
-| Ctrl+M | Comment on the selected text, or with none on the whole document (Enter adds it, Shift+Enter starts a new line, Esc cancels) |
-| Ctrl+Shift+M | Show or close the comments; Copy for AI puts all of them on the clipboard as one message |
 | Ctrl+↓ | Go to the next heading |
 | Ctrl+↑ | Go to the previous heading (inside a section: its own heading first) |
 | Click link | Navigate in current tab (in a document read from the web, a link to another web `.md` / `.markdown` file or a `[[wikilink]]` too) |

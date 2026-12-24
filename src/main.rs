@@ -27,14 +27,11 @@ use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
-mod agent_link;
-mod ai_memory;
 mod backlinks;
 mod block_edit;
 mod bookmarks;
 mod code_theme;
 mod commands;
-mod comments;
 mod desktop_launch;
 mod edit_text;
 mod export_html;
@@ -48,7 +45,6 @@ mod one_window;
 mod page_line;
 mod print_pdf;
 mod reload_diff;
-mod review;
 mod settings;
 mod side_notes;
 mod system_fonts;
@@ -277,7 +273,7 @@ struct TextColumn {
     x: egui::Rangef,
     /// The widest it could be.
     room: f32,
-    /// Its right edge stays where it is, for the comments beside it.
+    /// Its right edge stays where it is, for the notes beside it.
     pinned: bool,
 }
 
@@ -526,25 +522,6 @@ fn paint_sidebar_resize_affordance(
         0.0,
         stroke.color,
     );
-}
-
-/// The edge the panel `name` under the document is resized by, shown while it is pointed at,
-/// dragged or has the keyboard.
-fn paint_panel_edge(ui: &egui::Ui, name: &str, panel: egui::Rect) {
-    let id = ui
-        .scope_id()
-        .with_salt(egui::IdSalt::new(name))
-        .with("__resize");
-    let Some(edge) = ui.ctx().read_response(id) else {
-        return;
-    };
-    if edge.hovered() || edge.dragged() || edge.has_focus() {
-        ui.painter().hline(
-            panel.x_range(),
-            panel.top(),
-            egui::Stroke::new(2.0, ui.visuals().hyperlink_color),
-        );
-    }
 }
 
 /// Height of one Explorer row: the tallest thing a row holds (a folder
@@ -1205,7 +1182,7 @@ fn format_relative_time(epoch_secs: u64, now: u64) -> String {
 /// Below this window width the tabs have a row of their own (devlog 237).
 const ONE_ROW_MIN_WIDTH: f32 = 1000.0;
 /// A narrower window's top bar leaves out the word count while it shows
-/// changes (devlog 244).
+/// changes.
 const SMALL_BAR_WIDTH: f32 = 600.0;
 
 /// A tab in the strip: its label, the dot of a reload it has not shown yet
@@ -1385,10 +1362,6 @@ struct PersistedState {
     /// Bookmarked lines per document (devlog 211), most recently used
     /// first; `None` in older state.
     bookmarks: Option<Vec<bookmarks::BookmarkEntry>>,
-    /// Comments per document (devlog 245); `None` in older state.
-    comments: Option<Vec<comments::CommentEntry>>,
-    /// The Explorer's AI Memory section is unfolded (devlog 246).
-    ai_memory_open: Option<bool>,
 }
 
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
@@ -4423,9 +4396,6 @@ struct Tab {
     /// For each outline heading, whether a change mark touches its own text
     /// (devlog 169): the outline draws a dot beside it.
     changed_headers: Vec<bool>,
-    /// What other programs changed and the reader has not kept or undone
-    /// yet (devlog 244).
-    reviews: review::Reviews,
     /// A jump to a change (F7, devlog 169) or to a footnote or its
     /// reference (`jump_to_source`, devlog 177) whose unit may not be
     /// measured yet: its source offset.
@@ -4825,7 +4795,6 @@ impl Tab {
             last_body_line_height: 0.0,
             change_marks: Vec::new(),
             changed_headers: Vec::new(),
-            reviews: review::Reviews::default(),
             pending_change_jump: None,
             pending_zoom_anchor: None,
             side_room: 0.0,
@@ -4934,7 +4903,6 @@ impl Tab {
             return;
         }
         self.close_block();
-        self.reviews.open = false;
         self.reload_anchor = None;
         self.change_marks.clear();
         self.changed_headers.clear();
@@ -5224,27 +5192,18 @@ impl Tab {
     }
 
     /// Preview mode, before the preview's pass: `room` points right of the
-    /// text go to the notes (devlog 256), and what needs it may reach `wide`
-    /// past the text. When that moves or narrows the
-    /// column, the text at `kept`, else at the top of the pane, stays where it
-    /// is on screen, and the layout
-    /// from before is kept for the way back.
-    fn keep_side_room(&mut self, room: f32, wide: [f32; 2], kept: Option<usize>) {
+    /// text go to the footnotes (devlog 261), and what needs it may reach
+    /// `wide` past the text. When that moves or narrows the column, the text
+    /// at the top of the pane stays there, and the layout from before is kept
+    /// for the way back.
+    fn keep_side_room(&mut self, room: f32, wide: [f32; 2]) {
         let had = (self.side_room, self.wide);
         (self.side_room, self.wide) = (room, wide);
         if had == (room, wide) {
             return;
         }
-        // In view, where the offsets are the whole document's (devlog 231).
-        let view = self.scroll_offset..self.scroll_offset + self.last_viewport_height;
-        let kept = kept
-            .filter(|_| !self.cache.shows_place_ahead(self.id))
-            .and_then(|at| Some((at, self.cache.measured_unit_top(self.id, at)?)))
-            .filter(|(_, top)| view.contains(top))
-            .map(|(at, top)| (at, self.scroll_offset - top));
-        if self.reload_anchor.is_none() && (kept.is_some() || self.scroll_offset >= 0.5) {
-            let place = kept.or_else(|| self.preview_top());
-            self.reload_anchor = place.map(|(source, delta)| ReloadAnchor {
+        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
+            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
                 anchor: ScrollAnchor::Source { source, delta },
                 base: None,
             });
@@ -5522,7 +5481,6 @@ impl Tab {
             .and_then(|jump| self.outline_headers.get(jump.index))
             .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
-        let review_base = self.review_base();
         self.apply_loaded_content(self.path.clone(), content, false);
         // Against the reader's text when a staged rewrite is under way: the
         // stages in between (an empty file) would mark everything.
@@ -5582,7 +5540,6 @@ impl Tab {
         if self.reload_anchor.is_some() {
             self.pending_scroll_offset = None;
         }
-        self.review_reload(review_base);
         Ok(Some(change))
     }
 
@@ -5999,7 +5956,6 @@ impl Tab {
         // keeps the cache, folds included, so they are still there to save
         // even when the tab is not shown before then.
         if reset_scroll {
-            self.leave_review();
             if !self.folds_wanted && !self.is_virtual() {
                 self.left_folds
                     .push((self.path.clone(), self.cache.fold_states().to_vec()));
@@ -6076,9 +6032,6 @@ impl Tab {
 
         // Stale byte ranges; caller rebuilds if search bar is open.
         self.search_matches.clear();
-        if reset_scroll {
-            self.return_to_review();
-        }
     }
 
     fn navigate_to_link(&mut self, link: &str) -> io::Result<bool> {
@@ -8044,11 +7997,6 @@ struct Args {
     #[arg(long)]
     no_watch: bool,
 
-    /// Serve a Claude Code session on standard input and output, so comments
-    /// can be sent to it (an MCP server; no window opens)
-    #[arg(long, conflicts_with = "files")]
-    agent_link: bool,
-
     /// Keep the GUI process attached to the terminal for debugging/logs
     #[arg(long)]
     foreground: bool,
@@ -8299,14 +8247,6 @@ fn main() -> eframe::Result<()> {
     env_logger::init();
 
     let args = Args::parse();
-
-    if args.agent_link {
-        if let Err(error) = agent_link::serve() {
-            eprintln!("md-viewer agent link: {error}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
 
     if args
         .for_open_window()
@@ -8901,10 +8841,8 @@ struct MarkdownApp {
     fold_memory: fold_memory::FoldMemory,
     /// Bookmarked lines per document (devlog 211).
     bookmarks: bookmarks::BookmarkMemory,
-    /// Comments for an AI agent (devlog 245).
-    comments: comments::Comments,
-    /// What AI programs read for the Explorer's folder (devlog 246).
-    ai_memory: ai_memory::AiMemory,
+    /// The footnotes beside the text (devlog 261).
+    footnotes: side_notes::SideNotes,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -8943,8 +8881,6 @@ impl MarkdownApp {
             look,
             FontScope::Base,
         );
-        cc.egui_ctx
-            .add_plugin(comments::SettledSelection::default());
         install_fonts(&cc.egui_ctx, base_fonts.clone(), text_size_class);
 
         // Clear stale egui widget data loaded from disk (scroll offsets, panel sizes, etc.)
@@ -9300,11 +9236,7 @@ impl MarkdownApp {
             editor_text: edit_text::EditorText::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
-            ai_memory: ai_memory::AiMemory::new(persisted.ai_memory_open.unwrap_or(false)),
-            comments: comments::Comments::from_saved(
-                persisted.comments.unwrap_or_default(),
-                |path| is_gvfs_path(path) || path.exists(),
-            ),
+            footnotes: side_notes::SideNotes::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -9962,80 +9894,6 @@ impl MarkdownApp {
             if tab.jump_to_change(forward) {
                 ctx.request_repaint();
             }
-        }
-    }
-
-    /// Open or close the review of what other programs changed (devlog 244).
-    fn toggle_review(&mut self, ctx: &egui::Context) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            if tab.toggle_review() {
-                self.comments.open &= !tab.reviews.open;
-                ctx.request_repaint();
-            }
-        }
-    }
-
-    fn review(&mut self, action: review::ReviewAction, ctx: &egui::Context) {
-        use review::ReviewAction::{Undo, UndoAll};
-        ctx.request_repaint();
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        tab.close_block();
-        if matches!(action, Undo | UndoAll) && tab.differs_on_disk() {
-            // Changed again just now: show that first, and overwrite nothing.
-            let path = tab.path.clone();
-            self.error_message =
-                reload_tabs_showing(&mut self.tabs, self.active_tab, &mut self.search, &path)
-                    .or_else(|| {
-                        Some(format!(
-                    "{} changed again just now, so nothing was undone. The review shows its \
-                             newest text.",
-                    path.display()
-                ))
-                    });
-            return;
-        }
-        tab.review(action);
-    }
-
-    /// The review's panel under the document.
-    fn render_review(&mut self, ui: &mut egui::Ui) {
-        let Some(tab) = self
-            .tabs
-            .get_mut(self.active_tab)
-            .filter(|tab| tab.reviews.open)
-        else {
-            return;
-        };
-        let height = ui.available_height();
-        let fill = theme::side_fill(ui.visuals());
-        // Nothing left: one row says so. Its own id, or the panel would come
-        // back at that height.
-        let panel = if tab.changes_to_review() == 0 {
-            egui::Panel::bottom("review done")
-                .resizable(false)
-                .exact_size(40.0)
-        } else {
-            // Not fitted to each change: Keep would move away from under the
-            // pointer between two clicks.
-            let most = (height * 0.65).max(91.0);
-            egui::Panel::bottom("review")
-                .resizable(true)
-                .default_size((height * 0.38).clamp(170.0_f32.min(most), 300.0))
-                .size_range(90.0..=most)
-        };
-        let action = panel
-            .frame(
-                egui::Frame::new()
-                    .fill(fill)
-                    .inner_margin(egui::Margin::symmetric(14, 2)),
-            )
-            .show(ui, |ui| tab.render_review(ui));
-        paint_panel_edge(ui, "review", action.response.rect);
-        let action = action.inner;
-        if let Some(action) = action {
-            self.review(action, ui.ctx());
         }
     }
 
@@ -11952,7 +11810,6 @@ impl MarkdownApp {
                                     .then_some(has_children.then_some(!is_collapsed)),
                                 icon: None,
                                 dot: changed.then_some(change_dot),
-                                names_itself: true,
                             }
                             .show(ui);
                             if let Some(chevron) = chevron {
@@ -12524,10 +12381,10 @@ impl MarkdownApp {
         // The scrollbar needs less than the text's margin. The same at both
         // sides puts the text in the middle, where its margin is kept anyway.
         let preview_notes = self
-            .comments
+            .footnotes
             .beside
             .filter(|_| tab.view_mode == ViewMode::Preview)
-            .map_or(0.0, comments::Beside::taken);
+            .map_or(0.0, side_notes::Beside::taken);
         let page_width = self.page_width.in_pane(tab.view_mode == ViewMode::Split);
         let centred = page_width.column().is_some_and(|column| {
             let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
@@ -12604,10 +12461,10 @@ impl MarkdownApp {
                 }
                 // Notes beside the text (devlog 256).
                 let beside = self
-                    .comments
+                    .footnotes
                     .beside
                     .filter(|_| mode == ViewMode::Preview)
-                    .map(|width| comments::Beside::new(content_rect, self.page_width, width));
+                    .map(|width| side_notes::Beside::new(content_rect, self.page_width, width));
                 self.text_column = (!split).then(|| {
                     let (side, width) = editor_column(content_rect.width(), self.page_width);
                     let left = content_rect.left() + side;
@@ -12889,8 +12746,7 @@ impl MarkdownApp {
                         1.0
                     };
                     if mode == ViewMode::Preview {
-                        let kept = self.comments.kept_place(&tab.path);
-                        tab.keep_side_room(side_room, wide, kept);
+                        tab.keep_side_room(side_room, wide);
                     }
                     if mode == ViewMode::Preview {
                         tab.keep_column(column);
@@ -12905,11 +12761,7 @@ impl MarkdownApp {
                         line_height: ui.text_style_height(&egui::TextStyle::Monospace)
                             * preset_code_line_height,
                     };
-                    self.comments.mark(tab, ui.input(|i| i.time));
-                    self.comments.mark_footnotes(tab);
-                    // A link's tooltip would cover what is written.
-                    let quiet = self.comments.busy(&tab.path);
-                    tab.cache.set_quiet_links(quiet);
+                    self.footnotes.mark(tab);
                     let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
                     // In Split mode on a document slow to lay out, the text
                     // as of the last pause in typing (devlog 215).
@@ -12977,10 +12829,7 @@ impl MarkdownApp {
                             .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
                     );
                     tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
-                    if mode == ViewMode::Preview
-                        && self.comments.footnotes_changed(tab)
-                        && self.side_notes
-                    {
+                    if mode == ViewMode::Preview && self.footnotes.changed(tab) && self.side_notes {
                         // Known only now: lay the text out with room for them
                         // before anything is shown.
                         ui.ctx().request_discard("footnotes beside the text");
@@ -12994,11 +12843,6 @@ impl MarkdownApp {
                         if tab.update_active_header(body_line_height) {
                             ui.ctx().request_repaint();
                         }
-                        let mut text = so.inner_rect;
-                        if let Some(beside) = &beside {
-                            text.max.x = text.max.x.min(beside.x.min);
-                        }
-                        self.comments.watch_selection(ui, tab, text);
                         if in_place {
                             let pane = so.inner_rect;
                             tab.block_edit_pass(
@@ -13016,7 +12860,7 @@ impl MarkdownApp {
                         }
                         if let Some(beside) = &beside {
                             let height = so.content_size.y;
-                            self.comments
+                            self.footnotes
                                 .show_beside(ui, tab, so.inner_rect, height, beside);
                         }
                     }
@@ -13517,26 +13361,6 @@ impl MarkdownApp {
                 }
                 ui.add_space(4.0);
 
-                // Before the tree, which fills the rest. Not in an Explorer
-                // too low for both.
-                let version = self.file_explorer.tree_version;
-                self.ai_memory.refresh(ctx, &root, version);
-                let room = ui.available_height();
-                if self.ai_memory.visible() && room > 140.0 {
-                    let active = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
-                    let row_height = explorer_row_height(ui);
-                    let height = self.ai_memory.panel_height() + 8.0;
-                    egui::Panel::bottom("ai_memory")
-                        .resizable(false)
-                        .exact_size(height.min(room - 60.0))
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
-                        .show(ui, |ui| {
-                            let most = (room * 0.5 - 34.0).max(50.0);
-                            let file = self.ai_memory.show(ui, most, active.as_deref(), row_height);
-                            action.file_to_open = file;
-                        });
-                }
-
                 // Take the tree so its rows can be borrowed while `self`
                 // renders them, then put it back.
                 let tree = std::mem::take(&mut self.file_explorer.tree);
@@ -13663,7 +13487,6 @@ impl MarkdownApp {
                     icon: Some(Icon::File),
                     // Open in another tab.
                     dot: (is_open && !is_active).then(|| ui.visuals().weak_text_color()),
-                    names_itself: true,
                 }
                 .show(ui)
                 .row;
@@ -13745,7 +13568,6 @@ impl MarkdownApp {
                     chevron: Some(Some(is_expanded)),
                     icon: Some(Icon::Folder),
                     dot: None,
-                    names_itself: true,
                 }
                 .show(ui);
                 if let Some(chevron) = chevron {
@@ -13963,15 +13785,6 @@ impl MarkdownApp {
         } else {
             self.watch_enabled = true;
             self.start_watching();
-        }
-    }
-
-    /// Show the AI's files at the bottom of the explorer, or close them.
-    fn toggle_ai_memory(&mut self) {
-        let shown = self.show_explorer && !self.explorer_covered();
-        self.ai_memory.open = !(shown && self.ai_memory.open);
-        if !shown {
-            self.toggle_explorer();
         }
     }
 
@@ -15576,8 +15389,6 @@ impl eframe::App for MarkdownApp {
             search_options: Some(self.search.options()),
             fold_states: Some(self.fold_memory.saved()),
             bookmarks: Some(self.bookmarks.saved()),
-            comments: Some(self.comments.saved()),
-            ai_memory_open: Some(self.ai_memory.open),
         };
         eframe::set_value(storage, APP_KEY, &state);
     }
@@ -15809,29 +15620,8 @@ impl eframe::App for MarkdownApp {
         let mut toggle_watch = false;
         // F7 / Shift+F7: the next or previous change (devlog 169).
         let mut change_jump: Option<bool> = None;
-        // F8 opens or closes the review; its own keys while it is open
-        // (devlog 244).
-        let mut toggle_review = false;
         let mut toggle_reading = false;
         let mut toggle_settings = false;
-        let mut review_action: Option<review::ReviewAction> = None;
-        // Ctrl+M comments on the selection, Ctrl+Shift+M shows the list
-        // (devlog 245). Esc ends the comment being written before anything
-        // else hears it.
-        let mut add_comment = false;
-        let mut toggle_comments = false;
-        if self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| self.comments.writing(&tab.path))
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.comments.stop_writing();
-        }
-        let reviewing = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.reviews.open);
         let popup_open = egui::Popup::is_any_open(ctx);
         let mut toggle_dark = false;
         let mut toggle_outline = false;
@@ -16108,41 +15898,10 @@ impl eframe::App for MarkdownApp {
                     || self.reading
                         && !typing
                         && !popup_open
-                        && !reviewing
                         && !self.search.is_open
-                        && !self.comments.open
                         && chord(egui::Key::Escape, |m| m.is_none())
                 {
                     toggle_reading = true;
-                }
-                if chord(egui::Key::F8, |m| m.is_none()) {
-                    toggle_review = true;
-                }
-                if chord(egui::Key::M, |m| m.ctrl && !m.alt && !m.shift) {
-                    add_comment = true;
-                }
-                if chord(egui::Key::M, |m| m.ctrl && !m.alt && m.shift)
-                    || self.comments.open
-                        && !typing
-                        && !self.search.is_open
-                        && !popup_open
-                        && chord(egui::Key::Escape, |m| m.is_none())
-                {
-                    toggle_comments = true;
-                }
-                if reviewing && !typing {
-                    if chord(egui::Key::K, |m| m.alt && !m.ctrl) {
-                        review_action = Some(review::ReviewAction::Keep);
-                    }
-                    if chord(egui::Key::U, |m| m.alt && !m.ctrl) {
-                        review_action = Some(review::ReviewAction::Undo);
-                    }
-                    if chord(egui::Key::Escape, |m| m.is_none())
-                        && !self.search.is_open
-                        && !popup_open
-                    {
-                        review_action = Some(review::ReviewAction::Close);
-                    }
                 }
                 // Ctrl+F: Open find bar (or refocus if already open)
                 if chord(egui::Key::F, |m| m.ctrl && !m.shift) {
@@ -16228,12 +15987,6 @@ impl eframe::App for MarkdownApp {
             self.set_zoom(stepped_zoom(self.wheel_zoom));
         }
 
-        if add_comment {
-            self.add_comment(ctx);
-        }
-        if toggle_comments {
-            self.toggle_comments(ctx);
-        }
         if add_bookmark {
             self.add_bookmark();
         }
@@ -16286,12 +16039,6 @@ impl eframe::App for MarkdownApp {
         }
         if open_dialog {
             self.open_file_dialog();
-        }
-        if toggle_review {
-            self.toggle_review(ctx);
-        }
-        if let Some(action) = review_action {
-            self.review(action, ctx);
         }
         if let Some(forward) = change_jump {
             self.jump_to_change(forward, ctx);
@@ -16664,32 +16411,6 @@ impl eframe::App for MarkdownApp {
                         .tabs
                         .get(self.active_tab)
                         .is_some_and(|tab| !tab.change_marks.is_empty() && tab.shows_preview());
-                    let (to_review, reviewing) = self
-                        .tabs
-                        .get(self.active_tab)
-                        .map_or((false, false), |tab| {
-                            (tab.changes_to_review() > 0, tab.reviews.open)
-                        });
-                    let label = if reviewing {
-                        "Close Review"
-                    } else {
-                        "Review Changes"
-                    };
-                    let review = ui.add_enabled(
-                        to_review || reviewing,
-                        egui::Button::new(label).shortcut_text("F8"),
-                    );
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: Navigate → Review Changes",
-                        "button",
-                        &review,
-                        None,
-                    );
-                    if review.clicked() {
-                        self.toggle_review(ui.ctx());
-                        ui.close();
-                    }
                     let next = ui.add_enabled(
                         has_changes,
                         egui::Button::new("Next Change").shortcut_text("F7"),
@@ -16775,55 +16496,6 @@ impl eframe::App for MarkdownApp {
                                 tab.fold_all(open);
                             }
                             ui.ctx().request_repaint();
-                            ui.close();
-                        }
-                    }
-                                        ui.separator();
-                    let memory = ui
-                        .add_enabled(
-                            self.file_explorer.root.is_some(),
-                            egui::Button::new("AI Memory"),
-                        )
-                        .on_hover_text("The files an AI reads before it works in this folder");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: Navigate → AI Memory",
-                        "button",
-                        &memory,
-                        None,
-                    );
-                    if memory.clicked() {
-                        self.toggle_ai_memory();
-                        ui.close();
-                    }
-                    ui.separator();
-                    let has_document = !self.tabs.is_empty();
-                    let list = if self.comments.open {
-                        "Close Comments"
-                    } else {
-                        "Show Comments"
-                    };
-                    for (label, keys, adds) in [
-                        ("Add Comment", "Ctrl+M", true),
-                        (list, "Ctrl+Shift+M", false),
-                    ] {
-                        let row = ui.add_enabled(
-                            has_document,
-                            egui::Button::new(label).shortcut_text(keys),
-                        );
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            &format!("Menu: Navigate → {label}"),
-                            "button",
-                            &row,
-                            None,
-                        );
-                        if row.clicked() {
-                            if adds {
-                                self.add_comment(ui.ctx());
-                            } else {
-                                self.toggle_comments(ui.ctx());
-                            }
                             ui.close();
                         }
                     }
@@ -17200,37 +16872,12 @@ impl eframe::App for MarkdownApp {
                         .on_hover_text(path.display().to_string());
                     }
 
-                    // What waits for a review, also from earlier reloads.
-                    let (waiting, open) = self
-                        .tabs
-                        .get(self.active_tab)
-                        .map_or((0, false), |tab| {
-                            (tab.changes_to_review(), tab.reviews.open)
-                        });
-                    if waiting > 0 && !open {
-                        let button = ui
-                            .add(main_button(ui, "Review").frame(true).small())
-                            .on_hover_text(format!(
-                                "See the old and the new text, and keep each change or take it back ({waiting}, F8)"
-                            ));
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            "Changes: Review",
-                            "button",
-                            &button,
-                            None,
-                        );
-                        if button.clicked() {
-                            self.toggle_review(ui.ctx());
-                        }
-                    }
-
                     // How many places the last reload changed; a click goes
                     // to the next one (devlog 169).
                     let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| tab.shows_preview() && !tab.reviews.open)
+                        .filter(|tab| tab.shows_preview())
                         .map_or((0, None), |tab| {
                             (tab.change_marks.len(), tab.current_change())
                         });
@@ -17253,38 +16900,6 @@ impl eframe::App for MarkdownApp {
                         }
                     }
 
-                    let comments = self
-                        .tabs
-                        .get(self.active_tab)
-                        .map_or(0, |tab| self.comments.waiting(&tab.path));
-                    if comments > 0
-                        && !self.comments.open
-                        && (changes == 0 && waiting == 0
-                            || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH)
-                    {
-                        let text = match comments {
-                            1 => "1 comment".to_owned(),
-                            count => format!("{count} comments"),
-                        };
-                        let button = ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(&text).small())
-                                    .fill(ui.visuals().widgets.hovered.weak_bg_fill)
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        ui.visuals().hyperlink_color,
-                                    ))
-                                    .frame(true)
-                                    .small(),
-                            )
-                            .on_hover_text("Show the comments for your AI (Ctrl+Shift+M)");
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget("Comments", "button", &button, None);
-                        if button.clicked() {
-                            self.toggle_comments(ui.ctx());
-                        }
-                    }
-
                     if self.watcher.is_some() {
                         live_label(ui);
                     }
@@ -17296,8 +16911,8 @@ impl eframe::App for MarkdownApp {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
                         }
-                        // In a small window the changes and comments need its room.
-                        let room = changes == 0 && waiting == 0 && (comments == 0 || self.comments.open)
+                        // In a small window the changes need its room.
+                        let room = changes == 0
                             || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
                         // Nor does it go over the menus, as at a high zoom.
                         let fits = |text: &str| {
@@ -17467,8 +17082,7 @@ impl eframe::App for MarkdownApp {
 
         // Outline sidebar (right) - at top level for proper layout
         self.render_outline(ui);
-        self.render_review(ui);
-        self.render_comments(ui);
+        self.make_room_for_footnotes(ui.available_width());
 
         // Main content area
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
@@ -17535,7 +17149,6 @@ impl eframe::App for MarkdownApp {
                 ctx.request_repaint();
             }
         }
-        self.render_comment_box(ctx);
         if let Some(id) = save_tab {
             // Nothing to write unless the editor changed the text.
             self.save_tab_edits(id, ctx);
@@ -17793,6 +17406,20 @@ mod tests {
             self.0.remove(key);
         }
         fn flush(&mut self) {}
+    }
+
+    /// What the version with comments saved still loads, the rest of it kept
+    /// (devlog 269).
+    #[test]
+    fn state_with_fields_no_longer_known_still_loads() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let state = r#"(show_outline:Some(false),bookmarks:None,
+            comments:Some([(path:"/a.md",comments:[(place:(at:3,quote:"x"),text:"why? (1)",sent:None)])]),
+            ai_memory_open:Some(true),side_notes:Some(false))"#;
+        eframe::Storage::set_string(&mut storage, APP_KEY, state.to_owned());
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        assert_eq!(restored.show_outline, Some(false));
+        assert_eq!(restored.side_notes, Some(false));
     }
 
     #[test]
@@ -27243,164 +26870,6 @@ mod tests {
         assert!(!app.tabs[0].has_unsaved_edits());
     }
 
-    /// Another program writes `text`, and the watcher tells.
-    fn agent_writes(ctx: &egui::Context, app: &mut MarkdownApp, document: &Path, text: &str) {
-        fs::write(document, text).unwrap();
-        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, document);
-        for _ in 0..4 {
-            app_frame(ctx, app, vec![]);
-        }
-    }
-
-    fn alt_key(ctx: &egui::Context, app: &mut MarkdownApp, key: egui::Key) {
-        for pressed in [true, false] {
-            let event = egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: egui::Modifiers::ALT,
-            };
-            app_frame(ctx, app, vec![event]);
-        }
-        app_frame(ctx, app, vec![]);
-    }
-
-    #[test]
-    fn a_review_keeps_and_undoes_changes_of_several_saves() {
-        let (document, ctx, mut app) = in_place_app("review", IN_PLACE);
-        let read = || fs::read_to_string(&document).unwrap();
-        let first = IN_PLACE.replace("First one.", "First, by the agent.");
-        agent_writes(&ctx, &mut app, &document, &first);
-        assert_eq!(app.tabs[0].changes_to_review(), 1);
-        let second = first.replace("End.", "The end.\n\nMore.");
-        agent_writes(&ctx, &mut app, &document, &second);
-        // The bars are the last save's; the review has both.
-        assert_eq!(app.tabs[0].changes_to_review(), 2);
-        in_place_key(&ctx, &mut app, egui::Key::F8, false);
-        assert!(app.tabs[0].reviews.open);
-        assert_eq!(app.tabs[0].change_marks.len(), 2);
-
-        // The first is undone, in the file too; the second is kept.
-        alt_key(&ctx, &mut app, egui::Key::U);
-        let undone = second.replace("First, by the agent.", "First one.");
-        assert_eq!(read(), undone);
-        assert_eq!(app.tabs[0].changes_to_review(), 1);
-        // Ctrl+Z brings the change back, open for review.
-        in_place_key(&ctx, &mut app, egui::Key::Z, true);
-        app_frame(&ctx, &mut app, vec![]);
-        assert_eq!(read(), second);
-        assert_eq!(app.tabs[0].changes_to_review(), 2);
-        alt_key(&ctx, &mut app, egui::Key::K);
-        assert_eq!(app.tabs[0].changes_to_review(), 1);
-        alt_key(&ctx, &mut app, egui::Key::K);
-        assert_eq!(app.tabs[0].changes_to_review(), 0);
-        assert_eq!(read(), second);
-        assert!(app.tabs[0].change_marks.is_empty());
-        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
-        assert!(!app.tabs[0].reviews.open);
-        // Our own writes, echoed by the watcher, are no changes.
-        agent_writes(&ctx, &mut app, &document, &second);
-        assert_eq!(app.tabs[0].changes_to_review(), 0);
-    }
-
-    #[test]
-    fn a_review_leaves_out_what_the_reader_typed() {
-        let (document, ctx, mut app) = in_place_app("review-own", IN_PLACE);
-        let agent = IN_PLACE.replace("Second one.", "Second, by the agent.");
-        agent_writes(&ctx, &mut app, &document, &agent);
-        let at = in_place_spot(&app, agent.find("First").unwrap(), true);
-        in_place_click(&ctx, &mut app, at);
-        app_frame(&ctx, &mut app, typed_keys("abc"));
-        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
-        let own = agent.replace("First one.", "First one.abc");
-        assert_eq!(fs::read_to_string(&document).unwrap(), own);
-        // And another save by the agent, on top of it.
-        let more = own.replace("End.", "Fin.");
-        agent_writes(&ctx, &mut app, &document, &more);
-        in_place_key(&ctx, &mut app, egui::Key::F8, false);
-        assert_eq!(app.tabs[0].changes_to_review(), 2);
-        app.review(review::ReviewAction::UndoAll, &ctx);
-        assert_eq!(
-            fs::read_to_string(&document).unwrap(),
-            IN_PLACE.replace("First one.", "First one.abc")
-        );
-    }
-
-    #[test]
-    #[ignore = "a measurement: run with --release"]
-    fn review_cost_on_a_large_document() {
-        let part =
-            "## Part\n\nSome *text* with a [link](a.md) in it, and more words.\n\n- a\n- b\n\n";
-        let text = part.repeat(3_000_000 / part.len());
-        let (document, _, mut app) = in_place_app("review-large", &text);
-        let tab = &mut app.tabs[0];
-        for (what, changed) in [
-            ("one line", text.replacen("more words", "MORE words", 1)),
-            ("every tenth part", {
-                let mut parts: Vec<&str> = vec![part; text.len() / part.len()];
-                parts
-                    .iter_mut()
-                    .step_by(10)
-                    .for_each(|part| *part = "## New\n\nOther text.\n\n");
-                parts.concat()
-            }),
-        ] {
-            fs::write(&document, &changed).unwrap();
-            let start = Instant::now();
-            let base = tab.review_base();
-            let copied = start.elapsed();
-            tab.reload().unwrap();
-            let start = Instant::now();
-            tab.review_reload(base);
-            println!(
-                "{what}: base {copied:?}, compared {:?}, {} changes",
-                start.elapsed(),
-                tab.changes_to_review()
-            );
-            tab.toggle_review();
-            for action in [
-                review::ReviewAction::Next,
-                review::ReviewAction::Keep,
-                review::ReviewAction::Undo,
-                review::ReviewAction::UndoAll,
-            ] {
-                let start = Instant::now();
-                tab.review(action);
-                println!("  {action:?} {:?}", start.elapsed());
-            }
-            tab.reviews = review::Reviews::default();
-        }
-    }
-
-    #[test]
-    fn an_undo_overwrites_nothing_written_just_before_it() {
-        let (document, ctx, mut app) = in_place_app("review-race", IN_PLACE);
-        let agent = IN_PLACE.replace("First one.", "First, by the agent.");
-        agent_writes(&ctx, &mut app, &document, &agent);
-        in_place_key(&ctx, &mut app, egui::Key::F8, false);
-        let newer = agent.replace("End.", "Written a moment ago.");
-        fs::write(&document, &newer).unwrap();
-        app.review(review::ReviewAction::UndoAll, &ctx);
-        assert_eq!(fs::read_to_string(&document).unwrap(), newer);
-        assert!(app.error_message.is_some());
-        assert_eq!(app.tabs[0].changes_to_review(), 2);
-    }
-
-    #[test]
-    fn a_review_waits_while_the_tab_shows_another_document() {
-        let (document, ctx, mut app) = in_place_app("review-away", IN_PLACE);
-        let agent = IN_PLACE.replace("First one.", "First, by the agent.");
-        agent_writes(&ctx, &mut app, &document, &agent);
-        let other = document.with_file_name("other.md");
-        fs::write(&other, "# Other\n").unwrap();
-        assert!(app.tabs[0].navigate_to_path(&other).unwrap());
-        assert_eq!(app.tabs[0].changes_to_review(), 0);
-        fs::write(&document, agent.replace("End.", "Fin.")).unwrap();
-        assert!(app.tabs[0].navigate_to_path(&document).unwrap());
-        assert_eq!(app.tabs[0].changes_to_review(), 2);
-    }
-
     #[test]
     fn clicks_that_end_a_selection_or_with_the_option_off_edit_nothing() {
         let (_, ctx, mut app) = in_place_app("in-place-off", IN_PLACE);
@@ -27960,54 +27429,6 @@ mod tests {
         assert_eq!(top(&app), before);
     }
 
-    /// Comments stand beside the text, which stays where the reader was
-    /// (devlog 256).
-    #[test]
-    fn comments_beside_the_text_keep_the_place() {
-        use egui::{Key, Modifiers};
-        let text: String = (0..200)
-            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
-            .collect();
-        let (_, ctx, mut app) = in_place_app("comments-beside", &text);
-        let settle = |app: &mut MarkdownApp| {
-            for _ in 0..30 {
-                app_frame(&ctx, app, Vec::new());
-            }
-        };
-        app.page_width = PageWidth::Full;
-        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
-        settle(&mut app);
-        let top = |app: &MarkdownApp| {
-            let source = app.tabs[0].preview_top().unwrap().0;
-            text[..source].matches("Paragraph").count()
-        };
-        let before = top(&app);
-        assert!(before > 80);
-        app_frame(&ctx, &mut app, press(Key::M, Modifiers::CTRL));
-        app_frame(&ctx, &mut app, typed_keys("shorter"));
-        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
-        settle(&mut app);
-        assert!(app.comments.beside.is_some() && app.tabs[0].side_room > 0.0);
-        assert_eq!(top(&app), before);
-        app_frame(
-            &ctx,
-            &mut app,
-            press(Key::M, Modifiers::CTRL | Modifiers::SHIFT),
-        );
-        settle(&mut app);
-        assert!(app.comments.beside.is_none() && app.tabs[0].side_room == 0.0);
-        assert_eq!(top(&app), before);
-        // The editor has no room beside it: they are listed below.
-        app_frame(
-            &ctx,
-            &mut app,
-            press(Key::M, Modifiers::CTRL | Modifiers::SHIFT),
-        );
-        app.tabs[0].set_view_mode(ViewMode::Edit);
-        settle(&mut app);
-        assert!(app.comments.open && app.comments.beside.is_none());
-    }
-
     /// Footnotes stand beside the text from the first frame that shows it, give
     /// way where there is no room, and can be turned off (devlog 261).
     #[test]
@@ -28027,85 +27448,22 @@ mod tests {
             }
         };
         settle(&mut app);
-        assert!(app.comments.beside.is_some() && app.comments.footnotes_beside);
-        assert!(!app.comments.comments_beside && !app.comments.open);
+        assert!(app.footnotes.beside.is_some());
         assert!(app.tabs[0].wide[0] == 0.0 && app.tabs[0].wide[1] > 200.0);
         let column = app.text_column.unwrap().x;
 
         app.side_notes = false;
         settle(&mut app);
-        assert!(app.comments.beside.is_none());
+        assert!(app.footnotes.beside.is_none());
         assert!(app.tabs[0].wide[0] > 0.0);
         assert_ne!(app.text_column.unwrap().x, column);
         app.side_notes = true;
         settle(&mut app);
         assert_eq!(app.text_column.unwrap().x, column);
 
-        // Comments take their place among them.
-        app_frame(&ctx, &mut app, press(egui::Key::M, egui::Modifiers::CTRL));
-        app_frame(&ctx, &mut app, typed_keys("shorter"));
-        app_frame(
-            &ctx,
-            &mut app,
-            press(egui::Key::Enter, egui::Modifiers::NONE),
-        );
-        settle(&mut app);
-        assert!(app.comments.comments_beside && app.comments.footnotes_beside);
-        assert_eq!(app.text_column.unwrap().x, column);
-
         app.tabs[0].set_view_mode(ViewMode::Edit);
         settle(&mut app);
-        assert!(app.comments.beside.is_none());
-    }
-
-    /// A new comment is written beside the text, where it will stand, and
-    /// leaving it puts the page back (devlog 260).
-    #[test]
-    fn a_comment_is_written_where_it_will_stand() {
-        use egui::{Key, Modifiers};
-        let text: String = (0..200)
-            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
-            .collect();
-        let (_, ctx, mut app) = in_place_app("comment-written", &text);
-        let settle = |app: &mut MarkdownApp| {
-            for _ in 0..30 {
-                app_frame(&ctx, app, Vec::new());
-            }
-        };
-        let write = |app: &mut MarkdownApp, words: &str| {
-            app_frame(&ctx, app, press(Key::M, Modifiers::CTRL));
-            app_frame(&ctx, app, typed_keys(words));
-            settle(app);
-            let id = egui::Id::unique("comment box");
-            ctx.memory(|memory| memory.area_rect(id)).unwrap()
-        };
-        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
-        settle(&mut app);
-        let page = app.text_column.unwrap().x;
-        let top = app.tabs[0].preview_top().unwrap().0;
-
-        let at = write(&mut app, "shorter");
-        let column = app.text_column.unwrap().x;
-        assert!(at.left() > column.max, "{at:?} {column:?}");
-        assert!(app.document_rect.contains_rect(at));
-        assert!(!app.comments.open);
-        assert_eq!(app.tabs[0].preview_top().unwrap().0, top);
-        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
-        settle(&mut app);
-        assert!(app.comments.beside.is_none());
-        assert_eq!(app.text_column.unwrap().x, page);
-        assert_eq!(app.tabs[0].preview_top().unwrap().0, top);
-
-        write(&mut app, "shorter");
-        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
-        settle(&mut app);
-        assert!(app.comments.open);
-        assert_eq!(app.text_column.unwrap().x, column);
-
-        // The editor has no margin for it.
-        app.tabs[0].set_view_mode(ViewMode::Edit);
-        let at = write(&mut app, "friendlier");
-        assert!(at.left() < app.text_column.unwrap().x.max);
+        assert!(app.footnotes.beside.is_none());
     }
 
     /// An open tooltip goes when something covers the page, and comes back
@@ -28189,7 +27547,7 @@ mod tests {
         // Nothing for a document when none is open.
         app.tabs.clear();
         let there = |command| app.commands().iter().any(|row| row.command == command);
-        assert!(!there(commands::Command::ExportPdf) && !there(commands::Command::AddComment));
+        assert!(!there(commands::Command::ExportPdf));
         assert!(there(commands::Command::OpenFiles));
     }
 

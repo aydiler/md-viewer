@@ -278,53 +278,6 @@ impl TextChange {
             .collect()
     }
 
-    /// What the reload changed, in order: the old text's bytes and the new
-    /// text's that replaced them. Stretches of blank lines alone are left
-    /// out, as in `marks`.
-    pub fn hunks(&self) -> Vec<(Range<usize>, Range<usize>)> {
-        let blank = |starts: &[usize], blank: &[bool], range: &Range<usize>| {
-            let first = starts.partition_point(|&start| start < range.start);
-            let last = starts.partition_point(|&start| start < range.end);
-            blank[first..last].iter().all(|&blank| blank)
-        };
-        let mut hunks = self.replaced();
-        hunks.retain(|(old, new)| {
-            !blank(&self.old_lines, &self.old_blank, old)
-                || !blank(&self.new_lines, &self.new_blank, new)
-        });
-        hunks
-    }
-
-    /// Every replaced stretch, blank lines too: whole lines.
-    pub fn replaced(&self) -> Vec<(Range<usize>, Range<usize>)> {
-        self.ops
-            .iter()
-            .filter_map(|op| {
-                let (tag, old, new) = op.as_tag_tuple();
-                (tag != DiffTag::Equal).then(|| {
-                    (
-                        self.old_lines[old.start]..self.old_lines[old.end],
-                        self.new_lines[new.start]..self.new_lines[new.end],
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// Where the new text's whole lines `range` lie in the old text, if they
-    /// are unchanged.
-    pub fn unchanged_source(&self, range: Range<usize>) -> Option<Range<usize>> {
-        let line = |at: usize| self.new_lines.partition_point(|&start| start < at);
-        let (first, last) = (line(range.start), line(range.end));
-        self.ops.iter().find_map(|op| {
-            let (tag, old, new) = op.as_tag_tuple();
-            (tag == DiffTag::Equal && new.start <= first && last <= new.end).then(|| {
-                self.old_lines[old.start + first - new.start]
-                    ..self.old_lines[old.start + last - new.start]
-            })
-        })
-    }
-
     /// `range` of the old text, mapped into the new text (for marks of an
     /// earlier reload not seen yet).
     pub fn map_range(&self, range: Range<usize>) -> Range<usize> {

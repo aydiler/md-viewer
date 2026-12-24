@@ -1355,7 +1355,7 @@ fn render_rtl_block(
             if let Some(preview) = cache.link_preview(&destination).cloned() {
                 response.on_hover_ui_at_pointer(|ui| show_link_preview(ui, &preview));
             }
-        } else if !cache.quiet_links() {
+        } else {
             response.on_hover_text_at_pointer(destination);
         }
     }
@@ -2206,73 +2206,12 @@ fn letter_rects(galley: &egui::Galley, bytes: &Range<usize>) -> Vec<(usize, egui
     found
 }
 
-/// Tint the letters of a painted label that `marks` cover, if each of its
-/// letters is one of `source`; without a source, all of them.
-fn tint_notes(
-    ui: &Ui,
-    marks: &[crate::NoteMark],
-    pos: Pos2,
-    galley: &egui::Galley,
-    source: Option<&Range<usize>>,
-) {
-    let whole = 0..galley.text().len();
-    let source = source.cloned().unwrap_or(whole.clone());
-    tint_piece(ui, marks, pos, galley, &whole, &source);
-}
-
-/// [`tint_notes`] for the piece at `bytes` of the label's text.
-fn tint_piece(
-    ui: &Ui,
-    marks: &[crate::NoteMark],
-    pos: Pos2,
-    galley: &egui::Galley,
-    bytes: &Range<usize>,
-    source: &Range<usize>,
-) {
-    if marks.is_empty() || source.len() != bytes.len() {
-        return;
-    }
-    for crate::NoteMark {
-        range,
-        changed,
-        active,
-    } in marks
-    {
-        let color = note_color(ui, *changed);
-        let (from, to) = (range.start.max(source.start), range.end.min(source.end));
-        if from >= to {
-            continue;
-        }
-        let start = bytes.start + (from - source.start);
-        for (row, x) in letter_rects(galley, &(start..start + (to - from))) {
-            let row = &galley.rows[row];
-            let rect = egui::Rect::from_x_y_ranges(x, row.pos.y..=row.pos.y + row.size.y);
-            let rect = rect.translate(pos.to_vec2());
-            ui.painter()
-                .rect_filled(rect, 2.0, color.gamma_multiply(0.22));
-            if *changed || *active {
-                let line = egui::Stroke::new(1.5, color);
-                ui.painter().hline(rect.x_range(), rect.bottom(), line);
-            }
-        }
-    }
-}
-
 /// The colour of added and changed text.
 fn change_color(ui: &Ui) -> egui::Color32 {
     if ui.visuals().dark_mode {
         egui::Color32::from_rgb(70, 160, 90)
     } else {
         egui::Color32::from_rgb(60, 170, 90)
-    }
-}
-
-/// The colour of commented text and its bar.
-fn note_color(ui: &Ui, changed: bool) -> egui::Color32 {
-    if changed {
-        change_color(ui)
-    } else {
-        ui.visuals().hyperlink_color
     }
 }
 
@@ -3983,8 +3922,6 @@ fn continue_budget(
 /// app leaves an 8 pt margin left of the column, also at full width.
 const CHANGE_BAR_WIDTH: f32 = 3.0;
 const CHANGE_BAR_GAP: f32 = 3.0;
-/// How strong the bars of the changes not looked at stay.
-const OTHER_CHANGE: f32 = 0.45;
 
 /// Paint the bars and wedges of `marks` (sorted source ranges) for the
 /// measured `blocks` (on screen, and the one just above it):
@@ -3994,13 +3931,10 @@ const OTHER_CHANGE: f32 = 0.45;
 ///   between two blocks, before the document's first block, or after its
 ///   last (`at_end`: the last of `blocks` is the document's last), below it.
 ///
-/// With an `active` mark its bar or wedge is larger and the others paler.
-///
 /// `origin` is the screen y of content y 0.
 fn paint_change_marks(
     ui: &Ui,
     marks: &[Range<usize>],
-    active: Option<&Range<usize>>,
     blocks: &[MeasuredBlock],
     at_end: bool,
     content_left: f32,
@@ -4035,22 +3969,7 @@ fn paint_change_marks(
             let right = bar_right(content_left, wide, rows);
             let left = right - CHANGE_BAR_WIDTH;
             let rect = egui::Rect::from_x_y_ranges(left..=right, rows);
-            // An empty range counts inside the block, as above.
-            let is_active = |mark: &Range<usize>| {
-                mark.start < source.end && (mark.end > source.start || mark.start > source.start)
-            };
-            match active {
-                Some(mark) if is_active(mark) => {
-                    let wide = rect.with_min_x(left - CHANGE_BAR_WIDTH);
-                    painter.rect_filled(wide, 1.0, bar);
-                }
-                Some(_) => {
-                    painter.rect_filled(rect, 1.0, bar.gamma_multiply(OTHER_CHANGE));
-                }
-                None => {
-                    painter.rect_filled(rect, 1.0, bar);
-                }
-            }
+            painter.rect_filled(rect, 1.0, bar);
         }
     }
     // The document's first block starts at the top: text removed before it
@@ -4074,18 +3993,13 @@ fn paint_change_marks(
         let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
         let right = bar_right(content_left, wide, egui::Rangef::new(y, y + 8.0));
         let left = right - CHANGE_BAR_WIDTH;
-        let (size, color) = match active {
-            Some(active) if active == mark => (2.0, removed),
-            Some(_) => (1.0, removed.gamma_multiply(OTHER_CHANGE)),
-            None => (1.0, removed),
-        };
         painter.add(egui::Shape::convex_polygon(
             vec![
-                egui::pos2(left - 2.0 * size, y - 4.0 * size),
+                egui::pos2(left - 2.0, y - 4.0),
                 egui::pos2(right, y),
-                egui::pos2(left - 2.0 * size, y + 4.0 * size),
+                egui::pos2(left - 2.0, y + 4.0),
             ],
-            color,
+            removed,
             egui::Stroke::NONE,
         ));
     }
@@ -4102,39 +4016,6 @@ fn bar_right(content_left: f32, wide: &[egui::Rect], rows: egui::Rangef) -> f32 
         .map(|block| block.left())
         .fold(content_left, f32::min)
         - CHANGE_BAR_GAP
-}
-
-/// A bar beside each block on screen that one of
-/// `marks` touches. `origin` is the screen y of content y 0.
-fn paint_note_marks(
-    ui: &Ui,
-    cache: &CommonMarkCache,
-    blocks: &[MeasuredBlock],
-    content_left: f32,
-    wide: &[egui::Rect],
-    origin: f32,
-) {
-    let marks = cache.note_marks();
-    let half_row = 0.5 * ui.text_style_height(&TextStyle::Body);
-    for block in blocks {
-        let source = &block.source;
-        let mut touching = marks
-            .iter()
-            .filter(|mark| mark.range.start < source.end && mark.range.end > source.start);
-        // The bar of a change stands in the same place.
-        let has_bar = cache
-            .change_marks()
-            .iter()
-            .any(|mark| mark.start < source.end && mark.end > source.start);
-        if let Some(first) = touching.next().filter(|_| !has_bar) {
-            let changed = first.changed && touching.all(|mark| mark.changed);
-            let bottom = (block.bottom - half_row).max(block.top + half_row);
-            let rows = egui::Rangef::new(origin + block.top, origin + bottom);
-            let right = bar_right(content_left, wide, rows);
-            let rect = egui::Rect::from_x_y_ranges(right - CHANGE_BAR_WIDTH..=right, rows);
-            ui.painter().rect_filled(rect, 1.0, note_color(ui, changed));
-        }
-    }
 }
 
 /// Cap for measuring toward a scroll anchor on a bootstrap pass. The
@@ -5214,8 +5095,6 @@ pub struct CommonMarkViewerInternal {
     /// keeps a row (md-viewer devlog 167); `None` when they are recorded
     /// already or not recorded for this paragraph.
     paragraph_rows: Option<ParagraphRows>,
-    /// Text with a comment, tinted where it is painted (devlog 245).
-    note_marks: Vec<crate::NoteMark>,
 
     /// Only populated if the html_fn option has been set
     html_block: String,
@@ -5354,7 +5233,6 @@ impl CommonMarkViewerInternal {
             code_block: None,
             code_lines: None,
             paragraph_rows: None,
-            note_marks: Vec::new(),
             html_block: String::new(),
             html_link: false,
             is_table: false,
@@ -7948,7 +7826,6 @@ impl CommonMarkViewerInternal {
                 )
             });
             cache.set_block_gap_rect(None);
-            self.note_marks = cache.note_marks().to_vec();
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -8086,20 +7963,12 @@ impl CommonMarkViewerInternal {
                 paint_change_marks(
                     ui,
                     cache.change_marks(),
-                    cache.active_change(),
                     &blocks,
                     at_end,
                     content_left,
                     &wide,
                     ui.max_rect().top(),
                 );
-            }
-
-            if cache.note_bars() && !cache.note_marks().is_empty() {
-                let blocks = scroll_cache(cache, &source_id)
-                    .view_layout()
-                    .measured_blocks(viewport.min.y..viewport.max.y);
-                paint_note_marks(ui, cache, &blocks, content_left, &wide, ui.max_rect().top());
             }
 
             // Progressive measurement: spend this frame's budget measuring on
@@ -9439,19 +9308,11 @@ let indent = match place {
                                                                         // The width the cell's labels wrap at.
                                                                         let cell_right =
                                                                             ui.cursor().left() + col_w;
-                                                                        let placed = render_rtl_block(
+                                                                        render_rtl_block(
                                                                             ui, cache, block,
                                                                             cell_right, col_w,
                                                                             options,
                                                                         );
-if let Some((galley, rect, pieces)) = placed {
-    let pos = aligned_origin(&galley, rect);
-    for (bytes, source) in &pieces {
-        if let Some(source) = source {
-            tint_piece(ui, &self.note_marks, pos, &galley, bytes, source);
-        }
-    }
-}
                                                                     }
                                                                 });
                                                             });
@@ -9970,7 +9831,6 @@ if let Some((galley, rect, pieces)) = placed {
             // Its row height was measured without glue.
             let (response, pos, galley) =
                 add_prose_label(ui, job, None, self.body_row(ui, options));
-            tint_notes(ui, &self.note_marks, pos, &galley, source.as_ref());
             note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
@@ -9993,7 +9853,6 @@ if let Some((galley, rect, pieces)) = placed {
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
             let (response, galley_pos, galley) =
                 add_prose_label(ui, job, Some(glue), self.body_row(ui, options));
-            tint_notes(ui, &self.note_marks, galley_pos, &galley, source.as_ref());
             note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
@@ -10533,19 +10392,6 @@ if let Some((galley, rect, pieces)) = placed {
                     );
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
                     let links = std::mem::take(&mut self.current_heading_links);
-                    // Its pieces have no source: a comment tints all of them.
-                    let heading_noted = self.current_heading_source_start.and_then(|start| {
-                        let end = start + self.current_heading_text.len();
-                        let mark = self
-                            .note_marks
-                            .iter()
-                            .find(|mark| mark.range.start <= end && mark.range.end > start)?;
-                        Some(crate::NoteMark {
-                            range: 0..usize::MAX,
-                            changed: mark.changed,
-                            active: mark.active,
-                        })
-                    });
                     // The heading's pieces in order, and the text of each, to
                     // keep a word with what follows it (devlog 243).
                     let mut pieces = Vec::with_capacity(rich_texts.len() + links.len());
@@ -10600,9 +10446,6 @@ if let Some((galley, rect, pieces)) = placed {
                                 job.wrap.max_width = max_width.min(ui.available_width());
                                 let (response, pos, galley) =
                                     add_prose_label(ui, job, Some(glue), row.clone());
-                                if let Some(mark) = &heading_noted {
-                                    tint_notes(ui, std::slice::from_ref(mark), pos, &galley, None);
-                                }
                                 note_text_click(ui, &response, pos, &galley, None);
                             }
                             // The end of the heading's last row.

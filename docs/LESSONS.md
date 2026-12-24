@@ -7,10 +7,10 @@ Reusable fixes and non-obvious solutions discovered during development. Check he
 ## egui_commonmark
 
 ### A small panel: what pushes its content out of view
-**Context:** The change review's bottom panel (devlog 244)
+**Context:** A low panel under the document, tried during the redesign
 **Gotcha:** `with_layout(right_to_left(Align::TOP))` takes all the height left, and a vertical `ScrollArea` is at least 64 points high. Either one pushed the rest of a low panel below its edge, and the window check found nothing, because what is not drawn has no faults.
 **Fix:** Give a button row its size with `allocate_ui_with_layout`, leave the `ScrollArea` out when there is nothing to scroll, and let the check assert that the text is on screen.
-**Files:** `src/review.rs`, `src/ui_check/screens.rs`
+**Files:** `src/ui_check/screens.rs`
 
 ### Link hooks reset automatically
 **Context:** Implementing link navigation

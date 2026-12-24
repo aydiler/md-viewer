@@ -1,5 +1,7 @@
 # 265: Prices, nested quotes and other text shown wrong
 
+> The comments described here are no longer part of this version (devlog 269). What they shared with the footnotes beside the text is.
+
 **Status:** Complete
 **Branch:** `fix/text-display`
 **Date:** 2026-12-24

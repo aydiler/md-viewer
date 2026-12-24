@@ -33,15 +33,11 @@ pub(crate) enum Command {
     Quit,
     Back,
     Forward,
-    Review,
     NextChange,
     PreviousChange,
     NextHeading,
     PreviousHeading,
     Fold(bool),
-    AiMemory,
-    AddComment,
-    Comments,
     AddBookmark,
     Mode(ViewMode),
     EditTopBlock,
@@ -134,7 +130,6 @@ impl MarkdownApp {
         let preview = tab.is_some_and(|tab| tab.shows_preview());
         let headings = preview && tab.is_some_and(|tab| !tab.outline_headers.is_empty());
         let changes = preview && tab.is_some_and(|tab| !tab.change_marks.is_empty());
-        let reviewing = tab.is_some_and(|tab| tab.reviews.open);
         let mode = tab.map(|tab| tab.view_mode);
         let folder = self.file_explorer.root.is_some();
         let export = self.can_export();
@@ -240,13 +235,6 @@ impl MarkdownApp {
         );
         let unsaved = tab.is_some_and(|tab| tab.has_unsaved_edits());
         add(unsaved, C::Save, "Save", "Ctrl+S", "write speichern");
-        add(
-            tab.is_some_and(|tab| tab.changes_to_review() > 0) || reviewing,
-            C::Review,
-            either(reviewing, "Close Review", "Review Changes"),
-            "F8",
-            "diff ai änderungen prüfen",
-        );
         add(changes, C::NextChange, "Next Change", "F7", "diff änderung");
         add(
             changes,
@@ -254,28 +242,6 @@ impl MarkdownApp {
             "Previous Change",
             "Shift+F7",
             "diff änderung",
-        );
-        add(
-            document,
-            C::AddComment,
-            "Add Comment",
-            "Ctrl+M",
-            "note ai kommentar",
-        );
-        add(
-            document,
-            C::Comments,
-            either(self.comments.open, "Close Comments", "Show Comments"),
-            "Ctrl+Shift+M",
-            "notes ai kommentare",
-        );
-        let memory = self.show_explorer && !self.explorer_covered() && self.ai_memory.open;
-        add(
-            folder,
-            C::AiMemory,
-            either(memory, "Hide AI Memory", "Show AI Memory"),
-            "",
-            "claude instructions context gedächtnis",
         );
         add(
             headings,
@@ -618,7 +584,6 @@ impl MarkdownApp {
             C::Quit => self.request_quit(),
             C::Back => self.navigate_active_history(true),
             C::Forward => self.navigate_active_history(false),
-            C::Review => self.toggle_review(ctx),
             C::NextChange => self.jump_to_change(true, ctx),
             C::PreviousChange => self.jump_to_change(false, ctx),
             C::NextHeading => self.jump_to_adjacent_header(true, ctx),
@@ -628,9 +593,6 @@ impl MarkdownApp {
                     tab.fold_all(open);
                 }
             }
-            C::AiMemory => self.toggle_ai_memory(),
-            C::AddComment => self.add_comment(ctx),
-            C::Comments => self.toggle_comments(ctx),
             C::AddBookmark => self.add_bookmark(),
             C::Mode(mode) => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {

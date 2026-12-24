@@ -1,5 +1,7 @@
 # 258: Small windows and comment details
 
+> The comments described here are no longer part of this version (devlog 269). What they shared with the footnotes beside the text is.
+
 **Status:** Complete
 **Branch:** `feature/change-review`
 **Date:** 2026-12-23
