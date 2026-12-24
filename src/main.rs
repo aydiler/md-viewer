@@ -24166,6 +24166,9 @@ mod tests {
             app_frame(&ctx, &mut app, vec![all.clone(), esc.clone()]);
             assert_eq!(app.tabs[0].page_selection(), None);
             assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+            // With nothing to leave the Esc does nothing.
+            app_frame(&ctx, &mut app, vec![esc.clone(), all.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), whole);
             // Undone in the block a deletion leaves, then all selected.
             in_place_key(&ctx, &mut app, egui::Key::A, true);
             in_place_key(&ctx, &mut app, egui::Key::Delete, false);

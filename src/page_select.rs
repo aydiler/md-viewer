@@ -650,25 +650,29 @@ impl Tab {
             // A menu's keys, or those of a button Tab went to.
             return;
         }
-        // In the order they were pressed: each one taken is gone.
-        while self.page_selection_key(ctx) {}
+        // In the order they were pressed: one that came before a taken one is
+        // not looked at again.
+        let mut from = Some(0);
+        while let Some(at) = from {
+            from = self.page_selection_key(ctx, at);
+        }
     }
 
-    /// The first of the frame's keys meant for the selection. Returns whether
-    /// one was taken and the next may be too.
-    fn page_selection_key(&mut self, ctx: &egui::Context) -> bool {
+    /// The first of the frame's keys from `from` on that is meant for the
+    /// selection. Returns where the next one may be.
+    fn page_selection_key(&mut self, ctx: &egui::Context, from: usize) -> Option<usize> {
         let events = ctx.input(|i| i.events.clone());
-        for (index, event) in events.iter().enumerate() {
+        for (index, event) in events.iter().enumerate().skip(from) {
             if is_select_all(event) {
                 ctx.input_mut(|i| drop(i.events.remove(index)));
                 self.select_page(0, self.content.len(), false);
-                return true;
+                return Some(index);
             }
             if let Some(redo) = undo_or_redo(event) {
                 ctx.input_mut(|i| drop(i.events.remove(index)));
                 self.undo_in_place(redo);
                 ctx.request_repaint();
-                return true;
+                return Some(index);
             }
             let Some(range) = self.page_selection() else {
                 continue;
@@ -677,7 +681,7 @@ impl Tab {
                 egui::Event::Copy => {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
                     ctx.input_mut(|i| drop(i.events.remove(index)));
-                    return true;
+                    return Some(index);
                 }
                 egui::Event::Cut => {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
@@ -696,18 +700,18 @@ impl Tab {
                     egui::Key::Escape if modifiers.is_none() => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.clear_page_selection();
-                        return true;
+                        return Some(index);
                     }
                     egui::Key::ArrowUp | egui::Key::ArrowDown if modifiers.shift_only() => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.extend_by_block(*key == egui::Key::ArrowDown);
-                        return true;
+                        return Some(index);
                     }
                     _ if md_edit::is_command(*key, *modifiers) => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.format_selected(&range, event.clone());
                         ctx.request_repaint();
-                        return false;
+                        return None;
                     }
                     _ => continue,
                 },
@@ -728,9 +732,9 @@ impl Tab {
             }
             self.replace_selected(range, &typed, rest);
             ctx.request_repaint();
-            return false;
+            return None;
         }
-        false
+        None
     }
 
     /// Take the selected text out and put `typed` there; the block that is
