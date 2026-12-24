@@ -44,6 +44,7 @@ The selection is a range of the document's bytes (`PageSelection`), not of what 
 - What is painted over text takes its contrast: a translucent selection over dark text made it grey. `paint_under_text` puts the marks into the paint list right before the text they are for, so they lie over the ground of code but under its letters. The colour is as strong as leaves each text readable (`selection_behind`, 4.6:1), so quotes and comments in code get a fainter one than body text. Go by the rows of a galley, not its rect: a wrapped text's rect covers the pieces beside its last row.
 - The starts of the events' spans are not in order: an `End` has its block's span.
 - A block opened after the page's pass has no gap in that pass. Looking for it there moved the page.
+- A frame can hold several keys. Looking for Ctrl+A first and for Esc after it let an Esc pressed *before* Ctrl+A end the new selection, now and then, on a busy computer. `page_selection_key` takes one key at a time in their order.
 
 ## Decided
 

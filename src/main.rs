@@ -24134,6 +24134,48 @@ mod tests {
     const ACROSS: &str =
         "# Title\n\nSome **bold** text here.\n\nSecond one.\n\n- item\n- more\n\nThe end.\n";
 
+    /// A busy computer hands over several keys in one frame.
+    #[test]
+    fn keys_for_the_selection_count_in_their_order() {
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let esc = key(egui::Key::Escape, egui::Modifiers::NONE);
+        let all = key(
+            egui::Key::A,
+            egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+        );
+        let whole = Some(0..ACROSS.len());
+        for block in [false, true] {
+            let (document, ctx, mut app) = in_place_app("across-order", ACROSS);
+            if block {
+                let at = page_spot(&app, ACROSS.find("one.").unwrap());
+                in_place_click(&ctx, &mut app, at);
+                assert!(app.tabs[0].edits_block());
+            } else {
+                in_place_key(&ctx, &mut app, egui::Key::A, true);
+            }
+            app_frame(&ctx, &mut app, vec![esc.clone(), all.clone()]);
+            assert!(!app.tabs[0].edits_block());
+            assert_eq!(app.tabs[0].page_selection(), whole, "block {block}");
+            app_frame(&ctx, &mut app, vec![]);
+            app_frame(&ctx, &mut app, vec![all.clone(), esc.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), None);
+            assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+            // Copied, then gone.
+            app_frame(
+                &ctx,
+                &mut app,
+                vec![all.clone(), egui::Event::Copy, esc.clone()],
+            );
+            assert_eq!(app.tabs[0].page_selection(), None);
+        }
+    }
+
     #[test]
     fn text_selected_over_blocks_is_deleted_and_comes_back() {
         let (document, ctx, mut app) = in_place_app("across-delete", ACROSS);

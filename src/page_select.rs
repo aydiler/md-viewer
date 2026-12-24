@@ -633,32 +633,41 @@ impl Tab {
         if self.edits_block() {
             if self.block_has_focus(ctx) {
                 self.block_edge_keys(ctx);
+                return;
             }
-            return;
+            // Esc and Ctrl+A taken together, as a busy computer sends them.
+            let Some(esc) = self.esc_before(ctx, is_select_all) else {
+                return;
+            };
+            ctx.input_mut(|i| drop(i.events.remove(esc)));
+            self.close_block();
         }
         if typing || self.in_place.busy || ctx.memory(|m| m.focused().is_some()) {
             // A menu's keys, or those of a button Tab went to.
             return;
         }
-        let is_all = |event: &egui::Event| {
-            matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. }
-                if modifiers.command && !modifiers.shift && !modifiers.alt)
-        };
-        if ctx.input(|i| i.events.iter().any(is_all)) {
-            ctx.input_mut(|i| i.events.retain(|event| !is_all(event)));
-            self.select_page(0, self.content.len(), false);
-        }
-        let Some(range) = self.page_selection() else {
-            return;
-        };
-        // One key acts on it; what follows is typed into what that leaves.
+        // In the order they were pressed: each one taken is gone.
+        while self.page_selection_key(ctx) {}
+    }
+
+    /// The first of the frame's keys meant for the selection. Returns whether
+    /// one was taken and the next may be too.
+    fn page_selection_key(&mut self, ctx: &egui::Context) -> bool {
         let events = ctx.input(|i| i.events.clone());
         for (index, event) in events.iter().enumerate() {
+            if is_select_all(event) {
+                ctx.input_mut(|i| drop(i.events.remove(index)));
+                self.select_page(0, self.content.len(), false);
+                return true;
+            }
+            let Some(range) = self.page_selection() else {
+                continue;
+            };
             let typed = match event {
                 egui::Event::Copy => {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
                     ctx.input_mut(|i| drop(i.events.remove(index)));
-                    return;
+                    return true;
                 }
                 egui::Event::Cut => {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
@@ -677,23 +686,24 @@ impl Tab {
                     egui::Key::Escape if modifiers.is_none() => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.clear_page_selection();
-                        return;
+                        return true;
                     }
                     egui::Key::ArrowUp | egui::Key::ArrowDown if modifiers.shift_only() => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.extend_by_block(*key == egui::Key::ArrowDown);
-                        return;
+                        return true;
                     }
                     _ if md_edit::is_command(*key, *modifiers) => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.format_selected(&range, event.clone());
                         ctx.request_repaint();
-                        return;
+                        return false;
                     }
                     _ => continue,
                 },
                 _ => continue,
             };
+            // What follows is typed into what that leaves.
             let mut rest = ctx.input_mut(|i| {
                 i.events.remove(index);
                 take_typing(&mut i.events, index)
@@ -708,8 +718,9 @@ impl Tab {
             }
             self.replace_selected(range, &typed, rest);
             ctx.request_repaint();
-            return;
+            return false;
         }
+        false
     }
 
     /// Take the selected text out and put `typed` there; the block that is
@@ -1166,6 +1177,11 @@ fn selection_behind(
     shades
         .find(readable)
         .unwrap_or(page.lerp_to_gamma(selection, 0.3))
+}
+
+fn is_select_all(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. }
+        if modifiers.command && !modifiers.shift && !modifiers.alt)
 }
 
 /// WCAG's contrast ratio.

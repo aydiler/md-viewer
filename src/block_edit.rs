@@ -469,6 +469,29 @@ impl Tab {
         })
     }
 
+    /// Where among the frame's events the Esc is that leaves the open block,
+    /// if `then` is pressed after it and nothing was typed before it.
+    pub(crate) fn esc_before(
+        &self,
+        ctx: &egui::Context,
+        then: impl Fn(&egui::Event) -> bool,
+    ) -> Option<usize> {
+        let block = self.in_place.block.as_ref()?;
+        if !block.had_focus || self.edit_assist.menu_open() {
+            return None;
+        }
+        ctx.input(|i| {
+            let esc = i
+                .events
+                .iter()
+                .position(|event| is_plain(event, egui::Key::Escape))?;
+            let typed =
+                |event: &egui::Event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_));
+            let (before, after) = i.events.split_at(esc);
+            (!before.iter().any(typed) && after.iter().any(then)).then_some(esc)
+        })
+    }
+
     pub(crate) fn block_has_focus(&self, ctx: &egui::Context) -> bool {
         self.in_place
             .block
