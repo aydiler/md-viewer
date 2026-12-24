@@ -104,13 +104,14 @@ After a live reload, the count beside LIVE ("3 changes", or "2 of 3" while a cha
 
 ## Image View
 
-Click an image to open it enlarged.
+Click an image or a diagram to open it enlarged. It opens as large as the window allows, up to its own size.
 
 | Shortcut | Action |
 |----------|--------|
 | ← / → | Previous / next image of the document (wraps around) |
 | Scroll / Ctrl++ / Ctrl+- | Zoom |
-| Ctrl+0 or double-click | Reset zoom |
+| Double-click | 100 % at the pointer, and back to fitted |
+| Ctrl+0 | Fit to the window |
 | Drag | Pan a zoomed image |
 | Esc or click outside | Close |
 

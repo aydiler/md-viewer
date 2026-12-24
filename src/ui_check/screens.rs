@@ -323,6 +323,32 @@ impl Drop for Bench {
 
 type Setup = fn(&mut Bench);
 
+/// The document's first diagram, enlarged.
+fn open_diagram(b: &mut Bench) {
+    if !b.tab().content.contains("mermaid") {
+        b.agent_writes(|_| {
+            let start = WIDE_BLOCKS.find("```mermaid").unwrap();
+            WIDE_BLOCKS[start..].to_owned()
+        });
+    }
+    // Drawn on a thread.
+    let mut found = None;
+    for _ in 0..200 {
+        let window = b.settle();
+        found = window.controls.into_iter().find(|c| c.name == "Diagram");
+        if found.is_some() {
+            break;
+        }
+    }
+    let at = found.expect("a diagram").seen.center();
+    b.click_at(at, egui::PointerButton::Primary);
+    assert!(b.app.lightbox.is_some(), "no diagram opened");
+    // Its sharp drawing follows from a thread.
+    for _ in 0..4 {
+        b.settle();
+    }
+}
+
 /// A name, whether Tab is walked through it, and how to get there.
 const SCREENS: &[(&str, bool, Setup)] = &[
     ("preview", true, |_| {}),
@@ -350,6 +376,15 @@ const SCREENS: &[(&str, bool, Setup)] = &[
                 break;
             }
         }
+    }),
+    ("image view", false, |b| {
+        open_diagram(b);
+    }),
+    ("image view tall", false, |b| {
+        let flow = (1..25).map(|n| format!("  S{n}[Step {n}] --> S{}\n", n + 1));
+        let text: String = flow.collect();
+        b.agent_writes(|_| format!("```mermaid\nflowchart TD\n{text}```\n"));
+        open_diagram(b);
     }),
     ("page width", false, |b| {
         b.click("View");
@@ -971,6 +1006,78 @@ fn frame_of(picture: &mut image::RgbaImage, rect: Rect) {
         dot(left, y);
         dot(right, y);
     }
+}
+
+#[test]
+fn an_enlarged_picture_opens_fitted_and_zooms_in_place() {
+    let mut b = Bench::new("enlarged", false);
+    let size = vec2(3000.0, 1200.0);
+    b.app.lightbox = Some(crate::LightboxState::new(
+        crate::LightboxTexture::Loaded(egui::TextureId::default()),
+        size,
+        1,
+    ));
+    let zoom = |b: &Bench| b.app.lightbox.as_ref().unwrap().zoom;
+    let room = |b: &Bench| {
+        let window = Rect::from_min_size(Pos2::ZERO, b.size);
+        b.app.lightbox.as_ref().unwrap().picture_area(window)
+    };
+    // The place of the picture under a point of the window, from 0 to 1.
+    let under = |b: &Bench, at: Pos2| {
+        let area = room(b);
+        let shown = size * zoom(b);
+        let pad = (area.size() - shown).max(Vec2::ZERO) / 2.0;
+        (at - area.min + b.app.lightbox.as_ref().unwrap().scroll_offset - pad) / shown
+    };
+    let near = |a: Vec2, b: Vec2| (a - b).length() < 0.002;
+    let fits = |b: &Bench| {
+        let area = room(b).size();
+        (zoom(b) - (area / size).min_elem()).abs() < 1e-4
+    };
+    b.settle();
+    assert!(fits(&b));
+    b.size = WIDE;
+    b.settle();
+    assert!(fits(&b), "in a larger window too");
+
+    let middle = room(&b).center();
+    b.press(Key::Plus, Modifiers::CTRL);
+    b.settle();
+    assert!(!fits(&b));
+    assert!(
+        near(under(&b, middle), Vec2::splat(0.5)),
+        "a key keeps the middle"
+    );
+    b.press(Key::Num0, Modifiers::CTRL);
+    b.settle();
+    assert!(fits(&b));
+
+    let at = middle + vec2(200.0, 40.0);
+    let place = under(&b, at);
+    let double_click = |b: &mut Bench| {
+        for pressed in [true, false, true, false] {
+            b.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        b.settle();
+    };
+    b.click_at(at, egui::PointerButton::Primary);
+    assert!(fits(&b), "one click does nothing");
+    double_click(&mut b);
+    assert_eq!(zoom(&b), 1.0, "a double-click shows it in its own size");
+    assert!(
+        near(under(&b, at), place),
+        "what was under the pointer stays"
+    );
+    double_click(&mut b);
+    assert!(fits(&b), "and another the whole picture");
 }
 
 /// Each problem once, with every window it was found in.

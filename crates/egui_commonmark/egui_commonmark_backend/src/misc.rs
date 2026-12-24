@@ -2767,7 +2767,7 @@ impl CodeBlock {
                         egui::Align2::CENTER_CENTER,
                         "Rendering diagram\u{2026}",
                         egui::FontId::proportional(14.0),
-                        ui.visuals().text_color().gamma_multiply(0.5),
+                        ui.visuals().weak_text_color(),
                     );
                 }
                 ui.ctx()

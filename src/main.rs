@@ -8458,6 +8458,16 @@ struct LightboxState {
     /// Original rasterized pixel dimensions (before any zoom)
     base_size: egui::Vec2,
     zoom: f32,
+    /// The zoom follows the window ([`fitting_zoom`]) until the reader zooms
+    /// (devlog 267).
+    fitted: bool,
+    /// The zoom the last frame drew the picture at; none before the first.
+    drawn_zoom: Option<f32>,
+    /// The zoom was changed with a double-click: from where it was.
+    zoom_at_pointer: bool,
+    /// The picture was clicked: the next click can be a double-click on it,
+    /// and not the second half of the one that opened it.
+    was_clicked: bool,
     /// Unique ID per open — prevents stale egui Area/ScrollArea state between opens
     open_id: u64,
     /// Tracks scroll offset for zoom-to-cursor (we maintain our own copy because
@@ -8479,11 +8489,45 @@ impl LightboxState {
             texture,
             base_size,
             zoom: 1.0,
+            fitted: true,
+            drawn_zoom: None,
+            zoom_at_pointer: false,
+            was_clicked: false,
             open_id,
             scroll_offset: egui::Vec2::ZERO,
             gallery: None,
             pending_step: None,
             load_failed: None,
+        }
+    }
+
+    /// Show another picture, from its beginning and fitted to the window.
+    fn show(&mut self, texture: LightboxTexture, base_size: egui::Vec2) {
+        self.texture = texture;
+        self.base_size = base_size;
+        self.scroll_offset = egui::Vec2::ZERO;
+        self.fitted = true;
+        self.drawn_zoom = None;
+    }
+
+    /// The part of the window the picture is shown in: below the close button,
+    /// above the zoom, and between the buttons that step through the images.
+    fn picture_area(&self, window: egui::Rect) -> egui::Rect {
+        let side = if self.gallery.is_some() { 48.0 } else { 12.0 };
+        window.shrink2(egui::vec2(side, 44.0))
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        // A fitted picture can be smaller than the least zoom.
+        self.zoom = (self.zoom * factor).clamp(self.zoom.min(0.1), 10.0);
+        self.fitted = false;
+    }
+
+    /// From the fitted picture to its own size, and back.
+    fn toggle_fit(&mut self) {
+        self.fitted = !self.fitted;
+        if !self.fitted {
+            self.zoom = 1.0;
         }
     }
 
@@ -8502,6 +8546,21 @@ impl LightboxState {
         let index = self.pending_step.unwrap_or(gallery.index);
         Some(format!("{} / {}", index + 1, gallery.uris.len()))
     }
+}
+
+/// The zoom that shows a picture of `size` whole in `area`, never enlarged.
+/// One so tall that it would come out narrower than `least` points fits the
+/// area's width only, and is read from the top.
+fn fitting_zoom(size: egui::Vec2, area: egui::Vec2, least: f32) -> f32 {
+    let wide = (area.x / size.x.max(1.0)).min(1.0);
+    let whole = (area.y / size.y.max(1.0)).min(wide);
+    let zoom = if size.x * whole < least.min(size.x * wide) {
+        wide
+    } else {
+        whole
+    };
+    // A window with no room at all still needs a size to draw at.
+    zoom.max(0.001)
 }
 
 /// The image after (or before) `index` among `len`, wrapping around.
@@ -8728,7 +8787,7 @@ struct MarkdownApp {
     open_url_dialog: OpenUrlDialog,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
-    /// lightbox backdrop and the drop overlay cover exactly this area; egui
+    /// drop overlay covers exactly this area; egui
     /// 0.33's `Context::available_rect()` returned it after the panels were
     /// laid out, and egui 0.37 removed that method.
     document_rect: egui::Rect,
@@ -14602,11 +14661,16 @@ impl MarkdownApp {
     }
 
     fn render_lightbox(&mut self, ctx: &egui::Context) {
+        let page_width = self
+            .text_column
+            .map_or(CONTENT_OPTIMAL_WIDTH, |column| column.x.span());
         let Some(lightbox) = &mut self.lightbox else {
             return;
         };
 
-        let screen_rect = self.document_rect;
+        // The whole window: beside the sidebars a wide picture had no more
+        // room than on the page.
+        let screen_rect = ctx.content_rect();
         let mut should_close = false;
 
         // ← / →: the previous or next image of the document (devlog 176).
@@ -14630,10 +14694,7 @@ impl MarkdownApp {
             ) {
                 Ok(egui::load::TexturePoll::Ready { texture }) => {
                     gallery.index = target;
-                    lightbox.texture = LightboxTexture::Loaded(texture.id);
-                    lightbox.base_size = texture.size;
-                    lightbox.zoom = 1.0;
-                    lightbox.scroll_offset = egui::Vec2::ZERO;
+                    lightbox.show(LightboxTexture::Loaded(texture.id), texture.size);
                     lightbox.pending_step = None;
                     lightbox.load_failed = None;
                     self.lightbox_open_count += 1;
@@ -14660,7 +14721,7 @@ impl MarkdownApp {
         .rect_filled(
             screen_rect,
             0.0,
-            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 230),
         );
 
         // 2. Full-screen input sink at Tooltip order — blocks all input to lower layers.
@@ -14678,19 +14739,30 @@ impl MarkdownApp {
             });
 
         // 3. Apply scroll-wheel zoom (proportional to scroll amount for smooth feel)
-        let old_zoom = lightbox.zoom;
-        if self.lightbox_scroll != 0.0 {
+        let area_rect = lightbox.picture_area(screen_rect);
+        let area_size = area_rect.size();
+        let by_wheel = self.lightbox_scroll != 0.0;
+        if by_wheel {
             // ~10% per scroll notch, smooth with proportional delta
-            let factor = (1.0_f32 + self.lightbox_scroll * 0.08).clamp(0.5, 2.0);
-            lightbox.zoom = (lightbox.zoom * factor).clamp(0.1, 10.0);
+            lightbox.zoom_by((1.0_f32 + self.lightbox_scroll * 0.08).clamp(0.5, 2.0));
         }
+        if lightbox.fitted {
+            // A diagram is there to be read: not smaller than on the page. A
+            // tall photo is better seen whole.
+            let on_page = page_width.min(lightbox.base_size.x);
+            let least = match lightbox.texture {
+                LightboxTexture::Diagram(_) => on_page,
+                LightboxTexture::Loaded(_) => on_page / 2.0,
+            };
+            lightbox.zoom = fitting_zoom(lightbox.base_size, area_size, least);
+        }
+        // Also what a key or a double-click changed since the last frame.
+        let old_zoom = lightbox.drawn_zoom.unwrap_or(lightbox.zoom);
         let zoom_changed = (lightbox.zoom - old_zoom).abs() > f32::EPSILON;
+        lightbox.drawn_zoom = Some(lightbox.zoom);
 
         // 4. Image. A zoom step scales the texture at once; a diagram's sharp
         //    drawing for the new size follows from a thread.
-        let padding = 40.0;
-        let area_rect = screen_rect.shrink(padding);
-        let area_size = area_rect.size();
         let zoom = lightbox.zoom;
         let base_size = lightbox.base_size;
         let display_size = base_size * zoom;
@@ -14707,43 +14779,43 @@ impl MarkdownApp {
 
         // Pre-compute zoom-to-cursor offset BEFORE ScrollArea renders,
         // so it uses the correct offset on the same frame (no one-frame jitter).
-        let pre_offset: Option<egui::Vec2> = if zoom_changed {
-            ctx.input(|i| i.pointer.latest_pos()).map(|mouse_pos| {
-                // area_pos ≈ viewport origin (no scrollbar/frame margins)
-                let mouse_in_vp = mouse_pos - area_pos;
+        let at_pointer = by_wheel || std::mem::take(&mut lightbox.zoom_at_pointer);
+        let pre_offset: Option<egui::Vec2> = zoom_changed.then(|| {
+            // What is under the pointer stays there; for a key, the middle.
+            let pointer = ctx.input(|i| i.pointer.latest_pos());
+            let mouse_pos = pointer.filter(|_| at_pointer).unwrap_or(area_rect.center());
+            // area_pos ≈ viewport origin (no scrollbar/frame margins)
+            let mouse_in_vp = mouse_pos - area_pos;
 
-                let old_display = base_size * old_zoom;
-                let new_display = display_size;
+            let old_display = base_size * old_zoom;
+            let new_display = display_size;
 
-                let old_content = egui::vec2(
-                    old_display.x.max(area_size.x),
-                    old_display.y.max(area_size.y),
-                );
-                let new_content = egui::vec2(
-                    new_display.x.max(area_size.x),
-                    new_display.y.max(area_size.y),
-                );
+            let old_content = egui::vec2(
+                old_display.x.max(area_size.x),
+                old_display.y.max(area_size.y),
+            );
+            let new_content = egui::vec2(
+                new_display.x.max(area_size.x),
+                new_display.y.max(area_size.y),
+            );
 
-                let old_pad = (old_content - old_display) * 0.5;
-                let new_pad = (new_content - new_display) * 0.5;
+            let old_pad = (old_content - old_display) * 0.5;
+            let new_pad = (new_content - new_display) * 0.5;
 
-                let frac = (mouse_in_vp + lightbox.scroll_offset - old_pad) / old_display;
+            let frac = (mouse_in_vp + lightbox.scroll_offset - old_pad) / old_display;
 
-                let new_offset = frac * new_display + new_pad - mouse_in_vp;
+            let new_offset = frac * new_display + new_pad - mouse_in_vp;
 
-                let max_offset = egui::vec2(
-                    (new_content.x - area_size.x).max(0.0),
-                    (new_content.y - area_size.y).max(0.0),
-                );
+            let max_offset = egui::vec2(
+                (new_content.x - area_size.x).max(0.0),
+                (new_content.y - area_size.y).max(0.0),
+            );
 
-                egui::vec2(
-                    new_offset.x.clamp(0.0, max_offset.x),
-                    new_offset.y.clamp(0.0, max_offset.y),
-                )
-            })
-        } else {
-            None
-        };
+            egui::vec2(
+                new_offset.x.clamp(0.0, max_offset.x),
+                new_offset.y.clamp(0.0, max_offset.y),
+            )
+        });
 
         if let Some(offset) = pre_offset {
             lightbox.scroll_offset = offset;
@@ -14759,8 +14831,8 @@ impl MarkdownApp {
 
                 // Only enable scroll/drag on axes where image overflows the viewport
                 let mut scroll_area = egui::ScrollArea::new([
-                    display_size.x > area_size.x,
-                    display_size.y > area_size.y,
+                    display_size.x > area_size.x + 0.5,
+                    display_size.y > area_size.y + 0.5,
                 ])
                 .id_salt(egui::Id::unique("lightbox_scroll").with(oid))
                 .max_width(area_size.x)
@@ -14799,12 +14871,23 @@ impl MarkdownApp {
                         mesh.add_rect_with_uv(image_rect, tex_uv, egui::Color32::WHITE);
                         ui.painter().add(egui::Shape::mesh(mesh));
                     }
-                    if response.double_clicked() {
-                        lightbox.zoom = 1.0;
-                        lightbox.scroll_offset = egui::Vec2::ZERO;
+                    let opened_it = response.double_clicked() && !lightbox.was_clicked;
+                    lightbox.was_clicked |= response.clicked();
+                    if content_size.x > area_size.x + 0.5 || content_size.y > area_size.y + 0.5 {
+                        // It can be dragged.
+                        let held = ui.input(|i| i.pointer.primary_down());
+                        response.clone().on_hover_cursor(if held {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
+                    if response.double_clicked() && !opened_it {
+                        lightbox.toggle_fit();
+                        lightbox.zoom_at_pointer = true;
                     }
                     // Click outside image area → close lightbox
-                    if response.clicked() {
+                    if response.clicked() && !opened_it {
                         if let Some(pos) = response.interact_pointer_pos() {
                             if !image_rect.contains(pos) {
                                 should_close = true;
@@ -14824,8 +14907,8 @@ impl MarkdownApp {
             .order(egui::Order::Tooltip)
             .movable(false)
             .fixed_pos(egui::pos2(
-                screen_rect.right() - 48.0,
-                screen_rect.top() + 8.0,
+                screen_rect.right() - 44.0,
+                screen_rect.top() + 6.0,
             ))
             .show(ctx, |ui| {
                 let btn = ui.add(
@@ -14834,7 +14917,11 @@ impl MarkdownApp {
                             .size(20.0)
                             .color(egui::Color32::from_gray(200)),
                     )
-                    .frame(false),
+                    // Its own ground: the top bar shows through around it.
+                    .fill(egui::Color32::from_gray(45))
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(16)
+                    .min_size(egui::Vec2::splat(32.0)),
                 );
                 if btn.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -15757,7 +15844,7 @@ impl eframe::App for MarkdownApp {
             if chord(egui::Key::Num0, |m| m.ctrl) {
                 if let Some(lightbox) = &mut self.lightbox {
                     // Reset lightbox zoom only; the document has its own reset.
-                    lightbox.zoom = 1.0;
+                    lightbox.fitted = true;
                 } else {
                     zoom_reset = true;
                 }
@@ -15767,7 +15854,7 @@ impl eframe::App for MarkdownApp {
         // Apply zoom to lightbox or document
         if let Some(factor) = zoom_factor_request {
             if let Some(lightbox) = &mut self.lightbox {
-                lightbox.zoom = (lightbox.zoom * factor).clamp(0.1, 10.0);
+                lightbox.zoom_by(factor);
             } else {
                 self.set_zoom(zoomed(self.zoom_level, factor));
             }
@@ -24851,6 +24938,23 @@ mod tests {
 
         assert_eq!(image_uri_name("file:///docs/img/cat.png"), "cat.png");
         assert_eq!(image_uri_name("file:///docs/img/"), "img");
+    }
+
+    #[test]
+    fn an_enlarged_picture_fits_the_window() {
+        let area = egui::vec2(1200.0, 570.0);
+        let zoom = |w: f32, h| fitting_zoom(egui::vec2(w, h), area, w.min(672.0) / 2.0);
+        assert_eq!(zoom(300.0, 200.0), 1.0, "a small one is not blown up");
+        assert_eq!(zoom(2400.0, 300.0), 0.5, "a wide one");
+        assert_eq!(zoom(24000.0, 300.0), 0.05);
+        assert_eq!(zoom(1200.0, 1600.0), 570.0 / 1600.0, "a portrait, whole");
+        assert_eq!(zoom(600.0, 4000.0), 1.0, "a long one is read from the top");
+        assert_eq!(zoom(2400.0, 9000.0), 0.5);
+        assert!(fitting_zoom(egui::Vec2::ZERO, egui::vec2(-10.0, 0.0), 0.0) > 0.0);
+        let read = |w: f32, h| fitting_zoom(egui::vec2(w, h), area, w.min(672.0));
+        assert_eq!(read(600.0, 1100.0), 1.0, "no smaller than on the page");
+        assert_eq!(read(1000.0, 700.0), 570.0 / 700.0, "larger, so whole");
+        assert_eq!(read(2400.0, 300.0), 0.5, "no taller than there is room");
     }
 
     #[test]
