@@ -631,17 +631,21 @@ impl Tab {
             return;
         }
         if self.edits_block() {
+            // Several keys taken together, as a busy computer sends them: what
+            // follows the one that closes the block is for the page.
             if self.block_has_focus(ctx) {
                 self.block_edge_keys(ctx);
+                if self.edits_block() || self.in_place.extend_next.is_some() {
+                    return;
+                }
+            } else if let Some(esc) = self.esc_before(ctx, is_select_all) {
+                ctx.input_mut(|i| drop(i.events.remove(esc)));
+                self.close_block();
+            } else {
                 return;
             }
-            // Esc and Ctrl+A taken together, as a busy computer sends them.
-            let Some(esc) = self.esc_before(ctx, is_select_all) else {
-                return;
-            };
-            ctx.input_mut(|i| drop(i.events.remove(esc)));
-            self.close_block();
         }
+        let typing = typing && ctx.text_edit_focused();
         if typing || self.in_place.busy || ctx.memory(|m| m.focused().is_some()) {
             // A menu's keys, or those of a button Tab went to.
             return;
@@ -658,6 +662,12 @@ impl Tab {
             if is_select_all(event) {
                 ctx.input_mut(|i| drop(i.events.remove(index)));
                 self.select_page(0, self.content.len(), false);
+                return true;
+            }
+            if let Some(redo) = undo_or_redo(event) {
+                ctx.input_mut(|i| drop(i.events.remove(index)));
+                self.undo_in_place(redo);
+                ctx.request_repaint();
                 return true;
             }
             let Some(range) = self.page_selection() else {
@@ -1182,6 +1192,23 @@ fn selection_behind(
 fn is_select_all(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. }
         if modifiers.command && !modifiers.shift && !modifiers.alt)
+}
+
+/// Whether the key undoes (`Some(false)`) or redoes.
+fn undo_or_redo(event: &egui::Event) -> Option<bool> {
+    match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.ctrl && !modifiers.alt => match key {
+            egui::Key::Z => Some(modifiers.shift),
+            egui::Key::Y if !modifiers.shift => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// WCAG's contrast ratio.

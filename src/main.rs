@@ -24166,6 +24166,19 @@ mod tests {
             app_frame(&ctx, &mut app, vec![all.clone(), esc.clone()]);
             assert_eq!(app.tabs[0].page_selection(), None);
             assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+            // Undone in the block a deletion leaves, then all selected.
+            in_place_key(&ctx, &mut app, egui::Key::A, true);
+            in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert!(app.tabs[0].edits_block());
+            let undo = key(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+            );
+            app_frame(&ctx, &mut app, vec![undo, esc.clone(), all.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), whole);
             // Copied, then gone.
             app_frame(
                 &ctx,
