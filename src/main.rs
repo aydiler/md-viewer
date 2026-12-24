@@ -14685,7 +14685,9 @@ impl eframe::App for MarkdownApp {
                 }
                 if chord(egui::Key::F9, |m| m.is_none())
                     || self.reading
+                        // Esc has taken a block's keyboard away already.
                         && !typing
+                        && !editing_block
                         && !popup_open
                         && !self.search.is_open
                         && chord(egui::Key::Escape, |m| m.is_none())
@@ -24070,6 +24072,22 @@ mod tests {
         in_place_key(&ctx, &mut app, egui::Key::Y, true);
         assert_eq!(fs::read_to_string(&document).unwrap(), edited);
         assert_eq!(app.error_message, None);
+    }
+
+    /// Esc that ends editing does nothing else.
+    #[test]
+    fn esc_closes_only_the_block() {
+        let (_, ctx, mut app) = in_place_app("in-place-esc", IN_PLACE);
+        app.reading = true;
+        app_frame(&ctx, &mut app, vec![]);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block() && app.reading);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.reading);
     }
 
     #[test]
