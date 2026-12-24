@@ -531,9 +531,12 @@ impl Tab {
             )
         };
         ui.add_space(6.0);
+        // One width decides for both places the buttons for all can be at.
+        let beside_close = icons::BUTTON_SIZE + ui.spacing().item_spacing.x;
+        let room = ui.available_width() - beside_close;
+        let one_row = room >= ONE_ROW;
         // The buttons wrap beside the close button, which stays at the right.
         ui.horizontal_top(|ui| {
-            let room = ui.available_width() - icons::BUTTON_SIZE - ui.spacing().item_spacing.x;
             let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
             let size = egui::vec2(room, icons::BUTTON_SIZE);
             ui.allocate_ui_with_layout(size, row, |ui| {
@@ -546,7 +549,7 @@ impl Tab {
                     Some(name) => {
                         ui.strong(format!("Change {} of {count}", at + 1));
                         action = one_change_buttons(ui, count, name, &hint);
-                        if count > 1 && room >= ONE_ROW {
+                        if count > 1 && one_row {
                             ui.add_space(8.0);
                             action = action.or(all_changes_buttons(ui));
                         }
@@ -561,7 +564,7 @@ impl Tab {
             }
         });
         if count > 0 {
-            if count > 1 && ui.available_width() < ONE_ROW {
+            if count > 1 && !one_row {
                 ui.horizontal(|ui| action = action.or(all_changes_buttons(ui)));
             }
             ui.label(egui::RichText::new(&hint).small().weak());

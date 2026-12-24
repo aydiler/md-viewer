@@ -850,6 +850,11 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
             let before = edit(bench.frame(vec![]));
             bench.point_at_note("Edit comment 2");
             assert_eq!(edit(bench.frame(vec![])), before, "{name}");
+            // They cover no part of it (devlog 265).
+            if let Some(buttons) = before.filter(|_| bench.size.x >= 1000.0) {
+                let next = bench.spot("Or Ben, if she is away").y;
+                assert!(next - 6.0 > buttons.bottom(), "{name}: {next} {buttons:?}");
+            }
             // The next comment can still be pointed at, left of them.
             if let Some(buttons) = before.filter(|_| bench.size.x >= 1000.0) {
                 let next = buttons.left_center() - egui::vec2(60.0, 0.0);
@@ -860,6 +865,11 @@ fn check(screen: usize, pictures: Option<&Path>) -> Vec<(String, Problem)> {
             }
         }
         let window = bench.frame_drawn(vec![], true);
+        if name == "review" {
+            for all in ["Keep All", "Restore All"] {
+                assert!(window.find(all).is_some(), "{name} {size}: no {all}");
+            }
+        }
         if edits && size == LAPTOP {
             assert!(bench.tab().edits_block(), "{name}: the block closed");
         }

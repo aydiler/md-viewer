@@ -53,6 +53,10 @@ const NARROWEST_TEXT: f32 = 500.0;
 const NOTE_EDGE: f32 = 22.0;
 /// Between two notes.
 const BETWEEN_NOTES: f32 = 4.0;
+/// The height of a note's buttons, and what they need below a note, with
+/// `BETWEEN_NOTES`.
+const BUTTONS_HEIGHT: f32 = 18.0;
+const BUTTONS_BELOW: f32 = BUTTONS_HEIGHT;
 /// The room a wide table or picture keeps from the notes above and below it.
 const AROUND_BLOCKS: f32 = 9.0;
 /// Rows of a note or an answer beside the text until it is opened.
@@ -156,7 +160,7 @@ pub(crate) struct Comments {
     /// The note shown in full.
     opened: Option<usize>,
     /// Each note's height, and what it is the height of.
-    heights: Vec<(u64, f32)>,
+    heights: Vec<(u64, NoteSize)>,
     /// What a button beside the text asked for.
     asked: Option<Action>,
     /// Where the box to write in stands beside the text, and its height.
@@ -235,6 +239,23 @@ impl Beside {
             room: taken,
             x: egui::Rangef::new(left, left + width),
         }
+    }
+}
+
+/// What a comment beside the text takes.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct NoteSize {
+    height: f32,
+    /// Its last row has no room for its buttons, which show below it then
+    /// ([`BUTTONS_BELOW`]).
+    full: bool,
+}
+
+impl NoteSize {
+    /// With the room its buttons need below it, so that they cover no part of
+    /// the next note (devlog 265).
+    fn room(self) -> f32 {
+        self.height + if self.full { BUTTONS_BELOW } else { 0.0 }
     }
 }
 
@@ -1067,7 +1088,8 @@ impl Comments {
             .filter(|draft| draft.path == tab.path && self.comments_beside);
         let edited = draft.and_then(|draft| draft.edits);
         let font = egui::TextStyle::Button.resolve(&style).size;
-        self.heights.resize(comments.len(), (0, 0.0));
+        self.heights
+            .resize(comments.len(), (0, NoteSize::default()));
         // Each note with its top and height.
         let mut shown = Vec::new();
         for (index, comment) in comments.iter().enumerate() {
@@ -1093,11 +1115,12 @@ impl Comments {
             if known.0 != key {
                 let id = egui::Id::unique(("note height", index));
                 let mut hidden = layer.new_child(child(page, id, true));
-                show_note(&mut hidden, index, comment, open, false);
-                *known = (key, hidden.min_rect().height());
+                let (_, _, full) = show_note(&mut hidden, index, comment, open, false);
+                let height = hidden.min_rect().height();
+                *known = (key, NoteSize { height, full });
             }
             // Its first row in line with the text's.
-            shown.push((Note::Comment(index), (top + 4.0, known.1)));
+            shown.push((Note::Comment(index), (top + 4.0, known.1.room())));
         }
         if self.footnotes_beside {
             for (index, note) in self.footnotes.notes.iter().enumerate() {
@@ -1154,14 +1177,18 @@ impl Comments {
         let mut drawn: Vec<_> = shown
             .into_iter()
             .zip(ys)
-            .map(|((note, (top, height)), y)| {
+            .map(|((note, (top, room)), y)| {
+                let height = match note {
+                    Note::Comment(index) => self.heights[index].1.height,
+                    _ => room,
+                };
                 let at = egui::pos2(page.left(), on_screen(y));
                 let size = egui::vec2(page.width(), height);
                 (note, top, egui::Rect::from_min_size(at, size))
             })
             .collect();
         // The comment pointed at stays it while the pointer is on its buttons
-        // below, and comes last: those lie over the next note.
+        // below.
         let below = std::mem::take(&mut self.buttons_below);
         let held = |note: Note| below.filter(|(held, _)| note == Note::Comment(*held));
         let pointed_at = drawn
@@ -1246,7 +1273,8 @@ impl Comments {
             let pointed = Some(note) == pointed_at;
             let mut note = layer.new_child(child(rect, id, false));
             let open = self.opened == Some(index);
-            let (action, below) = show_note(&mut note, index, &comments[index], open, pointed);
+            let (action, below, full) =
+                show_note(&mut note, index, &comments[index], open, pointed);
             if let Some(buttons) = below {
                 let buttons = buttons.translate(-rect.min.to_vec2());
                 self.buttons_below = Some((index, buttons));
@@ -1259,9 +1287,10 @@ impl Comments {
                 }
                 action => self.asked = action.or(self.asked),
             }
-            let used = note.min_rect().height();
-            if (used - rect.height()).abs() > 0.5 {
-                self.heights[index].1 = used;
+            let height = note.min_rect().height();
+            let known = &mut self.heights[index].1;
+            if (height - known.height).abs() > 0.5 || full != known.full {
+                *known = NoteSize { height, full };
                 ctx.request_repaint();
             }
             // A faint line tells one from the next.
@@ -1297,7 +1326,7 @@ fn show_note(
     comment: &Comment,
     open: bool,
     pointed: bool,
-) -> (Option<Action>, Option<egui::Rect>) {
+) -> (Option<Action>, Option<egui::Rect>, bool) {
     let mut action = None;
     let number = index + 1;
     small_text(ui);
@@ -1393,21 +1422,20 @@ fn show_note(
             action = Some(Action::Open);
         }
     }
-    let (asked, below) = note_buttons(ui, index, end, pointed);
-    (asked.or(action), below)
+    let (asked, below, full) = note_buttons(ui, index, end, pointed);
+    (asked.or(action), below, full)
 }
 
 /// Edit and Delete of the note just laid out, beside its last row `end`, or
-/// below it, over what follows, if that is full (then where). They show while
-/// the note is `pointed` at or one of them has the keyboard; no room is kept
-/// for them.
+/// below it if that is full (whether it is comes last, and where they are then
+/// before it). They show while the note is `pointed` at or one of them has the
+/// keyboard; [`NoteSize::room`] keeps the place below free.
 fn note_buttons(
     ui: &mut egui::Ui,
     index: usize,
     end: egui::Rect,
     pointed: bool,
-) -> (Option<Action>, Option<egui::Rect>) {
-    const HEIGHT: f32 = 18.0;
+) -> (Option<Action>, Option<egui::Rect>, bool) {
     let texts = ["Edit", "Delete"].map(|name| {
         let text = egui::RichText::new(name).small();
         let size = egui::WidgetText::from(text.clone())
@@ -1428,25 +1456,15 @@ fn note_buttons(
     let y = if below {
         ui.min_rect().bottom() + 1.0
     } else {
-        end.center().y - HEIGHT / 2.0
+        end.center().y - BUTTONS_HEIGHT / 2.0
     };
-    let place = egui::Rect::from_min_size(egui::pos2(right - width, y), egui::vec2(width, HEIGHT));
+    let place = egui::Rect::from_min_size(
+        egui::pos2(right - width, y),
+        egui::vec2(width, BUTTONS_HEIGHT),
+    );
     let held = egui::Id::unique(("note buttons", index));
     let focused = ui.data(|data| data.get_temp::<bool>(held)).unwrap_or(false);
     let layout = egui::Layout::left_to_right(egui::Align::Center);
-    // Under those of the note pointed at there are none.
-    let covers = egui::Id::unique("note buttons below");
-    let now = ui.ctx().cumulative_pass_nr();
-    if below {
-        ui.data_mut(|data| data.insert_temp(covers, (now, index, place)));
-    } else if ui
-        .data(|data| data.get_temp::<(u64, usize, egui::Rect)>(covers))
-        .is_some_and(|(pass, by, at)| {
-            pass + 1 >= now && by != index && at.expand(6.0).intersects(place)
-        })
-    {
-        return (None, None);
-    }
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
     row.spacing_mut().item_spacing.x = 2.0;
     row.visuals_mut().override_text_color = Some(ui.visuals().weak_text_color());
@@ -1481,7 +1499,7 @@ fn note_buttons(
     }
     // From the note's last row on, without a gap between.
     let around = place.expand2(egui::vec2(3.0, 2.0));
-    (action, below.then_some(around))
+    (action, below.then_some(around), full)
 }
 
 /// The interface's letters, not the document's.
@@ -2391,6 +2409,13 @@ mod tests {
             [0.0, 54.0]
         );
         assert!(stack(&[], Some(3), 900.0).is_empty());
+    }
+
+    #[test]
+    fn a_note_whose_last_row_is_full_keeps_room_for_its_buttons() {
+        let size = |full| NoteSize { height: 40.0, full };
+        assert_eq!(size(false).room(), 40.0);
+        assert!(size(true).room() >= 40.0 + BUTTONS_HEIGHT);
     }
 
     #[test]
