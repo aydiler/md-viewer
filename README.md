@@ -8,7 +8,7 @@
 
 A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS builds too, written in Rust with egui. Designed for distraction-free reading and writing with excellent typography, syntax highlighting, and LaTeX math — from quick notes to scientific papers.
 
-![md-viewer rendering a document with LaTeX math, a table and a figure](screenshots/math-rendering.png)
+![md-viewer showing a plan with a diagram, a table and footnotes beside the text, the folder's files on the left and the outline on the right](screenshots/dark-mode.png)
 
 ## Features
 
@@ -26,17 +26,9 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Viewport Rendering** - Only the visible part of a long document is painted each frame
 - **Typography** - 1.5x line height for optimal readability (WCAG 2.1 compliant)
 
-*200+ languages via syntect, and mermaid diagrams rendered natively*
+*Formulas, highlighted code and tables on one page*
 
-![Syntax highlighting and a mermaid sequence diagram](screenshots/syntax-highlighting.png)
-
-*Tables use the full width of the column: wide tables wrap their cell text, small ones stretch, and both re-fit as you resize the window or the sidebars*
-
-![Tables filling the text column](screenshots/tables.png)
-
-*A leading `---` block renders as a key/value table rather than raw text*
-
-![YAML frontmatter rendered as a key/value table](screenshots/frontmatter.png)
+![A page with formulas, a highlighted Python function and a table](screenshots/math-rendering.png)
 
 *Arabic and Hebrew blocks are right-aligned, list markers move to the right, and Latin words inside them keep their place*
 
@@ -56,13 +48,9 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Internal Links** - Navigate between markdown files with relative links
 - **Wikilinks** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` link notes as in Obsidian and Foam; the note is looked up next to the document, then anywhere in the folder opened in the Explorer
 
-*Quick Open finds a file by a few letters of its name*
+*F1 finds a command by its name*
 
-![Quick Open](screenshots/quick-open.png)
-
-*Find bar with inline highlights and a match counter; Enter and Shift+Enter cycle*
-
-![In-document search](screenshots/search.png)
+![The command search with the two commands that match "export"](screenshots/commands.png)
 
 ### View
 - **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
@@ -78,21 +66,13 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
 - **Smooth Text Rendering** - Optional toggle (Settings → Text) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels
 
-*Page Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker are all in the settings (Ctrl+,)*
+*The four looks: Slate, Paper, Forest and Folio, here two in dark and two in light; each has both*
 
-![The View menu](screenshots/view-menu.png)
+![The same document in the four looks](screenshots/looks.png)
 
-*Slate, the default look, in dark and light*
+*Another program saved the file: bars mark what changed, dots show it in the outline, and the count goes from change to change*
 
-| Dark | Light |
-|---|---|
-| ![Dark mode](screenshots/dark-mode.png) | ![Light mode](screenshots/light-mode.png) |
-
-*The two other looks*
-
-| Paper | Forest |
-|---|---|
-| ![Paper, light](screenshots/look-paper.png) | ![Forest, dark](screenshots/look-forest.png) |
+![Three changes marked after a live reload](screenshots/changes.png)
 
 ### Editing
 - **Edit in the Preview** - Click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes. Settings → General → Click to edit turns it off

@@ -1,3 +1,3 @@
-# Handbook
+# Hut tour
 
-Start with [Getting started](getting-started.md). The plan for the spring launch is in [[plan]].
+Three days, two huts, one pass. Start with [the tour](tour.md); what goes into the rucksack is in [[packing]].

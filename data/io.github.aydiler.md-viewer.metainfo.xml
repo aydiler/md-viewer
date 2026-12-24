@@ -40,7 +40,7 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>Dark mode with mermaid diagram, file explorer, and outline</caption>
+      <caption>A plan with a diagram, a table and footnotes beside the text</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/dark-mode.png</image>
     </screenshot>
     <screenshot>
@@ -48,11 +48,11 @@
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/syntax-highlighting.png</image>
     </screenshot>
     <screenshot>
-      <caption>Light mode with documentation</caption>
+      <caption>The same document in light mode</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/light-mode.png</image>
     </screenshot>
     <screenshot>
-      <caption>LaTeX math rendered inline via typst</caption>
+      <caption>Formulas, highlighted code and a table on one page</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/math-rendering.png</image>
     </screenshot>
     <screenshot>
@@ -60,7 +60,7 @@
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/search.png</image>
     </screenshot>
     <screenshot>
-      <caption>Tables with inline code and hyperlinks</caption>
+      <caption>Tables that fill the text column</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/tables.png</image>
     </screenshot>
   </screenshots>

@@ -4,8 +4,10 @@
 #
 #   scripts/readme-screenshots.sh target/release-dev/md-viewer [NAME ...]
 #
-# Needs Xvfb, xdotool, setxkbmap and ImageMagick. Look at every picture
-# before committing it.
+# Needs Xvfb, xdotool, setxkbmap and ImageMagick; pngquant makes them smaller. Look at every picture
+# before committing it. The pictures have twice the window's size, so they stay
+# sharp; dark-mode, light-mode, math-rendering, syntax-highlighting, search and
+# tables are also the software stores' (data/*.metainfo.xml): keep their names.
 set -euo pipefail
 bin="$(realpath "$1")"
 shift
@@ -23,13 +25,13 @@ elif in_use "$number"; then
 fi
 display=":$number"
 home="$(mktemp -d)"
-notes="$home/documents/handbook"
+notes="$home/documents/hut-tour"
 mkdir -p "$home/documents" "$home/data/md-viewer"
 cp -r screenshots/demo "$notes"
 export HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" XDG_CACHE_HOME="$home/cache"
-export WINIT_UNIX_BACKEND=x11 DISPLAY="$display" DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus
+export WINIT_UNIX_BACKEND=x11 WINIT_X11_SCALE_FACTOR=2 DISPLAY="$display" DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
-Xvfb "$display" -screen 0 1280x800x24 > /dev/null 2>&1 &
+Xvfb "$display" -screen 0 2800x1800x24 > /dev/null 2>&1 &
 server=$!
 app=""
 stop() { [ -z "$app" ] || kill "$app" 2> /dev/null || true; kill "$server" 2> /dev/null || true; rm -rf "$home"; }
@@ -40,8 +42,14 @@ setxkbmap us
 
 key() { for k in "$@"; do xdotool key "$k"; sleep 0.25; done; }
 text() { xdotool type --delay 40 -- "$1"; sleep 0.4; }
-click() { xdotool mousemove "$1" "$2"; sleep 0.2; xdotool click 1; sleep 0.5; }
-away() { xdotool mousemove 1279 799; sleep 0.8; }
+# The window's last corner: outside of it, it would keep the pointer where it was.
+away() { xdotool mousemove $((${size%x*} * 2 - 1)) $((${size#*x} * 2 - 1)); sleep 0.8; }
+
+size=1280x800 # of the window, in points
+sides=true    # the outline and, with it, a wider window
+
+# At most 256 colours, which the window hardly has more of.
+small() { ! command -v pngquant > /dev/null || pngquant --force --skip-if-larger --quality 90-100 --output "$1" -- "$1" || true; }
 
 # shot NAME FILE LOOK DARK [command ...]: open FILE, run the command, take it.
 shot() {
@@ -49,8 +57,10 @@ shot() {
     shift 4
     [ -z "$only" ] || [[ " $only " == *" $name "* ]] || return 0
     echo "  $name"
+    rm -rf "$notes" && cp -r screenshots/demo "$notes"
+    local width=$((${size%x*} * 2)) height=$((${size#*x} * 2))
     cat > "$home/data/md-viewer/app.ron" << RON
-{"md-viewer-state": "(dark_mode:Some($dark),follow_system_theme:Some(false),look:Some($look),show_outline:Some(true),show_explorer:Some(true),full_width_content:Some(false),explorer_root:Some(\"$notes\"))"}
+{"md-viewer-state": "(dark_mode:Some($dark),follow_system_theme:Some(false),look:Some($look),show_outline:Some($sides),show_explorer:Some(true),explorer_width:Some(190.0),outline_width:Some(190.0),explorer_root:Some(\"$notes\"))"}
 RON
     "$bin" "$notes/$file" > /dev/null 2>&1 &
     app=$!
@@ -60,39 +70,60 @@ RON
         [ -z "$window" ] || break
         sleep 0.2
     done
-    xdotool windowmove "$window" 0 0 windowsize "$window" 1280 800
+    xdotool windowmove "$window" 0 0 windowsize "$window" "$width" "$height"
     sleep 0.3
     xdotool windowfocus "$window"
     away
     sleep 1.5
     "$@"
-    import -window root "$out/$name.png"
+    import -window "$window" -strip "$out/$name.png"
+    small "$out/$name.png"
     kill "$app"
     wait "$app" 2> /dev/null || true
     app=""
 }
 
-search() { key ctrl+f; text tab; key Return; away; }
-view_menu() { click 172 28; }
-next_heading() { key ctrl+Down ctrl+Down; away; }
+search() { key ctrl+f; text hut; key Return; away; }
 split() { key ctrl+alt+e; sleep 0.5; away; }
 in_place() { key F2; key Down; key ctrl+End; key Return; text /; away; }
-quick_open() { key ctrl+p; text "ar"; away; }
+# Reading mode, once its hint has gone.
+reading() { key F9; away; sleep 5; }
+commands() { key F1; text "export"; away; }
+# Another program saves the file while it is open.
+saved_elsewhere() {
+    sed -i -e 's/for six people/for eight people/' \
+        -e 's/| 11 km | 700 m | 4 h 55 |/| 13 km | 700 m | 5 h 10 |/' \
+        -e 's/Reserve six beds/Reserve eight beds/' "$notes/tour.md"
+    sleep 1.5
+}
 
 only="$*"
 echo "== taking the pictures =="
-shot math-rendering oscillator-fit.md Slate true true
-shot syntax-highlighting architecture.md Slate true next_heading
-shot tables asset-reference.md Slate true true
-shot frontmatter release-notes.md Slate true true
-shot rtl rtl.md Slate true true
-shot search getting-started.md Slate true search
-shot view-menu plan.md Slate true view_menu
-shot dark-mode architecture.md Slate true true
-shot light-mode architecture.md Slate false true
-shot edit-in-place plan.md Slate true in_place
-shot split plan.md Slate false split
-shot look-paper plan.md Paper false true
-shot look-forest plan.md Forest true true
-shot quick-open plan.md Slate true quick_open
+size=1400x875
+shot dark-mode tour.md Slate true true
+shot light-mode tour.md Slate false true
+shot changes tour.md Slate false saved_elsewhere
+size=1280x800
+shot edit-in-place tour.md Slate true in_place
+sides=false
+shot split tour.md Slate false split
+sides=true
+shot math-rendering walking-times.md Slate true true
+shot commands tour.md Slate true commands
+shot rtl greetings.md Slate false true
+shot syntax-highlighting track.md Slate true true
+shot tables packing.md Slate true true
+shot search tour.md Slate true search
+# The four looks in one picture, large enough to read on the page.
+if [ -z "$only" ] || [[ " $only " == *" looks "* ]]; then
+    size=660x392 sides=false only=""
+    out="$home"
+    shot 1 tour.md Slate true reading
+    shot 2 tour.md Paper false reading
+    shot 3 tour.md Forest false reading
+    shot 4 tour.md Folio true reading
+    out="$PWD/screenshots"
+    magick montage "$home"/[1-4].png -tile 2x2 -geometry +12+12 -background '#808080' "$out/looks.png"
+    small "$out/looks.png"
+fi
 echo "== done: $out =="
