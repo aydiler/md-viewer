@@ -598,8 +598,6 @@ fn block_is_rtl(
             _ if image_depth > 0 => {}
             Event::Start(Tag::Link { .. }) => links += 1,
             Event::End(TagEnd::Link) => links = links.saturating_sub(1),
-            // `$5` and the like render as text.
-            Event::InlineMath(tex) if is_likely_currency(tex) => {}
             // A formula is painted over the box its placeholder reserves; a
             // `math_fn` callback draws widgets, which a galley cannot hold. In
             // a link, the placeholder lies inside the link's click range
@@ -1502,6 +1500,30 @@ fn is_inline_tag(tag: &pulldown_cmark::Tag) -> bool {
     )
 }
 
+/// The room between a cell's label and the one `before` it (each: whether it
+/// is inline code): where code meets text, so that its chip does not cover the
+/// space there (md-viewer devlog 265).
+fn code_gap(before: &mut Option<bool>, is_code: bool) -> f32 {
+    let meets = before.replace(is_code).is_some_and(|was| was != is_code);
+    if meets {
+        CODE_PAD
+    } else {
+        0.0
+    }
+}
+
+/// All of a cell's [`code_gap`]s.
+fn code_gaps(cell: &[(pulldown_cmark::Event, Range<usize>)]) -> f32 {
+    let mut before = None;
+    cell.iter()
+        .map(|(event, _)| match event {
+            pulldown_cmark::Event::Text(_) => code_gap(&mut before, false),
+            pulldown_cmark::Event::Code(_) => code_gap(&mut before, true),
+            _ => 0.0,
+        })
+        .sum()
+}
+
 /// Measure a table cell's visible labels in their rendering order. The cell
 /// uses a wrapping horizontal layout: every label continues the current row,
 /// then uses the full column width for subsequent rows. Long code chunks call
@@ -1573,7 +1595,16 @@ fn cell_visual_lines_with(
         *remaining_width = (wrap_width - last_row_width - item_spacing).max(0.0);
     };
 
+    let mut before = None;
     for (event, _) in cell {
+        let gap = match event {
+            pulldown_cmark::Event::Text(_) => code_gap(&mut before, false),
+            pulldown_cmark::Event::Code(_) => code_gap(&mut before, true),
+            _ => 0.0,
+        };
+        if remaining_width < wrap_width {
+            remaining_width = (remaining_width - gap).max(0.0);
+        }
         match event {
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => strong = true,
             pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Strong) => strong = false,
@@ -1824,7 +1855,7 @@ fn cell_place(
         width += galley.size().x + ui.spacing().item_spacing.x;
     }
     // A little for the rounding of positions.
-    let room = column_width - width - 0.25;
+    let room = column_width - width - code_gaps(cell) - 0.25;
     if room >= 0.0 {
         return CellPlace::After(room * share);
     }
@@ -2000,6 +2031,7 @@ fn one_line_cell(
         as_labels += label;
         labels += 1;
     }
+    as_labels += code_gaps(cell);
     as_text <= wrap_width
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
@@ -2713,7 +2745,8 @@ fn single_row_math_cell_height(
     };
     let pieces = math_sizes.len() + usize::from(!text.is_empty());
     let spacing = ui.spacing().item_spacing.x * pieces.saturating_sub(1) as f32;
-    let row_width = text_width + math_sizes.iter().map(|size| size.x).sum::<f32>() + spacing;
+    let row_width =
+        text_width + code_gaps(cell) + math_sizes.iter().map(|size| size.x).sum::<f32>() + spacing;
     // `wrapped_text_height` leaves the same cell inset.
     if row_width > (column_width - TABLE_CELL_INSET).max(1.0) {
         return None;
@@ -5256,6 +5289,8 @@ pub struct CommonMarkViewerInternal {
     current_heading_math: Vec<RtlMath>,
     /// `Some` while inside a right-to-left paragraph.
     rtl_paragraph: Option<RtlBlock>,
+    /// Whether the table cell's last label is inline code ([`code_gap`]).
+    cell_code: Option<bool>,
     /// The ui and row top of a row that an inline image made taller than a
     /// line of text. Text added to that row is top-aligned, where the text
     /// before the image sits (`inline_text_valign`, devlog 150).
@@ -5350,6 +5385,7 @@ impl CommonMarkViewerInternal {
             glue: String::new(),
             current_heading_math: Vec::new(),
             rtl_paragraph: None,
+            cell_code: None,
             tall_image_row: None,
             rtl_item: None,
             next_item_rtl: false,
@@ -5536,8 +5572,11 @@ impl CommonMarkViewerInternal {
             }
         }
         count_quote_event();
-        // `blockquote()` collects up to the first `End(BlockQuote)`, a nested
-        // quote's included, and so does this.
+        let is_inner_quote = matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+        );
+        // Its own: `whole_quote` takes those of the quotes inside.
         let ends_quote = matches!(
             event,
             pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_))
@@ -5576,6 +5615,19 @@ impl CommonMarkViewerInternal {
                 max_width,
                 table_source_start,
             );
+            quote.depth = quote.depth.saturating_sub(1);
+        }
+        // A quote in the quote is laid out whole, its end included (devlog
+        // 265).
+        if is_inner_quote {
+            self.whole_quote(
+                events,
+                max_width,
+                cache,
+                options,
+                &mut quote.prepared.content_ui,
+            );
+            self.is_blockquote = true;
             quote.depth = quote.depth.saturating_sub(1);
         }
         // A list item or definition inside the quote sets the flag that asks
@@ -5693,88 +5745,6 @@ fn is_block_end_tag(tag: &pulldown_cmark::TagEnd) -> bool {
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
     )
-}
-
-/// Detect if text parsed as inline math (`$...$`) is actually NOT a real LaTeX
-/// formula. Returns true for currency amounts and other false positives like:
-/// - `$17.57` → parsed as InlineMath("17.57")
-/// - `$3,000–$4,000` → parsed as InlineMath("3,000–")
-/// - `$/t is worse because...total_usd...` → long English sentence with `_` in identifiers
-///
-/// The approach: real LaTeX math contains structural syntax (backslash
-/// commands, braces, sub/superscripts) OR math operators/grouping (`= < >`,
-/// parens, brackets) OR is a signed number / short variable. Anything with
-/// none of those markers is almost certainly a misparse. Additionally, very
-/// long "math" containing multiple English words is almost certainly a false
-/// positive from `$` being used as currency.
-fn is_likely_currency(tex: &str) -> bool {
-    let trimmed = tex.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // Real LaTeX commands (\frac, \sum, etc.) are the strongest signal
-    let has_backslash_cmd = trimmed.contains('\\');
-    if has_backslash_cmd {
-        return false;
-    }
-
-    // Braces are strong LaTeX indicators (grouping: {x+1}, subscript: _{n})
-    let has_braces = trimmed.contains('{') || trimmed.contains('}');
-    if has_braces {
-        return false;
-    }
-
-    // Relational / grouping operators that a closed `$...$` currency amount
-    // never contains: `w(z)`, `f(R)`, `D>0`, `p=P`, `[-1.1,-1.0]`, `=0`.
-    // Their presence means real math, not a `$5`-style misparse.
-    if trimmed.contains(|c: char| matches!(c, '=' | '<' | '>' | '(' | ')' | '[' | ']')) {
-        return false;
-    }
-
-    // A signed number is math (`-1.38`, `+2.6`); closed currency is unsigned
-    // (`$5`, never `$-5$`). Leading `+`/`-` followed by a digit.
-    let mut leading = trimmed.chars();
-    if matches!(leading.next(), Some('+' | '-'))
-        && leading.next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-
-    // A short all-letters token is a variable name (`G`, `w`, `D`).
-    if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-        return false;
-    }
-
-    // A clean numeric literal with no internal whitespace is an intentional
-    // `$number$` (e.g. a χ² value `$8.5$`), not currency. Currency only reaches
-    // InlineMath by spanning two `$` across prose, so its mis-parsed content
-    // carries spaces or dashes (`"8.5 to "`, `"3,000–"`) — which fail this test
-    // and fall through to the currency branch below.
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
-        && trimmed.chars().any(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-
-    // For ^ and _, only trust them as math if the content is short and
-    // doesn't look like English prose. Long text with underscores from
-    // identifiers (total_usd, miss_cost) is a false positive.
-    let has_sub_super = trimmed.contains('^') || trimmed.contains('_');
-    if has_sub_super {
-        // Count whitespace-separated words — real inline math rarely has >5 words
-        let word_count = trimmed.split_whitespace().count();
-        if word_count > 5 {
-            return true; // Too many words — this is prose, not math
-        }
-        // Short content with ^ or _ is likely real math (e.g., x_i, a^2)
-        return false;
-    }
-
-    // No math syntax found — this is almost certainly a currency/misparse
-    true
 }
 
 /// Find source-visible references that the host registered as local links.
@@ -6129,6 +6099,11 @@ impl CommonMarkViewerInternal {
             // event, from `events`. The outer loop therefore never sees
             // TagEnd::Table and must record that block boundary from its
             // Start event after processing finishes.
+            let is_inner_quote = self.open_quote.is_some()
+                && matches!(
+                    &e,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+                );
             let is_atomic_table = matches!(
                 &e,
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
@@ -6230,7 +6205,8 @@ impl CommonMarkViewerInternal {
             // is open. A pass that starts here reopens it
             // (`quote_boundaries`, devlog 136). A table in the quote is
             // atomic here too: `table()` took its end (devlog 229).
-            let quote_boundary = (is_block_end || is_atomic_table)
+            // A quote in it is laid out whole, its end taken (devlog 265).
+            let quote_boundary = (is_block_end || is_atomic_table || is_inner_quote)
                 && self
                     .open_quote
                     .as_ref()
@@ -6277,7 +6253,11 @@ impl CommonMarkViewerInternal {
                         } else {
                             ui.next_widget_position()
                         };
-                    let split_index = if is_atomic_table || item_row_boundary || is_details_unit {
+                    let split_index = if is_atomic_table
+                        || is_inner_quote
+                        || item_row_boundary
+                        || is_details_unit
+                    {
                         events
                             .peek()
                             .map(|(next_index, _)| *next_index)
@@ -8734,34 +8714,61 @@ impl CommonMarkViewerInternal {
                 self.open_quote_frame(ui, true);
                 return;
             }
-            let mut collected_events = delayed_events(events, |tag| {
-                matches!(tag, pulldown_cmark::TagEnd::BlockQuote(_))
-            });
-            self.line.try_insert_start(ui);
-
-            // Currently the blockquotes are made in such a way that they need a newline at the end
-            // and the start so when this is the first element in the markdown the newline must be
-            // manually enabled
-            self.line.should_not_start_newline_forced = false;
-            if let Some(alert) = parse_alerts(&options.alerts, &mut collected_events) {
-                egui_commonmark_backend_extended::alert_ui(alert, ui, |ui| {
-                    self.quote_events(ui, collected_events, cache, options, max_width, false);
-                })
-            } else {
-                blockquote(ui, ui.visuals().weak_text_color(), |ui| {
-                    self.text_style.quote = true;
-                    self.quote_events(ui, collected_events, cache, options, max_width, true);
-                    self.text_style.quote = false;
-                });
-            }
-
-            if events.peek().is_none() {
-                self.line.should_end_newline_forced = false;
-            }
-
-            self.line.try_insert_end(ui);
-            self.is_blockquote = false;
+            self.whole_quote(events, max_width, cache, options, ui);
         }
+    }
+
+    /// Lay out the quote whose start was just taken up to its own end, quotes
+    /// inside it included.
+    fn whole_quote<'e>(
+        &mut self,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        max_width: f32,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        ui: &mut Ui,
+    ) {
+        let outer_text = self.text_style.quote;
+        let mut depth = 1usize;
+        let mut collected_events = Vec::new();
+        while depth > 0 {
+            let Some((_, event)) = events.next() else {
+                break;
+            };
+            match &event.0 {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_)) => depth += 1,
+                pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_)) => depth -= 1,
+                _ => {}
+            }
+            collected_events.push(event);
+        }
+        self.line.try_insert_start(ui);
+
+        // Currently the blockquotes are made in such a way that they need a newline at the end
+        // and the start so when this is the first element in the markdown the newline must be
+        // manually enabled
+        self.line.should_not_start_newline_forced = false;
+        if let Some(alert) = parse_alerts(&options.alerts, &mut collected_events) {
+            egui_commonmark_backend_extended::alert_ui(alert, ui, |ui| {
+                self.quote_events(ui, collected_events, cache, options, max_width, false);
+            })
+        } else {
+            blockquote(ui, ui.visuals().weak_text_color(), |ui| {
+                self.text_style.quote = true;
+                self.quote_events(ui, collected_events, cache, options, max_width, true);
+                self.text_style.quote = outer_text;
+            });
+        }
+
+        if events.peek().is_none() {
+            self.line.should_end_newline_forced = false;
+        }
+
+        // As the last block of an outer quote it is at that one's edge.
+        at_quote_edge(quote_edge(false, events.peek()), || {
+            self.line.try_insert_end(ui);
+        });
+        self.is_blockquote = false;
     }
 
     fn table<'e>(
@@ -8903,24 +8910,25 @@ impl CommonMarkViewerInternal {
                                             || natural_text_width(ui, &text),
                                             |width| width + TABLE_WIDTH_MARGIN,
                                         );
-                                        width * strong_factor(cell, options)
+                                        width * strong_factor(cell, options) + code_gaps(cell)
                                     })
                                     .fold(40.0, f32::max);
                             }
                             max_by_bounds(
                                 column_cells(column).map(|cell| {
-                                    (markdown_cell_text(cell), strong_factor(cell, options))
+                                    let factor = strong_factor(cell, options);
+                                    (markdown_cell_text(cell), factor, code_gaps(cell))
                                 }),
                                 40.0,
-                                |(text, factor)| {
+                                |(text, factor, gaps)| {
                                     width_bounds
                                         .body
                                         .bound(ui, text)
-                                        .map(|width| (width + TABLE_WIDTH_MARGIN) * factor)
+                                        .map(|width| (width + TABLE_WIDTH_MARGIN) * factor + gaps)
                                 },
-                                |(text, factor)| {
+                                |(text, factor, gaps)| {
                                     count_table_text_shaped();
-                                    natural_text_width(ui, text) * factor
+                                    natural_text_width(ui, text) * factor + gaps
                                 },
                             )
                         })
@@ -9375,7 +9383,8 @@ impl CommonMarkViewerInternal {
                                                                         ..RtlBlock::default()
                                                                     });
                                                                 }
-                                                                                                                                let place = if rtl {
+                                                                                                                                self.cell_code = None;
+let place = if rtl {
     CellPlace::After(0.0)
 } else {
     let alignment = self.table_alignments.get(column);
@@ -9788,11 +9797,7 @@ if let Some((galley, rect, pieces)) = placed {
                 }
             }
             pulldown_cmark::Event::InlineMath(tex) => {
-                if is_likely_currency(&tex) {
-                    // Render as plain text with $ prefix instead of math
-                    let text: CowStr = format!("${tex}").into();
-                    self.event_text(text, ui, options);
-                } else if self.text_style.heading.is_some() && self.current_heading_rtl {
+                if self.text_style.heading.is_some() && self.current_heading_rtl {
                     // Placed inside the heading's galley at its end.
                     let in_link = self.link.as_ref().map(|link| link.text.len());
                     self.link_has_math |= in_link.is_some();
@@ -9818,11 +9823,7 @@ if let Some((galley, rect, pieces)) = placed {
                 } else {
                     #[cfg(feature = "math")]
                     {
-                        if self.is_table {
-                            crate::render_math_in_table(ui, cache, &tex, options);
-                        } else {
-                            crate::render_math(ui, cache, &tex, true, options);
-                        }
+                        crate::render_math(ui, cache, &tex, true, options);
                     }
                     #[cfg(not(feature = "math"))]
                     if let Some(math_fn) = options.math_fn {
@@ -9956,6 +9957,15 @@ if let Some((galley, rect, pieces)) = placed {
                 egui::FontSelection::Default,
                 self.piece_valign(ui),
             );
+            let gap = code_gap(&mut self.cell_code, self.text_style.code);
+            // At a row's end there is nothing to keep apart; a space that does
+            // not fit would start the next row.
+            if gap > 0.0
+                && ui.cursor().left() > ui.max_rect().left() + 0.5
+                && ui.available_size_before_wrap().x > gap
+            {
+                ui.add_space(gap);
+            }
             // Wraps: the cell's ui sets that wrap mode.
             // Its row height was measured without glue.
             let (response, pos, galley) =
@@ -10292,6 +10302,10 @@ if let Some((galley, rect, pieces)) = placed {
             // deliberately not using the built in alerts from pulldown-cmark as
             // the markdown itself cannot be localized :( e.g: [!TIP]
             pulldown_cmark::Tag::BlockQuote(_) => {
+                // As for a code block, below: under the item's text.
+                if self.list.is_inside_a_list() {
+                    ui.end_row();
+                }
                 self.is_blockquote = true;
             }
             pulldown_cmark::Tag::CodeBlock(c) => {
@@ -11088,10 +11102,8 @@ if let Some((galley, rect, pieces)) = placed {
 
     /// The `<details>` unit an HTML block starting at `source_start` opens,
     /// when it and, closed, its body and bare closer lie within the next
-    /// `remaining` events (devlog 164). A quote laid out whole collects its
-    /// events only up to the first `End(BlockQuote)`, a nested quote's
-    /// included, so a region around a nested quote may run past them: such
-    /// a block stays plain HTML.
+    /// `remaining` events (devlog 164), those collected of a quote that is
+    /// laid out whole; one that ran past them stays plain HTML.
     fn details_unit_within(
         cache: &CommonMarkCache,
         source_start: usize,
@@ -11149,6 +11161,10 @@ if let Some((galley, rect, pieces)) = placed {
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
             )
             .then_some(src_span.start);
+            let is_inner_quote = matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+            );
             // An alert's title comes before its first block.
             let edge = quote_edge(count && index == 0, events.peek());
             at_quote_edge(edge, || {
@@ -11166,6 +11182,10 @@ if let Some((galley, rect, pieces)) = placed {
                     max_width,
                     table_source_start,
                 );
+            }
+            if is_inner_quote {
+                self.whole_quote(&mut events, max_width, cache, options, ui);
+                self.is_blockquote = true;
             }
         }
     }

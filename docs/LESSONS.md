@@ -2398,3 +2398,17 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** a viewport slice skips the empty row above its first block (`Newline::should_not_start_newline_forced`), and the flag is cleared after that block's event. A line drawn above the block inside the same event leaves the block without its row, in slices only, so the page moves by 15 pt when it scrolls there.
 **Fix:** clear the flag right after the line. (devlog 262)
+
+### Two parses of one document drift apart
+
+**Problem:** the page rewrote `\(…\)` before parsing and the outline, export and word count did not, so they disagreed about what is a formula.
+**Fix:** parse documents only through `egui_commonmark_extended::ReadText`. (devlog 265)
+
+### A tight list's text has no paragraph
+
+**Problem:** code that looks for text inside `Paragraph`, `Heading` or `Table` finds nothing in `- one line` lists: the inline events stand directly in the `Item`. (devlog 265)
+
+### The first `End` of a container may be an inner one's
+
+**Problem:** collecting a quote's or item's events up to the first `End(BlockQuote)` cuts it off after a nested one; what follows is drawn outside.
+**Fix:** count the depth (`whole_quote`). (devlog 265)

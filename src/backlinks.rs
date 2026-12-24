@@ -99,9 +99,8 @@ fn links_in(content: &str) -> Vec<(String, Range<usize>)> {
         HashSet::new()
     };
     let mut links = Vec::new();
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         match event {
             Event::Start(Tag::Link {
                 link_type: LinkType::WikiLink { .. },
@@ -199,9 +198,8 @@ const MENTION_LINKS_MAX: usize = 100;
 fn mentions_in(content: &str, pattern: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut hidden = 0usize;
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         match event {
             Event::Start(
                 Tag::Link { .. }

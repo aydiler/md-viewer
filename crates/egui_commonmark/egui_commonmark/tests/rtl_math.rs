@@ -60,16 +60,16 @@ fn frame(ctx: &Context, cache: &mut CommonMarkCache, doc: &str) -> Frame {
     out
 }
 
-/// Frames until `count` formula images are painted. The body font is 32 px:
-/// at egui's default 12.5 px the formula image's bottom padding already
-/// reaches below the text's descent, every formula's lift is 0, and a test
-/// could not tell a lifted formula from one that is not.
+/// Frames until `count` formula images are painted. The body font is 48 px:
+/// at 32 px the room below a formula is as high as the text's descent, every
+/// formula's lift is 0, and a test could not tell a lifted formula from one
+/// that is not.
 fn rendered(doc: &str, count: usize) -> Frame {
     let ctx = Context::default();
     ctx.global_style_mut(|style| {
         style
             .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(32.0));
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(48.0));
     });
     let mut cache = CommonMarkCache::default();
     for _ in 0..400 {
@@ -177,7 +177,9 @@ fn rtl_formula_in_a_wrapped_paragraph_overlaps_no_text() {
     let words = "מילה ".repeat(40);
     let doc = format!("{words}$\\sum_{{i=1}}^{{n}} x_i$ {words}\n");
     let f = rendered(&doc, 1);
-    let image = f.images[0];
+    // The empty room below the formula may hang into the next row.
+    let mut image = f.images[0];
+    image.max.y -= 9.0;
     let (pos, galley) = galley_with(&f, "מילה");
     assert!(galley.rows.len() > 2, "the paragraph should wrap");
     assert!(

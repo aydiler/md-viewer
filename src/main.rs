@@ -7050,9 +7050,10 @@ fn parse_document_with_stats(
     let mut links = LinkCollector::new(document_path);
     let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
     let mut words = WordCounter::default();
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    // As the preview reads it, so a price in a heading is no formula here
+    // either (devlog 265).
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         headers.event(&event, &range);
         links.event(&event);
         details.event(&event, &range);
@@ -7222,9 +7223,8 @@ fn is_ideographic_word(c: char) -> bool {
 /// parse.
 fn count_words(content: &str) -> usize {
     let mut words = WordCounter::default();
-    for (event, _) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, _) in read.events() {
         words.event(&event);
     }
     words.finish()
@@ -7619,9 +7619,10 @@ fn resolve_local_link_path(destination: &str, document_dir: &Path) -> io::Result
 /// editor changed when a section is copied (`Tab::section_source`).
 fn parse_headers(content: &str) -> ParsedHeaders {
     let mut headers = HeaderCollector::new(content);
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    // As the preview reads it, so a price in a heading is no formula here
+    // either (devlog 265).
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         headers.event(&event, &range);
     }
     headers.finish()

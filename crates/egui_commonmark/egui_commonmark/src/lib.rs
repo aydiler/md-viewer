@@ -130,9 +130,9 @@ pub use egui_commonmark_backend_extended::RenderHtmlFn;
 pub use egui_commonmark_backend_extended::RenderMathFn;
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::{
-    cached_inline_math_height, cached_inline_math_size, render_math, render_math_in_table,
-    seed_inline_math_size_for_test,
+    cached_inline_math_height, cached_inline_math_size, render_math, seed_inline_math_size_for_test,
 };
+pub use parsers::latex_delimiters::ReadText;
 pub use parsers::wikilinks::wikilink_destinations;
 
 #[doc(hidden)]

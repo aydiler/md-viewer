@@ -97,15 +97,27 @@ fn context() -> Context {
 }
 
 fn frame(ctx: &Context, cache: &mut CommonMarkCache, markdown: &str) -> Painted {
+    frame_of(ctx, cache, markdown, CommonMarkViewer::new)
+}
+
+fn frame_of(
+    ctx: &Context,
+    cache: &mut CommonMarkCache,
+    markdown: &str,
+    viewer: impl Fn() -> CommonMarkViewer<'static>,
+) -> Painted {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 800.0))),
         ..Default::default()
     };
     let full = ctx.run_frame(input, |ctx| {
         egui::CentralPanel::default().show_ctx(ctx, |ui| {
-            CommonMarkViewer::new()
-                .default_width(Some(COLUMN_WIDTH))
-                .show_scrollable("inline-doc", ui, cache, markdown);
+            viewer().default_width(Some(COLUMN_WIDTH)).show_scrollable(
+                "inline-doc",
+                ui,
+                cache,
+                markdown,
+            );
         });
     });
     let mut painted = Painted::default();
@@ -276,4 +288,56 @@ fn an_ordinary_line_keeps_one_baseline() {
         ],
         "ordinary line",
     );
+}
+
+/// The picture of a formula without a descender ends this far below its line.
+#[cfg(feature = "math")]
+const ROOM_BELOW_FORMULA: f32 = 9.0;
+
+/// Small formulas stood 2 to 3 pt above the line (devlog 265).
+#[test]
+#[cfg(feature = "math")]
+fn a_formula_stands_on_the_line_of_its_text() {
+    for (what, markdown) in [
+        ("paragraph", "alpha $x$ bravo\n"),
+        ("root", "alpha $\\sqrt{x}$ bravo\n"),
+        ("list item", "- alpha $x$ bravo\n"),
+        ("table cell", "| head |\n|---|\n| alpha $x$ bravo |\n"),
+    ] {
+        // The room a line has in md-viewer.
+        let viewer = || CommonMarkViewer::new().line_height(1.5);
+        let ctx = context();
+        let mut cache = CommonMarkCache::default();
+        let mut painted = Painted::default();
+        for _ in 0..400 {
+            painted = frame_of(&ctx, &mut cache, markdown, viewer);
+            if !painted.images.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // The row's height settles.
+        for _ in 0..3 {
+            painted = frame_of(&ctx, &mut cache, markdown, viewer);
+        }
+        let [formula] = painted.images[..] else {
+            panic!("{what}: expected one formula, painted {:?}", painted.images)
+        };
+        let line = text_with(&painted, "bravo").1;
+        let stands = formula.bottom() - ROOM_BELOW_FORMULA;
+        assert!(
+            (stands - line).abs() <= 1.5,
+            "{what}: the formula stands at {stands:.1}, the text at {line:.1}"
+        );
+        assert_one_baseline(&painted, &["alpha", "bravo"], what);
+    }
+}
+
+/// A picture that is not there showed a warning sign and no name (devlog 265).
+#[test]
+fn a_missing_picture_is_named() {
+    let painted =
+        render("![Floor plan](file:///nowhere/plan%20b.png) and ![](file:///nowhere/c.png)\n");
+    text_with(&painted, "Could not load image: Floor plan (plan b.png)");
+    text_with(&painted, "Could not load image: c.png");
 }

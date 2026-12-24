@@ -133,10 +133,8 @@ pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
         PageTarget::Pdf | PageTarget::Print => Links::Absolute,
     };
     // Only the first block can be front matter (#390).
-    let events: Vec<Event> =
-        egui_commonmark_extended::parse_with_front_matter(&input.markdown, Options::all())
-            .map(|(event, _)| event)
-            .collect();
+    let read = egui_commonmark_extended::ReadText::new(&input.markdown, Options::all());
+    let events: Vec<Event> = read.events().map(|(event, _)| event).collect();
     let ids = heading_ids(&events);
     let events = rewrite_events(events, &ids, &document_dir, links, &input.wikilinks);
 

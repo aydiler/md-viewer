@@ -405,12 +405,11 @@ fn assert_same_geometry(progressive: &Geometry, reference: &Geometry, what: &str
 fn measuring_a_long_quote_in_steps_ends_with_the_one_shot_geometry() {
     let md = document(None);
     let reference = one_shot_geometry(&md, WIDTH);
-    // A boundary after each top-level block of the quote up to its nested
-    // quote, which closes the frame (as `blockquote()` always did: it stops
-    // at the first `End(BlockQuote)`); none inside the nested quote.
+    // A boundary between each two top-level blocks of the quote, its nested
+    // quote among them (devlog 265); none inside the nested quote.
     assert_eq!(
         reference.boundaries.len(),
-        BLOCKS - 20,
+        BLOCKS - 1,
         "quote boundaries recorded"
     );
     let ctx = Context::default();
@@ -841,4 +840,73 @@ fn a_slice_after_a_table_in_a_quote_paints_where_one_pass_lays_out() {
             );
         }
     }
+}
+
+fn document_with_nested_quotes() -> String {
+    let mut md = String::from("Intro paragraph.\n\n");
+    for i in 0..120 {
+        md.push_str(&format!("> outer paragraph {i}\n>\n"));
+        if i % 6 == 0 {
+            md.push_str(&format!(
+                "> > inner paragraph {i}\n> >\n> > > deepest paragraph {i}\n> >\n> > inner after {i}\n>\n"
+            ));
+        }
+    }
+    md.push_str("> > the quote ends inside\n\nAfter the quote.\n\n- item text\n  > quote in item\n  > > inner in item\n  >\n  > outer again\n\n  rest of the item\n\nClosing paragraph.\n");
+    md
+}
+
+/// The first `End(BlockQuote)` ended the outer quote too, and its later text
+/// stood outside (devlog 265).
+#[test]
+fn a_nested_quote_is_indented_and_its_outer_quote_goes_on_after_it() {
+    let xs = one_pass_xs(&document_with_nested_quotes());
+    let x = |needle: &str| {
+        let found = xs.iter().find(|(text, _)| text.contains(needle));
+        found.unwrap_or_else(|| panic!("{needle:?} is missing")).1
+    };
+    let (page, outer) = (x("After the quote"), x("outer paragraph 5"));
+    assert!(outer > page + 4.0);
+    for i in [0, 6, 114] {
+        assert_eq!(x(&format!("outer paragraph {}", i + 1)), outer);
+        let inner = x(&format!("inner paragraph {i}"));
+        assert!(inner > outer + 4.0, "{i}");
+        assert!(x(&format!("deepest paragraph {i}")) > inner + 4.0, "{i}");
+        assert_eq!(x(&format!("inner after {i}")), inner);
+    }
+    let quoted = x("quote in item");
+    assert!(quoted > x("item text") + 4.0);
+    assert!(x("inner in item") > quoted + 4.0);
+    assert_eq!(x("outer again"), quoted);
+    assert_eq!(x("rest of the item"), x("item text"));
+}
+
+#[test]
+fn a_quote_in_an_item_stands_below_the_items_text() {
+    let texts = one_pass("- item text\n  > quoted\n- next item\n", WIDTH);
+    let y = |needle: &str| reference_y(&texts, needle);
+    assert!(y("quoted") > y("item text") + 10.0);
+    assert!(y("next item") > y("quoted") + 10.0);
+}
+
+#[test]
+fn slices_and_steps_lay_nested_quotes_out_as_one_pass_does() {
+    let md = document_with_nested_quotes();
+    let mut cache = CommonMarkCache::default();
+    let ctx = Context::default();
+    run_to_completion(&ctx, &mut cache, &md, WIDTH);
+    assert_same_geometry(
+        &geometry(&mut cache, &md),
+        &one_shot_geometry(&md, WIDTH),
+        "nested quotes",
+    );
+    let reference = one_pass(&md, WIDTH);
+    let end = reference.iter().map(|(_, y)| *y).fold(0.0, f32::max);
+    let (mut offset, mut compared) = (0.0, 0);
+    while offset < end {
+        let frame = at(&ctx, &mut cache, &md, offset);
+        compared += assert_same_positions(&frame, &reference, &format!("offset {offset}"));
+        offset += 170.0;
+    }
+    assert!(compared > 100, "only {compared} positions compared");
 }

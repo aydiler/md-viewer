@@ -23,11 +23,12 @@
 use egui_commonmark_backend_extended::pulldown::{
     parse_with_front_matter, parser_options, EventStream,
 };
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// One delimiter replacement: the two bytes starting at `at` in the original
-/// source are replaced by `replacement` (`"$"` or `"$$"`).
+/// source are replaced by `replacement` (`"$"` or `"$$"`). Without a length it
+/// is put in: a backslash before a dollar sign that is money.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Rewrite {
     at: usize,
@@ -77,7 +78,8 @@ pub fn parse_events(
     frontmatter_enabled: bool,
     wikilinks_enabled: bool,
 ) -> EventStream {
-    let Some((normalized, map)) = normalized(text, math_enabled) else {
+    let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
+    let Some((normalized, map)) = normalized(text, options) else {
         return parse_stream(
             text.into(),
             math_enabled,
@@ -111,9 +113,9 @@ pub(crate) fn visit_events(
     wikilinks_enabled: bool,
     mut visit: impl FnMut(Event<'_>),
 ) {
-    let normalized = normalized(text, math_enabled);
-    let source = normalized.as_ref().map_or(text, |(copy, _)| copy.as_str());
     let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
+    let normalized = normalized(text, options);
+    let source = normalized.as_ref().map_or(text, |(copy, _)| copy.as_str());
     let events = parse_with_front_matter(source, options);
     if wikilinks_enabled {
         super::wikilinks::settle_wikilinks(events).for_each(|(event, _)| visit(event));
@@ -122,15 +124,50 @@ pub(crate) fn visit_events(
     }
 }
 
-/// With math on and a LaTeX-style delimiter pair in `text`'s prose, the copy
-/// of `text` the viewer parses instead, with the map back to `text`'s
-/// offsets; `None` when `text` is parsed as it is.
-fn normalized(text: &str, math_enabled: bool) -> Option<(String, OffsetMap)> {
-    if !math_enabled {
+/// With math on, the copy of `text` the viewer parses instead if its prose has
+/// a LaTeX-style delimiter pair or dollar signs that are money, with the map
+/// back to `text`'s offsets; `None` when `text` is parsed as it is.
+fn normalized(text: &str, options: Options) -> Option<(String, OffsetMap)> {
+    if !options.contains(Options::ENABLE_MATH) {
         return None;
     }
-    let rewrites = find_rewrites(text);
+    let mut rewrites = find_rewrites(text);
+    let money = super::dollars::plain_dollars(text, options);
+    if !money.is_empty() {
+        rewrites.extend(money.into_iter().map(|at| Rewrite {
+            at,
+            original_len: 0,
+            replacement: "\\",
+        }));
+        rewrites.sort_by_key(|rewrite| rewrite.at);
+    }
     (!rewrites.is_empty()).then(|| build_normalized(text, &rewrites))
+}
+
+/// A document's text as the viewer reads it, for others that parse it: with
+/// the same formulas, and events whose ranges are the document's own.
+pub struct ReadText<'a> {
+    text: std::borrow::Cow<'a, str>,
+    map: OffsetMap,
+    options: Options,
+}
+
+impl<'a> ReadText<'a> {
+    pub fn new(text: &'a str, options: Options) -> Self {
+        let (text, map) = match normalized(text, options) {
+            Some((copy, map)) => (copy.into(), map),
+            None => (text.into(), OffsetMap::default()),
+        };
+        Self { text, map, options }
+    }
+
+    /// Only a first block counts as front matter.
+    pub fn events(&self) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+        parse_with_front_matter(&self.text, self.options).map(|(event, mut range)| {
+            self.map.map_range(&mut range);
+            (event, range)
+        })
+    }
 }
 
 /// The pulldown-cmark options of the viewer's parse.
@@ -258,7 +295,65 @@ struct Contexts {
 fn context_ranges(text: &str) -> Contexts {
     let mut protected: Vec<Range<usize>> = Vec::new();
     let mut blocks: Vec<Range<usize>> = Vec::new();
+    // The text of a tight list's item has no paragraph around it: from its
+    // first piece to its last (md-viewer devlog 265).
+    let mut in_block = 0usize;
+    let mut loose: Option<Range<usize>> = None;
     for (event, range) in Parser::new_ext(text, parser_options()).into_offset_iter() {
+        let has_text = matches!(
+            event,
+            Event::Start(
+                Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::Table(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::HtmlBlock
+                    | Tag::MetadataBlock(_)
+            )
+        );
+        match &event {
+            _ if in_block > 0 => match event {
+                Event::Start(_) => in_block += 1,
+                Event::End(_) => in_block -= 1,
+                _ => {}
+            },
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            )
+            | Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::SoftBreak
+            | Event::HardBreak => match &mut loose {
+                Some(loose) => loose.end = loose.end.max(range.end),
+                // From the line's start: an escaped sign's text begins after
+                // its backslash.
+                None => {
+                    let line = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                    let after = blocks.last().map_or(0, |last: &Range<usize>| last.end);
+                    loose = Some(line.max(after)..range.end);
+                }
+            },
+            Event::End(
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Superscript
+                | TagEnd::Subscript
+                | TagEnd::Link
+                | TagEnd::Image,
+            ) => {}
+            _ => {
+                blocks.extend(loose.take());
+                in_block = usize::from(has_text);
+            }
+        }
         match event {
             Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => protected.push(range),
             Event::Start(Tag::CodeBlock(_)) => protected.push(range),
@@ -268,6 +363,7 @@ fn context_ranges(text: &str) -> Contexts {
             _ => {}
         }
     }
+    blocks.extend(loose);
     protected.sort_by_key(|r| r.start);
     // Merge overlapping ranges (e.g. an inline code span inside a paragraph
     // is fine, but nested containers can overlap) for cheap skip-ahead.
@@ -440,7 +536,6 @@ fn build_normalized<'a>(text: &'a str, rewrites: &[Rewrite]) -> (String, OffsetM
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use pulldown_cmark::TagEnd;
 
     /// The events of [`super::parse_events`] as owned copies, so the tests
     /// below keep and compare them as they did before the stream borrowed
@@ -480,7 +575,8 @@ pub(crate) mod tests {
             super::super::inline_html::settle_inline_html(&mut events);
             events
         }
-        let Some((normalized, map)) = normalized(text, math_enabled) else {
+        let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
+        let Some((normalized, map)) = normalized(text, options) else {
             return parse_owned(text, math_enabled, frontmatter_enabled, wikilinks_enabled);
         };
         let mut events = parse_owned(&normalized, true, frontmatter_enabled, wikilinks_enabled);
@@ -655,6 +751,21 @@ pub(crate) mod tests {
         let text = "a lone \\) close";
         assert!(find_math(text, "lone").is_none());
         assert!(plain_texts(text).iter().any(|t| t.contains(')')));
+    }
+
+    #[test]
+    fn a_tight_lists_text_converts() {
+        let text =
+            "- one \\(a+b\\)\n- \\(c\\) **and \\(d\\)**\n  - in \\(e\\)\n- `\\(f\\)` \\(\n- \\)\n";
+        let formulas: Vec<_> = owned_parse_events(text, true, false, false)
+            .into_iter()
+            .filter_map(|(event, range)| match event {
+                Event::InlineMath(tex) => Some((tex.to_string(), text[range].to_owned())),
+                _ => None,
+            })
+            .collect();
+        let formula = |tex: &str| (tex.to_owned(), format!("\\({tex}\\)"));
+        assert_eq!(formulas, ["a+b", "c", "d", "e"].map(formula));
     }
 
     #[test]

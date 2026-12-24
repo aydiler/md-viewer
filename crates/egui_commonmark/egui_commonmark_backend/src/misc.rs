@@ -1891,6 +1891,24 @@ fn blocked_image_label(alt_text: &[RichText], uri: &str) -> String {
         .to_owned()
 }
 
+/// Names a picture that could not be loaded, by its alt text and its file.
+fn missing_image_label(alt_text: &[RichText], uri: &str) -> String {
+    let alt: String = alt_text.iter().map(|text| text.text()).collect();
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let file = match path.rsplit(['/', '\\']).next() {
+        Some(file) if !uri.starts_with("data:") => file.replace("%20", " "),
+        _ => String::new(),
+    };
+    let name = match (alt.trim(), file.as_str()) {
+        ("", "") => return "⚠ Could not load an image".to_owned(),
+        (alt, "") => alt.to_owned(),
+        ("", file) => file.to_owned(),
+        (alt, file) if alt == file => file.to_owned(),
+        (alt, file) => format!("{alt} ({file})"),
+    };
+    format!("⚠ Could not load image: {name}")
+}
+
 /// The URI an image destination is loaded from: as written when it has a
 /// scheme (or explicit schemes are on), `file://` before an absolute path,
 /// else the configured base before a relative one.
@@ -2205,12 +2223,19 @@ impl Image {
             cache.observe_image_size(&format!("{size_key}\u{0}wide"), size);
             response
         } else {
-            let response = ui.add(match self.sized(ui, options) {
+            let image = match self.sized(ui, options) {
                 Some(size) => image.fit_to_exact_size(size),
                 None => image
                     .fit_to_original_size(1.0)
                     .max_width(options.max_width(ui)),
-            });
+            };
+            // As the widget will load it. For a picture that is not there it
+            // shows a sign and no more (md-viewer devlog 265).
+            if let Err(error) = image.load_for_size(ui.ctx(), ui.available_size()) {
+                self.name_missing(ui, cache, &size_key, &error.to_string());
+                return;
+            }
+            let response = ui.add(image);
             cache.observe_image_size(&size_key, response.rect.size());
             response
         };
@@ -2249,6 +2274,24 @@ impl Image {
                     ui.label(alt);
                 }
             });
+        }
+    }
+
+    /// In place of a picture that could not be loaded: which one it is.
+    fn name_missing(&self, ui: &mut Ui, cache: &mut CommonMarkCache, size_key: &str, error: &str) {
+        let text = RichText::new(missing_image_label(&self.alt_text, &self.uri)).weak();
+        let sense = match self.link {
+            Some(_) => egui::Sense::click(),
+            None => egui::Sense::hover(),
+        };
+        let response = ui
+            .add(egui::Label::new(text).sense(sense))
+            .on_hover_text(format!("{}\n{error}", self.uri));
+        cache.observe_image_size(size_key, response.rect.size());
+        if let Some(link) = &self.link {
+            if response.clicked() || response.middle_clicked() {
+                follow_link(ui, cache, link);
+            }
         }
     }
 
@@ -3667,6 +3710,12 @@ fn math_baseline_ratio(page: &typst::layout::Page) -> f32 {
         for (pos, item) in frame.items() {
             let y = y_off + pos.y.to_pt();
             match item {
+                // A root's sign or a sum's is set by its middle, not on the
+                // line (md-viewer devlog 265).
+                typst::layout::FrameItem::Text(t)
+                    if t.text.chars().all(|c| {
+                        matches!(c, '\u{220F}'..='\u{2211}' | '\u{221A}'..='\u{221C}' | '\u{222B}'..='\u{2233}')
+                    }) => {}
                 typst::layout::FrameItem::Text(t) => runs.push((t.size.to_pt(), y)),
                 typst::layout::FrameItem::Group(g) => {
                     collect(&g.frame, y + g.transform.ty.to_pt(), runs);
@@ -3776,7 +3825,7 @@ fn math_page(latex: &str, is_inline: bool, size_pt: f32) -> Result<typst::layout
             typst::layout::Abs::zero(),
             typst::layout::Abs::pt(6.0),
             typst::layout::Abs::zero(),
-            typst::layout::Abs::pt(9.0),
+            typst::layout::Abs::pt(f64::from(INLINE_MATH_ROOM_BELOW)),
         )
     } else {
         (
@@ -3959,18 +4008,7 @@ pub fn render_math(
     is_inline: bool,
     options: &CommonMarkOptions,
 ) {
-    render_math_with_layout(ui, cache, latex, is_inline, true, options);
-}
-
-/// Render inline math in a vertically centered fixed-height table cell.
-#[cfg(feature = "math")]
-pub fn render_math_in_table(
-    ui: &mut egui::Ui,
-    cache: &mut CommonMarkCache,
-    latex: &str,
-    options: &CommonMarkOptions,
-) {
-    render_math_with_layout(ui, cache, latex, true, false, options);
+    render_math_with_layout(ui, cache, latex, is_inline, options);
 }
 
 /// What a right-to-left paragraph needs to place an inline formula inside its
@@ -4011,8 +4049,9 @@ pub fn inline_math_piece(
             size,
             baseline_ratio,
         }) => {
+            let line_height = text_line_height(ui, options);
             let (draw_size, lift) =
-                inline_math_geometry(ui, *size, *baseline_ratio, max_width.max(1.0));
+                inline_math_geometry(ui, *size, *baseline_ratio, line_height, max_width.max(1.0));
             InlineMathPiece::Ready {
                 texture: texture.id(),
                 draw_size,
@@ -4028,6 +4067,20 @@ pub fn inline_math_piece(
     }
 }
 
+/// The room for ink kept below an inline formula's own box in its picture.
+#[cfg(feature = "math")]
+const INLINE_MATH_ROOM_BELOW: f32 = 9.0;
+
+/// The height of a line of prose, on the pixel grid as epaint puts it.
+#[cfg(feature = "math")]
+fn text_line_height(ui: &egui::Ui, options: &CommonMarkOptions) -> f32 {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let natural = ui.text_style_height(&egui::TextStyle::Body);
+    let line = options.typography.resolve_line_height(size);
+    let pixels = ui.ctx().pixels_per_point();
+    (line.map_or(natural, |line| line.max(natural)) * pixels).round() / pixels
+}
+
 /// The size an inline formula is painted at and how far its box reaches below
 /// it so that its baseline meets the text's (see the comment in
 /// `render_math_with_layout`).
@@ -4036,22 +4089,37 @@ fn inline_math_geometry(
     ui: &egui::Ui,
     size: egui::Vec2,
     baseline_ratio: f32,
+    line_height: f32,
     avail_w: f32,
 ) -> (egui::Vec2, f32) {
-    let body_font = egui::TextStyle::Body.resolve(ui.style());
-    let font_size = body_font.size;
-    let line_height = font_size * 1.5;
-    let ref_galley = ui
+    // Where a line of the text around it has its baseline: laid out like that
+    // text, whose letters stand in the middle of its line, not at its top
+    // (md-viewer devlog 265).
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let format = egui::TextFormat {
+        line_height: Some(line_height),
+        valign: ui.text_valign(),
+        ..egui::TextFormat::simple(font_id, egui::Color32::WHITE)
+    };
+    let line = ui
         .painter()
-        .layout_no_wrap("x".to_owned(), body_font, egui::Color32::WHITE);
-    let font_ascent = ref_galley
+        .layout_job(egui::text::LayoutJob::single_section(
+            "x".to_owned(),
+            format,
+        ));
+    let baseline = line
         .rows
         .first()
-        .and_then(|r| r.row.glyphs.first())
-        .map_or(font_size * 0.8, |g| g.font_ascent);
-    let text_descent = line_height - font_ascent;
+        .and_then(|row| row.row.glyphs.first())
+        .map_or(line_height * 0.7, |glyph| glyph.pos.y);
     let image_descent = (1.0 - baseline_ratio) * size.y;
-    let lift = (text_descent - image_descent).max(0.0);
+    let mut lift = line_height - baseline - image_descent;
+    // The text after a taller formula stands in the middle of the taller row.
+    if size.y + lift > line_height {
+        lift = size.y + line_height - 2.0 * (baseline + image_descent);
+    }
+    // Below zero, the empty room under the formula hangs below the line.
+    let lift = lift.max(-INLINE_MATH_ROOM_BELOW);
     let fit_scale = (avail_w / size.x).min(1.0);
     (egui::vec2(size.x * fit_scale, size.y * fit_scale), lift)
 }
@@ -4136,7 +4204,6 @@ fn render_math_with_layout(
     cache: &mut CommonMarkCache,
     latex: &str,
     is_inline: bool,
-    align_to_text_baseline: bool,
     options: &CommonMarkOptions,
 ) {
     let hash = prepare_math(ui, cache, latex, is_inline, options);
@@ -4144,7 +4211,7 @@ fn render_math_with_layout(
     // Display based on current state
     match cache.math_states.get(&hash) {
         Some(MathState::Rendering) => {
-            if is_inline && align_to_text_baseline {
+            if is_inline {
                 // Inline: small placeholder
                 ui.spinner();
             } else {
@@ -4172,7 +4239,7 @@ fn render_math_with_layout(
             baseline_ratio,
         }) => {
             let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
-            if is_inline && align_to_text_baseline {
+            if is_inline {
                 // Align the formula's own baseline to the text baseline. Inline
                 // content lays out bottom-aligned, so by default the image bottom
                 // sits at the line bottom and the formula's baseline (at a
@@ -4187,18 +4254,6 @@ fn render_math_with_layout(
                 // line bottom and lifts the formula's baseline by exactly `lift`,
                 // while the image stays fully inside its box.
                 //
-                // lift = text_descent − image_descent. `image_descent` is exact
-                // per formula; `text_descent` is the body-font descent below the
-                // line box, a shape-independent fraction of line height.
-                // Compute the text descent EXACTLY from egui's own metrics
-                // instead of a tuned constant. epaint places a glyph's baseline
-                // at `font_ascent` below the row top and adds the line-height
-                // leading *below* the baseline, so the descent from the baseline
-                // to the line-box bottom is `line_height − font_ascent`. The
-                // body line height is `font_size × 1.5` (TypographyConfig default
-                // `line_height: Multiplier(1.5)`); `text_style_height` returns the
-                // font's *natural* height (≈1.2× size), which is why using it
-                // left formulas ~1px low.
                 // `inline_math_geometry` computes this.
                 //
                 // Wide formulas must not lay out past the reading column: an
@@ -4213,16 +4268,18 @@ fn render_math_with_layout(
                 // the slice's tail drifts from the measured extent and the
                 // scroll bottom flickers.
                 let avail_w = options.max_width(ui).max(1.0);
-                let (draw_size, lift) = inline_math_geometry(ui, *size, *baseline_ratio, avail_w);
+                let line_height = text_line_height(ui, options);
+                let (draw_size, lift) =
+                    inline_math_geometry(ui, *size, *baseline_ratio, line_height, avail_w);
                 let sized_texture = egui::load::SizedTexture::new(texture.id(), draw_size);
                 let img = egui::Image::new(egui::ImageSource::Texture(sized_texture));
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(draw_size.x, draw_size.y + lift),
-                    egui::Sense::hover(),
-                );
-                img.paint_at(ui, egui::Rect::from_min_size(rect.min, draw_size));
-            } else if is_inline {
-                ui.add(egui::Image::new(egui::ImageSource::Texture(sized_texture)));
+                // At least a line high, so that a table cell, which centres
+                // what is lower than its row, puts it on the line too.
+                let height = (draw_size.y + lift).max(line_height);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(draw_size.x, height), egui::Sense::hover());
+                let top = egui::pos2(rect.left(), rect.bottom() - lift - draw_size.y);
+                img.paint_at(ui, egui::Rect::from_min_size(top, draw_size));
             } else {
                 // No `add_space` around this (#236). The enclosing ui is a
                 // horizontal wrapping layout, so the 8 px gaps that used to
@@ -6040,5 +6097,25 @@ mod mermaid_dark_tests {
         let px = |img: &egui::ColorImage| img.pixels[5].to_array();
         assert_eq!(px(&light), [255, 255, 255, 255]);
         assert_eq!(px(&dark), [BG[0], BG[1], BG[2], 255]);
+    }
+}
+
+#[cfg(all(test, feature = "math"))]
+mod inline_math_baseline_tests {
+    use super::*;
+
+    /// How far below the top of its picture a formula's line is.
+    fn line(latex: &str) -> f32 {
+        let page = math_page(latex, true, 18.0).unwrap();
+        math_baseline_ratio(&page) * page.frame.height().to_pt() as f32
+            - (page.frame.height().to_pt() as f32 - INLINE_MATH_ROOM_BELOW)
+    }
+
+    #[test]
+    fn signs_set_by_their_middle_do_not_move_the_line() {
+        // Without a descender the line is where the formula's box ends.
+        for latex in ["x", "2", r"\sqrt{2}", r"\sqrt{x}"] {
+            assert!(line(latex).abs() < 1.5, "{latex}: {}", line(latex));
+        }
     }
 }

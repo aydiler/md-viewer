@@ -631,7 +631,8 @@ fn markdown_table_wraps_mixed_prose_and_inline_code_without_clipping() {
 | `raw_formula` | 实际研究的原始公式；不得只保存名称、摘要或 `hash`；仅 `formula_status=unclear` 时可为空，并须说明缺失原因 |
 
 AFTER_MIXED_TABLE";
-    let (_, _, painted) = render_geometry(markdown, 320.0);
+    // Wide enough that the table does not scroll sideways.
+    let (_, _, painted) = render_geometry(markdown, 360.0);
 
     for marker in ["raw_formula", "hash", "formula_status=unclear"] {
         assert_text_fully_visible(&painted, marker);

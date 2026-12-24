@@ -19,7 +19,7 @@ use egui_commonmark_extended::{
     CommonMarkCache, EMPHASIS_FONT_FAMILY, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY,
     STRONG_FONT_FAMILY,
 };
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Tag, TagEnd};
 
 use crate::md_edit::{self, Fence};
 
@@ -213,7 +213,7 @@ fn inline_styles(line: &str, from: usize, styles: &mut Styles) {
     let text = &line[from..];
     if !text
         .bytes()
-        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'~' | b'[' | b'<' | b'$'))
+        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'~' | b'[' | b'<' | b'$' | b'\\'))
     {
         return;
     }
@@ -227,7 +227,8 @@ fn inline_styles(line: &str, from: usize, styles: &mut Styles) {
             .take_while(|&&b| b == mark)
             .count()
     };
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let read = egui_commonmark_extended::ReadText::new(text, options);
+    for (event, range) in read.events() {
         let range = from + range.start..from + range.end;
         if let Event::End(TagEnd::Link | TagEnd::Image) = event {
             if let Some(inner) = links.pop() {
@@ -265,7 +266,9 @@ fn inline_styles(line: &str, from: usize, styles: &mut Styles) {
             }
             Event::InlineMath(_) | Event::DisplayMath(_) => {
                 styles.set(range.clone(), |style| style.mono = true);
-                styles.dim_ends(&range, run(&range, b'$'));
+                // `$…$` or `\(…\)`.
+                let signs = run(&range, b'$');
+                styles.dim_ends(&range, if signs == 0 { 2 } else { signs });
             }
             Event::Html(_) | Event::InlineHtml(_) => styles.dim_tags(line, range),
             _ => {}

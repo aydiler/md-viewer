@@ -55,6 +55,12 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A new look.** md-viewer now has one top bar, with the menus, the tabs, the document's folder and the Preview / Edit / Split switch in one row, calm colours in light and dark, and its own icons in place of symbols and emoji. View → Theme offers three looks, each in light and dark: Slate, the default, with cool greys, teal and bold headings; Paper, with warm greys, blue and serif headings; and Forest, with green panels and plain headings. Documents read better: tables with thin lines and a tinted header, checkboxes in place of the bullet beside them, rounded inline code and more air around the text. The find bar is a small card in the corner of the document, and the side panels stay where they are when it opens. A new install shows documents in a centred reading column; an existing one keeps the full width, and Ctrl+Shift+W switches. The default light code theme is now InspiredGitHub, which is easier to read; the old one, base16-ocean.light, is still under View → Code Theme.
 
 ### Fixed
+- Several prices on a line keep their dollar signs ("$50 vs $60" lost them or became a formula), and formulas such as `$a+b$` are drawn. The outline, the word count and the exports read `\(…\)` as the page does.
+- A quote inside a quote is indented and has a bar of its own, and the outer quote goes on after it. A quote in a list item stands below the item's text.
+- Formulas in running text and in table cells stand on the line of the text; they were a little above it.
+- Inline code in a table cell keeps the space before it.
+- A picture that cannot be loaded says which one is missing.
+- The review of changes has its Keep All and Restore All buttons in narrow windows too, and Edit and Delete of a comment no longer cover the next one.
 - **Punctuation stays with its word.** A comma or full stop after bold, crossed-out or code text, a link or a web address could land at the start of the next line.
 - **The Link button beside an unlinked mention is readable.** Its text broke into "Lin" and "k".
 - **Esc closes the Fonts and Colors windows.**
