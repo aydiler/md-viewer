@@ -479,49 +479,32 @@ fn content_width_limit(page: PageWidth, available_width: f32) -> usize {
         .map_or(available_width, |preferred| preferred.min(available_width))
 }
 
-/// Draw a visible affordance for a resizable sidebar's drag strip.
+/// Draw the line a sidebar is dragged by, and say whether it shows.
 ///
-/// egui's `SidePanel` resize interaction paints nothing — the only hint is a
-/// cursor change on hover — and the strip (`±SIDEBAR_RESIZE_GRAB_RADIUS`
-/// around the panel border) sits over the content pane's edge, where users
-/// reach for table column separators and scrollbars. Pressing there grabs the
-/// sidebar resizer instead of the content, and the reflow reads as "the table
-/// slid behind the sidebar". A line that brightens on hover and while
-/// resizing makes the grab zone discoverable.
+/// egui paints nothing for it but the pointer's shape, and the strip
+/// (`±SIDEBAR_RESIZE_GRAB_RADIUS` around the panel's edge) is where people
+/// reach for a table's columns and scroll bars.
 fn paint_sidebar_resize_affordance(
     ctx: &egui::Context,
     boundary_x: f32,
     y_range: egui::Rangef,
     panel_id: egui::Id,
-) {
+) -> bool {
     // egui reads this same response at the top of `SidePanel::show`, so one
     // frame of latency is already inherent to hover feedback there.
-    let Some(resize_response) = ctx.read_response(panel_id.with("__resize")) else {
-        return;
+    let Some(held) = ctx.read_response(panel_id.with("__resize")) else {
+        return false;
     };
-    let resizing = resize_response.dragged();
-    let hover = resize_response.hovered() || resize_response.has_focus();
-    if !hover && !resizing {
-        return;
-    }
-    let visuals = &ctx.global_style().visuals;
-    let stroke = if resizing {
-        visuals.widgets.active.bg_stroke
-    } else {
-        visuals.widgets.hovered.bg_stroke
-    };
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique(panel_id).with("resize_affordance"),
-    ));
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(boundary_x - 1.0, y_range.min),
-            egui::pos2(boundary_x + 1.0, y_range.max),
-        ),
-        0.0,
-        stroke.color,
-    );
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(panel_id).with("resize_affordance"),
+        ))
+        .with_clip_rect(egui::Rect::from_x_y_ranges(
+            ctx.content_rect().x_range(),
+            y_range,
+        ));
+    page_line::paint_sidebar(&painter, boundary_x, y_range, &held)
 }
 
 /// Height of one Explorer row: the tallest thing a row holds (a folder
@@ -8678,6 +8661,8 @@ struct MarkdownApp {
     reading: bool,
     /// Until when the note on how to leave it shows.
     reading_note_until: f64,
+    /// A sidebar's line shows in this frame, so the text's does not.
+    sidebar_line: bool,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
     highlight_color: Option<egui::Color32>,
@@ -9139,6 +9124,7 @@ impl MarkdownApp {
             page_width,
             reading: false,
             reading_note_until: 0.0,
+            sidebar_line: false,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
             // starts at None), so this just avoids a spurious second rebuild
@@ -11364,6 +11350,7 @@ impl MarkdownApp {
     /// width back.
     fn page_edges(&mut self, ui: &mut egui::Ui, area: egui::Rect, sheet: bool) {
         const STEP: f32 = 16.0;
+        let sidebar_line = std::mem::take(&mut self.sidebar_line);
         let Some(text) = self.text_column else {
             return;
         };
@@ -11448,7 +11435,10 @@ impl MarkdownApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             let page_edge = if side == "left" { page.min } else { page.max };
-            page_line::paint(ui, x, page_edge, &edge, area);
+            // One line at a time.
+            if !sidebar_line {
+                page_line::paint(ui, x, page_edge, &edge, area);
+            }
         }
     }
 
@@ -11921,7 +11911,7 @@ impl MarkdownApp {
             });
         self.outline_width = sizing.chosen_after(self.outline_width, panel.response.rect.width());
         // Right panel: the draggable edge is its left border.
-        paint_sidebar_resize_affordance(
+        self.sidebar_line |= paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.left(),
             panel.response.rect.y_range(),
@@ -13425,7 +13415,7 @@ impl MarkdownApp {
             });
         self.explorer_width = sizing.chosen_after(self.explorer_width, panel.response.rect.width());
         // Left panel: the draggable edge is its right border.
-        paint_sidebar_resize_affordance(
+        self.sidebar_line |= paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.right(),
             panel.response.rect.y_range(),
@@ -27387,6 +27377,46 @@ mod tests {
         assert_eq!(own.named().restored(Some(800)), own);
         assert_eq!(PageWidth::Full.restored(None), PageWidth::Full);
         assert_eq!(own.next(), PageWidth::Normal);
+    }
+
+    /// The sidebar's line and the text's look alike, so only one shows
+    /// (devlog 271).
+    #[test]
+    fn one_line_at_a_time_to_drag_by() {
+        let (_, ctx, mut app) = in_place_app("one-line", "Text\n");
+        app.show_explorer = true;
+        app.framed_page = false;
+        app.page_width = PageWidth::Full;
+        app_frame(&ctx, &mut app, Vec::new());
+        let lines = |app: &mut MarkdownApp, x: f32| {
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let at = egui::Event::PointerMoved(egui::pos2(x, 400.0));
+            let mut lines = 0;
+            for events in [vec![at], vec![], vec![]] {
+                let mut out = ctx.run_ui(input(events), |ui| eframe::App::ui(app, ui, &mut frame));
+                out.textures_delta.clear();
+                let line = |clipped: &&egui::epaint::ClippedShape| {
+                    let bounds = clipped.shape.visual_bounding_rect();
+                    matches!(clipped.shape, egui::Shape::Mesh(_))
+                        && bounds.height() == 2.0 * page_line::REACH
+                        && (bounds.width() - 3.0).abs() < 0.1
+                };
+                lines = out.shapes.iter().filter(line).count();
+            }
+            lines
+        };
+        let edge = app.document_rect.left();
+        assert_eq!(lines(&mut app, edge), 1, "the sidebar's");
+        assert_eq!(lines(&mut app, edge + 20.0), 1, "the text's");
+        assert_eq!(lines(&mut app, edge + 400.0), 0);
     }
 
     #[test]

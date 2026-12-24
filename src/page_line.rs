@@ -1,6 +1,6 @@
 //! The line the text's width is dragged by (devlog 263): short, faint and
 //! level with the pointer. It comes up as the pointer gets near and is clear
-//! once it can be dragged.
+//! once it can be dragged. The sidebars have the same line (devlog 271).
 
 use crate::egui::{self, epaint, pos2, Color32, Pos2, Rangef, Rect};
 
@@ -91,16 +91,46 @@ fn faded(painter: &egui::Painter, at: Pos2, colour: Color32, thick: f32) {
     painter.add(mesh);
 }
 
+fn mixed(visuals: &egui::Visuals, share: f32) -> Color32 {
+    visuals
+        .panel_fill
+        .lerp_to_gamma(visuals.text_color(), share)
+}
+
+/// The line at `at` while something is dragged by it, or can be.
+fn clear(painter: &egui::Painter, visuals: &egui::Visuals, at: Pos2) {
+    // Wide tables and pictures can lie under it.
+    faded(painter, at, visuals.panel_fill, THICK + 2.0);
+    faded(painter, at, mixed(visuals, 0.75), THICK);
+}
+
+/// Draw the line a sidebar is dragged by, at its edge `x`, like the text's.
+/// Says whether it shows: the text's line keeps away then.
+pub(crate) fn paint_sidebar(
+    painter: &egui::Painter,
+    x: f32,
+    y: Rangef,
+    held: &egui::Response,
+) -> bool {
+    let style = painter.ctx().global_style();
+    if held.hovered() || held.dragged() {
+        let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
+        let level = pointer.map_or(y.center(), |p| y.clamp(p.y));
+        clear(painter, &style.visuals, pos2(x, level));
+    } else if held.has_focus() {
+        let colour = style.visuals.hyperlink_color;
+        faded(painter, pos2(x, y.center()), colour, THICK);
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Draw the line at `x` of the document area `area`, beside the page's edge at
 /// `page` or something wider.
 pub(crate) fn paint(ui: &egui::Ui, x: f32, page: f32, held: &egui::Response, area: Rect) {
     let visuals = ui.visuals();
     let painter = ui.painter().with_clip_rect(area);
-    let mixed = |share| {
-        visuals
-            .panel_fill
-            .lerp_to_gamma(visuals.text_color(), share)
-    };
     let pointer = ui.input(|i| i.pointer.latest_pos());
     if held.hovered() || held.dragged() {
         // Dragged, it is under the pointer: beside a wide picture the text's
@@ -110,9 +140,7 @@ pub(crate) fn paint(ui: &egui::Ui, x: f32, page: f32, held: &egui::Response, are
             _ => x,
         };
         let y = pointer.map_or(area.center().y, |p| area.y_range().clamp(p.y));
-        // Wide tables and pictures can lie under it.
-        faded(&painter, pos2(x, y), visuals.panel_fill, THICK + 2.0);
-        faded(&painter, pos2(x, y), mixed(0.75), THICK);
+        clear(&painter, visuals, pos2(x, y));
     } else if held.has_focus() {
         // Who uses the keyboard has no pointer to look at.
         faded(
@@ -137,7 +165,7 @@ pub(crate) fn paint(ui: &egui::Ui, x: f32, page: f32, held: &egui::Response, are
             faded(
                 &painter,
                 pos2(x, p.y),
-                mixed(0.5).gamma_multiply(strength),
+                mixed(visuals, 0.5).gamma_multiply(strength),
                 THICK,
             );
         }
