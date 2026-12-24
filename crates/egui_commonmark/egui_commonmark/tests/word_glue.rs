@@ -47,6 +47,9 @@ fn rows(ctx: &Context, markdown: &str, width: usize) -> Vec<String> {
             egui::CentralPanel::default().show_ctx(ctx, |ui| {
                 CommonMarkViewer::new()
                     .default_width(Some(width))
+                    // md-viewer's: without one, a wrapped link in a heading
+                    // stands a few points above its line (devlog 266).
+                    .line_height(1.5)
                     .show_scrollable((markdown, width), ui, &mut cache, markdown);
             });
         });

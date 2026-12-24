@@ -388,14 +388,15 @@ fn trim_final_newline(job: &mut egui::text::LayoutJob) {
 }
 
 /// The font size of a heading, `level` counted from 0 for H1, against the Body
-/// size: 2x, 1.6x, 1.25x, 1.125x, 1x and 0.875x (a Major Third scale).
+/// size. Every step down is at least a seventh, so two levels that follow each
+/// other can be told apart (md-viewer devlog 266).
 fn heading_font_size(ui: &Ui, level: u8) -> f32 {
     let base = TextStyle::Body.resolve(ui.style()).size;
     base * match level {
         0 => 2.0,
-        1 => 1.6,
-        2 => 1.25,
-        3 => 1.125,
+        1 => 1.65,
+        2 => 1.4,
+        3 => 1.2,
         4 => 1.0,
         _ => 0.875,
     }
@@ -517,7 +518,7 @@ impl Style {
         if let Some(level) = self.heading {
             // Evidence-based heading scale using Major Third ratio (1.25×)
             // Research: Nielsen Norman Group "layer-cake" scanning pattern requires distinct hierarchy
-            // H1: 32px, H2: 26px, H3: 20px, H4: 18px, H5: 16px, H6: 14px at a
+            // H1: 32px, H2: 26px, H3: 22px, H4: 19px, H5: 16px, H6: 14px at a
             // 16px body.
             let size = heading_font_size(ui, level) * title_scale(level, title);
 
@@ -633,6 +634,16 @@ impl Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_heading_level_is_clearly_smaller_than_the_one_above() {
+        egui::__run_test_ui(|ui| {
+            let sizes: Vec<f32> = (0..6).map(|level| heading_font_size(ui, level)).collect();
+            for pair in sizes.windows(2) {
+                assert!(pair[0] / pair[1] >= 1.14, "{sizes:?}");
+            }
+        });
+    }
 
     #[test]
     fn the_footnote_index_keeps_definitions_and_references() {
@@ -2467,11 +2478,8 @@ impl CodeBlock {
 enum MermaidState {
     /// Background thread is rendering this diagram
     Rendering,
-    /// Rendered and ready to display (texture is 2x for crisp lightbox zoom)
-    Ready {
-        texture: egui::TextureHandle,
-        size: egui::Vec2,
-    },
+    /// Rendered and ready to display
+    Ready(crate::diagram::Diagram),
     /// Rendering failed
     Error(String),
 }
@@ -2484,8 +2492,9 @@ struct MermaidRenderResult {
 
 #[cfg(feature = "mermaid")]
 struct MermaidRendered {
+    tree: resvg::usvg::Tree,
+    colours: crate::diagram::Colours,
     image: egui::ColorImage,
-    size: egui::Vec2,
 }
 
 #[cfg(feature = "mermaid")]
@@ -2642,66 +2651,26 @@ pub fn mermaid_dark_pixel(rgb: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     out
 }
 
+/// The vector picture of a diagram and its first drawing, for a page with
+/// these colours.
 #[cfg(feature = "mermaid")]
-fn rasterize_mermaid_svg(
+fn draw_mermaid_svg(
     svg_bytes: &[u8],
-    background: [u8; 3],
-    dark: bool,
-) -> Option<(egui::ColorImage, egui::Vec2)> {
+    colours: crate::diagram::Colours,
+    max_side: usize,
+) -> Option<MermaidRendered> {
     let opts = resvg::usvg::Options {
         fontdb: Arc::clone(&MERMAID_FONTDB),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
-    let svg_size = tree.size();
-
-    // Rasterize at 2x for crisp lightbox zoom (matches LightboxState::new)
-    let scale = 2.0_f32;
-    let w = (svg_size.width() * scale) as u32;
-    let h = (svg_size.height() * scale) as u32;
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-
-    // Convert premultiplied RGBA → straight RGBA for egui
-    let pixels = pixmap.data();
-    let mut rgba = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks_exact(4) {
-        let a = chunk[3] as f32 / 255.0;
-        if a > 0.0 {
-            let rgb = [
-                (chunk[0] as f32 / a).min(255.0) as u8,
-                (chunk[1] as f32 / a).min(255.0) as u8,
-                (chunk[2] as f32 / a).min(255.0) as u8,
-            ];
-            let rgb = if dark {
-                mermaid_dark_pixel(rgb, background)
-            } else {
-                // The diagram's white becomes the frame's colour.
-                [0, 1, 2].map(|i| {
-                    let share = f32::from(background[i]) / 255.0;
-                    (f32::from(rgb[i]) * share).round() as u8
-                })
-            };
-            rgba.extend_from_slice(&rgb);
-        } else {
-            rgba.push(0);
-            rgba.push(0);
-            rgba.push(0);
-        }
-        rgba.push(chunk[3]);
-    }
-
-    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-    let size = egui::vec2(svg_size.width(), svg_size.height());
-    Some((image, size))
+    let tree = crate::diagram::parse(svg_bytes, &opts)?;
+    let width = crate::diagram::base_width(&tree, max_side);
+    let image = crate::diagram::draw(&tree, width, colours)?;
+    Some(MermaidRendered {
+        tree,
+        colours,
+        image,
+    })
 }
 
 #[cfg(feature = "mermaid")]
@@ -2737,21 +2706,16 @@ impl CodeBlock {
             }
             match result.result {
                 Ok(rendered) => {
-                    let texture = ui.ctx().load_texture(
+                    let diagram = crate::diagram::Diagram::new(
+                        ui.ctx(),
                         format!("mermaid_{}", result.hash),
+                        rendered.tree,
+                        rendered.colours,
                         rendered.image,
-                        // A wide diagram is drawn at a fraction of its size,
-                        // where plain sampling skips whole lines.
-                        egui::TextureOptions::LINEAR
-                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                     );
-                    cache.mermaid_states.insert(
-                        result.hash,
-                        MermaidState::Ready {
-                            texture,
-                            size: rendered.size,
-                        },
-                    );
+                    cache
+                        .mermaid_states
+                        .insert(result.hash, MermaidState::Ready(diagram));
                 }
                 Err(err) => {
                     cache
@@ -2765,12 +2729,13 @@ impl CodeBlock {
             ui.ctx().request_repaint();
         }
 
+        let max_side = ui.input(|i| i.max_texture_side);
         // First encounter: insert as Rendering placeholder, spawn only if slot is free
         if !cache.mermaid_states.contains_key(&hash) {
             cache.mermaid_states.insert(hash, MermaidState::Rendering);
 
             if cache.mermaid_rendering.is_none() {
-                Self::spawn_mermaid_render(hash, &self.content, frame, accent, cache);
+                Self::spawn_mermaid_render(hash, &self.content, frame, accent, max_side, cache);
             }
         }
 
@@ -2782,11 +2747,11 @@ impl CodeBlock {
             Some(MermaidState::Rendering)
         ) && cache.mermaid_rendering.is_none()
         {
-            Self::spawn_mermaid_render(hash, &self.content, frame, accent, cache);
+            Self::spawn_mermaid_render(hash, &self.content, frame, accent, max_side, cache);
         }
 
         // Display based on current state
-        let mut clicked: Option<(egui::TextureHandle, egui::Vec2)> = None;
+        let mut clicked: Option<crate::diagram::Diagram> = None;
 
         let mut reached = None;
         match cache.mermaid_states.get(&hash) {
@@ -2808,8 +2773,8 @@ impl CodeBlock {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
-            Some(MermaidState::Ready { texture, size }) => {
-                let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
+            Some(MermaidState::Ready(diagram)) => {
+                let size = diagram.size();
                 // In a frame like a code block's, as wide as the column.
                 let margin = egui::Margin::symmetric(14, 10);
                 let text = options
@@ -2833,17 +2798,29 @@ impl CodeBlock {
                     .inner_margin(margin)
                     .show(ui, |ui| {
                         let column = column.max(1.0);
-                        let image = egui::Image::new(egui::ImageSource::Texture(sized_texture))
-                            .fit_to_original_size(1.0)
-                            .max_width(column)
-                            .sense(egui::Sense::click());
-                        let height = size.y * (column / size.x).min(1.0);
+                        let shown = size * (column / size.x).min(1.0);
+                        let height = shown.y;
                         ui.allocate_ui_with_layout(
                             egui::vec2(column, height),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 ui.set_min_width(column);
-                                ui.add(image)
+                                let (rect, response) =
+                                    ui.allocate_exact_size(shown, egui::Sense::click());
+                                if ui.is_rect_visible(rect) {
+                                    let texture = diagram.texture_at(ui.ctx(), shown.x);
+                                    ui.painter().image(
+                                        texture,
+                                        crate::diagram::on_pixels(ui.ctx(), rect),
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                                response.widget_info(|| egui::WidgetInfo::new(egui::Role::Image));
+                                response
                             },
                         )
                         .inner
@@ -2855,7 +2832,7 @@ impl CodeBlock {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if response.clicked() {
-                    clicked = Some((texture.clone(), *size));
+                    clicked = Some(diagram.clone());
                 }
             }
             Some(MermaidState::Error(err_msg)) => {
@@ -2881,6 +2858,7 @@ impl CodeBlock {
         content: &str,
         (background, dark): ([u8; 3], bool),
         accent: egui::Color32,
+        max_side: usize,
         cache: &mut CommonMarkCache,
     ) {
         cache.mermaid_rendering = Some(hash);
@@ -2903,10 +2881,9 @@ impl CodeBlock {
                     .apply(&svg_string, &content);
                     let svg_bytes = svg_string.into_bytes();
 
-                    match rasterize_mermaid_svg(&svg_bytes, background, dark) {
-                        Some((image, size)) => Ok(MermaidRendered { image, size }),
-                        None => Err("Failed to rasterize SVG".to_string()),
-                    }
+                    let colours = crate::diagram::Colours { background, dark };
+                    draw_mermaid_svg(&svg_bytes, colours, max_side)
+                        .ok_or_else(|| "Failed to rasterize SVG".to_string())
                 }
                 Ok(None) => Err("Unknown diagram type".to_string()),
                 Err(e) => Err(e.to_string()),
@@ -4722,9 +4699,9 @@ pub struct CommonMarkCache {
     #[cfg(feature = "mermaid")]
     mermaid_renderer: merman::render::HeadlessRenderer,
 
-    /// Set when a mermaid diagram is clicked (texture + logical size for lightbox)
+    /// Set when a mermaid diagram is clicked, for the enlarged view
     #[cfg(feature = "mermaid")]
-    clicked_mermaid: Option<(egui::TextureHandle, egui::Vec2)>,
+    clicked_mermaid: Option<crate::diagram::Diagram>,
 
     /// Set when a regular image is clicked (texture id + intrinsic size for lightbox).
     /// Texture lifetime is owned by egui's loader, so we only carry the id.
@@ -4927,10 +4904,9 @@ impl CommonMarkCache {
         self.ts.themes.contains_key(name)
     }
 
-    /// Take the clicked mermaid texture and size (if any). Returns `Some` once per click.
-    /// The texture is pre-rasterized at 2x resolution for crisp lightbox zoom.
+    /// Take the clicked mermaid diagram (if any). Returns `Some` once per click.
     #[cfg(feature = "mermaid")]
-    pub fn take_clicked_mermaid(&mut self) -> Option<(egui::TextureHandle, egui::Vec2)> {
+    pub fn take_clicked_mermaid(&mut self) -> Option<crate::diagram::Diagram> {
         self.clicked_mermaid.take()
     }
 
@@ -6042,7 +6018,8 @@ pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
 
 #[cfg(all(test, feature = "mermaid"))]
 mod mermaid_dark_tests {
-    use super::{mermaid_dark_pixel, rasterize_mermaid_svg};
+    use super::{draw_mermaid_svg, mermaid_dark_pixel};
+    use crate::diagram::Colours;
 
     const BG: [u8; 3] = [10, 10, 10];
 
@@ -6092,8 +6069,12 @@ mod mermaid_dark_tests {
     #[test]
     fn rasterizing_recolours_only_in_dark_mode() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#ffffff"/></svg>"##;
-        let (light, _) = rasterize_mermaid_svg(svg, [255; 3], false).expect("light raster");
-        let (dark, _) = rasterize_mermaid_svg(svg, BG, true).expect("dark raster");
+        let draw = |background, dark| {
+            draw_mermaid_svg(svg, Colours { background, dark }, 2048)
+                .expect("drawn")
+                .image
+        };
+        let (light, dark) = (draw([255; 3], false), draw(BG, true));
         let px = |img: &egui::ColorImage| img.pixels[5].to_array();
         assert_eq!(px(&light), [255, 255, 255, 255]);
         assert_eq!(px(&dark), [BG[0], BG[1], BG[2], 255]);

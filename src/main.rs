@@ -8435,25 +8435,25 @@ fn wayland_display_socket_path(display: Option<&str>, runtime_dir: &OsStr) -> Op
     Some(Path::new(runtime_dir).join(name))
 }
 
-/// Source of a lightbox texture. Mermaid pre-rasterizes its own texture so we
-/// own the handle to keep it alive; loader-managed images (egui_extras) just
-/// give us an id whose lifetime is governed by the loader.
+/// Source of a lightbox texture. A diagram is drawn again for every size it is
+/// shown at; loader-managed images (egui_extras) just give us an id whose
+/// lifetime is governed by the loader.
 enum LightboxTexture {
-    Owned(egui::TextureHandle),
+    Diagram(egui_commonmark_extended::Diagram),
     Loaded(egui::TextureId),
 }
 
 impl LightboxTexture {
-    fn id(&self) -> egui::TextureId {
+    /// The texture for a picture `width` points wide.
+    fn id(&self, ctx: &egui::Context, width: f32) -> egui::TextureId {
         match self {
-            Self::Owned(handle) => handle.id(),
+            Self::Diagram(diagram) => diagram.texture_at(ctx, width),
             Self::Loaded(id) => *id,
         }
     }
 }
 
 struct LightboxState {
-    /// GPU-resident texture (mermaid-owned or loader-owned). Zoom scales it — instant.
     texture: LightboxTexture,
     /// Original rasterized pixel dimensions (before any zoom)
     base_size: egui::Vec2,
@@ -14686,14 +14686,15 @@ impl MarkdownApp {
         }
         let zoom_changed = (lightbox.zoom - old_zoom).abs() > f32::EPSILON;
 
-        // 4. Image — GPU texture scaling, no re-rasterization
+        // 4. Image. A zoom step scales the texture at once; a diagram's sharp
+        //    drawing for the new size follows from a thread.
         let padding = 40.0;
         let area_rect = screen_rect.shrink(padding);
         let area_size = area_rect.size();
         let zoom = lightbox.zoom;
         let base_size = lightbox.base_size;
         let display_size = base_size * zoom;
-        let tex_id = lightbox.texture.id();
+        let tex_id = lightbox.texture.id(ctx, display_size.x);
         let tex_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         // Use fixed_pos instead of anchor to avoid position jitter when content
@@ -14789,8 +14790,10 @@ impl MarkdownApp {
                     let (content_rect, response) =
                         ui.allocate_exact_size(content_size, egui::Sense::click());
                     // Draw image centered within the content rect
-                    let image_rect =
-                        egui::Rect::from_center_size(content_rect.center(), display_size);
+                    let image_rect = egui_commonmark_extended::on_pixels(
+                        ctx,
+                        egui::Rect::from_center_size(content_rect.center(), display_size),
+                    );
                     if lightbox.load_failed.is_none() && ui.is_rect_visible(image_rect) {
                         let mut mesh = egui::Mesh::with_texture(tex_id);
                         mesh.add_rect_with_uv(image_rect, tex_uv, egui::Color32::WHITE);
@@ -17431,12 +17434,12 @@ impl eframe::App for MarkdownApp {
         }
 
         // Check if a mermaid diagram was clicked → open lightbox
-        // Texture is pre-rasterized at 2x by background thread — no work on click
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            if let Some((texture, base_size)) = tab.cache.take_clicked_mermaid() {
+            if let Some(diagram) = tab.cache.take_clicked_mermaid() {
+                let base_size = diagram.size();
                 self.lightbox_open_count += 1;
                 self.lightbox = Some(LightboxState::new(
-                    LightboxTexture::Owned(texture),
+                    LightboxTexture::Diagram(diagram),
                     base_size,
                     self.lightbox_open_count,
                 ));

@@ -94,6 +94,8 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 /// `<details>` regions of a parse (devlog 152), for consumers that need
 /// to know which source bytes the renderer hides.
 pub use egui_commonmark_backend_extended::details;
+#[cfg(feature = "mermaid")]
+pub use egui_commonmark_backend_extended::diagram::{on_pixels, Diagram};
 pub use egui_commonmark_backend_extended::elements::{set_task_fill, COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::html;
 pub use egui_commonmark_backend_extended::misc::paint_page_fades;

@@ -12556,9 +12556,9 @@ pub(crate) mod tests {
 
     /// Paragraph and heading texts that `rtl_block_starts` marks, in order.
     fn rtl_blocks(markdown: &str) -> Vec<String> {
-        let events: Vec<_> = Parser::new_ext(markdown, Options::all())
-            .into_offset_iter()
-            .collect();
+        // As the viewer reads it: prices are no formulas.
+        let read = crate::ReadText::new(markdown, Options::all());
+        let events: Vec<_> = read.events().collect();
         let starts = rtl_block_starts(&events);
         let mut found: Vec<_> = events
             .iter()

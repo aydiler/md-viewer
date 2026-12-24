@@ -2412,3 +2412,8 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** collecting a quote's or item's events up to the first `End(BlockQuote)` cuts it off after a nested one; what follows is drawn outside.
 **Fix:** count the depth (`whole_quote`). (devlog 265)
+
+### A picture shrunk by the graphics card loses one-pixel lines
+
+**Problem:** a texture drawn at about half its size, with mipmaps too, softens small letters, and a horizontal line of one pixel can vanish altogether.
+**Fix:** draw the vector picture at the pixels it takes and put it on whole pixels (`Diagram::texture_at`, `on_pixels`). (devlog 266)

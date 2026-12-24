@@ -8,6 +8,9 @@ pub mod alerts;
 mod box_lines;
 pub mod details;
 #[doc(hidden)]
+#[cfg(feature = "mermaid")]
+pub mod diagram;
+#[doc(hidden)]
 pub mod elements;
 #[doc(hidden)]
 pub mod glue;
@@ -15,7 +18,6 @@ pub mod glue;
 pub mod html;
 #[doc(hidden)]
 pub mod html_table;
-#[doc(hidden)]
 #[cfg(feature = "mermaid")]
 mod mermaid_theme;
 pub mod misc;
