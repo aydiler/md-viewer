@@ -44,7 +44,7 @@ description: |
   - Live reload on file changes (enabled by default)
 
   Editing:
-  - Switch a tab between Preview and Edit (Ctrl+E) and save with Ctrl+S
+  - Switch a tab between Preview and Edit (Ctrl+E); in Edit a click opens the text to change it
 
   Usability:
   - Welcome page with Open File / Open Folder and recent files

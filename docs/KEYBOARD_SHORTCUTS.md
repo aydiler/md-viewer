@@ -17,23 +17,22 @@
 |----------|--------|
 | Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
 | Ctrl+O | Open files, each in a tab of its own (several can be picked) |
-| Ctrl+E | Toggle Preview / Edit for the active tab |
-| Ctrl+Alt+E | Toggle Split: the editor beside the live preview |
-| Ctrl+S | Save the active tab (Edit or Split mode) |
+| Ctrl+E | Switch between Preview (read only) and Edit |
+| Ctrl+S | Save an edit that could not be saved by itself |
 | Ctrl+Shift+Enter | Open the active file in a text editor (`$VISUAL`, else the system's) |
 | Ctrl+Shift+P | Print: open the document in the browser with its print dialog |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
 
-In Split mode the pane you scroll or point at leads and the other follows it. Ctrl+E from Split switches to Edit, Ctrl+Alt+E back to Preview. The arrow and page keys typed in the editor stay in the editor. Drag the divider between the panes to widen one (double-click it to split in the middle again), or reach it with Tab and move it with ← / →.
+Edit shows the same page as Preview; only there a click changes the text.
 
 ## Writing Markdown
 
-In Edit and Split mode, with the keyboard in the editor:
+With a block open in Edit:
 
 | Shortcut | Action |
 |----------|--------|
-| Ctrl+B | Bold: the selection or the word at the caret; again to undo it (in Preview, Ctrl+B adds a bookmark) |
+| Ctrl+B | Bold: the selection or the word at the caret; again to undo it (with no block open, Ctrl+B adds a bookmark) |
 | Ctrl+I | Italic |
 | Ctrl+` | Inline code |
 | Ctrl+K | Link: the address is selected, ready to type or paste over; a selected web address becomes the link's target |
@@ -41,18 +40,18 @@ In Edit and Split mode, with the keyboard in the editor:
 | Tab / Shift+Tab in a list | Indents the item, or takes the indent back |
 | / at the start of a line | Opens a menu of blocks: headings, lists, checkbox, quote, code, table, divider. Type to filter, ↑ / ↓ and Enter to pick, Esc to close |
 
-Click a checkbox in the preview to tick it. In Preview the file is saved at once; in Split mode the change waits for Ctrl+S like any other edit.
+In Edit, a click on a checkbox ticks it and saves the file.
 
-## Editing in the Preview
+## Editing
 
-Click a paragraph, heading, list or other block to edit its Markdown where it stands (Settings → General turns this off). The keys above work there too.
+In Edit, click a paragraph, heading, list or other block to change its Markdown where it stands. The block a click would open has a faint frame. An empty document opens at once.
 
 | Shortcut | Action |
 |----------|--------|
-| F2 | Edit the first block in view |
+| F2 | Edit the first block in view (from Preview too) |
 | Esc or a click elsewhere | Close the block and save the file |
 | ↑ on the first row / ↓ on the last | Go on to the block above / below |
-| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open: undo / redo the last edit made in the preview |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open: undo / redo the last edit |
 | Ctrl+S | Save an edit that could not be saved by itself |
 
 ## Quick Open
@@ -90,7 +89,7 @@ With nothing typed, the palette lists recent files (the one before the current d
 | Ctrl+Click link | Open link in new tab (a link to a web `.md` / `.markdown` file too, read from the web) |
 | Click a footnote reference | Go to the note (point at it to read it in place) |
 | Click a note's number | Back to the reference |
-| Ctrl+B | Bookmark the line at the top of the window, in Preview (Navigate → Bookmarks and the outline list them) |
+| Ctrl+B | Bookmark the line at the top of the window (Navigate → Bookmarks and the outline list them) |
 
 Navigate → Fold All Sections folds every heading's section (the top headings stay, the one you were reading under near the top); Navigate → Unfold All Sections opens them again.
 

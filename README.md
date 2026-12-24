@@ -75,19 +75,14 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 ![Three changes marked after a live reload](screenshots/changes.png)
 
 ### Editing
-- **Edit in the Preview** - Click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes. Settings → General → Click to edit turns it off
-- **Edit Mode** - The whole file as text (Ctrl+E), with headings, bold, links and code shown as such; save with Ctrl+S
-- **Split Mode** - The editor beside the live preview, scrolling together (Ctrl+Alt+E); drag the divider to give one more room
+- **Preview and Edit** - One page for both: Preview is read-only, Edit (Ctrl+E) is the same page where a click changes it
+- **Edit in Place** - In Edit, click a paragraph, heading, list, quote, table or code block and it opens as Markdown where it stands; Esc or a click elsewhere closes it and saves the file. F2 opens the first block in view, Ctrl+Z undoes
 - **Quick Formatting** - Ctrl+B, Ctrl+I, Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of blocks
-- **Checkboxes** - A click on a task in the preview ticks it in the file
+- **Checkboxes** - In Edit, a click on a task ticks it in the file
 
 *A click opens a block for editing where it stands; `/` offers what to insert*
 
-![A paragraph being edited in the preview, with the insert menu](screenshots/edit-in-place.png)
-
-*Split mode: the Markdown on the left, the result on the right*
-
-![Split mode](screenshots/split.png)
+![A paragraph being edited in the page, with the insert menu](screenshots/edit-in-place.png)
 
 ### Usability
 - **Drag and Drop** - Drop markdown files onto the window to open (not in a Wayland session yet)
@@ -150,7 +145,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 |----------|--------|
 | Ctrl+O | Open file in new tab |
 | Ctrl+E | Toggle Preview / Edit for the active tab |
-| Ctrl+S | Save the active tab (Edit mode) |
+| Ctrl+S | Save an edit that is not saved yet |
 | F5 | Toggle file watching |
 | Ctrl+Q | Quit application |
 

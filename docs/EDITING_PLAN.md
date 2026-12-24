@@ -2,7 +2,7 @@
 
 Written 2026-12-22, after the visual redesign (devlog 237). The aim: read and edit Markdown with the comfort of Claude Docs, while the file on disk stays plain Markdown.
 
-**Status:** steps 1 to 4 are done (devlogs 238 to 241), with no library added; the rest is proposed.
+**Status:** steps 1 to 4 are done (devlogs 238 to 241), with no library added; the rest is proposed. Since devlog 272 editing in place is the only way to edit: the editor for the whole file and Split mode are gone.
 
 ## What Claude Docs does differently
 

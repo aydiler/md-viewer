@@ -448,8 +448,7 @@ pub(crate) fn visuals(look: Look, dark: bool, framed: bool) -> egui::Visuals {
     // Widgets rest without an outline; the fill says enough.
     w.inactive.bg_stroke = Stroke::NONE;
     w.open.bg_stroke = Stroke::NONE;
-    // Also the line of a divider under the pointer (panels, table columns,
-    // Split mode), so it must show. Buttons drop it (`ChromeButtonStyle`).
+    // Also the line of a divider under the pointer (table columns), so it must show. Buttons drop it (`ChromeButtonStyle`).
     w.hovered.bg_stroke = Stroke::new(1.0, p.weak);
     // egui paints a focused widget as active: keep a visible ring for
     // keyboard users.

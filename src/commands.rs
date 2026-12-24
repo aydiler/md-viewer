@@ -3,8 +3,8 @@
 
 use crate::egui;
 use crate::{
-    quick_open_query_chars, settings, theme::Look, toggled_view_mode, zoomed, AfterPrompt,
-    MarkdownApp, PageWidth, ViewMode, ZOOM_STEP,
+    quick_open_query_chars, settings, theme::Look, zoomed, AfterPrompt, MarkdownApp, PageWidth,
+    ViewMode, ZOOM_STEP,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,6 @@ pub(crate) enum Command {
     ResetZoom,
     TabBar,
     LineNumbers,
-    ClickToEdit,
     Settings(settings::Page),
 }
 
@@ -127,9 +126,8 @@ impl MarkdownApp {
         let tab = self.tabs.get(self.active_tab);
         let document = tab.is_some();
         let own_file = tab.is_some_and(|tab| !tab.is_virtual());
-        let preview = tab.is_some_and(|tab| tab.shows_preview());
-        let headings = preview && tab.is_some_and(|tab| !tab.outline_headers.is_empty());
-        let changes = preview && tab.is_some_and(|tab| !tab.change_marks.is_empty());
+        let headings = tab.is_some_and(|tab| !tab.outline_headers.is_empty());
+        let changes = tab.is_some_and(|tab| !tab.change_marks.is_empty());
         let mode = tab.map(|tab| tab.view_mode);
         let folder = self.file_explorer.root.is_some();
         let export = self.can_export();
@@ -209,25 +207,18 @@ impl MarkdownApp {
             own_file && mode != Some(ViewMode::Preview),
             C::Mode(ViewMode::Preview),
             "Preview",
-            "",
-            "read mode view vorschau",
+            "Ctrl+E",
+            "read only mode view stop editing vorschau",
         );
         add(
             own_file && mode != Some(ViewMode::Edit),
             C::Mode(ViewMode::Edit),
             "Edit Mode",
             "Ctrl+E",
-            "editor source write bearbeiten",
+            "editor write change text bearbeiten",
         );
         add(
-            own_file && mode != Some(ViewMode::Split),
-            C::Mode(ViewMode::Split),
-            "Split Editor",
-            "Ctrl+Alt+E",
-            "edit side by side geteilt",
-        );
-        add(
-            own_file && mode == Some(ViewMode::Preview),
+            own_file,
             C::EditTopBlock,
             "Edit Top Block",
             "F2",
@@ -276,7 +267,7 @@ impl MarkdownApp {
         add(can_back, C::Back, "Back", "Alt+←", "history zurück");
         add(can_forward, C::Forward, "Forward", "Alt+→", "history vor");
         add(
-            own_file && preview,
+            own_file,
             C::AddBookmark,
             "Add Bookmark",
             "Ctrl+B",
@@ -445,17 +436,6 @@ impl MarkdownApp {
         );
         add(
             true,
-            C::ClickToEdit,
-            either(
-                self.click_to_edit,
-                "Turn Off Click to Edit",
-                "Turn On Click to Edit",
-            ),
-            "",
-            "bearbeiten",
-        );
-        add(
-            true,
             C::WatchFiles,
             either(self.watcher.is_some(), "Stop Watching Files", "Watch Files"),
             "F5",
@@ -596,9 +576,7 @@ impl MarkdownApp {
             C::AddBookmark => self.add_bookmark(),
             C::Mode(mode) => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    if tab.view_mode != mode {
-                        tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
-                    }
+                    tab.set_view_mode(mode);
                 }
             }
             C::EditTopBlock => self.edit_top_block(),
@@ -618,7 +596,6 @@ impl MarkdownApp {
             C::ResetZoom => self.set_zoom(1.0),
             C::TabBar => self.show_tab_bar = !self.show_tab_bar,
             C::LineNumbers => self.code_line_numbers = !self.code_line_numbers,
-            C::ClickToEdit => self.click_to_edit = !self.click_to_edit,
             C::Settings(page) => {
                 self.settings_page = page;
                 self.settings_open = true;

@@ -84,7 +84,6 @@ RON
 }
 
 search() { key ctrl+f; text hut; key Return; away; }
-split() { key ctrl+alt+e; sleep 0.5; away; }
 in_place() { key F2; key Down; key ctrl+End; key Return; text /; away; }
 # Reading mode, once its hint has gone.
 reading() { key F9; away; sleep 5; }
@@ -105,9 +104,6 @@ shot light-mode tour.md Slate false true
 shot changes tour.md Slate false saved_elsewhere
 size=1280x800
 shot edit-in-place tour.md Slate true in_place
-sides=false
-shot split tour.md Slate false split
-sides=true
 shot math-rendering walking-times.md Slate true true
 shot commands tour.md Slate true commands
 shot rtl greetings.md Slate false true

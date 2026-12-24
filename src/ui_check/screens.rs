@@ -210,6 +210,7 @@ impl Bench {
 
     /// Open the block that holds `text` for editing.
     fn edit_block(&mut self, text: &str) {
+        self.tab().set_view_mode(ViewMode::Edit);
         let at = self.tab().content.find(text).unwrap();
         self.tab().jump_to_source(at);
         self.settle();
@@ -349,7 +350,6 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.app.show_outline = false;
     }),
     ("edit", true, |b| b.tab().set_view_mode(ViewMode::Edit)),
-    ("split", false, |b| b.tab().set_view_mode(ViewMode::Split)),
     ("block paragraph", true, |b| b.edit_block("We open")),
     ("block heading", false, |b| b.edit_block("What is left")),
     ("block list", false, |b| b.edit_block("Photos for")),
@@ -451,7 +451,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     ("settings general", true, |b| {
         b.press(Key::Comma, Modifiers::CTRL);
         b.click("General");
-        b.spot("Click to edit");
+        b.spot("Open files in this window");
     }),
     ("open url", true, |b| b.app.open_url_dialog.open = true),
     ("unsaved question", true, |b| {

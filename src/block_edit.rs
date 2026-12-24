@@ -1,10 +1,10 @@
-//! Editing one block in place in the preview (devlog 241).
+//! Editing one block in place (devlog 241), in Edit mode (devlog 272).
 //!
 //! A click on a paragraph, list or other top-level block opens it as its
 //! Markdown, where it stands: the renderer leaves a gap as tall as the text
 //! (`BlockGap`) and the editor is drawn there. `Tab::content` holds the draft
 //! at every moment, so unsaved-edit prompts, saving and exporting see it; the
-//! preview goes on showing the text from before (`Tab::split_preview`) until
+//! preview goes on showing the text from before (`Tab::shown_text`) until
 //! the block closes. Closing writes the file at once when nothing else in it
 //! was unsaved, as ticking a checkbox does.
 
@@ -17,7 +17,7 @@ use egui_commonmark_extended::{BlockGap, BlockPick, ScrollAnchor};
 
 use crate::{
     edit_text::{block_indent, CodeStyle, EditorText},
-    md_edit, ReloadAnchor, Tab, ViewMode,
+    md_edit, ReloadAnchor, Tab,
 };
 
 /// Undo steps kept per document.
@@ -28,6 +28,10 @@ const FOCUS_GRACE: f64 = 0.3;
 const CARET_MARGIN: f32 = 12.0;
 /// How many frames a block opened out of view is waited for.
 const SEEK_FRAMES: u8 = 20;
+
+/// A block that goes out of view this soon (seconds) after a turn of the
+/// wheel was scrolled away.
+const SCROLL_REST: f32 = 0.5;
 
 /// Where the caret goes when a block opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,8 +74,11 @@ pub(crate) struct BlockEdit {
     /// How far below this block the next one started, and that one's source
     /// start, until `slack` is known.
     was: Option<(usize, f32)>,
-    /// Frames since it opened without the gap in view; `None` once seen.
+    /// Frames since it opened, or was lost, without the gap in view; `None`
+    /// once seen.
     seeking: Option<u8>,
+    /// How far below the pane's top it was last drawn.
+    seen_at: Option<f32>,
 }
 
 /// One change made in place: `before` was replaced by `after` at `start`.
@@ -284,15 +291,29 @@ impl Tab {
     /// Open the top-level block `pick` finds from byte `source` of the
     /// document. Returns whether one did.
     pub(crate) fn open_block(&mut self, source: usize, pick: BlockPick, caret: Caret) -> bool {
-        if self.view_mode != ViewMode::Preview || self.is_virtual() {
+        if !self.is_editing() {
             return false;
         }
         self.close_block();
+        if self.content.trim().is_empty() {
+            return self.open_blank();
+        }
         let Some(span) = self.cache.top_level_block(self.id, source, pick) else {
             return false;
         };
         let next = self.next_block_below(&span);
         self.open_span(span, caret, next)
+    }
+
+    /// Open a block in a document without text. The page needs one to leave
+    /// the gap for, so it shows a space that is none in Markdown.
+    fn open_blank(&mut self) -> bool {
+        let opened = self.open_span(0..0, Caret::Start, None);
+        if opened {
+            self.shown_text = Some("\u{a0}\n".to_owned());
+            self.preview_takes_content();
+        }
+        opened
     }
 
     /// The block after `block` and how far below it it starts,
@@ -352,9 +373,10 @@ impl Tab {
             slack: 0.0,
             was,
             seeking: Some(0),
+            seen_at: None,
         });
         self.edit_assist = md_edit::EditorAssist::default();
-        self.split_preview = Some(self.content.clone());
+        self.shown_text = Some(self.content.clone());
         true
     }
 
@@ -372,8 +394,12 @@ impl Tab {
     /// showed.
     fn close_block_with(&mut self) -> Option<Change> {
         let block = self.in_place.block.take()?;
-        self.split_preview = None;
+        self.shown_text = None;
         if block.draft == block.original {
+            if block.original.is_empty() {
+                // Opened by `open_blank`.
+                self.preview_takes_content();
+            }
             let none = Change {
                 start: block.gap,
                 before: String::new(),
@@ -490,7 +516,7 @@ impl Tab {
     /// Undo (or, with `redo`, redo) the last change made in place. Returns
     /// whether there was one.
     pub(crate) fn undo_in_place(&mut self, redo: bool) -> bool {
-        if self.view_mode != ViewMode::Preview {
+        if !self.is_editing() {
             return false;
         }
         self.close_block();
@@ -548,22 +574,22 @@ impl Tab {
     /// Start the parse a change made in place waits for, and take a save's
     /// error for the error bar.
     pub(crate) fn settle_in_place(&mut self, ctx: &egui::Context) -> Option<String> {
-        if self.in_place.parse_wanted && self.pending_split_parse.is_none() {
+        if self.in_place.parse_wanted && self.pending_edit_parse.is_none() {
             self.in_place.parse_wanted = false;
-            self.start_split_parse(ctx);
+            self.start_edit_parse(ctx);
         }
         self.in_place.error.take()
     }
 
     /// After the preview's pass over `pane`: draw the open block's editor in
-    /// its gap, and open or close one for a click, with `click_to_edit`.
+    /// its gap, and open or close one for a click.
     pub(crate) fn block_edit_pass(
         &mut self,
         ui: &mut egui::Ui,
         editor_text: &mut EditorText,
         pane: egui::Rect,
-        click_to_edit: bool,
         code: &CodeStyle,
+        column: egui::Rangef,
     ) {
         self.follow_merged_block();
         self.hand_over_keys(ui);
@@ -571,7 +597,22 @@ impl Tab {
         let click = self
             .cache
             .take_text_click()
-            .filter(|_| click_to_edit && self.click_counts(ui.ctx()));
+            .filter(|_| self.click_counts(ui.ctx()));
+        if self.in_place.block.is_none() && self.content.trim().is_empty() {
+            // No text the click could be on.
+            let at = ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .filter(|_| i.pointer.primary_clicked())
+            });
+            let here = at.filter(|at| {
+                pane.contains(*at) && ui.ctx().layer_id_at(*at) == Some(ui.layer_id())
+            });
+            if here.is_some() && self.click_counts(ui.ctx()) && self.open_blank() {
+                ui.ctx().request_discard("a block opened");
+            }
+            return;
+        }
         let task = self.cache.take_clicked_task();
         let released = !ui.input(|i| i.pointer.any_down());
         let open = self.in_place.block.is_some();
@@ -592,10 +633,6 @@ impl Tab {
                     .cache
                     .top_level_block(self.id, at, BlockPick::At)
                     .map(|span| (span, Caret::At(at)));
-                if target.is_none() && !open && self.content.trim().is_empty() {
-                    self.set_view_mode(ViewMode::Edit);
-                    return;
-                }
             }
         } else if let Some(Leave::To(pick, caret)) = leave {
             let from = self.in_place.block.as_ref().map(|block| match pick {
@@ -614,6 +651,7 @@ impl Tab {
             if let Some(source) = task {
                 self.cache.click_task(source);
             }
+            self.outline_hovered(ui, pane, column);
             return;
         }
         let next = target
@@ -641,6 +679,66 @@ impl Tab {
         // This pass showed the block as it was: lay it out again.
         ui.ctx().request_discard("a block opened or closed");
         ui.ctx().request_repaint();
+    }
+
+    /// A faint frame around the block a click would open, which tells Edit
+    /// from Preview: the page itself looks the same (devlog 272). None while a
+    /// block is open, where it would only distract from the typing.
+    fn outline_hovered(&mut self, ui: &egui::Ui, pane: egui::Rect, column: egui::Rangef) {
+        if self.in_place.block.is_some() {
+            return;
+        }
+        let pointer = ui.input(|i| i.pointer.hover_pos().filter(|_| !i.pointer.any_down()));
+        let Some(at) = pointer
+            .filter(|at| pane.contains(*at) && ui.ctx().layer_id_at(*at) == Some(ui.layer_id()))
+        else {
+            return;
+        };
+        let to_screen = pane.top() - self.scroll_offset;
+        let y = at.y - to_screen;
+        let units = self.cache.measured_units(self.id, y..y + 1.0);
+        let Some(source) = units.first().map(|unit| unit.source.start) else {
+            return;
+        };
+        let Some(span) = self.cache.top_level_block(self.id, source, BlockPick::At) else {
+            return;
+        };
+        let Some(top) = self.cache.measured_block_top(self.id, span.start) else {
+            return;
+        };
+        let below = self
+            .cache
+            .top_level_block(self.id, span.end.max(span.start + 1), BlockPick::After)
+            .and_then(|next| self.cache.measured_block_top(self.id, next.start));
+        // The room between two blocks belongs to neither, nor does the
+        // page's own at its ends.
+        let top = top.max(crate::DOCUMENT_TOP_PADDING);
+        let end = self.last_content_height - 2.0 * self.last_body_line_height;
+        let bottom = below.map_or(end, |next| next - 18.0).max(top + 10.0);
+        // A table or picture may reach past the text.
+        let past = self
+            .cache
+            .wide_block_places(self.id)
+            .into_iter()
+            .filter(|wide| wide.top < bottom && top < wide.bottom)
+            .map(|wide| wide.right)
+            .fold(0.0, f32::max);
+        let [left, right] = self.wide;
+        let left = if right > 0.0 {
+            past * left / right
+        } else {
+            0.0
+        };
+        let rect = egui::Rect::from_x_y_ranges(
+            column.min - left..=column.max + past,
+            to_screen + top..=to_screen + bottom,
+        );
+        ui.painter().with_clip_rect(pane).rect_stroke(
+            rect.expand2(egui::vec2(9.0, 5.0)),
+            6.0,
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
     }
 
     /// The block going to be opened may have become part of another when the
@@ -735,9 +833,30 @@ impl Tab {
         let block = self.in_place.block.as_mut()?;
         let Some(gap) = gap.filter(|gap| gap.intersects(pane)) else {
             // Out of view: just opened there, or scrolled away.
-            let Some(frames) = block.seeking.as_mut() else {
-                return Some(Leave::Close);
-            };
+            if block.seeking.is_none() {
+                // Nobody scrolled: the place a long document shows ahead of
+                // its measurement moved to where the measurement put it.
+                let scrolled =
+                    ui.input(|i| i.pointer.any_down() || i.time_since_last_scroll() < SCROLL_REST);
+                let elsewhere =
+                    ui.memory(|m| m.focused().is_some_and(|focused| focused != block.id));
+                if scrolled || elsewhere {
+                    return Some(Leave::Close);
+                }
+                block.seeking = Some(0);
+                // Not drawn, it loses the keyboard: it gets it back, and what
+                // is typed meanwhile, where its caret was.
+                block.had_focus = false;
+                let caret = egui::TextEdit::load_state(ui.ctx(), block.id)
+                    .and_then(|state| state.cursor.char_range())
+                    .map_or(0, |range| range.primary.index.into());
+                block.caret = Some(crate::char_index_to_byte(&block.draft, caret));
+                let typed = ui.input_mut(|i| take_typing(&mut i.events, 0));
+                self.in_place.held.extend(typed);
+                ui.ctx()
+                    .request_discard("the edited block went out of view");
+            }
+            let frames = block.seeking.get_or_insert(0);
             *frames += 1;
             if *frames > SEEK_FRAMES {
                 return Some(Leave::Close);
@@ -747,7 +866,7 @@ impl Tab {
                 self.reload_anchor = Some(ReloadAnchor {
                     anchor: ScrollAnchor::Source {
                         source: block.gap,
-                        delta: -pane.height() / 3.0,
+                        delta: -block.seen_at.unwrap_or(pane.height() / 3.0),
                     },
                     base: None,
                 });
@@ -756,6 +875,7 @@ impl Tab {
             return None;
         };
         block.seeking = None;
+        block.seen_at = Some(gap.top() - pane.top());
         if let Some((next, below)) = block.was {
             let top = |at| self.cache.measured_block_top(self.id, at);
             if let (Some(this), Some(next)) = (top(block.gap), top(next)) {

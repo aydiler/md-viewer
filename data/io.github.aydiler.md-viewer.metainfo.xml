@@ -22,7 +22,7 @@
       <li>Right-to-left text: Arabic and Hebrew blocks are right-aligned and mixed lines read in order</li>
       <li>Tabs, in-document search, a file explorer and an outline sidebar</li>
       <li>Dark and light themes, zoom, full-width or reading-width layout, font and colour choices</li>
-      <li>Edit mode with save, and live reload on file changes</li>
+      <li>Edit a paragraph, list or table right in the page, and live reload on file changes</li>
       <li>Session persistence and a welcome page with recent files</li>
       <li>Native X11 and Wayland support; Windows and macOS builds are also available</li>
     </ul>

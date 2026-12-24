@@ -2427,3 +2427,9 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** moving the pointer off the window does not tell the app; what it was over stays highlighted.
 **Fix:** move it to an empty corner inside the window (`away` in `scripts/readme-screenshots.sh`). (devlog 270)
+
+### A widget that misses one pass loses the keyboard and that frame's keys
+
+**Context:** Devlog 272 — a block edited in place closed by itself in a long document, and what was typed next was lost.
+**Gotcha:** egui drops the focus of a widget that was not drawn in a pass, and the pass `request_discard` asks for gets no input events: only the first one has them.
+**Fix:** Tell "the reader scrolled it away" (`time_since_last_scroll`, a button down) from "the layout moved". In the second case ask for the focus again and keep the pass's typing for the next one (`InPlace::held`).

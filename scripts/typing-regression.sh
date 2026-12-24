@@ -15,8 +15,9 @@
 # did not have. Only typing into a real window showed it. This script does
 # that typing.
 #
-# What it does, four times (Edit and Split mode, cursor near the top and near
-# the end), each in a freshly started app on its own copy of a generated
+# What it does twice (a block near the top of the document and one near its
+# end, opened in Edit mode; the editor of the whole file is gone since devlog
+# 272), each in a freshly started app on its own copy of a generated
 # document:
 #   - types "QWERTYUIOPASDFGHJKLZXCVBNM1234 " 30 ms apart (capitals and
 #     digits, so most keys come with Shift and its own events);
@@ -260,11 +261,11 @@ sys.exit(1)
 PY
 }
 
-# Click into the editor and wait until it takes keys, leaving the file as it was.
+# Open the first block in view (F2) and wait until it takes keys, leaving the file as it was.
 editor_ready() {
     local changed=0
     for _ in $(seq 1 6); do
-        xdotool click 1
+        xdotool key F2
         sleep 1
         xdotool key x
         for _ in $(seq 1 20); do
@@ -275,7 +276,7 @@ editor_ready() {
         [ "$changed" -eq 1 ] && break
     done
     if [ "$changed" -eq 0 ]; then
-        echo "error: the editor takes no keys after a click" >&2
+        echo "error: the editor takes no keys after F2" >&2
         return 2
     fi
     xdotool key ctrl+z
@@ -288,32 +289,24 @@ editor_ready() {
     return 2
 }
 
-# One scenario: mode key, cursor place. Prints the lag and sets LAG; returns
+# One scenario: where in the document. Prints the lag and sets LAG; returns
 # 0 within the limit, 1 over it or never saved, 3 when the saved text is
 # wrong, 2 on a harness problem.
 LAG=""
 run_scenario() {
-    local mode_key=$1 place=$2
+    local place=$1
     LAG=""
     launch || return 2
-    xdotool key "$mode_key"
+    xdotool key ctrl+e
+    [ "$place" = end ] && xdotool key End
     sleep 4
-    # Into the editor: the left half of the content in both modes.
-    # Keys that reach the app in the same frame as the click are lost, and on
-    # a busy machine the first frame of a 3 MB editor takes seconds. So type a
+    # Keys that reach the app in the same frame as F2 are lost, and on
+    # a busy machine a frame of a 3 MB document takes seconds. So type a
     # letter until a save holds it, take it back, and only then measure.
-    xdotool mousemove --sync 420 300
     editor_ready || return 2
     if [ "$place" = top ]; then
-        # Down moves by wrapped row: the fifth row is the first paragraph.
-        xdotool key ctrl+Home
-        sleep 1
-        xdotool key Down Down Down Down Home
-    else
-        # The text ends with a blank line: two rows up is the last quote.
-        xdotool key ctrl+End
-        sleep 1
-        xdotool key Up Up Home
+        # From the title over the first heading into the first paragraph.
+        xdotool key Down Down
     fi
     sleep 3
     local t0 t1 t2 saved=0
@@ -360,20 +353,19 @@ run_scenario() {
     return 1
 }
 
-SCENARIOS=("edit ctrl+e top" "edit ctrl+e end" "split ctrl+alt+e top" "split ctrl+alt+e end")
+SCENARIOS=(top end)
 echo "== typing in ${#SCENARIOS[@]} scenarios (about 15 s each, a slow one runs twice) =="
 FAILED=()
 n=0
 for scenario in "${SCENARIOS[@]}"; do
     n=$((n + 1))
-    read -r mode key place <<<"$scenario"
-    name="$mode/$place"
+    name="$scenario"
     echo "[$n/${#SCENARIOS[@]}] $name"
-    run_scenario "$key" "$place"
+    run_scenario "$scenario"
     status=$?
     if [ "$status" -eq 1 ]; then
         echo "    over the limit: once more"
-        run_scenario "$key" "$place"
+        run_scenario "$scenario"
         status=$?
     fi
     case "$status" in

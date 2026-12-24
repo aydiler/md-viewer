@@ -171,7 +171,7 @@ impl MarkdownApp {
             ui,
             &mut self.show_tab_bar,
             "Show the tab bar",
-            "If hidden, it still appears while you edit.",
+            "If hidden, it still appears in Edit.",
         );
 
         heading(ui, "Your own colors");
@@ -312,12 +312,6 @@ impl MarkdownApp {
     }
 
     fn general_settings(&mut self, ui: &mut egui::Ui) {
-        switch(
-            ui,
-            &mut self.click_to_edit,
-            "Click to edit",
-            "A click on a paragraph, heading or list opens it for editing.",
-        );
         if cfg!(unix) {
             switch(
                 ui,

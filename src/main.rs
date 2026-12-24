@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui;
 use egui_commonmark_extended::{
-    header_position_key, paint_page_fades, set_task_fill, wikilink_destinations, wikilink_target,
-    CommonMarkCache, CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
+    header_position_key, set_task_fill, wikilink_destinations, wikilink_target, CommonMarkCache,
+    CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
 };
 use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
@@ -234,15 +234,6 @@ impl PageWidth {
         column.map_or(self, |width| {
             Self::Custom(width.clamp(NARROWEST_COLUMN as u16, 4000))
         })
-    }
-
-    /// Split mode's panes are narrow enough to be used in full.
-    fn in_pane(self, split: bool) -> Self {
-        if split {
-            Self::Full
-        } else {
-            self
-        }
     }
 
     /// Ctrl+Shift+W.
@@ -964,8 +955,7 @@ struct RecentEntry {
 
 /// A reading position that survives a new layout (devlog 192): the source
 /// byte of the unit at the top of the pane and how far the pane's top is
-/// below that unit's top, the `ScrollAnchor::Source` a live reload and
-/// leaving Edit mode use.
+/// below that unit's top, the `ScrollAnchor::Source` a live reload uses.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct ReadingPlace {
     source: usize,
@@ -1277,8 +1267,6 @@ struct PersistedState {
     /// Line numbers beside code blocks (devlog 189). `None` (older state
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
-    /// `None` (state written before devlog 241) is on.
-    click_to_edit: Option<bool>,
     /// The code colour theme in dark and light mode (devlog 197): a bundled
     /// syntect theme or a `.tmTheme` file's stem. `None` is the default.
     code_theme_dark: Option<String>,
@@ -1332,9 +1320,6 @@ struct PersistedState {
     explorer_sort_order: Option<SortOrder>,
     explorer_width: Option<f32>,
     outline_width: Option<f32>,
-    /// Split mode's divider: the editor's share of the panes (devlog 216);
-    /// `None` in older state.
-    split_ratio: Option<f32>,
     recent_files: Option<Vec<RecentEntry>>,
     recent_folders: Option<Vec<PathBuf>>,
     /// The find bar's options (devlog 187); `None` in older state.
@@ -1360,30 +1345,11 @@ fn saved_tab_index(saved: impl Iterator<Item = bool>, active: usize) -> usize {
     saved.take(active).filter(|&saved| saved).count()
 }
 
-/// The widest a sidebar is drawn in a window `window` points wide with
-/// `shown` sidebars open (devlog 148). The document keeps
-/// `CONTENT_OPTIMAL_WIDTH`, or 60 % of a window narrower than 1000 pt, and
-/// the open sidebars share the rest equally, each at least
-/// `SIDEBAR_MIN_WIDTH`. A window of unknown width caps nothing.
-#[cfg(test)]
 fn sidebar_cap(window: f32, shown: usize) -> f32 {
-    sidebar_cap_for(window, shown, false)
-}
-
-/// `sidebar_cap` for a document area that holds the Split editor too
-/// (devlog 213): with `split`, the document keeps room for two columns of
-/// `CONTENT_OPTIMAL_WIDTH` and the gap between them, still at most 60 % of
-/// the window, so the sidebars give the two panes their room first.
-fn sidebar_cap_for(window: f32, shown: usize, split: bool) -> f32 {
     if !(window.is_finite() && window > 0.0) {
         return f32::INFINITY;
     }
-    let content = if split {
-        2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP
-    } else {
-        CONTENT_OPTIMAL_WIDTH
-    };
-    let content_min = content.min(0.6 * window);
+    let content_min = CONTENT_OPTIMAL_WIDTH.min(0.6 * window);
     let room = (window - content_min).max(0.0);
     (room / shown.max(1) as f32).max(SIDEBAR_MIN_WIDTH)
 }
@@ -1947,25 +1913,6 @@ fn char_index_to_byte(text: &str, index: usize) -> usize {
         .char_indices()
         .nth(remaining)
         .map_or(text.len(), |(byte, _)| start + byte)
-}
-
-/// The index of the first character of `galley`'s row at height `y`: the
-/// first row whose bottom is at or below `y` (on a row, the one
-/// `Galley::cursor_from_pos` picks), 0 above the first row and the text's
-/// end below the last.
-///
-/// `cursor_from_pos` asks `Row::char_at` for the column on every row above
-/// `y`, and with the vendored epaint's bidi layout `char_at` first scans the
-/// row's glyphs for a right-to-left one: at the end of a 3 MB text that read
-/// every glyph, 16 ms each editor frame. A binary search and the rows' char
-/// counts take 0.2 ms (devlog 221). The row's start is also what the
-/// editor's top means for a right-to-left row, where x = 0 is its end.
-fn galley_row_start_at(galley: &egui::Galley, y: f32) -> usize {
-    let row = galley.rows.partition_point(|row| row.max_y() < y);
-    galley.rows[..row]
-        .iter()
-        .map(|row| row.char_count_including_newline().0)
-        .sum()
 }
 
 /// Each key pressed in a frame (repeats included, like `key_pressed`) with
@@ -4101,132 +4048,13 @@ fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> 
     Ok(())
 }
 
-/// How a tab shows its document (devlog 213): the rendered preview, the
-/// raw Markdown in an editor, or both side by side.
+/// Whether a tab's document can be changed (devlog 272). It looks the same
+/// either way: Edit only lets a click open a block or tick a checkbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ViewMode {
     #[default]
     Preview,
     Edit,
-    /// The editor on the left, the live preview on the right.
-    Split,
-}
-
-impl ViewMode {
-    /// The editor is shown: the text can change, be dirty and be saved.
-    fn is_editing(self) -> bool {
-        matches!(self, ViewMode::Edit | ViewMode::Split)
-    }
-
-    /// The rendered document is shown: its positions, the outline's active
-    /// heading, change marks and jumps mean something.
-    fn shows_preview(self) -> bool {
-        matches!(self, ViewMode::Preview | ViewMode::Split)
-    }
-}
-
-/// The mode a toggle for `mode` (Ctrl+E for Edit, Ctrl+Alt+E for Split, or
-/// their View menu entries) switches to from `current`: `mode`, or back to
-/// Preview when the tab is in it already (devlog 213).
-fn toggled_view_mode(current: ViewMode, mode: ViewMode) -> ViewMode {
-    if current == mode {
-        ViewMode::Preview
-    } else {
-        mode
-    }
-}
-
-/// The gap between Split mode's panes, with the divider in its middle. The
-/// whole gap is the divider's handle (devlog 216).
-const SPLIT_PANE_GAP: f32 = 24.0;
-
-/// The editor's share of Split mode's panes until the divider is dragged,
-/// and after a double-click on it (devlog 216).
-const SPLIT_RATIO_DEFAULT: f32 = 0.5;
-/// The narrowest share either pane keeps: the divider stops there.
-const SPLIT_RATIO_MIN: f32 = 0.2;
-const SPLIT_RATIO_MAX: f32 = 1.0 - SPLIT_RATIO_MIN;
-
-/// `ratio` as an editor share Split mode can draw: within
-/// `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`, the default for no number.
-fn clamped_split_ratio(ratio: f32) -> f32 {
-    if ratio.is_finite() {
-        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
-    } else {
-        SPLIT_RATIO_DEFAULT
-    }
-}
-
-/// The divider position saved in the session, sanitized (devlog 216): none
-/// (state from before it existed) is the default.
-fn restored_split_ratio(ratio: Option<f32>) -> f32 {
-    ratio.map_or(SPLIT_RATIO_DEFAULT, clamped_split_ratio)
-}
-
-/// Split mode's panes in the document area `area` (devlog 213): the editor
-/// on the left with the share `ratio` of the width the gap leaves (clamped,
-/// devlog 216), the preview on the right with the rest, `SPLIT_PANE_GAP`
-/// between.
-fn split_pane_rects(area: egui::Rect, ratio: f32) -> (egui::Rect, egui::Rect) {
-    let room = (area.width() - SPLIT_PANE_GAP).max(0.0);
-    let editor_width = room * clamped_split_ratio(ratio);
-    let editor = egui::Rect::from_min_size(area.min, egui::vec2(editor_width, area.height()));
-    let preview = egui::Rect::from_min_max(
-        egui::pos2(area.right() - (room - editor_width), area.top()),
-        area.max,
-    );
-    (editor, preview)
-}
-
-/// The editor share that puts the middle of the divider at pointer x `x` in
-/// the document area `area` (devlog 216), clamped like any other.
-fn split_ratio_at(area: egui::Rect, x: f32) -> f32 {
-    let room = area.width() - SPLIT_PANE_GAP;
-    if !(room.is_finite() && room > 0.0) {
-        return SPLIT_RATIO_DEFAULT;
-    }
-    clamped_split_ratio((x - area.left() - SPLIT_PANE_GAP / 2.0) / room)
-}
-
-/// The divider between Split mode's panes, in the gap `split_pane_rects`
-/// leaves.
-fn split_divider_rect(editor: egui::Rect, preview: egui::Rect) -> egui::Rect {
-    egui::Rect::from_x_y_ranges(editor.right()..=preview.left(), editor.y_range())
-}
-
-/// What the divider's `response` this frame does to the editor's share
-/// `ratio` of the document area `area` (devlog 216): a drag (and its
-/// release) puts the divider under the pointer, a double-click puts it back
-/// in the middle. Returns whether a drag holds it (or let it go this frame).
-/// The pointer's place, not its motion, sets it, so a pass egui runs again
-/// does the same.
-fn split_divider_input(
-    response: Option<&egui::Response>,
-    area: egui::Rect,
-    ratio: &mut f32,
-) -> bool {
-    let Some(response) = response else {
-        return false;
-    };
-    if response.double_clicked() {
-        *ratio = SPLIT_RATIO_DEFAULT;
-    } else if response.dragged() || response.drag_stopped() {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            *ratio = split_ratio_at(area, pointer.x);
-        }
-    }
-    response.dragged() || response.drag_stopped()
-}
-
-/// The Split pane under the pointer at `pos`, if any.
-fn split_pane_at(editor: egui::Rect, preview: egui::Rect, pos: egui::Pos2) -> Option<SplitPane> {
-    if editor.contains(pos) {
-        Some(SplitPane::Editor)
-    } else if preview.contains(pos) {
-        Some(SplitPane::Preview)
-    } else {
-        None
-    }
 }
 
 /// Whether a click on the hooked link `link` may show another document: not
@@ -4236,96 +4064,6 @@ fn leaves_document(link: &str) -> bool {
         return false;
     }
     !split_wikilink(link).is_some_and(|(note, _)| note.is_empty())
-}
-
-/// One of the two panes of Split mode (devlog 213).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SplitPane {
-    #[default]
-    Editor,
-    Preview,
-}
-
-impl SplitPane {
-    fn other(self) -> Self {
-        match self {
-            SplitPane::Editor => SplitPane::Preview,
-            SplitPane::Preview => SplitPane::Editor,
-        }
-    }
-}
-
-/// Where a pane's top was when the sync last looked (devlog 213).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Synced {
-    /// Not synced yet: the pane's first known top moves the other pane.
-    #[default]
-    Never,
-    /// The sync was moving this pane: its next known top is the sync's own
-    /// doing, not the reader's, and moves nothing.
-    Moving,
-    /// The source byte at the pane's top.
-    At(usize),
-}
-
-/// Split mode's scroll sync (devlog 213): the pane the reader last scrolled
-/// or pointed at leads, and where each pane's top was when the sync last
-/// looked at it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SplitSync {
-    leader: SplitPane,
-    editor: Synced,
-    preview: Synced,
-}
-
-/// The sync rule (devlog 213): the follower moves only when the leader's
-/// top source byte is known and differs from the one last synced (or the
-/// leader was never synced), never for a top the sync itself was moving
-/// the leader to. Returns the pane to move.
-fn split_sync(
-    leader: SplitPane,
-    top_byte: Option<usize>,
-    last_synced: Synced,
-) -> Option<SplitPane> {
-    let top = top_byte?;
-    let moved = match last_synced {
-        Synced::Never => true,
-        Synced::Moving => false,
-        Synced::At(last) => last != top,
-    };
-    moved.then_some(leader.other())
-}
-
-impl SplitSync {
-    /// One frame with the panes' top bytes (`None` while unknown, or while
-    /// a placement moves the pane). Returns the pane to move to the
-    /// leader's text. The follower's top is recorded every frame (`Moving`
-    /// while it moves), so a move the sync made never counts as the
-    /// reader's once that pane leads: the panes never feed back.
-    fn step(&mut self, editor_top: Option<usize>, preview_top: Option<usize>) -> Option<SplitPane> {
-        let (top, follower_top, last, follower) = match self.leader {
-            SplitPane::Editor => (editor_top, preview_top, &mut self.editor, &mut self.preview),
-            SplitPane::Preview => (preview_top, editor_top, &mut self.preview, &mut self.editor),
-        };
-        *follower = follower_top.map_or(Synced::Moving, Synced::At);
-        let moved = split_sync(self.leader, top, *last);
-        if let Some(top) = top {
-            *last = Synced::At(top);
-        }
-        moved
-    }
-
-    /// The preview took a new text, so its layout moved. When the editor
-    /// leads, its text is synced again into the new layout, even unmoved;
-    /// when the preview leads (the pointer went to it while a slow preview
-    /// waited for a pause in typing, devlog 215), its new top is the
-    /// layout's move, not the reader's, and the editor stays.
-    fn preview_relaid_out(&mut self) {
-        match self.leader {
-            SplitPane::Editor => self.editor = Synced::Never,
-            SplitPane::Preview => self.preview = Synced::Moving,
-        }
-    }
 }
 
 /// Per-tab state for a document
@@ -4409,18 +4147,8 @@ struct Tab {
     last_viewport_height: f32,
     content_lines: usize,
     /// Words in `content`, shown in the top bar with a reading time
-    /// (devlog 179): counted by the load's parse, and again in Edit mode
-    /// once typing pauses (devlog 221).
+    /// (devlog 179): counted by the parse of a load or an edit.
     word_count: usize,
-    /// The editor changed `content` since `word_count` was counted.
-    words_dirty: bool,
-    /// When the editor last changed `content` (egui's `input.time`).
-    words_edited_at: f64,
-    /// The editor's text field, once shown.
-    editor_id: Option<egui::Id>,
-    /// What Edit mode's last `count_words` took, in seconds: the pause it
-    /// waits for grows with it (`word_count_pause`).
-    word_count_cost: f64,
     local_links: Vec<String>,
     /// The file each `[[wikilink]]` hook in `local_links` resolved to; a
     /// wikilink that names no file found is missing (devlog 149).
@@ -4454,39 +4182,15 @@ struct Tab {
     /// parsed events and split_points can survive across frames without
     /// re-hashing the entire content.
     content_version: u64,
-    /// Preview, Edit (a TextEdit instead of CommonMarkViewer) or Split (both
-    /// side by side, devlog 213). Read through `is_editing` and
-    /// `shows_preview`.
+    /// Whether clicks change the text (devlog 272).
     view_mode: ViewMode,
-    /// Split mode's scroll sync between the editor and the preview.
-    split_sync: SplitSync,
-    /// When Split mode last parsed the edited text again for the outline,
-    /// the link hooks and the word count (egui's `input.time`).
-    split_parsed_at: f64,
-    /// That parse while it runs on the `split-parse` thread (devlog 227);
-    /// `refresh_split_parse` applies it when it lands.
-    pending_split_parse: Option<Receiver<SplitParse>>,
-    /// How long the last preview pass on a new text took, in seconds: the
-    /// parse and first layout an edit costs the preview (devlog 215).
-    preview_change_cost: f64,
-    /// The text changed since the last preview pass, so the next one is
-    /// timed for `preview_change_cost`. A mode switch re-lays the same
-    /// text out without parsing it again, so it does not count.
-    time_next_pass: bool,
-    /// Split mode, when the preview is slow to take a new text (devlog
-    /// 215): the text it shows, as of the last pause in typing. `None`: it
-    /// shows `content`.
-    split_preview: Option<String>,
-    /// When the editor last changed the text while the preview keeps an
-    /// older one (egui's `input.time`); `None` while it shows the editor's.
-    split_edited_at: Option<f64>,
-
-    /// Split mode's pane widths (editor, preview) in the last frame, so a
-    /// frame that changes them (the divider, the window, a sidebar) keeps
-    /// each pane's text (`keep_split_places`, devlog 216). `None` until
-    /// Split mode draws.
-    split_widths: Option<(f32, f32)>,
-    /// Preview mode's pane width and zoom factor in the last frame it drew,
+    /// The parse of an edited text while it runs on the `edit-parse` thread
+    /// (devlog 227); `poll_edit_parse` applies it when it lands.
+    pending_edit_parse: Option<Receiver<EditParse>>,
+    /// While a block is edited: the text the page shows, from before
+    /// (devlog 241). `None`: it shows `content`.
+    shown_text: Option<String>,
+    /// The page's pane width and zoom factor in the last frame it drew,
     /// so an anchor still landing when either changes goes on under the new
     /// layout (`keep_preview_anchor`, devlog 231).
     preview_geometry: Option<(f32, f32)>,
@@ -4497,37 +4201,10 @@ struct Tab {
     /// "Saved ✓" / "Save failed" flash trigger for the edit toolbar
     /// (true = success, false = failure).
     save_flash: Option<(bool, Instant)>,
-    /// Scroll ratio (0..=1) captured when entering edit mode, applied to the
-    /// editor's ScrollArea on its first frame.
-    pending_edit_scroll: Option<f32>,
-    /// The editor offset computed from `pending_edit_scroll` once the editor's
-    /// content height is known, applied through the ScrollArea's offset
-    /// builder on the following frame (egui 0.37 keeps `State::offset`
-    /// private; the old direct `State` store also took effect one frame later).
-    pending_edit_offset: Option<f32>,
-    /// The editor's focus and selection, kept through a scrollbar press (#258).
-    edit_focus: EditorFocus,
     /// The editor's Markdown keys and `/` menu (devlog 239).
     edit_assist: md_edit::EditorAssist,
     /// The block edited in place in Preview (devlog 241).
     in_place: block_edit::InPlace,
-    /// View-mode content height captured when entering edit mode; converts
-    /// the edit scroll ratio back to an absolute offset when leaving edit.
-    pre_edit_view_content_height: f32,
-    /// Where the editor opens (devlog 175): the source byte of the unit at
-    /// the top of the preview and how far the pane top was below that unit's
-    /// top. Placed on the editor's first frame; the ratio in
-    /// `pending_edit_scroll` is only the fallback when nothing was measured.
-    pending_edit_target: Option<(usize, f32)>,
-    /// The editor's text at the top of its pane, from its last frame: the
-    /// source byte that opens the top row and how far the pane top is below
-    /// that row. Leaving Edit mode anchors the preview there.
-    edit_top: Option<(usize, f32)>,
-    /// The target the editor's last frame placed (`pending_edit_target`
-    /// taken), until a frame shows it at the top: meanwhile `edit_top` was
-    /// read at the offset before the placement, and this is the editor's
-    /// text (devlog 216).
-    edit_placing: Option<(usize, f32)>,
     /// The documents of this tab read from standard input (`md-viewer -`)
     /// or a web address (devlog 212), kept so Back can return to them after
     /// a link was followed: they exist nowhere else. Empty for tabs opened
@@ -4715,34 +4392,7 @@ impl Tab {
     /// passes, so a tab reloaded in the background keeps the mark until the
     /// reader switches to it.
     fn has_unseen_changes(&self) -> bool {
-        !self.change_marks.is_empty() && !self.shown_since_reload && self.shows_preview()
-    }
-
-    /// The editor changed `content` at `now` (egui's `input.time`).
-    fn words_edited(&mut self, now: f64) {
-        self.words_dirty = true;
-        self.words_edited_at = now;
-    }
-
-    /// Count the words again after an edit, once typing has paused for
-    /// `word_count_pause` (devlog 221; `now` is egui's `input.time`).
-    /// Returns how long to wait before an edit that is still uncounted can
-    /// be counted, so the caller can ask for a repaint then.
-    fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
-        // Split mode counts them with its parse of the edited text
-        // (`refresh_split_parse`), which waits for the preview.
-        if !self.words_dirty || self.view_mode == ViewMode::Split {
-            return None;
-        }
-        let wait = word_count_pause(self.word_count_cost) - (now - self.words_edited_at);
-        if wait > 0.0 {
-            return Some(wait);
-        }
-        let start = Instant::now();
-        self.word_count = count_words(&self.content);
-        self.word_count_cost = start.elapsed().as_secs_f64();
-        self.words_dirty = false;
-        None
+        !self.change_marks.is_empty() && !self.shown_since_reload
     }
 
     fn with_content(path: PathBuf, content: String) -> Self {
@@ -4791,10 +4441,6 @@ impl Tab {
             last_viewport_height: 0.0,
             content_lines,
             word_count: stats.words,
-            words_dirty: false,
-            words_edited_at: f64::NEG_INFINITY,
-            editor_id: None,
-            word_count_cost: 0.0,
             local_links,
             wikilink_paths: HashMap::new(),
             wikilinks_resolved_for: None,
@@ -4808,51 +4454,48 @@ impl Tab {
             search_matches: Vec::new(),
             content_version: 1,
             view_mode: ViewMode::Preview,
-            split_sync: SplitSync::default(),
-            split_parsed_at: f64::NEG_INFINITY,
-            pending_split_parse: None,
-            preview_change_cost: 0.0,
-            time_next_pass: true,
-            split_preview: None,
-            split_edited_at: None,
+            pending_edit_parse: None,
+            shown_text: None,
 
-            split_widths: None,
             preview_geometry: None,
             preview_column: None,
             saved_content,
             save_flash: None,
-            pending_edit_scroll: None,
-            pending_edit_offset: None,
-            edit_focus: EditorFocus::default(),
             edit_assist: md_edit::EditorAssist::default(),
             in_place: block_edit::InPlace::default(),
-            pre_edit_view_content_height: 0.0,
-            pending_edit_target: None,
-            edit_top: None,
-            edit_placing: None,
             virtual_docs: Vec::new(),
         }
     }
 
-    /// The editor is shown (Edit or Split mode, devlog 213): the text can be
-    /// changed and saved.
+    /// Clicks change the text (Edit).
     fn is_editing(&self) -> bool {
-        self.view_mode.is_editing()
+        self.view_mode == ViewMode::Edit
     }
 
-    /// The rendered document is shown (Preview or Split mode).
-    fn shows_preview(&self) -> bool {
-        self.view_mode.shows_preview()
+    /// Switch editing on or off (devlog 272). The page stays as it is, where
+    /// it is. Standard input and web documents have no file to write to.
+    fn set_view_mode(&mut self, to: ViewMode) {
+        if to == self.view_mode || (to == ViewMode::Edit && self.is_virtual()) {
+            return;
+        }
+        self.close_block();
+        self.view_mode = to;
+        if self.is_editing() && self.content.trim().is_empty() {
+            // Nothing to click: type at once.
+            self.open_block(
+                0,
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start,
+            );
+        }
     }
 
-    /// Switch between the rendered view and the editor, as Ctrl+E does from
-    /// Preview or Edit mode.
-    #[cfg(test)]
-    fn set_edit_mode(&mut self, to_edit: bool) {
-        self.set_view_mode(if to_edit {
-            ViewMode::Edit
-        } else {
+    /// Ctrl+E.
+    fn toggle_editing(&mut self) {
+        self.set_view_mode(if self.is_editing() {
             ViewMode::Preview
+        } else {
+            ViewMode::Edit
         });
     }
 
@@ -4866,226 +4509,17 @@ impl Tab {
             .map(|unit| (unit.source.start, self.scroll_offset - unit.top))
     }
 
-    /// Where the editor shows the preview's `top`. The document's start is the
-    /// text's: front matter's unit begins after its `---`, which would leave
-    /// that line above the pane.
-    fn editor_place(&self, top: (usize, f32)) -> (usize, f32) {
-        if self.scroll_offset <= 0.0 {
-            (0, -DOCUMENT_TOP_PADDING)
-        } else {
-            top
-        }
-    }
-
-    /// Switch to Preview, Edit or Split mode (DSH-better-sidebar-style mode
-    /// toggle), keeping the text at the top of the pane. Standard input and
-    /// web documents have no file to edit and save, so they stay in Preview.
-    fn set_view_mode(&mut self, to: ViewMode) {
-        let from = self.view_mode;
-        if from == to || (to.is_editing() && self.is_virtual()) {
-            return;
-        }
-        self.close_block();
-        self.reload_anchor = None;
-        self.change_marks.clear();
-        self.changed_headers.clear();
-        self.pending_change_jump = None;
-        self.change_cursor = None;
-        self.cache.clear_change_marks();
-        // Across the mode switch the text at the top of the pane stays there
-        // (devlog 175): the preview's top unit opens the editor, the editor's
-        // top row anchors the preview. A ratio of the scroll range is only the
-        // fallback: images, diagrams and formulas are one source line tall
-        // and many rows on screen, so a ratio lands far from the text.
-        let ratio = self.scroll_offset / self.last_content_height.max(1.0);
-        if !from.is_editing() {
-            // Preview -> Edit or Split: the editor opens at the preview's
-            // top unit.
-            self.pending_edit_target = self.preview_top().map(|top| self.editor_place(top));
-            self.pending_edit_scroll = self.pending_edit_target.is_none().then_some(ratio);
-            self.pre_edit_view_content_height = self.last_content_height;
-            self.edit_top = None;
-        } else if to.is_editing() {
-            // Edit <-> Split: the editor moves to another pane, whose scroll
-            // state is its own, and opens at the text it showed (devlog 213).
-            self.pending_edit_target = self.edit_top;
-            self.pending_edit_scroll = None;
-        } else if let Some((source, delta)) = self.edit_top.take() {
-            self.pending_scroll_offset = None;
-            self.reload_anchor = Some(ReloadAnchor {
-                anchor: ScrollAnchor::Source { source, delta },
-                base: None,
-            });
-        } else if from == ViewMode::Split {
-            // Split -> Preview with nothing measured in the editor: the
-            // preview's own offset, at the wider width.
-            self.pending_scroll_offset = Some(self.scroll_offset);
-        } else {
-            // Leaving edit: first-frame estimate for the view; the
-            // renderer's own correctives refine it after.
-            self.pending_scroll_offset = Some(ratio * self.pre_edit_view_content_height.max(1.0));
-        }
-        if to == ViewMode::Split {
-            // The editor leads at first: the preview follows the text it
-            // opens at (devlog 213).
-            self.split_sync = SplitSync::default();
-            self.split_parsed_at = f64::NEG_INFINITY;
-            // The panes' first widths are no resize (devlog 216).
-            self.split_widths = None;
-        }
-        // A document whose preview is slow to take a new text keeps the
-        // one it shows while the reader types (devlog 215); other modes
-        // show `content` itself.
-        self.split_edited_at = None;
-        self.split_preview =
-            (to == ViewMode::Split && self.split_preview_slow()).then(|| self.content.clone());
-        self.view_mode = to;
-        // The preview keeps its measured layout (devlog 230): a mode whose
-        // column has the same width shows it at once (an edit keeps what is
-        // before it, devlog 228), and a switch to another width keeps it
-        // aside for the way back. The anchor set above starts afresh.
-        self.cache.reset_scroll_anchor(self.id);
-        self.cache.park_layout_on_resize(self.id);
-        self.content_version = self.content_version.wrapping_add(1);
-    }
-
-    /// Split mode, after both panes' passes (devlog 213): move the pane
-    /// that follows to the leader's text when the leader's top changed.
-    /// `editor_settled` is false while the editor waits for a placement, so
-    /// its top is not the reader's yet. Returns whether a pane was moved.
-    fn sync_split_panes(&mut self, editor_settled: bool) -> bool {
-        // While the preview keeps an older text (devlog 215) its bytes are
-        // not the editor's: the panes sync again once it takes the text.
-        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
-            return false;
-        }
-        let editor = self.edit_top.filter(|_| editor_settled);
-        // A preview the sync is moving (its anchor measured toward, or a
-        // move waiting for the next pass) has no top of the reader's yet.
-        let preview_moving = self.cache.scroll_anchor_moving(self.id)
-            || self.cache.scroll_anchor_status(self.id) == Some(ScrollAnchorStatus::Measuring);
-        let preview = self.preview_top().filter(|_| !preview_moving);
-        match self.split_sync.step(
-            editor.map(|(source, _)| source),
-            preview.map(|(source, _)| source),
-        ) {
-            Some(SplitPane::Preview) => {
-                let (source, delta) = editor.expect("the editor led with a top");
-                self.pending_scroll_offset = None;
-                self.reload_anchor = Some(ReloadAnchor {
-                    anchor: ScrollAnchor::Source { source, delta },
-                    base: None,
-                });
-                true
-            }
-            Some(SplitPane::Editor) => {
-                self.pending_edit_target = preview.map(|top| self.editor_place(top));
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Split mode: the editor changed the text (devlog 213). The preview
-    /// parses it again (`content_version`), and the editor leads: its text
-    /// is synced to the preview again, whose layout changed. The find
-    /// bar's byte ranges belong to the older text until the next parse.
-    /// A preview slow to take a new text keeps the one it shows until
-    /// typing pauses (devlog 215, `refresh_split_parse`); `now` is egui's
-    /// `input.time`.
-    fn split_edited(&mut self, now: f64) {
-        self.split_sync.leader = SplitPane::Editor;
-        if self.split_preview.is_some() {
-            self.split_edited_at = Some(now);
-            return;
-        }
-        self.preview_takes_content();
-    }
-
     /// The preview parses `content` again: its version moves on, the find
-    /// bar's byte ranges belong to the older text, and the leader's text is
-    /// synced again into the new layout.
+    /// bar's byte ranges belong to the older text and go.
     fn preview_takes_content(&mut self) {
         self.content_version = self.content_version.wrapping_add(1);
-        self.time_next_pass = true;
         self.search_matches.clear();
-        self.split_sync.preview_relaid_out();
     }
 
-    /// Whether the last preview pass on a new text was too slow to follow
-    /// each keystroke in Split mode (devlog 215).
-    fn split_preview_slow(&self) -> bool {
-        self.preview_change_cost > SPLIT_LIVE_BUDGET
-    }
-
-    /// The text the preview shows: `content`, or in Split mode on a
-    /// document slow to lay out, the text as of the last pause in typing
-    /// (devlog 215). The find bar's byte ranges are this text's.
+    /// The text the page shows: `content`, or while a block is edited the
+    /// text from before. The find bar's byte ranges are this text's.
     fn preview_text(&self) -> &str {
-        self.split_preview.as_deref().unwrap_or(&self.content)
-    }
-
-    /// After a preview pass that took `seconds` (devlog 215). The first
-    /// pass on a new text gives what an edit costs the preview: in Split
-    /// mode a slow one makes the preview keep its text while the reader
-    /// types, and a fast one lets it follow each keystroke again.
-    fn preview_pass_timed(&mut self, seconds: f64) {
-        if !std::mem::take(&mut self.time_next_pass) {
-            return;
-        }
-        self.preview_change_cost = seconds;
-        // An edit made while the preview keeps an older text waits for its
-        // pause; until then `split_preview` is the text the pass showed.
-        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
-            return;
-        }
-        if !self.split_preview_slow() {
-            self.split_preview = None;
-        } else if self.split_preview.is_none() {
-            self.split_preview = Some(self.content.clone());
-        }
-    }
-
-    /// Split mode, before the panes' passes (devlog 216): a pane now
-    /// `editor_width` / `preview_width` wide that had another width last
-    /// frame (the divider dragged, the window or a sidebar resized) keeps
-    /// the text at its top while its text wraps anew. The editor is placed
-    /// again at its text: the target being placed, else its top. The preview
-    /// keeps its anchor, else anchors its top unit. The viewer releases an
-    /// anchor set under another width, so its anchor state is reset and the
-    /// anchor is a fresh one under the new width; the viewer forgets the
-    /// layout of another width itself, and keeps the one kept aside for
-    /// Preview (devlog 230). The lead stays: each pane
-    /// keeps its own text, and the sync goes on from there. Returns whether
-    /// a width changed.
-    fn keep_split_places(&mut self, editor_width: f32, preview_width: f32) -> bool {
-        let Some((last_editor, last_preview)) =
-            self.split_widths.replace((editor_width, preview_width))
-        else {
-            return false;
-        };
-        if editor_width != last_editor {
-            // `edit_top` is the reader's only once no offset waits.
-            let top = self.edit_top.filter(|_| self.pending_edit_offset.is_none());
-            if let Some(place) = self.pending_edit_target.or(self.edit_placing).or(top) {
-                self.pending_edit_target = Some(place);
-            }
-        }
-        if preview_width != last_preview {
-            let anchor = self.reload_anchor.take().or_else(|| {
-                // At the very top the top stays without one.
-                let (source, delta) = self.preview_top().filter(|_| self.scroll_offset >= 0.5)?;
-                Some(ReloadAnchor {
-                    anchor: ScrollAnchor::Source { source, delta },
-                    base: None,
-                })
-            });
-            if anchor.is_some() {
-                self.reload_anchor = anchor;
-                self.cache.reset_scroll_anchor(self.id);
-            }
-        }
-        (editor_width, preview_width) != (last_editor, last_preview)
+        self.shown_text.as_deref().unwrap_or(&self.content)
     }
 
     /// Preview mode, before the preview's pass (devlog 231): an anchor the
@@ -5096,8 +4530,8 @@ impl Tab {
     /// measured the new layout down to the old offset at once, which lands
     /// on other text: a zoom keeps End's anchor, so zooming while End is
     /// followed froze the window and left the end. So the viewer's anchor
-    /// state is reset, and the anchor is a fresh one under the new layout,
-    /// as in Split (`keep_split_places`). Returns whether either changed.
+    /// state is reset, and the anchor is a fresh one under the new layout.
+    /// Returns whether either changed.
     fn keep_preview_anchor(&mut self, width: f32, zoom: f32) -> bool {
         let changed = self
             .preview_geometry
@@ -5160,7 +4594,7 @@ impl Tab {
     /// `y` below the pane's top or up to `around` from it.
     fn wide_at(&self, y: f32, around: f32) -> f32 {
         // With notes on the right it only reaches past the text there.
-        if self.wide[0] == 0.0 || self.view_mode != ViewMode::Preview {
+        if self.wide[0] == 0.0 {
             return 0.0;
         }
         let y = y + self.scroll_offset;
@@ -5195,113 +4629,38 @@ impl Tab {
         self.cache.park_layout_on_resize(self.id);
     }
 
-    /// Whether a scroll or a jump waits for the preview: an offset (a key,
-    /// a find-bar step), or a heading, find-bar or change jump.
-    fn preview_scroll_requested(&self) -> bool {
-        self.pending_scroll_offset.is_some()
-            || self.pending_header_jump.is_some()
-            || self.pending_search_jump.is_some()
-            || self.pending_change_jump.is_some()
-    }
-
-    /// Split mode (devlog 213): parse the edited text again for the
-    /// outline, the link hooks, the hidden `<details>` spans and the word
-    /// count, at most every `WORD_RECOUNT_INTERVAL` seconds (`now` is
-    /// egui's `input.time`), so the outline and links follow the preview.
-    /// A preview slow to take a new text (devlog 215) takes the editor's
-    /// once typing has paused for `split_pause`, and this parse with it,
-    /// so the outline's offsets and the find bar's matches stay the
-    /// preview's.
-    /// The parse runs on a `split-parse` thread (devlog 227), which asks
-    /// `ctx` for a repaint when it is done, and applies on the call after.
-    /// Returns `Ok(true)` when a parse applied, `Err(wait)` while an edit
-    /// waits.
-    fn refresh_split_parse(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
-        // A parse that landed applies in any mode: it is the outline and
-        // the word count of the text the editor had.
-        let landed = self.poll_split_parse();
-        match self.start_split_parse_when_due(ctx, now) {
-            Ok(applied) => Ok(landed || applied),
-            Err(wait) if landed => {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-                Ok(true)
-            }
-            Err(wait) => Err(wait),
-        }
-    }
-
-    /// `refresh_split_parse`'s timing: start a parse of the edited text once
-    /// typing paused (a slow preview) or the interval passed (a live one).
-    /// Returns `Ok(true)` when the parse ran here instead, as the thread
-    /// could not start.
-    fn start_split_parse_when_due(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
-        if self.view_mode != ViewMode::Split
-            || (!self.outline_stale && self.split_edited_at.is_none())
-        {
-            return Ok(false);
-        }
-        if let Some(edited) = self.split_edited_at {
-            let wait = split_pause(self.preview_change_cost) - (now - edited);
-            if wait > 0.0 {
-                return Err(wait);
-            }
-            self.split_edited_at = None;
-            if let Some(text) = self.split_preview.as_mut() {
-                text.clone_from(&self.content);
-            }
-            self.preview_takes_content();
-            // The preview shows this text now, and the find bar's matches
-            // need its `<details>` spans: a parse of an older text still
-            // running gives way to this one.
-            self.pending_split_parse = None;
-        } else {
-            // A live preview's next parse waits for the one running, so a
-            // text that takes longer than the interval to parse still gets
-            // its outline.
-            if self.pending_split_parse.is_some() {
-                return Ok(false);
-            }
-            let since = now - self.split_parsed_at;
-            if since < WORD_RECOUNT_INTERVAL {
-                return Err(WORD_RECOUNT_INTERVAL - since);
-            }
-        }
-        self.split_parsed_at = now;
-        Ok(self.start_split_parse(ctx))
-    }
-
-    /// Parse a copy of the text on a `split-parse` thread, which asks `ctx`
+    /// Parse a copy of the text on a `edit-parse` thread, which asks `ctx`
     /// for a repaint once it sent its result. Returns `true` when the
     /// thread could not start and the text was parsed and applied here.
-    fn start_split_parse(&mut self, ctx: &egui::Context) -> bool {
+    fn start_edit_parse(&mut self, ctx: &egui::Context) -> bool {
         let text = self.content.clone();
         let path = self.path.clone();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
-            .name("split-parse".to_owned())
+            .name("edit-parse".to_owned())
             .spawn(move || {
-                let _ = tx.send(SplitParse::of(text, &path));
+                let _ = tx.send(EditParse::of(text, &path));
                 ctx.request_repaint();
             });
         match spawned {
             Ok(_) => {
-                self.pending_split_parse = Some(rx);
+                self.pending_edit_parse = Some(rx);
                 false
             }
             Err(error) => {
-                log::error!("Unable to start the split parse: {error}");
-                self.pending_split_parse = None;
-                self.apply_split_parse(SplitParse::of(self.content.clone(), &self.path));
+                log::error!("Unable to start the edit parse: {error}");
+                self.pending_edit_parse = None;
+                self.apply_edit_parse(EditParse::of(self.content.clone(), &self.path));
                 true
             }
         }
     }
 
-    /// Apply the parse the `split-parse` thread finished, if it did.
+    /// Apply the parse the `edit-parse` thread finished, if it did.
     /// Returns whether one applied.
-    fn poll_split_parse(&mut self) -> bool {
-        let Some(receiver) = &self.pending_split_parse else {
+    fn poll_edit_parse(&mut self) -> bool {
+        let Some(receiver) = &self.pending_edit_parse else {
             return false;
         };
         let parsed = match receiver.try_recv() {
@@ -5310,33 +4669,33 @@ impl Tab {
             // The thread died: the outline stays stale, and the next
             // refresh parses again.
             Err(TryRecvError::Disconnected) => {
-                self.pending_split_parse = None;
+                self.pending_edit_parse = None;
                 return false;
             }
         };
-        self.pending_split_parse = None;
-        self.apply_split_parse(parsed);
+        self.pending_edit_parse = None;
+        self.apply_edit_parse(parsed);
         true
     }
 
     /// Wait for the running parse and apply it: the tests' way to see the
     /// thread's result.
     #[cfg(test)]
-    fn wait_split_parse(&mut self) -> bool {
-        let Some(receiver) = self.pending_split_parse.take() else {
+    fn wait_edit_parse(&mut self) -> bool {
+        let Some(receiver) = self.pending_edit_parse.take() else {
             return false;
         };
         let parsed = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the split parse lands");
-        self.apply_split_parse(parsed);
+            .expect("the edit parse lands");
+        self.apply_edit_parse(parsed);
         true
     }
 
     /// Take a parse of the edited text: the outline, title, hidden spans,
     /// word count and line count it gives, and a hook for each new link.
-    fn apply_split_parse(&mut self, parsed: SplitParse) {
-        let SplitParse {
+    fn apply_edit_parse(&mut self, parsed: EditParse) {
+        let EditParse {
             text,
             headers,
             local_links,
@@ -5360,7 +4719,6 @@ impl Tab {
         self.outline_stale = stale;
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
-        self.words_dirty = stale;
         self.content_lines = lines;
         let hooked: HashSet<&String> = self.local_links.iter().collect();
         let added: Vec<&String> = local_links
@@ -5376,39 +4734,6 @@ impl Tab {
             self.cache.add_link_hook(link);
         }
         self.local_links = local_links;
-    }
-
-    /// After an editor frame whose text laid out as `galley`, its top
-    /// `galley_top` into the scrolled content, scrolled to `offset`
-    /// (devlog 175): place a pending target, the text the preview showed, at
-    /// the top of the pane, and record the text at the top for leaving Edit
-    /// mode. Returns whether a placement waits for the next frame.
-    fn editor_frame(&mut self, galley: &egui::Galley, galley_top: f32, offset: f32) -> bool {
-        self.edit_placing = self.pending_edit_target.take();
-        let placed = self.edit_placing.map(|(source, delta)| {
-            let index = byte_to_char_index(&self.content, source);
-            let row_top = galley
-                .pos_from_cursor(egui::text::CCursor::new(index))
-                .top();
-            self.pending_edit_offset = Some((galley_top + row_top + delta).max(0.0));
-        });
-        let pane_top = offset - galley_top;
-        let top = galley_row_start_at(galley, pane_top);
-        let byte = char_index_to_byte(&self.content, top);
-        // A blank line at the top belongs to the block above it in the
-        // preview: anchor the text after it, starting below the pane top.
-        let text = self.content[byte..]
-            .find(|c: char| !c.is_whitespace())
-            .map_or(byte, |skip| byte + skip);
-        let row_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &self.content,
-                text,
-            )))
-            .top();
-        let delta = pane_top - row_top;
-        self.edit_top = Some((text, if text == byte { delta.max(0.0) } else { delta }));
-        placed.is_some()
     }
 
     fn title(&self) -> String {
@@ -5552,12 +4877,8 @@ impl Tab {
     /// Where a step to `zoom` keeps this tab's reader (#375, devlog 191):
     /// the unit at the middle of the pane. An anchor still waiting for an
     /// earlier step keeps its text; none at the very top (the top stays) or
-    /// while the view follows the end, and none in Edit mode, whose editor
-    /// scrolls on its own.
+    /// while the view follows the end.
     fn zoom_anchor(&self, zoom: f32) -> Option<ZoomAnchor> {
-        if !self.shows_preview() {
-            return None;
-        }
         if let Some(waiting) = self.pending_zoom_anchor {
             return Some(ZoomAnchor { zoom, ..waiting });
         }
@@ -5644,9 +4965,6 @@ impl Tab {
         from_base: Option<&TextChange>,
         held: Option<ReloadAnchor>,
     ) -> Option<ReloadAnchor> {
-        if !self.shows_preview() {
-            return None;
-        }
         if let Some(held) = held {
             return Some(match (held.anchor, held.base, from_base) {
                 (ScrollAnchor::Source { .. }, Some(base), Some(from_base)) => {
@@ -5729,15 +5047,15 @@ impl Tab {
     /// Tick or clear the task whose marker starts at `source` (devlog 239).
     /// In Preview with nothing unsaved the file is written at once: there is
     /// no Save to press there. Otherwise it is one more unsaved edit.
-    fn toggle_task(&mut self, source: usize, now: f64) -> Result<(), String> {
-        // Split's preview may still show an older text (devlog 215).
-        if self.split_preview.is_some() && self.preview_text() != self.content {
+    fn toggle_task(&mut self, source: usize) -> Result<(), String> {
+        // Not while a block is edited: the page shows the text from before.
+        if self.shown_text.is_some() && self.preview_text() != self.content {
             return Ok(());
         }
         let Some((marker, text)) = md_edit::toggled_task(&self.content, source) else {
             return Ok(());
         };
-        let write = self.view_mode == ViewMode::Preview && !self.has_unsaved_edits();
+        let write = !self.has_unsaved_edits();
         if write {
             let on_disk = fs::read(&self.path)
                 .map_err(|error| format!("Unable to read {}: {error}", self.path.display()))?;
@@ -5758,28 +5076,21 @@ impl Tab {
             }
             self.save_flash = Some((true, Instant::now()));
         }
-        if self.view_mode == ViewMode::Preview {
-            // Ctrl+Z takes a tick back too.
-            let change = block_edit::Change {
-                start: marker.start,
-                before,
-                after: text.to_owned(),
-            };
-            self.record_step(fits, change);
-        }
+        // Ctrl+Z takes a tick back too.
+        let change = block_edit::Change {
+            start: marker.start,
+            before,
+            after: text.to_owned(),
+        };
+        self.record_step(fits, change);
         // The marker keeps its length, so every offset kept into the text
         // still fits it.
         self.content_version = self.content_version.wrapping_add(1);
-        if self.is_editing() {
-            self.words_edited(now);
-        }
         Ok(())
     }
 
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str, options: SearchOptions) {
-        // The preview's text: in Split mode it may keep an older one while
-        // the reader types (devlog 215).
         self.search_matches =
             find_matches_with(self.preview_text(), query, options, &self.details_hidden);
     }
@@ -5949,17 +5260,13 @@ impl Tab {
         self.content = content;
         self.saved_content = self.content.clone();
         self.forget_in_place();
-        // The preview shows the new text, and its first pass tells whether
-        // Split mode can follow each keystroke on it (devlog 215).
-        self.split_preview = None;
-        self.split_edited_at = None;
-        self.time_next_pass = true;
+        self.shown_text = None;
         self.path = path;
         self.id = egui::Id::unique(&self.path);
         if reset_scroll {
             self.cache = CommonMarkCache::default();
         } else {
-            // A reload keeps the cache, as a Split edit does (devlog 228):
+            // A reload keeps the cache, as an edit does (devlog 228):
             // the preview keeps the layout measured for the text before the
             // first change, and the formulas, diagrams and highlighted code
             // already done. What the pointer was on belongs to the old text.
@@ -5982,14 +5289,13 @@ impl Tab {
         }
         self.base_uri = self.document_base_uri();
 
-        // A Split parse still running read the text this one replaces.
-        self.pending_split_parse = None;
+        // A parse still running after an edit read the text this one replaces.
+        self.pending_edit_parse = None;
         let (parsed, local_links, details_hidden, stats) =
             parse_document_with_stats(&self.content, &self.path);
         let local_links = document_link_hooks(&self.path, local_links);
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
-        self.words_dirty = false;
         self.document_title = parsed.document_title;
         self.outline_headers = parsed.outline_headers;
         self.collapsed_headers.clear();
@@ -5998,7 +5304,7 @@ impl Tab {
         if !reset_scroll {
             // The kept layout laid text that spells a hook out as a link,
             // and text that spells a hook gone as prose. The cache's own
-            // hooks: a Split parse only ever adds them.
+            // hooks: an edit's parse only ever adds them.
             let old: HashSet<&String> = self.cache.link_hooks().keys().collect();
             let new: HashSet<&String> = local_links.iter().collect();
             let changed: Vec<String> = old
@@ -6064,7 +5370,7 @@ impl Tab {
     /// 169), from the unit on the reading line. Returns whether there was
     /// one to go to.
     fn jump_to_change(&mut self, forward: bool) -> bool {
-        if !self.shows_preview() || self.change_marks.is_empty() {
+        if self.change_marks.is_empty() {
             return false;
         }
         let targets: Vec<usize> = self
@@ -6103,9 +5409,6 @@ impl Tab {
     /// change jump does (a footnote click, devlog 177). Unlike F7 it leaves
     /// the change cursor alone.
     fn jump_to_source(&mut self, target: usize) {
-        if !self.shows_preview() {
-            return;
-        }
         self.pending_change_jump = Some(target);
         self.change_jump_reveal = None;
         self.pending_header_jump = None;
@@ -6127,9 +5430,6 @@ impl Tab {
     /// Which of the marked changes the reader is on, counted from 0: the one
     /// last jumped to, while it is on screen (devlog 171).
     fn current_change(&self) -> Option<usize> {
-        if !self.shows_preview() {
-            return None;
-        }
         let cursor = self.change_cursor_on_screen()?;
         self.change_marks
             .iter()
@@ -6178,9 +5478,6 @@ impl Tab {
     /// Unfold All at the text in the middle of the pane, as a zoom step
     /// keeps it. Nothing moves at the top of the document.
     fn fold_all(&mut self, open: bool) {
-        if !self.shows_preview() {
-            return;
-        }
         self.cache.queue_fold_all(open);
         if self.scroll_offset < 0.5 {
             return;
@@ -6234,9 +5531,6 @@ impl Tab {
     /// heading from the active one, as an outline click does. Returns
     /// whether it jumped.
     fn jump_to_adjacent_header(&mut self, forward: bool) -> bool {
-        if !self.shows_preview() {
-            return false;
-        }
         let active = self
             .active_header
             .filter(|&index| index < self.outline_headers.len());
@@ -6393,10 +5687,10 @@ impl Tab {
     }
 
     /// Where the reader is (devlog 192): the unit at the top of the pane and
-    /// how far the pane's top is below it, as entering Edit mode takes it.
-    /// `None` at the top, in Edit mode, or before anything is measured.
+    /// how far the pane's top is below it. `None` at the top, or before
+    /// anything is measured.
     fn reading_place(&self) -> Option<ReadingPlace> {
-        if !self.shows_preview() || self.scroll_offset < 0.5 {
+        if self.scroll_offset < 0.5 {
             return None;
         }
         self.cache
@@ -7012,10 +6306,10 @@ struct DocumentStats {
     words: usize,
 }
 
-/// Split mode's parse of the edited text (devlog 227): what
+/// The parse of an edited text (devlog 227): what
 /// `parse_document_with_stats` gives for `text`, and its line count, read
-/// on the `split-parse` thread.
-struct SplitParse {
+/// on the `edit-parse` thread.
+struct EditParse {
     /// The text parsed. The outline's offsets are the current text's only
     /// while `content` still equals it.
     text: String,
@@ -7026,7 +6320,7 @@ struct SplitParse {
     lines: usize,
 }
 
-impl SplitParse {
+impl EditParse {
     fn of(text: String, path: &Path) -> Self {
         let (headers, local_links, details_hidden, stats) = parse_document_with_stats(&text, path);
         let lines = text.lines().count();
@@ -7043,32 +6337,6 @@ impl SplitParse {
 
 /// Words a minute the reading time assumes.
 const READING_WORDS_PER_MINUTE: usize = 230;
-
-/// How often Split mode parses the edited text again for the outline,
-/// the links and the word count while the reader types (devlog 213).
-const WORD_RECOUNT_INTERVAL: f64 = 0.3;
-
-/// How long typing must pause before Edit mode counts the words again
-/// (devlog 221): ten times what the last count took, within these bounds.
-/// A count costs about 16 ms a megabyte, so a long document waits for a
-/// break in the typing rather than the gap between two keys, and its
-/// count never stalls the keys typed after it; a short one is counted
-/// almost at once.
-fn word_count_pause(cost: f64) -> f64 {
-    (10.0 * cost).clamp(0.15, 1.0)
-}
-
-/// Split mode (devlog 215): when the preview's pass on a new text takes
-/// longer than this (seconds), the preview keeps the text it shows while
-/// the reader types and takes the edited one once typing pauses.
-const SPLIT_LIVE_BUDGET: f64 = 0.032;
-
-/// How long typing must pause before a preview slow to take a new text
-/// takes it (devlog 215): twice what that costs, so a slow typist's gaps
-/// between keys do not set it off each time, within these bounds.
-fn split_pause(cost: f64) -> f64 {
-    (2.0 * cost).clamp(0.15, 1.0)
-}
 
 /// Counts the words a reader reads: the text of prose, headings, lists,
 /// tables and inline code. Code blocks, HTML, front matter, math and image
@@ -7153,17 +6421,6 @@ fn is_ideographic_word(c: char) -> bool {
         | 0xFF66..=0xFF9F     // half-width Katakana
         | 0x20000..=0x2FA1F   // CJK extensions B.. and compatibility supplement
     )
-}
-
-/// The words of `content` alone, for Edit mode, where nothing else needs a
-/// parse.
-fn count_words(content: &str) -> usize {
-    let mut words = WordCounter::default();
-    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
-    for (event, _) in read.events() {
-        words.event(&event);
-    }
-    words.finish()
 }
 
 /// Whole minutes to read `words`, rounded up.
@@ -8650,9 +7907,6 @@ struct MarkdownApp {
     show_tab_bar: bool,
     /// Number the lines of code blocks (Settings → Code, devlog 189).
     code_line_numbers: bool,
-    /// A click on a block in Preview opens it for editing in place (devlog
-    /// 241).
-    click_to_edit: bool,
     /// The code colour themes and the ones to choose from (devlog 197).
     code_themes: code_theme::CodeThemes,
     page_width: PageWidth,
@@ -8740,7 +7994,7 @@ struct MarkdownApp {
     /// 0.33's `Context::available_rect()` returned it after the panels were
     /// laid out, and egui 0.37 removed that method.
     document_rect: egui::Rect,
-    /// The document's text this frame, `None` in Split mode and without one.
+    /// The document's text this frame, `None` without one.
     text_column: Option<TextColumn>,
     /// The sheet's right edge, in a look that has one.
     sheet_right: Option<f32>,
@@ -8768,10 +8022,6 @@ struct MarkdownApp {
     show_explorer: bool,
     explorer_width: f32,
     outline_width: f32,
-    /// Split mode's divider (devlog 216): the editor's share of the width
-    /// the panes share, `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`; the same for
-    /// every tab.
-    split_ratio: f32,
     /// The highlighted outline row last scrolled into view, as (tab id,
     /// heading index): the outline follows the active heading only when it
     /// changes, so it can still be scrolled by hand (devlog 145).
@@ -8997,7 +8247,6 @@ impl MarkdownApp {
         let explorer_width =
             restored_sidebar_width(persisted.explorer_width, EXPLORER_DEFAULT_WIDTH);
         let outline_width = restored_sidebar_width(persisted.outline_width, OUTLINE_DEFAULT_WIDTH);
-        let split_ratio = restored_split_ratio(persisted.split_ratio);
 
         // Determine initial tabs
         let mut startup_error = None;
@@ -9119,7 +8368,6 @@ impl MarkdownApp {
             sidebar_asked: false,
             show_tab_bar,
             code_line_numbers,
-            click_to_edit: persisted.click_to_edit.unwrap_or(true),
             code_themes,
             page_width,
             reading: false,
@@ -9186,7 +8434,6 @@ impl MarkdownApp {
             show_explorer,
             explorer_width,
             outline_width,
-            split_ratio,
             outline_revealed: None,
             outline_toggled: false,
             outline_hold: None,
@@ -9536,7 +8783,7 @@ impl MarkdownApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        if tab.is_virtual() || !tab.shows_preview() {
+        if tab.is_virtual() {
             return;
         }
         let source = tab.reading_place().map_or(0, |place| place.source);
@@ -10146,6 +9393,7 @@ impl MarkdownApp {
                     || tab.preview_top().map_or(0, |(source, _)| source),
                     |unit| unit.source.start,
                 );
+            tab.set_view_mode(ViewMode::Edit);
             tab.open_block(
                 top,
                 egui_commonmark_extended::BlockPick::At,
@@ -10158,10 +9406,9 @@ impl MarkdownApp {
         self.close_tab(self.active_tab);
     }
 
-    /// Ctrl+S: writes the edit buffer of the tab `id` when it has unsaved
-    /// changes, in Preview from an edit in place (devlog 241). The flash label in the
-    /// edit toolbar reports the outcome; that toolbar is drawn before the
-    /// document, so the next frame is asked for.
+    /// Ctrl+S: writes the text of the tab `id` when it has unsaved changes.
+    /// The label beside the mode toggle reports the outcome; it is drawn
+    /// before the document, so the next frame is asked for.
     fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
@@ -10961,7 +10208,7 @@ impl MarkdownApp {
             .map(|tab| tab.path.clone())
     }
 
-    /// The active tab's mode, Preview | Edit | Split, its unsaved-changes dot
+    /// The active tab's mode, Preview | Edit, its unsaved-changes dot
     /// and the save confirmation, for a right-to-left row. Standard input and
     /// web documents are read-only, so they have none.
     fn render_mode_toggle(&mut self, ui: &mut egui::Ui) {
@@ -10985,17 +10232,14 @@ impl MarkdownApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 1.0);
-                    // Added in Split, Edit, Preview order so the
-                    // right-to-left layout renders
-                    // [Preview|Edit|Split] (devlog 213).
+                    // Right to left: [Preview|Edit].
                     for (label, mode, hint) in [
                         (
-                            "Split",
-                            ViewMode::Split,
-                            "Edit beside the preview (Ctrl+Alt+E)",
+                            "Edit",
+                            ViewMode::Edit,
+                            "Click the text to change it (Ctrl+E)",
                         ),
-                        ("Edit", ViewMode::Edit, "Edit the Markdown (Ctrl+E)"),
-                        ("Preview", ViewMode::Preview, "Read the document"),
+                        ("Preview", ViewMode::Preview, "Read only (Ctrl+E)"),
                     ] {
                         let active = tab.view_mode == mode;
                         let text_color = if active {
@@ -11291,21 +10535,8 @@ impl MarkdownApp {
     /// How many sidebars a window `width` points wide has room for. Two
     /// panes need more of it than one.
     fn size_up_window(&mut self, width: f32) {
-        let split = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.view_mode == ViewMode::Split);
-        let both = if split {
-            1200.0
-        } else {
-            BOTH_SIDEBARS_MIN_WIDTH
-        };
-        let any = if split {
-            900.0
-        } else {
-            SIDEBAR_WINDOW_MIN_WIDTH
-        };
-        self.one_sidebar = width < both;
+        let any = SIDEBAR_WINDOW_MIN_WIDTH;
+        self.one_sidebar = width < BOTH_SIDEBARS_MIN_WIDTH;
         self.sidebar_asked &= width < any;
         self.no_sidebar = self.reading || width < any && !self.sidebar_asked;
     }
@@ -11476,11 +10707,7 @@ impl MarkdownApp {
         } else {
             usize::from(self.show_explorer) + usize::from(self.outline_shown())
         };
-        let split = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.view_mode == ViewMode::Split);
-        sidebar_cap_for(ctx.content_rect().width(), shown, split)
+        sidebar_cap(ctx.content_rect().width(), shown)
     }
 
     /// Render the outline sidebar (right panel)
@@ -11686,11 +10913,9 @@ impl MarkdownApp {
                 let row_height = explorer_row_height(ui);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 // The row of the active heading, or of the collapsed ancestor
-                // hiding it (devlog 145). Positions belong to the preview, so
-                // Edit mode highlights nothing.
+                // hiding it (devlog 145).
                 let active_row = tab
                     .active_header
-                    .filter(|_| tab.shows_preview())
                     .and_then(|index| outline_row_of(&visible_indices, index));
                 let active_index = active_row.map(|row| visible_indices[row]);
                 // Headings whose text the last reload changed (devlog 169),
@@ -12256,11 +11481,7 @@ impl MarkdownApp {
         let mut always_load_remote = false;
         let active_idx = self.search.active_match_index;
 
-        if !self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.view_mode.is_editing() || tab.edits_block())
-        {
+        if !self.tabs.get(self.active_tab).is_some_and(Tab::edits_block) {
             self.editor_text = edit_text::EditorText::default();
         }
 
@@ -12296,21 +11517,13 @@ impl MarkdownApp {
         // 194): the renderer shows it after egui's tooltip delay.
         tab.cache.set_link_preview(self.link_preview.shown());
 
-        // Split mode (devlog 213): the outline, link hooks and word count
-        // follow the edited text, parsed again at most every 0.3 s on a
-        // `split-parse` thread (devlog 227), and so do the find bar's
-        // matches once that parse lands.
+        // What an edit changed for the outline, the links and the word count
+        // (devlog 227), and for the find bar's matches with it.
         let mut active_idx = active_idx;
-        match tab.refresh_split_parse(ui.ctx(), ui.input(|i| i.time)) {
-            Ok(true) if search_is_open => {
-                tab.rebuild_search(&self.search.query, self.search.options());
-                active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
-                self.search.active_match_index = active_idx;
-            }
-            Ok(_) => {}
-            Err(wait) => ui
-                .ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(wait)),
+        if tab.poll_edit_parse() && search_is_open {
+            tab.rebuild_search(&self.search.query, self.search.options());
+            active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
+            self.search.active_match_index = active_idx;
         }
 
         // Push current search match ranges into the cache so the renderer can paint highlights
@@ -12372,12 +11585,8 @@ impl MarkdownApp {
         let roomy = ui.available_width() >= 700.0;
         // The scrollbar needs less than the text's margin. The same at both
         // sides puts the text in the middle, where its margin is kept anyway.
-        let preview_notes = self
-            .footnotes
-            .beside
-            .filter(|_| tab.view_mode == ViewMode::Preview)
-            .map_or(0.0, side_notes::Beside::taken);
-        let page_width = self.page_width.in_pane(tab.view_mode == ViewMode::Split);
+        let preview_notes = self.footnotes.beside.map_or(0.0, side_notes::Beside::taken);
+        let page_width = self.page_width;
         let centred = page_width.column().is_some_and(|column| {
             let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
             column as f32 + margins + preview_notes <= ui.available_width()
@@ -12408,10 +11617,7 @@ impl MarkdownApp {
                 // reaches over them: at the top they cannot be scrolled away.
                 if self.search.is_open
                     && (self.sheet_right.is_some()
-                        || find_bar_covers_text(
-                            ui.available_width(),
-                            self.page_width.in_pane(tab.view_mode == ViewMode::Split),
-                        ))
+                        || find_bar_covers_text(ui.available_width(), self.page_width))
                 {
                     ui.add_space(FIND_BAR_ROOM);
                 }
@@ -12422,42 +11628,14 @@ impl MarkdownApp {
                 // version through builder methods. The returned ScrollAreaOutput
                 // exposes state.offset and inner_rect for the post-render
                 // selection-preserving wheel hack below.
-                // View mode: CommonMarkViewer
-                // Edit mode: scrollable TextEdit for raw markdown
-                // Split mode: both, the editor left (devlog 213)
-                // (the Preview|Edit|Split toggle lives in the tab bar)
-
-                let mut scroll_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
-                let mode = tab.view_mode;
-                let split = mode == ViewMode::Split;
-                // Split mode's divider (devlog 216). Its response to this
-                // frame's input (egui hit-tests against last frame's
-                // widgets) moves it before the panes are laid out, as egui's
-                // own panels do, so the panes follow the pointer without a
-                // frame's lag.
-                let divider_id = tab.id.with("split-divider");
-                let divider_held = split
-                    && split_divider_input(
-                        ui.ctx().read_response(divider_id).as_ref(),
-                        content_rect,
-                        &mut self.split_ratio,
-                    );
-                let (editor_rect, preview_rect) = split_pane_rects(content_rect, self.split_ratio);
-                if split {
-                    // A pane whose width changed keeps its text.
-                    tab.keep_split_places(editor_rect.width(), preview_rect.width());
-                } else if mode == ViewMode::Preview {
-                    // An anchor the app holds goes on under a new width or
-                    // zoom.
-                    tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
-                }
+                // An anchor the app holds goes on under a new width or zoom.
+                tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
                 // Notes beside the text (devlog 256).
                 let beside = self
                     .footnotes
                     .beside
-                    .filter(|_| mode == ViewMode::Preview)
                     .map(|width| side_notes::Beside::new(content_rect, self.page_width, width));
-                self.text_column = (!split).then(|| {
+                self.text_column = Some({
                     let (side, width) = editor_column(content_rect.width(), self.page_width);
                     let left = content_rect.left() + side;
                     let room = editor_column(content_rect.width(), PageWidth::Full).1;
@@ -12483,499 +11661,211 @@ impl MarkdownApp {
                     .text_column
                     .filter(|_| sheet)
                     .map(|text| text.page(page_area).shrink(SHEET_CORNER));
-                // Split mode: the pane the reader points at or scrolls with
-                // leads the scroll sync (devlog 213). Only input moves the
-                // lead, so a pointer resting on a pane does not take it back
-                // while the other pane is being moved; nor does a pointer
-                // dragging the divider into a pane.
-                if split && !divider_held {
-                    let (pointer, active) = ui.ctx().input(|i| {
-                        (
-                            i.pointer.hover_pos(),
-                            i.pointer.delta() != egui::Vec2::ZERO
-                                || i.smooth_scroll_delta != egui::Vec2::ZERO
-                                || i.pointer.any_pressed(),
-                        )
-                    });
-                    if let Some(pane) = pointer
-                        .filter(|_| active)
-                        .and_then(|pos| split_pane_at(editor_rect, preview_rect, pos))
-                    {
-                        tab.split_sync.leader = pane;
-                    }
+                // Without a panel's edge beside it the bar would stand
+                // alone: it fades while the pointer and the page rest
+                // (devlog 262).
+                let bar_opacity = tab.scroll_bar_shown(ui.ctx());
+                // Heading and find-bar jumps never force a full layout:
+                // the renderer measures toward their target instead
+                // (devlogs 115, 130).
+                // A zoom step's anchor (devlog 191), once the new zoom is
+                // in effect: the pane's height is then the new one, and
+                // a fresh anchor carries the new layout signature.
+                tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
+                let (pending, measure_target) = tab.take_scroll_requests();
+                let default_width = self.page_width.column();
+                let content_width = content_width_limit(self.page_width, content_rect.width());
+                // Line heights follow the emulated viewer (GitHub 1.5/1.45,
+                // VS Code preview 1.6/1.36); the font preset owns the metrics.
+                let (mut preset_line_height, preset_code_line_height) =
+                    self.font_preset.line_heights();
+                let folio = self.look == theme::Look::Folio;
+                if folio {
+                    // A book face wants more room between its lines.
+                    preset_line_height = preset_line_height.max(1.6);
                 }
-                // Whether the editor's top is the reader's: no placement
-                // waits for a later frame.
-                let mut editor_settled = true;
+                // The chosen code colours (devlog 197), or the default
+                // while a custom theme is not read yet.
+                let (code_theme_dark, code_theme_light) = self.code_themes.prepare(&mut tab.cache);
+                // A click edits (devlogs 241, 272).
+                let editing = tab.is_editing();
+                if editing {
+                    tab.watch_presses(ui.ctx());
+                }
+                let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
+                let column = beside.as_ref().map_or_else(
+                    || editor_column(content_rect.width(), self.page_width).1,
+                    |beside| beside.column,
+                );
+                // On an open page, what is wider than the text may use
+                // some of the room beside it (devlog 261).
+                let open = !self.framed_page;
+                let wide = match &beside {
+                    _ if !open => [0.0; 2],
+                    None => [wide_room(content_rect.width(), column); 2],
+                    // The notes make way for it.
+                    Some(beside) => [0.0, beside.past_text()],
+                };
+                let title_scale = if open && column >= CONTENT_OPTIMAL_WIDTH - 72.0 {
+                    tab.title_scale(ui, column)
+                } else {
+                    1.0
+                };
+                tab.keep_side_room(side_room, wide);
+                tab.keep_column(column);
+                let code_theme = if ui.visuals().dark_mode {
+                    &code_theme_dark
+                } else {
+                    &code_theme_light
+                };
+                let code_style = edit_text::CodeStyle {
+                    theme: code_theme.to_string(),
+                    line_height: ui.text_style_height(&egui::TextStyle::Monospace)
+                        * preset_code_line_height,
+                };
+                self.footnotes.mark(tab);
+                let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
+                // While a block is edited, the text from before.
+                let preview_text = tab.shown_text.as_deref().unwrap_or(&tab.content);
+                let so = with_folding(CommonMarkViewer::new(), &tab.path)
+                    .default_implicit_uri_scheme(&tab.base_uri)
+                    .max_image_width(Some(800))
+                    .default_width(default_width)
+                    // Full Width governs the complete document layout. With
+                    // the reading cap active, tables reflow within it; their
+                    // horizontal scroller still handles minimum-width or
+                    // user-resized overflow (#110).
+                    .table_max_width(Some(content_width))
+                    .indentation_spaces(2)
+                    .use_strong_font_family(true)
+                    .use_heading_font_family(true)
+                    .use_emphasis_font_family(system_fonts::has_italics(ui.ctx()))
+                    .table_lines_only(folio)
+                    // Large documents: lay out the first screens in the
+                    // first frame and measure the rest over the next
+                    // frames, instead of all of it before the first
+                    // paint (devlog 103).
+                    .progressive_measure(true)
+                    // Frontmatter is metadata, not prose: show it as a
+                    // key/value table rather than a thematic break plus a
+                    // paragraph of raw `key: value` lines (#117).
+                    .render_frontmatter(true)
+                    // `[[note]]` links between notes (devlog 149).
+                    .wikilinks(true)
+                    .math_scale(self.math_scale)
+                    .load_remote_images(load_remote_images)
+                    .code_line_numbers(self.code_line_numbers)
+                    .clickable_tasks(editing)
+                    .text_clicks(editing)
+                    .block_gap(block_gap)
+                    .top_padding(DOCUMENT_TOP_PADDING)
+                    .side_room(side_room)
+                    .wide(wide[0], wide[1])
+                    .title_scale(title_scale)
+                    .bar_opacity(bar_opacity)
+                    .fade_x(fade_x)
+                    .inline_code_color(self.code_text_color)
+                    .inline_code_scale(if folio { 0.88 } else { 1.0 })
+                    .show_alt_text_on_hover(true)
+                    .syntax_theme_dark(code_theme_dark)
+                    .syntax_theme_light(code_theme_light)
+                    .line_height(preset_line_height)
+                    .code_line_height(preset_code_line_height)
+                    .paragraph_spacing(2.0)
+                    .heading_spacing_above(2.0)
+                    .heading_spacing_below(0.75)
+                    .content_version(tab.content_version)
+                    .pending_scroll_offset(pending)
+                    .measure_to_source(measure_target)
+                    .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: egui::scroll_area::DragScroll::Never,
+                        mouse_wheel: true,
+                    })
+                    .show_scrollable(tab.id, ui, &mut tab.cache, preview_text);
+                if self.footnotes.changed(tab) && self.side_notes {
+                    // Known only now: lay the text out with room for them
+                    // before anything is shown.
+                    ui.ctx().request_discard("footnotes beside the text");
+                }
 
-                if mode.is_editing() {
-                    // Split mode lays the editor out in the left pane.
-                    let mut pane = split.then(|| {
-                        ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt("split-editor")
-                                .max_rect(editor_rect)
-                                .layout(*ui.layout()),
-                        )
-                    });
-                    let ui = match pane.as_mut() {
-                        Some(pane) => pane,
-                        None => &mut *ui,
-                    };
-                    let content_rect = if split { editor_rect } else { content_rect };
-                    // Edit mode: scrollable TextEdit with the raw markdown.
-                    // The TextEdit's own ScrollArea handles the wheel natively;
-                    // scroll_output stays None so the view-mode hacks below skip.
-                    let pending_edit = tab.pending_edit_scroll.take();
-                    let mut edit_area =
-                        egui::ScrollArea::vertical().id_salt(tab.id.with("edit-scroll"));
-                    if let Some(offset) = tab.pending_edit_offset.take() {
-                        edit_area = edit_area.vertical_scroll_offset(offset);
-                    }
-                    let mut assisted = false;
-                    let editor_text = &mut self.editor_text;
-                    let fade = ui.spacing().scroll.fade;
-                    if fade_x.is_some() {
-                        ui.spacing_mut().scroll.fade.strength = 0.0;
-                    }
-                    let edit_out = edit_area
-                        .auto_shrink(false)
-                        .max_width(content_rect.width())
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                // The text's top and column match the
-                                // preview's (devlog 237).
-                                let (side, width) = editor_column(
-                                    content_rect.width(),
-                                    self.page_width.in_pane(split),
-                                );
-                                ui.add_space(DOCUMENT_TOP_PADDING);
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.add_space(side);
-                                    // As `TextEdit::id_salt` makes it: the keys
-                                    // are taken before it is shown.
-                                    let id = ui.make_persistent_id(ui.scope_id().with("edit"));
-                                    assisted = tab.edit_assist.before(ui, id, &mut tab.content);
-                                    let code_shape = ui.painter().add(egui::Shape::Noop);
-                                    let mut layouter =
-                                        |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
-                                            editor_text.layout(ui, text.as_str(), width)
-                                        };
-                                    let editor = egui::TextEdit::multiline(&mut tab.content)
-                                        .id(id)
-                                        .layouter(&mut layouter)
-                                        .desired_width(width)
-                                        .desired_rows(24)
-                                        // A click below a short text lands in it.
-                                        .min_size(egui::vec2(
-                                            0.0,
-                                            content_rect.height() - DOCUMENT_TOP_PADDING,
-                                        ))
-                                        .frame(egui::Frame::NONE)
-                                        .show(ui);
-                                    editor
-                                        .response
-                                        .response
-                                        .clone()
-                                        .accessible_name("Markdown text");
-                                    let text = egui::Rect::from_min_size(
-                                        editor.galley_pos,
-                                        egui::vec2(width, editor.galley.size().y),
-                                    );
-                                    ui.painter()
-                                        .set(code_shape, editor_text.code_backgrounds(ui, text));
-                                    editor
-                                })
-                                .inner
-                            })
-                            .inner
-                        });
-                    let editor = &edit_out.inner;
-                    // Where the galley's top sits in the scrolled content.
-                    let galley_top = editor.galley_pos.y - edit_out.inner_rect.top()
-                        + edit_out.state.unclamped_offset().y;
-                    if tab.editor_frame(
-                        &editor.galley,
-                        galley_top,
-                        edit_out.state.unclamped_offset().y,
-                    ) {
-                        editor_settled = false;
-                        ui.ctx().request_repaint();
-                    }
-                    let edit_response = &editor.response.response;
-                    tab.editor_id = Some(edit_response.id);
-                    assisted |= tab.edit_assist.after(
-                        ui,
-                        &md_edit::EditorPass {
-                            id: edit_response.id,
-                            galley: &editor.galley,
-                            galley_pos: editor.galley_pos,
-                        },
-                        &mut tab.content,
-                    );
+                let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
+                tab.record_preview_pass(&so, body_line_height);
+                // The outline was drawn before this pass: show a
+                // new active heading on the next frame.
+                if tab.update_active_header(body_line_height) {
+                    ui.ctx().request_repaint();
+                }
+                if editing {
+                    let pane = so.inner_rect;
+                    let column = self.text_column.map_or(pane.x_range(), |column| column.x);
+                    tab.block_edit_pass(ui, &mut self.editor_text, pane, &code_style, column);
                     #[cfg(feature = "mcp")]
                     for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
                         let name = format!("Insert: {name}");
                         self.mcp_bridge.register_widget(&name, "button", &row, None);
                     }
-                    if assisted || edit_response.changed() {
-                        let now = ui.input(|i| i.time);
-                        tab.outline_stale = true;
-                        tab.words_edited(now);
-                        if split {
-                            tab.split_edited(now);
-                        }
-                    }
-                    // Drag-selecting past the top or bottom edge scrolls the
-                    // text (#258). egui's TextEdit only scrolls to its cursor
-                    // when the selection changes, and a pointer held still
-                    // below the area changes nothing, so the view never moved.
-                    if edit_response.dragged() {
-                        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-                            let area = edit_out.inner_rect;
-                            let speed = edge_autoscroll_speed(pointer.y, area.top(), area.bottom());
-                            if speed != 0.0 {
-                                let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-                                let max_offset = (edit_out.content_size.y - area.height()).max(0.0);
-                                let offset = (edit_out.state.unclamped_offset().y + speed * dt)
-                                    .clamp(0.0, max_offset);
-                                tab.pending_edit_offset = Some(offset);
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    }
-                    if let Some(x) = fade_x {
-                        ui.spacing_mut().scroll.fade = fade;
-                        paint_page_fades(ui, &edit_out, &fade, x);
-                    }
-                    tab.edit_focus.keep_through_scrollbar_press(
-                        ui,
-                        edit_response.id,
-                        edit_out.inner_rect,
-                    );
-                    // In Split mode these are the preview's.
-                    if !split {
-                        tab.scroll_offset = edit_out.state.unclamped_offset().y;
-                        tab.last_viewport_height = edit_out.inner_rect.height();
-                        tab.last_content_height = edit_out.content_size.y;
-                    }
-                    if let Some(ratio) = pending_edit {
-                        tab.pending_edit_offset = Some(ratio * edit_out.content_size.y.max(1.0));
-                        ui.ctx().request_repaint();
-                    }
-                    editor_settled &= tab.pending_edit_offset.is_none();
                 }
-                if mode.shows_preview() {
-                    // Split mode lays the preview out in the right pane.
-                    let mut pane = split.then(|| {
-                        ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt("split-preview")
-                                .max_rect(preview_rect)
-                                .layout(*ui.layout()),
-                        )
-                    });
-                    let ui = match pane.as_mut() {
-                        Some(pane) => pane,
-                        None => &mut *ui,
-                    };
-                    let content_rect = if split { preview_rect } else { content_rect };
-                    // Without a panel's edge beside it the bar would stand
-                    // alone: it fades while the pointer and the page rest
-                    // (devlog 262).
-                    let bar_opacity = tab.scroll_bar_shown(ui.ctx());
-                    // A jump or scroll asked of the preview (an outline click,
-                    // the find bar, F7, a key) makes it lead the sync.
-                    if split && tab.preview_scroll_requested() {
-                        tab.split_sync.leader = SplitPane::Preview;
-                    }
-                    // Heading and find-bar jumps never force a full layout:
-                    // the renderer measures toward their target instead
-                    // (devlogs 115, 130).
-                    // A zoom step's anchor (devlog 191), once the new zoom is
-                    // in effect: the pane's height is then the new one, and
-                    // a fresh anchor carries the new layout signature.
-                    tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
-                    let (pending, measure_target) = tab.take_scroll_requests();
-                    let default_width = self.page_width.column();
-                    let content_width = content_width_limit(self.page_width, content_rect.width());
-                    // Line heights follow the emulated viewer (GitHub 1.5/1.45,
-                    // VS Code preview 1.6/1.36); the font preset owns the metrics.
-                    let (mut preset_line_height, preset_code_line_height) =
-                        self.font_preset.line_heights();
-                    let folio = self.look == theme::Look::Folio;
-                    if folio {
-                        // A book face wants more room between its lines.
-                        preset_line_height = preset_line_height.max(1.6);
-                    }
-                    // The chosen code colours (devlog 197), or the default
-                    // while a custom theme is not read yet.
-                    let (code_theme_dark, code_theme_light) =
-                        self.code_themes.prepare(&mut tab.cache);
-                    // A block edited in place leaves a gap (devlog 241).
-                    let in_place = mode == ViewMode::Preview && !tab.is_virtual();
-                    if in_place {
-                        tab.watch_presses(ui.ctx());
-                    }
-                    let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
-                    let column = beside.as_ref().map_or_else(
-                        || editor_column(content_rect.width(), self.page_width).1,
-                        |beside| beside.column,
-                    );
-                    // On an open page, what is wider than the text may use
-                    // some of the room beside it (devlog 261).
-                    let open = mode == ViewMode::Preview && !self.framed_page;
-                    let wide = match &beside {
-                        _ if !open => [0.0; 2],
-                        None => [wide_room(content_rect.width(), column); 2],
-                        // The notes make way for it.
-                        Some(beside) => [0.0, beside.past_text()],
-                    };
-                    let title_scale = if open && column >= CONTENT_OPTIMAL_WIDTH - 72.0 {
-                        tab.title_scale(ui, column)
-                    } else {
-                        1.0
-                    };
-                    if mode == ViewMode::Preview {
-                        tab.keep_side_room(side_room, wide);
-                    }
-                    if mode == ViewMode::Preview {
-                        tab.keep_column(column);
-                    }
-                    let code_theme = if ui.visuals().dark_mode {
-                        &code_theme_dark
-                    } else {
-                        &code_theme_light
-                    };
-                    let code_style = edit_text::CodeStyle {
-                        theme: code_theme.to_string(),
-                        line_height: ui.text_style_height(&egui::TextStyle::Monospace)
-                            * preset_code_line_height,
-                    };
-                    self.footnotes.mark(tab);
-                    let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
-                    // In Split mode on a document slow to lay out, the text
-                    // as of the last pause in typing (devlog 215).
-                    let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
-                    let pass_started = Instant::now();
-                    scroll_output = Some(
-                        with_folding(CommonMarkViewer::new(), &tab.path)
-                            .default_implicit_uri_scheme(&tab.base_uri)
-                            .max_image_width(Some(800))
-                            .default_width(default_width)
-                            // Full Width governs the complete document layout. With
-                            // the reading cap active, tables reflow within it; their
-                            // horizontal scroller still handles minimum-width or
-                            // user-resized overflow (#110).
-                            .table_max_width(Some(content_width))
-                            .indentation_spaces(2)
-                            .use_strong_font_family(true)
-                            .use_heading_font_family(true)
-                            .use_emphasis_font_family(system_fonts::has_italics(ui.ctx()))
-                            .table_lines_only(folio)
-                            // Large documents: lay out the first screens in the
-                            // first frame and measure the rest over the next
-                            // frames, instead of all of it before the first
-                            // paint (devlog 103).
-                            .progressive_measure(true)
-                            // Frontmatter is metadata, not prose: show it as a
-                            // key/value table rather than a thematic break plus a
-                            // paragraph of raw `key: value` lines (#117).
-                            .render_frontmatter(true)
-                            // `[[note]]` links between notes (devlog 149).
-                            .wikilinks(true)
-                            .math_scale(self.math_scale)
-                            .load_remote_images(load_remote_images)
-                            .code_line_numbers(self.code_line_numbers)
-                            // A click changes the text (devlog 239), which
-                            // stdin and web documents have nowhere to keep.
-                            .clickable_tasks(!tab.is_virtual())
-                            .text_clicks(in_place && self.click_to_edit)
-                            .block_gap(block_gap)
-                            .top_padding(DOCUMENT_TOP_PADDING)
-                            .side_room(side_room)
-                            .wide(wide[0], wide[1])
-                            .title_scale(title_scale)
-                            .bar_opacity(bar_opacity)
-                            .fade_x(fade_x)
-                            .inline_code_color(self.code_text_color)
-                            .inline_code_scale(if folio { 0.88 } else { 1.0 })
-                            .show_alt_text_on_hover(true)
-                            .syntax_theme_dark(code_theme_dark)
-                            .syntax_theme_light(code_theme_light)
-                            .line_height(preset_line_height)
-                            .code_line_height(preset_code_line_height)
-                            .paragraph_spacing(2.0)
-                            .heading_spacing_above(2.0)
-                            .heading_spacing_below(0.75)
-                            .content_version(tab.content_version)
-                            .pending_scroll_offset(pending)
-                            .measure_to_source(measure_target)
-                            .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
-                            .scroll_source(egui::scroll_area::ScrollSource {
-                                scroll_bar: true,
-                                drag: egui::scroll_area::DragScroll::Never,
-                                mouse_wheel: true,
-                            })
-                            .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
-                    );
-                    tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
-                    if mode == ViewMode::Preview && self.footnotes.changed(tab) && self.side_notes {
-                        // Known only now: lay the text out with room for them
-                        // before anything is shown.
-                        ui.ctx().request_discard("footnotes beside the text");
-                    }
-
-                    if let Some(so) = scroll_output.as_ref() {
-                        let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
-                        tab.record_preview_pass(so, body_line_height);
-                        // The outline was drawn before this pass: show a
-                        // new active heading on the next frame.
-                        if tab.update_active_header(body_line_height) {
-                            ui.ctx().request_repaint();
-                        }
-                        if in_place {
-                            let pane = so.inner_rect;
-                            tab.block_edit_pass(
-                                ui,
-                                &mut self.editor_text,
-                                pane,
-                                self.click_to_edit,
-                                &code_style,
-                            );
-                            #[cfg(feature = "mcp")]
-                            for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
-                                let name = format!("Insert: {name}");
-                                self.mcp_bridge.register_widget(&name, "button", &row, None);
-                            }
-                        }
-                        if let Some(beside) = &beside {
-                            let height = so.content_size.y;
-                            self.footnotes
-                                .show_beside(ui, tab, so.inner_rect, height, beside);
-                        }
-                    }
+                if let Some(beside) = &beside {
+                    let height = so.content_size.y;
+                    self.footnotes
+                        .show_beside(ui, tab, so.inner_rect, height, beside);
                 }
-                if split {
-                    // The panes were laid out in children: take their room,
-                    // and draw the divider between them. Its handle is the
-                    // gap, on top of the panes (devlog 216).
-                    ui.allocate_rect(content_rect, egui::Sense::hover());
-                    let divider = ui.interact(
-                        split_divider_rect(editor_rect, preview_rect),
-                        divider_id,
-                        egui::Sense::click_and_drag(),
-                    );
-                    divider.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize panes")
-                    });
-                    if divider.has_focus() {
-                        // ← and → move it instead of the focus.
-                        let filter = egui::EventFilter {
-                            horizontal_arrows: true,
-                            ..Default::default()
-                        };
-                        let steps = ui.ctx().input(|i| {
-                            i.num_presses(egui::Key::ArrowRight) as f32
-                                - i.num_presses(egui::Key::ArrowLeft) as f32
-                        });
-                        ui.memory_mut(|m| m.set_focus_lock_filter(divider_id, filter));
-                        if steps != 0.0 {
-                            self.split_ratio = (self.split_ratio + steps * 0.02)
-                                .clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Split: Divider",
-                        "splitter",
-                        &divider,
-                        Some(&format!("{:.2}", self.split_ratio)),
-                    );
-                    let visuals = &ui.visuals().widgets;
-                    let stroke = if divider.dragged() {
-                        visuals.active.fg_stroke
-                    } else if divider.hovered() || divider.has_focus() {
-                        visuals.hovered.fg_stroke
-                    } else {
-                        visuals.noninteractive.bg_stroke
-                    };
-                    if divider.hovered() || divider.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    ui.painter()
-                        .vline(divider.rect.center().x, content_rect.y_range(), stroke);
-                    if tab.sync_split_panes(editor_settled) {
-                        ui.ctx().request_repaint();
-                    }
+                // Pending jump to a change (F7, devlog 169).
+                if tab.settle_change_jump() {
+                    ui.ctx().request_repaint();
                 }
-
                 // Pending find-bar jump: bring the match into view once its
                 // position is recorded. Until then, measure toward it, or move
                 // the view to its measured block so the viewport slice lays
                 // it out (devlog 130). The jump is consumed by its last
                 // scroll, so it never fights the wheel afterwards (#19).
-                // Pending jump to a change (F7, devlog 169).
-                if scroll_output.is_none() {
-                    tab.pending_change_jump = None;
-                } else if tab.settle_change_jump() {
-                    ui.ctx().request_repaint();
-                }
                 if let Some(jump) = tab.pending_search_jump {
-                    match scroll_output.as_ref() {
-                        // Edit mode renders no document; drop the jump.
-                        None => tab.pending_search_jump = None,
-                        Some(so) => {
-                            let current_scroll = so.state.unclamped_offset().y;
-                            let viewport_height = tab.last_viewport_height;
-                            let inset = search_target_inset(viewport_height);
-                            match resolve_search_jump(
-                                jump,
-                                tab.cache.active_search_y(),
-                                tab.cache.measured_source_end(tab.id),
-                                tab.cache.measured_block_top(tab.id, jump.source_start),
-                            ) {
-                                SearchJumpStep::Reveal(actual_y) => {
-                                    tab.pending_search_jump = None;
-                                    // Scroll only when the match is outside the
-                                    // view, with a small margin.
-                                    let margin_outside = 20.0_f32;
-                                    let needs_scroll = actual_y < current_scroll + margin_outside
-                                        || actual_y
-                                            > current_scroll + viewport_height - margin_outside;
-                                    let want_scroll = (actual_y - inset).max(0.0);
-                                    if needs_scroll
-                                        && viewport_height > 0.0
-                                        && (want_scroll - current_scroll).abs() > 2.0
-                                    {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                }
-                                SearchJumpStep::Wait => ui.ctx().request_repaint(),
-                                SearchJumpStep::Locate(block_top) => {
-                                    tab.pending_search_jump = Some(PendingSearchJump {
-                                        located: true,
-                                        ..jump
-                                    });
-                                    let want_scroll = (block_top - inset).max(0.0);
-                                    if (want_scroll - current_scroll).abs() > 2.0 {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                    ui.ctx().request_repaint();
-                                }
-                                SearchJumpStep::Stop => tab.pending_search_jump = None,
-                                SearchJumpStep::Estimate => {
-                                    tab.pending_search_jump = None;
-                                    if tab.last_content_height > 0.0 && tab.content_lines > 0 {
-                                        let estimated_y = (jump.line_number as f32
-                                            / tab.content_lines as f32)
-                                            * tab.last_content_height;
-                                        tab.pending_scroll_offset =
-                                            Some((estimated_y - inset).max(0.0));
-                                    }
-                                }
+                    let current_scroll = so.state.unclamped_offset().y;
+                    let viewport_height = tab.last_viewport_height;
+                    let inset = search_target_inset(viewport_height);
+                    match resolve_search_jump(
+                        jump,
+                        tab.cache.active_search_y(),
+                        tab.cache.measured_source_end(tab.id),
+                        tab.cache.measured_block_top(tab.id, jump.source_start),
+                    ) {
+                        SearchJumpStep::Reveal(actual_y) => {
+                            tab.pending_search_jump = None;
+                            // Scroll only when the match is outside the
+                            // view, with a small margin.
+                            let margin_outside = 20.0_f32;
+                            let needs_scroll = actual_y < current_scroll + margin_outside
+                                || actual_y > current_scroll + viewport_height - margin_outside;
+                            let want_scroll = (actual_y - inset).max(0.0);
+                            if needs_scroll
+                                && viewport_height > 0.0
+                                && (want_scroll - current_scroll).abs() > 2.0
+                            {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                        }
+                        SearchJumpStep::Wait => ui.ctx().request_repaint(),
+                        SearchJumpStep::Locate(block_top) => {
+                            tab.pending_search_jump = Some(PendingSearchJump {
+                                located: true,
+                                ..jump
+                            });
+                            let want_scroll = (block_top - inset).max(0.0);
+                            if (want_scroll - current_scroll).abs() > 2.0 {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        SearchJumpStep::Stop => tab.pending_search_jump = None,
+                        SearchJumpStep::Estimate => {
+                            tab.pending_search_jump = None;
+                            if tab.last_content_height > 0.0 && tab.content_lines > 0 {
+                                let estimated_y = (jump.line_number as f32
+                                    / tab.content_lines as f32)
+                                    * tab.last_content_height;
+                                tab.pending_scroll_offset = Some((estimated_y - inset).max(0.0));
                             }
                         }
                     }
@@ -12986,36 +11876,29 @@ impl MarkdownApp {
                 // until then, and fall back to the line-ratio estimate if the
                 // document is measured past it without a position (devlog 115).
                 if let Some(jump) = tab.pending_header_jump {
-                    match scroll_output.as_ref() {
-                        // Edit mode renders no document; drop the jump.
-                        None => tab.pending_header_jump = None,
-                        Some(so) => {
-                            let position = tab
-                                .cache
-                                .get_header_position(&header_position_key(jump.source_start));
-                            match resolve_header_jump(
-                                position,
-                                tab.cache.measured_source_end(tab.id),
-                                jump.source_start,
-                            ) {
-                                HeaderJumpStep::ScrollTo(want_scroll) => {
-                                    tab.pending_header_jump = None;
-                                    let current_scroll = so.state.unclamped_offset().y;
-                                    if (want_scroll - current_scroll).abs() > 2.0 {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                }
-                                HeaderJumpStep::Wait => ui.ctx().request_repaint(),
-                                HeaderJumpStep::Estimate => {
-                                    tab.pending_header_jump = None;
-                                    if tab.last_content_height > 0.0 && tab.content_lines > 0 {
-                                        let estimated_y = (jump.line_number as f32
-                                            / tab.content_lines as f32)
-                                            * tab.last_content_height;
-                                        tab.pending_scroll_offset =
-                                            Some((estimated_y - 50.0).max(0.0));
-                                    }
-                                }
+                    let position = tab
+                        .cache
+                        .get_header_position(&header_position_key(jump.source_start));
+                    match resolve_header_jump(
+                        position,
+                        tab.cache.measured_source_end(tab.id),
+                        jump.source_start,
+                    ) {
+                        HeaderJumpStep::ScrollTo(want_scroll) => {
+                            tab.pending_header_jump = None;
+                            let current_scroll = so.state.unclamped_offset().y;
+                            if (want_scroll - current_scroll).abs() > 2.0 {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                        }
+                        HeaderJumpStep::Wait => ui.ctx().request_repaint(),
+                        HeaderJumpStep::Estimate => {
+                            tab.pending_header_jump = None;
+                            if tab.last_content_height > 0.0 && tab.content_lines > 0 {
+                                let estimated_y = (jump.line_number as f32
+                                    / tab.content_lines as f32)
+                                    * tab.last_content_height;
+                                tab.pending_scroll_offset = Some((estimated_y - 50.0).max(0.0));
                             }
                         }
                     }
@@ -14881,92 +13764,6 @@ impl MarkdownApp {
     }
 }
 
-/// Height of the band inside each edge of the edit area where a drag
-/// selection starts scrolling (#258). On a touchpad the pointer often cannot
-/// leave the window, so scrolling must begin before the edge.
-const EDGE_AUTOSCROLL_ZONE: f32 = 24.0;
-
-/// Scroll speed, in points per second (negative is up), for a drag selection
-/// whose pointer is at `pointer_y` in an area spanning `top..bottom`. Zero
-/// away from the edges; inside the edge band it starts at a crawl and grows
-/// with how far the pointer has gone, up to a cap.
-fn edge_autoscroll_speed(pointer_y: f32, top: f32, bottom: f32) -> f32 {
-    const MIN_SPEED: f32 = 120.0;
-    const SPEED_PER_POINT: f32 = 12.0;
-    const MAX_SPEED: f32 = 3000.0;
-    let zone = EDGE_AUTOSCROLL_ZONE.min((bottom - top) / 4.0).max(0.0);
-    let speed = |depth: f32| (MIN_SPEED + depth * SPEED_PER_POINT).min(MAX_SPEED);
-    if pointer_y > bottom - zone {
-        speed(pointer_y - (bottom - zone))
-    } else if pointer_y < top + zone {
-        -speed((top + zone) - pointer_y)
-    } else {
-        0.0
-    }
-}
-
-/// The editor's focus and selection as of the end of the previous frame.
-///
-/// A press on the editor's scrollbar is a press outside the TextEdit: egui
-/// takes the focus away, and an unfocused TextEdit collapses its selection to
-/// the cursor (`TextEdit::show`, when it does not own the IME events), so the
-/// selection was gone after a click on the scrollbar track (#258).
-#[derive(Default)]
-struct EditorFocus {
-    had_focus: bool,
-    selection: Option<egui::text::CCursorRange>,
-}
-
-impl EditorFocus {
-    /// Call after the editor's ScrollArea has been shown. If a press in its
-    /// scrollbar strip took the focus this frame, restores the selection and
-    /// the focus; then records both for the next frame.
-    fn keep_through_scrollbar_press(
-        &mut self,
-        ui: &egui::Ui,
-        edit_id: egui::Id,
-        inner_rect: egui::Rect,
-    ) {
-        let focused = ui.memory(|m| m.has_focus(edit_id));
-        if self.had_focus && !focused {
-            // A press and release in one frame (a quick click) has no
-            // press origin any more; the pointer is still where it pressed.
-            let press = ui.input(|i| {
-                i.pointer
-                    .any_pressed()
-                    .then(|| i.pointer.press_origin().or(i.pointer.latest_pos()))
-                    .flatten()
-            });
-            let strip = edit_scrollbar_strip(inner_rect, &ui.spacing().scroll);
-            if press.is_some_and(|pos| strip.contains(pos)) {
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
-                    state.cursor.set_char_range(self.selection);
-                    state.store(ui.ctx(), edit_id);
-                }
-                ui.memory_mut(|m| m.request_focus(edit_id));
-                ui.ctx().request_repaint();
-            }
-        }
-        self.had_focus = ui.memory(|m| m.has_focus(edit_id));
-        if self.had_focus {
-            self.selection = egui::TextEdit::load_state(ui.ctx(), edit_id)
-                .and_then(|state| state.cursor.char_range());
-        }
-    }
-}
-
-/// The strip along the right edge of the editor's ScrollArea where its
-/// vertical scrollbar is drawn and takes presses. Depending on the style the
-/// bar lies over the content inside `inner_rect` or just outside it, so the
-/// strip covers both sides of the edge.
-fn edit_scrollbar_strip(inner_rect: egui::Rect, scroll: &egui::style::ScrollStyle) -> egui::Rect {
-    let reach = scroll.bar_inner_margin + scroll.bar_width + scroll.bar_outer_margin;
-    egui::Rect::from_x_y_ranges(
-        inner_rect.right() - reach..=inner_rect.right() + reach,
-        inner_rect.y_range(),
-    )
-}
-
 /// Close the tooltips of the page and its bars while something covers them.
 /// egui keeps an open one as long as the pointer stays on its widget, covered or
 /// not, unless a popup is open in that widget's layer: this says so. Without a
@@ -15339,7 +14136,6 @@ impl eframe::App for MarkdownApp {
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
             one_window: Some(self.one_window),
-            click_to_edit: Some(self.click_to_edit),
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
             full_width_content: Some(self.page_width == PageWidth::Full),
@@ -15375,7 +14171,6 @@ impl eframe::App for MarkdownApp {
             explorer_sort_order: Some(self.file_explorer.sort_order),
             explorer_width: Some(self.explorer_width),
             outline_width: Some(self.outline_width),
-            split_ratio: Some(self.split_ratio),
             recent_files: Some(self.recent_files.clone()),
             recent_folders: Some(self.recent_folders.clone()),
             search_options: Some(self.search.options()),
@@ -15619,9 +14414,8 @@ impl eframe::App for MarkdownApp {
         let mut toggle_outline = false;
         let mut toggle_explorer = false;
         let mut toggle_full_width = false;
-        // Ctrl+E (Edit) or Ctrl+Alt+E (Split, devlog 213): the mode to
-        // toggle for the active tab.
-        let mut toggle_view_mode: Option<ViewMode> = None;
+        // Ctrl+E: Preview or Edit for the active tab.
+        let mut toggle_editing = false;
         let mut quit_app = false;
         let mut zoom_factor_request: Option<f32> = None;
         let mut zoom_reset = false;
@@ -15804,11 +14598,7 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+E: Toggle Preview/Edit for the active tab. Reachable
                 // with the tab bar hidden, where the segmented toggle lives.
                 if chord(egui::Key::E, |m| m.ctrl && !m.shift && !m.alt) {
-                    toggle_view_mode = Some(ViewMode::Edit);
-                }
-                // Ctrl+Alt+E: Toggle the split editor (devlog 213).
-                if chord(egui::Key::E, |m| m.ctrl && !m.shift && m.alt) {
-                    toggle_view_mode = Some(ViewMode::Split);
+                    toggle_editing = true;
                 }
                 // Ctrl+Shift+W: Toggle full width
                 if chord(egui::Key::W, |m| m.ctrl && m.shift) {
@@ -16057,9 +14847,9 @@ impl eframe::App for MarkdownApp {
         if toggle_reading {
             self.toggle_reading(ctx);
         }
-        if let Some(mode) = toggle_view_mode {
+        if toggle_editing {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
+                tab.toggle_editing();
             }
         }
         if edit_block {
@@ -16124,18 +14914,13 @@ impl eframe::App for MarkdownApp {
             self.close_search();
         }
         if let Some(action) = keyboard_scroll_action {
-            // In Split mode the arrow and page keys typed in the editor move
-            // its cursor, not the preview (devlog 213).
+            // Typed in a block they move its cursor.
             if let Some(tab) = self
                 .tabs
                 .get_mut(self.active_tab)
-                .filter(|tab| !(typing && (tab.view_mode == ViewMode::Split || tab.edits_block())))
+                .filter(|tab| !(typing && tab.edits_block()))
             {
-                if tab.view_mode == ViewMode::Split {
-                    // The preview scrolls: it leads the sync.
-                    tab.split_sync.leader = SplitPane::Preview;
-                }
-                if matches!(action, KeyboardScrollAction::Bottom) && tab.shows_preview() {
+                if matches!(action, KeyboardScrollAction::Bottom) {
                     // End: the document's end at the bottom of the pane, as
                     // a reload at the end keeps it (devlog 178). An offset
                     // would come from `last_content_height`, which is an
@@ -16402,7 +15187,7 @@ impl eframe::App for MarkdownApp {
                     let has_changes = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.change_marks.is_empty() && tab.shows_preview());
+                        .is_some_and(|tab| !tab.change_marks.is_empty());
                     let next = ui.add_enabled(
                         has_changes,
                         egui::Button::new("Next Change").shortcut_text("F7"),
@@ -16439,7 +15224,7 @@ impl eframe::App for MarkdownApp {
                     let has_headings = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.outline_headers.is_empty() && tab.shows_preview());
+                        .is_some_and(|tab| !tab.outline_headers.is_empty());
                     let next_heading = ui.add_enabled(
                         has_headings,
                         egui::Button::new("Next Heading").shortcut_text("Ctrl+↓"),
@@ -16496,7 +15281,7 @@ impl eframe::App for MarkdownApp {
                     let (can_bookmark, labels) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| !tab.is_virtual() && tab.shows_preview())
+                        .filter(|tab| !tab.is_virtual())
                         .map_or((false, Vec::new()), |tab| {
                             let labels: Vec<String> = self
                                 .bookmarks
@@ -16662,39 +15447,32 @@ impl eframe::App for MarkdownApp {
 
                     ui.separator();
 
-                    // Edit Mode and Split Editor (devlog 213): each is
-                    // checked in its own mode and toggles it on or off.
-                    let current_mode = self.tabs.get(self.active_tab).map(|tab| tab.view_mode);
+                    let editing = self.tabs.get(self.active_tab).map(Tab::is_editing);
                     let can_edit = self
                         .tabs
                         .get(self.active_tab)
                         .is_some_and(|tab| !tab.is_virtual());
-                    for (label, mode, shortcut) in [
-                        ("Edit Mode", ViewMode::Edit, "Ctrl+E"),
-                        ("Split Editor", ViewMode::Split, "Ctrl+Alt+E"),
-                    ] {
-                        let on = current_mode == Some(mode);
-                        let text = menu_check(ui, on, label);
-                        let button = ui
-                            .add_enabled(can_edit, egui::Button::new(text).shortcut_text(shortcut));
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            &format!("Menu: View → {label}"),
-                            "button",
-                            &button,
-                            Some(if on { "on" } else { "off" }),
-                        );
-                        if button.clicked() {
-                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
-                            }
-                            ui.close();
+                    let on = editing == Some(true);
+                    let text = menu_check(ui, on, "Edit Mode");
+                    let button = ui
+                        .add_enabled(can_edit, egui::Button::new(text).shortcut_text("Ctrl+E"));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Edit Mode",
+                        "button",
+                        &button,
+                        Some(if on { "on" } else { "off" }),
+                    );
+                    if button.clicked() {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.toggle_editing();
                         }
+                        ui.close();
                     }
 
                     // Editing a block in place (devlog 241).
                     let edit_block_btn = ui.add_enabled(
-                        can_edit && current_mode == Some(ViewMode::Preview),
+                        can_edit,
                         egui::Button::new(menu_check(ui, false, "Edit Top Block")).shortcut_text("F2"),
                     );
                     #[cfg(feature = "mcp")]
@@ -16869,7 +15647,6 @@ impl eframe::App for MarkdownApp {
                     let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| tab.shows_preview())
                         .map_or((0, None), |tab| {
                             (tab.change_marks.len(), tab.current_change())
                         });
@@ -16897,12 +15674,7 @@ impl eframe::App for MarkdownApp {
                     }
 
                     // How long the document is (devlog 179).
-                    let now = ui.input(|i| i.time);
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                        if let Some(wait) = tab.refresh_word_count(now) {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
-                        }
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
                         // In a small window the changes need its room.
                         let room = changes == 0
                             || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
@@ -17186,8 +15958,7 @@ impl eframe::App for MarkdownApp {
             }
             // A task item's checkbox was clicked.
             if let Some(source) = tab.cache.take_clicked_task() {
-                let now = ctx.input(|i| i.time);
-                if let Err(error) = tab.toggle_task(source, now) {
+                if let Err(error) = tab.toggle_task(source) {
                     self.error_message = Some(error);
                 }
                 ctx.request_repaint();
@@ -17318,6 +16089,15 @@ impl eframe::App for MarkdownApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_words(content: &str) -> usize {
+        let mut words = WordCounter::default();
+        let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+        for (event, _) in read.events() {
+            words.event(&event);
+        }
+        words.finish()
+    }
 
     /// Outlines with random levels and collapse sets: the forward pass shows
     /// exactly the headings the ancestor walk does (devlog 156).
@@ -18012,7 +16792,7 @@ mod tests {
         assert_eq!(tab.path.parent(), Some(root.as_path()));
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(!tab.is_editing());
         assert!(tab.save_to_disk().is_err());
         tab.reload().unwrap();
@@ -18334,7 +17114,7 @@ mod tests {
         );
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(!tab.is_editing());
         assert!(tab.save_to_disk().is_err());
         tab.reload().unwrap();
@@ -18345,7 +17125,7 @@ mod tests {
         assert!(tab.navigate_to_link("guide.md").unwrap());
         assert!(!tab.is_stdin());
         assert_eq!(tab.title(), "guide.md");
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(tab.navigate_back().unwrap());
         assert!(tab.is_stdin());
         assert!(!tab.is_editing(), "Back from Edit mode must not edit stdin");
@@ -21241,121 +20021,6 @@ mod tests {
         doc
     }
 
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture split_mode_edit_cost"]
-    fn split_mode_edit_cost_on_a_large_document() {
-        // Devlog 215: in Split every keystroke gave the preview a new text
-        // to parse and lay out, and the outline and word count parsed it
-        // again every WORD_RECOUNT_INTERVAL.
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        for bytes in [300_000, 1_000_000, 3_000_000] {
-            let path = reload_test_folder(&format!("split-large-{bytes}"));
-            fs::write(&path, large_document(bytes)).unwrap();
-            let ctx = egui::Context::default();
-            let mut tab = Tab::new(path.clone()).unwrap();
-            for _ in 0..60 {
-                folding_pass(&ctx, &mut tab, vec![]);
-            }
-            let timed = |tab: &mut Tab| {
-                let start = Instant::now();
-                folding_pass(&ctx, tab, vec![]);
-                ms(start)
-            };
-            let steady = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
-            let start = Instant::now();
-            let _ = parse_document_with_stats(&tab.content, &tab.path);
-            let parse = ms(start);
-            let start = Instant::now();
-            let words = count_words(&tab.content);
-            let count = ms(start);
-            let start = Instant::now();
-            let events = egui_commonmark_extended::parse_with_front_matter(
-                &tab.content,
-                pulldown_cmark::Options::all(),
-            )
-            .count();
-            let pulldown = ms(start);
-            // One character typed near the top, as at the editor's place.
-            let at = tab.content.find("Paragraph 3 ").unwrap();
-            tab.content.insert(at, 'x');
-            tab.split_edited(0.0);
-            let first = timed(&mut tab);
-            let after = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
-            // A document with a wikilink parses once more for it (devlog 224);
-            // timed last, so what it allocates and frees cannot warm the
-            // keystroke's pass.
-            let linked = format!("[[x]]\n\n{}", tab.content);
-            let start = Instant::now();
-            let _ = parse_document_with_stats(&linked, &tab.path);
-            let linked_parse = ms(start);
-            eprintln!(
-                "{bytes} bytes: steady pass {steady:.1} ms, first pass after a keystroke \
-                 {first:.1} ms (worst of the next 10 {after:.1} ms); outline/word re-parse \
-                 {parse:.1} ms ({linked_parse:.1} ms with a wikilink), word count {count:.1} ms \
-                 ({words} words), pulldown alone \
-                 {pulldown:.1} ms ({events} events)"
-            );
-            // A keystroke where a reader in the middle is, the preview's
-            // first pass after it as now (devlog 228: the layout above the
-            // edit kept) and as before (all of it forgotten). Best of three,
-            // alternating.
-            tab.pending_scroll_offset = Some(tab.last_content_height / 2.0);
-            for _ in 0..10 {
-                folding_pass(&ctx, &mut tab, vec![]);
-            }
-            let reading = tab.reading_place().expect("a reader in the middle").source;
-            let at = reading + tab.content[reading..].find("Paragraph ").unwrap();
-            let mut best = [f64::MAX; 2];
-            for _ in 0..3 {
-                for (forget, kept) in best.iter_mut().enumerate() {
-                    tab.content.insert(at, 'x');
-                    tab.split_edited(0.0);
-                    if forget == 1 {
-                        forget_layout_on_next_text(&mut tab);
-                    }
-                    *kept = kept.min(timed(&mut tab));
-                    for _ in 0..5 {
-                        folding_pass(&ctx, &mut tab, vec![]);
-                    }
-                }
-            }
-            let [middle, forgotten] = best;
-            eprintln!(
-                "{bytes} bytes: first pass after a keystroke at a reader in the middle: before \
-                 {forgotten:.1} ms, now {middle:.1} ms"
-            );
-            // A recount's work on the UI thread (devlog 227): before, the
-            // parse and line count themselves; now a copy of the text and a
-            // thread to start, then the result to apply. Best of three,
-            // alternating.
-            tab.set_view_mode(ViewMode::Split);
-            let (mut inline, mut started, mut applied) = (f64::MAX, f64::MAX, f64::MAX);
-            for _ in 0..3 {
-                let start = Instant::now();
-                let parsed = parse_document_with_stats(&tab.content, &tab.path);
-                let lines = tab.content.lines().count();
-                inline = inline.min(ms(start));
-                drop((parsed, lines));
-                tab.outline_stale = true;
-                tab.split_parsed_at = f64::NEG_INFINITY;
-                let start = Instant::now();
-                assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
-                started = started.min(ms(start));
-                let parse = tab.pending_split_parse.take().expect("a parse runs");
-                let parsed = parse.recv().unwrap();
-                let start = Instant::now();
-                tab.apply_split_parse(parsed);
-                applied = applied.min(ms(start));
-            }
-            eprintln!(
-                "{bytes} bytes: a recount on the UI thread: parsed there {inline:.2} ms; \
-                 on the split-parse thread {:.2} ms (start {started:.2} + apply {applied:.2})",
-                started + applied
-            );
-            let _ = fs::remove_dir_all(path.parent().unwrap());
-        }
-    }
-
     /// The edits an agent makes to a file being read (devlog 228), each the
     /// whole new text: a paragraph appended, one line changed in the middle,
     /// the section after `reading` (the reader's top byte) replaced, and the
@@ -23360,17 +22025,10 @@ mod tests {
         let document = reload_test_folder("zoom-top");
         fs::write(&document, numbered_paragraphs("Paragraph", 120)).unwrap();
         let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
+        let tab = tab_at(&ctx, &document, 0.0);
         assert_eq!(tab.zoom_anchor(1.5), None, "the top stays the top");
         let mut tab_mid = tab_at(&ctx, &document, 1200.0);
-        tab_mid.view_mode = ViewMode::Edit;
-        assert_eq!(
-            tab_mid.zoom_anchor(1.5),
-            None,
-            "the editor scrolls on its own"
-        );
         // A step while one waits keeps the first step's text.
-        tab_mid.view_mode = ViewMode::Preview;
         let first = tab_mid.zoom_anchor(1.25).unwrap();
         tab_mid.pending_zoom_anchor = Some(first);
         let second = tab_mid.zoom_anchor(1.5625).unwrap();
@@ -23378,7 +22036,6 @@ mod tests {
             (second.source, second.into, second.zoom),
             (first.source, first.into, 1.5625)
         );
-        tab.view_mode = ViewMode::Preview;
     }
 
     #[test]
@@ -23775,7 +22432,7 @@ mod tests {
             "measured to {kept:?} of {}",
             old.len()
         );
-        // A hook a Split parse left registered after its link was typed
+        // A hook an edit's parse left registered after its link was typed
         // away (it only adds them) goes with the next reload too.
         tab.cache.add_link_hook("notes.md");
         let kept = reload_to(&mut tab, &old);
@@ -23788,8 +22445,8 @@ mod tests {
     }
 
     #[test]
-    fn a_link_typed_in_split_lays_its_mentions_out_again_on_the_next_edit() {
-        // Devlog 228: the Split parse adds the hooks of links typed, and the
+    fn a_link_typed_lays_its_mentions_out_again_on_the_next_edit() {
+        // Devlog 228: an edit's parse adds the hooks of links typed, and the
         // next edit keeps no layout from a mention of one on.
         let document = reload_test_folder("split-hook-mention");
         let old = format!(
@@ -23801,11 +22458,10 @@ mod tests {
         let at = old.find("notes.md").unwrap();
         let ctx = egui::Context::default();
         let mut tab = Tab::new(document.clone()).unwrap();
-        tab.set_view_mode(ViewMode::Split);
         let type_at_end = |tab: &mut Tab, typed: &str| {
             measure_all(&ctx, tab);
             tab.content.push_str(typed);
-            tab.split_edited(0.0);
+            tab.preview_takes_content();
             preview_pass(&ctx, tab, 400.0);
             tab.cache.measured_source_end(tab.id)
         };
@@ -23813,10 +22469,9 @@ mod tests {
         let kept = type_at_end(&mut tab, "See [the notes](notes.md).\n");
         assert!(kept.is_some_and(|end| end > at), "measured to {kept:?}");
         tab.outline_stale = true;
-        tab.split_parsed_at = f64::NEG_INFINITY;
-        assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
-        let parse = tab.pending_split_parse.take().expect("a parse runs");
-        tab.apply_split_parse(parse.recv().unwrap());
+        tab.start_edit_parse(&ctx);
+        let parse = tab.pending_edit_parse.take().expect("a parse runs");
+        tab.apply_edit_parse(parse.recv().unwrap());
         assert!(tab.cache.link_hooks().contains_key("notes.md"));
         let kept = type_at_end(&mut tab, "More.\n");
         assert!(
@@ -23869,7 +22524,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_scrolls_and_jumps_take_over_from_the_reload_anchor() {
+    fn scrolls_and_jumps_take_over_from_the_reload_anchor() {
         let document = reload_test_folder("takeover");
         let old = format!(
             "{}## Target\n\n{}",
@@ -23879,16 +22534,6 @@ mod tests {
         fs::write(&document, &old).unwrap();
         let ctx = egui::Context::default();
         let mut tab = tab_at(&ctx, &document, 1200.0);
-
-        // Edit mode keeps the editor where it is: no anchor.
-        tab.set_edit_mode(true);
-        fs::write(&document, format!("Top.\n\n{old}")).unwrap();
-        assert!(tab.reload().unwrap().is_some());
-        assert_eq!(tab.reload_anchor, None);
-        tab.set_edit_mode(false);
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
 
         // An offset the app asks for drops an armed anchor.
         let text = tab.content.clone();
@@ -24532,42 +23177,6 @@ mod tests {
         assert_eq!(char_index_to_byte("", 0), 0);
     }
 
-    #[test]
-    fn the_editor_top_row_is_the_row_cursor_from_pos_finds() {
-        // Devlog 221: `galley_row_start_at` gives the index
-        // `cursor_from_pos` gives at x = 0, for every height on a row,
-        // without `char_at` on each row above.
-        let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |_| {})
-            .textures_delta
-            .clear();
-        let text = "# Title\n\nA paragraph long enough to wrap over several rows of a narrow column, twice over, with ünïcode 😀.\n\n\n- item\n  - nested\n\n```\ncode\n```\n".repeat(3);
-        let job = egui::text::LayoutJob::simple(
-            text.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            160.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        assert!(galley.rows.len() > 30, "{} rows", galley.rows.len());
-        let top = galley.rows[0].min_y();
-        let bottom = galley.rows.last().expect("rows").max_y();
-        let mut y = top;
-        while y <= bottom {
-            assert_eq!(
-                galley_row_start_at(&galley, y),
-                galley.cursor_from_pos(egui::vec2(0.0, y)).index.0,
-                "y = {y}"
-            );
-            y += 0.25;
-        }
-        assert_eq!(galley_row_start_at(&galley, top - 100.0), 0);
-        assert_eq!(
-            galley_row_start_at(&galley, bottom + 100.0),
-            text.chars().count()
-        );
-    }
-
     /// ← / → step through the document's images, wrapping at both ends, and
     /// a step taken while the last one still loads goes on from it (devlog
     /// 176).
@@ -24654,628 +23263,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn edit_mode_opens_at_the_text_being_read_and_returns_to_it() {
-        let document = reload_test_folder("edit-position");
-        let old = format!(
-            "# Report\n\n{}## Later\n\n{}",
-            numbered_paragraphs("Paragraph", 20),
-            numbered_paragraphs("Later", 40)
-        );
-        fs::write(&document, &old).unwrap();
-        let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
-        let reading = old.find("Paragraph 11 has").unwrap();
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("Paragraph 11 is measured");
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let into = tab.scroll_offset - unit.top;
-        assert!((into - 3.0).abs() <= 0.5, "the pane top 3 pt into the row");
-
-        // Preview -> Edit: the editor opens at the unit the pane showed.
-        tab.set_edit_mode(true);
-        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
-        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            500.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        let (top, delta) = tab.edit_top.expect("the editor's top");
-        assert!(
-            tab.content[top..].starts_with("Paragraph 11 has"),
-            "the editor's top row opens Paragraph 11: {:?}",
-            &tab.content[top..top + 16]
-        );
-        assert!(
-            (delta - into).abs() <= 0.5,
-            "{delta:.1} into the row, was {into:.1}"
-        );
-
-        // A blank line at the editor's top: the text after it is anchored,
-        // starting below the pane top, not the paragraph before it.
-        let blank = reading - 1;
-        assert_eq!(&tab.content[blank - 1..=blank], "\n\n");
-        let blank_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                blank,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + blank_top + 1.0);
-        let (after_blank, below) = tab.edit_top.expect("the editor's top");
-        assert_eq!(after_blank, reading, "the paragraph after the blank line");
-        assert!(below < 0.0, "it starts below the pane top: {below:.1}");
-        tab.editor_frame(&galley, 2.0, offset);
-
-        // Edit -> Preview: the preview is anchored at that text again.
-        tab.set_edit_mode(false);
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == top
-        ));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let unit = tab
-            .cache
-            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
-            .into_iter()
-            .next()
-            .expect("a unit at the top");
-        assert!(unit.source.contains(&reading), "back at Paragraph 11");
-        assert!(
-            (tab.scroll_offset - unit.top - into).abs() <= 1.0,
-            "{:.1} into the row, was {into:.1}",
-            tab.scroll_offset - unit.top
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn view_modes_say_what_they_show_and_toggle_back_to_preview() {
-        assert!(!ViewMode::Preview.is_editing());
-        assert!(ViewMode::Preview.shows_preview());
-        assert!(ViewMode::Edit.is_editing());
-        assert!(!ViewMode::Edit.shows_preview());
-        assert!(ViewMode::Split.is_editing());
-        assert!(ViewMode::Split.shows_preview());
-        assert_eq!(ViewMode::default(), ViewMode::Preview);
-
-        // Ctrl+E toggles Edit, Ctrl+Alt+E Split; each goes back to Preview
-        // from its own mode and switches from the other two.
-        use ViewMode::{Edit, Preview, Split};
-        assert_eq!(toggled_view_mode(Preview, Edit), Edit);
-        assert_eq!(toggled_view_mode(Edit, Edit), Preview);
-        assert_eq!(toggled_view_mode(Split, Edit), Edit);
-        assert_eq!(toggled_view_mode(Preview, Split), Split);
-        assert_eq!(toggled_view_mode(Edit, Split), Split);
-        assert_eq!(toggled_view_mode(Split, Split), Preview);
-    }
-
-    #[test]
-    fn split_sync_moves_the_follower_only_for_the_leaders_own_moves() {
-        use SplitPane::{Editor, Preview};
-        // The rule.
-        assert_eq!(split_sync(Editor, None, Synced::Never), None, "no top yet");
-        assert_eq!(split_sync(Editor, Some(0), Synced::Never), Some(Preview));
-        assert_eq!(split_sync(Editor, Some(40), Synced::At(40)), None);
-        assert_eq!(split_sync(Editor, Some(41), Synced::At(40)), Some(Preview));
-        assert_eq!(split_sync(Preview, Some(41), Synced::At(40)), Some(Editor));
-        assert_eq!(
-            split_sync(Preview, Some(41), Synced::Moving),
-            None,
-            "where the sync moved it"
-        );
-
-        // Entering Split: the editor leads, and its first top moves the
-        // preview, once.
-        let mut sync = SplitSync::default();
-        assert_eq!(sync.leader, Editor);
-        assert_eq!(sync.step(None, Some(0)), None, "the editor is placed first");
-        assert_eq!(sync.step(Some(100), Some(0)), Some(Preview));
-        assert_eq!(sync.step(Some(100), None), None, "the preview moves");
-        assert_eq!(sync.step(Some(100), Some(96)), None);
-        // The reader scrolls the editor.
-        assert_eq!(sync.step(Some(180), Some(96)), Some(Preview));
-        assert_eq!(sync.step(Some(180), Some(176)), None);
-
-        // The pointer moves to the preview: what the sync did to it moves
-        // nothing back.
-        sync.leader = Preview;
-        assert_eq!(sync.step(Some(180), Some(176)), None, "no feedback");
-        // The reader scrolls the preview; the editor follows, and its
-        // placement counts as the sync's once the editor leads again.
-        assert_eq!(sync.step(Some(180), Some(300)), Some(Editor));
-        assert_eq!(sync.step(None, Some(300)), None, "the editor is placed");
-        sync.leader = Editor;
-        assert_eq!(sync.step(Some(298), Some(300)), None, "absorbed");
-        assert_eq!(sync.step(Some(298), Some(300)), None);
-
-        // An edit syncs the leader's text again, unmoved.
-        sync.preview_relaid_out();
-        assert_eq!(sync.step(Some(298), Some(300)), Some(Preview));
-        assert_eq!(sync.step(Some(298), Some(300)), None);
-
-        // The preview leads when it takes a new text (devlog 215): its new
-        // top is the layout's, and only the reader's next scroll moves the
-        // editor.
-        sync.leader = Preview;
-        sync.preview_relaid_out();
-        assert_eq!(sync.step(Some(298), Some(240)), None, "the layout moved");
-        assert_eq!(sync.step(Some(298), Some(240)), None);
-        assert_eq!(sync.step(Some(298), Some(420)), Some(Editor));
-    }
-
-    #[test]
-    fn split_panes_halve_the_area_and_find_the_pointer() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
-        let (editor, preview) = split_pane_rects(area, SPLIT_RATIO_DEFAULT);
-        assert_eq!(editor.width(), 400.0);
-        assert_eq!(preview.width(), 400.0);
-        assert_eq!(editor.left(), area.left());
-        assert_eq!(preview.right(), area.right());
-        assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
-        assert_eq!((editor.height(), preview.height()), (500.0, 500.0));
-        let at = |x| split_pane_at(editor, preview, egui::pos2(x, 100.0));
-        assert_eq!(at(20.0), Some(SplitPane::Editor));
-        assert_eq!(at(800.0), Some(SplitPane::Preview));
-        assert_eq!(at(editor.right() + SPLIT_PANE_GAP / 2.0), None, "the gap");
-        // The divider's handle is the gap.
-        let divider = split_divider_rect(editor, preview);
-        assert_eq!(divider.x_range(), editor.right()..=preview.left());
-        assert_eq!(divider.y_range(), area.y_range());
-        // A sliver of an area leaves empty panes, never negative ones.
-        let (editor, preview) = split_pane_rects(
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4.0, 10.0)),
-            SPLIT_RATIO_DEFAULT,
-        );
-        assert_eq!((editor.width(), preview.width()), (0.0, 0.0));
-    }
-
-    #[test]
-    fn split_panes_share_the_area_at_the_dividers_ratio() {
-        // 824 points less the 24-point gap leave 800 to share.
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
-        for (ratio, editor_width) in [(0.2, 160.0), (0.5, 400.0), (0.8, 640.0)] {
-            let (editor, preview) = split_pane_rects(area, ratio);
-            assert_eq!(editor.width(), editor_width, "editor at {ratio}");
-            assert_eq!(preview.width(), 800.0 - editor_width, "preview at {ratio}");
-            assert_eq!(editor.left(), area.left());
-            assert_eq!(preview.right(), area.right());
-            assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
-        }
-        // Past the stops, and no number at all, draw what the stops allow.
-        let editor_width = |ratio| split_pane_rects(area, ratio).0.width();
-        assert_eq!(editor_width(0.05), 160.0);
-        assert_eq!(editor_width(-3.0), 160.0);
-        assert_eq!(editor_width(0.95), 640.0);
-        assert_eq!(editor_width(7.0), 640.0);
-        assert_eq!(editor_width(f32::NAN), 400.0);
-        assert_eq!(editor_width(f32::INFINITY), 400.0);
-    }
-
-    #[test]
-    fn the_divider_follows_the_pointer_between_its_stops() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(824.0, 500.0));
-        // The divider's middle under the pointer: the panes either side of it.
-        for ratio in [0.2, 0.35, 0.5, 0.8] {
-            let (editor, preview) = split_pane_rects(area, ratio);
-            let middle = split_divider_rect(editor, preview).center().x;
-            assert!(
-                (split_ratio_at(area, middle) - ratio).abs() < 1e-6,
-                "{ratio}"
-            );
-        }
-        assert_eq!(split_ratio_at(area, 10.0 + 12.0 + 400.0), 0.5);
-        // Past the stops, and off the area, the divider stays at a stop.
-        assert_eq!(split_ratio_at(area, 30.0), SPLIT_RATIO_MIN);
-        assert_eq!(split_ratio_at(area, -500.0), SPLIT_RATIO_MIN);
-        assert_eq!(split_ratio_at(area, 820.0), SPLIT_RATIO_MAX);
-        assert_eq!(split_ratio_at(area, 5000.0), SPLIT_RATIO_MAX);
-        assert_eq!(split_ratio_at(area, f32::NAN), SPLIT_RATIO_DEFAULT);
-        // An area too narrow to share keeps the middle.
-        let sliver = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(12.0, 10.0));
-        assert_eq!(split_ratio_at(sliver, 3.0), SPLIT_RATIO_DEFAULT);
-    }
-
-    #[test]
-    fn split_ratio_survives_a_persistence_roundtrip() {
-        let mut storage = MemoryStorage(HashMap::new());
-        let app_state = PersistedState {
-            split_ratio: Some(0.3),
-            ..PersistedState::default()
-        };
-        eframe::set_value(&mut storage, APP_KEY, &app_state);
-        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
-        assert_eq!(restored.split_ratio, Some(0.3));
-        assert_eq!(restored_split_ratio(restored.split_ratio), 0.3);
-
-        // A state file from before devlog 216 has no field: the middle.
-        let mut old_storage = MemoryStorage(HashMap::new());
-        eframe::Storage::set_string(&mut old_storage, APP_KEY, "()".to_owned());
-        let old: PersistedState =
-            eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
-        assert_eq!(old.split_ratio, None);
-        assert_eq!(restored_split_ratio(old.split_ratio), SPLIT_RATIO_DEFAULT);
-
-        // A value no build writes is sanitized like the sidebar widths.
-        assert_eq!(restored_split_ratio(Some(f32::NAN)), SPLIT_RATIO_DEFAULT);
-        assert_eq!(
-            restored_split_ratio(Some(f32::INFINITY)),
-            SPLIT_RATIO_DEFAULT
-        );
-        assert_eq!(restored_split_ratio(Some(0.01)), SPLIT_RATIO_MIN);
-        assert_eq!(restored_split_ratio(Some(1.5)), SPLIT_RATIO_MAX);
-    }
-
-    #[test]
-    fn split_preview_keeps_its_text_while_the_divider_moves() {
-        let document = reload_test_folder("split-divider-preview");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 60));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 30 has").unwrap();
-        // A tab in a window 640 wide, a few points into Paragraph 30. An
-        // offset past the end measures the whole document at once; the time
-        // budget of a few passes reaches Paragraph 30 only on a fast machine.
-        let tab_reading = |ctx: &egui::Context| {
-            let mut tab = tab_at(ctx, &document, 1.0e6);
-            let unit = tab
-                .cache
-                .measured_units(tab.id, 0.0..f32::INFINITY)
-                .into_iter()
-                .find(|unit| unit.source.contains(&reading))
-                .expect("Paragraph 30 is measured");
-            tab.pending_scroll_offset = Some(unit.top + 3.0);
-            for _ in 0..3 {
-                preview_pass(ctx, &mut tab, 400.0);
-            }
-            tab
-        };
-        let top_text = |tab: &Tab| {
-            let (source, _) = tab.preview_top().expect("a unit at the top");
-            tab.content[source..].chars().take(16).collect::<String>()
-        };
-        let narrow = |width| egui::vec2(width, 400.0);
-
-        // Nothing kept, a narrower pane shows other text at the same offset:
-        // the paragraphs above wrap into more rows.
-        let ctx = egui::Context::default();
-        let mut drifted = tab_reading(&ctx);
-        assert_eq!(top_text(&drifted), "Paragraph 30 has");
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut drifted, narrow(300.0));
-        }
-        assert_ne!(top_text(&drifted), "Paragraph 30 has");
-
-        let ctx = egui::Context::default();
-        let mut tab = tab_reading(&ctx);
-        assert!(!tab.keep_split_places(300.0, 640.0), "the first widths");
-        assert_eq!(tab.reload_anchor, None);
-        // The divider moves: the preview anchors the unit at its top.
-        assert!(tab.keep_split_places(300.0, 300.0));
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == reading
-        ));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(300.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // It moves on while the anchor holds: the same text at that width.
-        assert!(tab.reload_anchor.is_some(), "placed, not released");
-        assert!(tab.keep_split_places(300.0, 260.0));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(260.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // Wider again, where the paragraphs above wrap into fewer rows (the
-        // drift above): the anchor held at the narrow width moves this one
-        // too (devlog 230).
-        assert!(tab.reload_anchor.is_some(), "placed, not released");
-        assert!(tab.keep_split_places(300.0, 640.0));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(640.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // A frame with the same widths leaves the preview alone.
-        let held = tab.reload_anchor.clone();
-        assert!(!tab.keep_split_places(300.0, 640.0));
-        assert_eq!(tab.reload_anchor, held);
-
-        // At the very top the top stays without an anchor.
-        let ctx = egui::Context::default();
-        let mut at_top = tab_at(&ctx, &document, 0.0);
-        at_top.keep_split_places(300.0, 640.0);
-        assert!(at_top.keep_split_places(300.0, 300.0));
-        assert_eq!(at_top.reload_anchor, None);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_editor_keeps_its_text_while_the_divider_moves() {
-        let document = reload_test_folder("split-divider-editor");
-        let text = numbered_paragraphs("Paragraph", 30);
-        fs::write(&document, &text).unwrap();
-        let ctx = egui::Context::default();
-        // The fonts exist from the first pass on.
-        ctx.run_pass(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        // The editor shows Paragraph 12 at its top.
-        let reading = text.find("Paragraph 12 has").unwrap();
-        let row_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                reading,
-            )))
-            .top();
-        assert!(!tab.editor_frame(&galley, 2.0, 2.0 + row_top));
-        let top = tab.edit_top.expect("the editor's top");
-        assert_eq!(top.0, reading);
-
-        assert!(!tab.keep_split_places(300.0, 300.0), "the first widths");
-        assert_eq!(tab.pending_edit_target, None);
-        // Only the preview's width changed: the editor stays as it is.
-        assert!(tab.keep_split_places(300.0, 280.0));
-        assert_eq!(tab.pending_edit_target, None);
-        // The divider moves: the editor is placed at its text again.
-        assert!(tab.keep_split_places(320.0, 260.0));
-        assert_eq!(tab.pending_edit_target, Some(top));
-        // The placement runs, and the divider moves on before a frame shows
-        // it: the top read meanwhile is not the editor's text, the one
-        // being placed is.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        assert_ne!(tab.edit_top, Some(top));
-        assert!(tab.keep_split_places(340.0, 240.0));
-        assert_eq!(tab.pending_edit_target, Some(top));
-        // Placed and shown: its top is the editor's text again.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0));
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        assert_eq!(tab.edit_placing, None);
-        assert_eq!(tab.edit_top.map(|(source, _)| source), Some(reading));
-        assert!(!tab.keep_split_places(340.0, 240.0));
-        assert_eq!(tab.pending_edit_target, None);
-        // An offset still waiting with no target (a ratio, a drag past the
-        // edge): the top read before it is not the reader's.
-        tab.pending_edit_offset = Some(50.0);
-        assert!(tab.keep_split_places(360.0, 240.0));
-        assert_eq!(tab.pending_edit_target, None);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    /// A tab on a document of `paragraphs` numbered paragraphs, its preview
-    /// measured whole in a window `size` wide and a few points into the
-    /// paragraph holding `reading` (devlog 230).
-    fn measured_tab_reading(
-        ctx: &egui::Context,
-        document: &Path,
-        reading: usize,
-        size: egui::Vec2,
-    ) -> Tab {
-        let mut tab = Tab::new(document.to_path_buf()).unwrap();
-        // An offset past the end measures the whole document at once.
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(ctx, &mut tab, size);
-        }
-        scroll_preview_to(ctx, &mut tab, reading, size);
-        tab
-    }
-
-    /// Scroll the preview a few points into the unit holding `reading`.
-    fn scroll_preview_to(ctx: &egui::Context, tab: &mut Tab, reading: usize, size: egui::Vec2) {
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("the reading place is measured");
-        tab.reload_anchor = None;
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass_sized(ctx, tab, size);
-        }
-    }
-
-    /// Whether the preview's layout is measured to the end.
-    fn preview_measured_whole(tab: &Tab) -> bool {
-        tab.cache.measured_source_end(tab.id).is_none()
-            && !tab
-                .cache
-                .measured_units(tab.id, 0.0..f32::INFINITY)
-                .is_empty()
-    }
-
-    /// The editor's galley for the tab's text.
-    fn editor_galley(ctx: &egui::Context, tab: &Tab) -> std::sync::Arc<egui::Galley> {
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        ctx.fonts_mut(|fonts| fonts.layout_job(job))
-    }
-
-    /// The editor's first frames after a switch to Edit or Split: placed at
-    /// its target, its top recorded. Returns the byte at its top.
-    fn place_editor(ctx: &egui::Context, tab: &mut Tab) -> usize {
-        let galley = editor_galley(ctx, tab);
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        tab.edit_top.expect("the editor's top").0
-    }
-
-    #[test]
-    fn leaving_edit_mode_keeps_the_measured_preview() {
-        // Devlog 230: the column has the same width before and after Edit
-        // mode, so the preview shows the place at once, measuring nothing.
-        let document = reload_test_folder("keep-layout-edit");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-        let top_before = tab.preview_top().expect("a unit at the top");
-
-        tab.set_view_mode(ViewMode::Edit);
-        let top = place_editor(&ctx, &mut tab);
-        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(
-            preview_measured_whole(&tab),
-            "the layout outlived Edit mode"
-        );
-        for pass in 0..2 {
-            preview_pass_sized(&ctx, &mut tab, wide);
-            assert!(preview_measured_whole(&tab), "pass {pass} measured anew");
-        }
-        let (source, delta) = tab.preview_top().expect("a unit at the top");
-        assert_eq!(source, top_before.0, "back at Paragraph 400");
-        assert!(
-            (delta - top_before.1).abs() <= 1.0,
-            "{delta:.1} into the row, was {:.1}",
-            top_before.1
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn each_preview_width_keeps_its_layout_across_split_mode() {
-        // Devlog 230: Split's preview pane is narrower than the Preview
-        // column. Its first entry measures the narrow layout; from then on
-        // each switch takes back the layout of its width.
-        let document = reload_test_folder("keep-layout-split");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        // Narrow enough that a paragraph wraps onto more rows than in the
-        // wide column, so each place is at another height in each layout.
-        let narrow = egui::vec2(300.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-        let wide_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
-
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        assert!(tab.sync_split_panes(true), "the preview follows");
-        preview_pass_sized(&ctx, &mut tab, narrow);
-        assert!(
-            !preview_measured_whole(&tab),
-            "the first entry measures the narrow pane"
-        );
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-        }
-        scroll_preview_to(&ctx, &mut tab, reading, narrow);
-        let narrow_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
-        assert_ne!(narrow_units, wide_units, "the narrow pane wraps anew");
-
-        for (to, size, want) in [
-            (ViewMode::Preview, wide, &wide_units),
-            (ViewMode::Split, narrow, &narrow_units),
-            (ViewMode::Preview, wide, &wide_units),
-        ] {
-            tab.set_view_mode(to);
-            if to == ViewMode::Split {
-                // The editor opens at the preview's top and leads.
-                place_editor(&ctx, &mut tab);
-                assert!(tab.sync_split_panes(true), "the preview follows");
-            }
-            preview_pass_sized(&ctx, &mut tab, size);
-            assert!(preview_measured_whole(&tab), "{to:?}: measured anew");
-            assert_eq!(
-                &tab.cache.measured_units(tab.id, 0.0..f32::INFINITY),
-                want,
-                "{to:?}: the layout of its width"
-            );
-            for _ in 0..2 {
-                preview_pass_sized(&ctx, &mut tab, size);
-            }
-            let (source, _) = tab.preview_top().expect("a unit at the top");
-            assert!(
-                tab.content[source..].starts_with("Paragraph 400 has"),
-                "{to:?}: the preview shows Paragraph 400"
-            );
-        }
-
-        // The reader scrolls the editor in Split; the preview follows. Back
-        // in Preview the anchor is the one the sync gave Split's preview,
-        // yet it moves the Preview column there: it starts afresh.
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        assert!(tab.sync_split_panes(true));
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-        }
-        let galley = editor_galley(&ctx, &tab);
-        let earlier = text.find("Paragraph 100 has").unwrap();
-        let [narrow_top, wide_top] = [&narrow_units, &wide_units].map(|units| {
-            units
-                .iter()
-                .find(|unit| unit.source.contains(&earlier))
-                .expect("Paragraph 100 is measured")
-                .top
-        });
-        assert!(
-            narrow_top - wide_top > 400.0,
-            "Paragraph 100 is more than a screen lower in the narrow layout, \
-             so the Preview column shows it only if it moves there"
-        );
-        let earlier_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                earlier,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + earlier_top);
-        assert!(tab.sync_split_panes(true), "the preview follows the editor");
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-            tab.sync_split_panes(true);
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(tab.content[source..].starts_with("Paragraph 100 has"));
-        tab.set_view_mode(ViewMode::Preview);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, wide);
-        }
-        assert!(preview_measured_whole(&tab));
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            tab.content[source..].starts_with("Paragraph 100 has"),
-            "Preview shows Paragraph 100: {:?}",
-            &tab.content[source..source + 16]
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
     /// A document of `sections` sections under a title, each a heading and
     /// four numbered paragraphs.
     fn sectioned_document(sections: usize) -> String {
@@ -25296,61 +23283,6 @@ mod tests {
     fn active_title(tab: &Tab) -> Option<&str> {
         tab.active_header
             .map(|index| tab.outline_headers[index].title.as_str())
-    }
-
-    #[test]
-    fn entering_split_shows_the_place_at_once() {
-        // Devlog 231: the first entry into Split lays the narrow pane out
-        // anew. The preview shows the editor's text within two passes, laid
-        // out ahead of the measurement from the top, which goes on behind
-        // it and takes over with the text where it was.
-        let document = reload_test_folder("place-split-entry");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let after = text.find("Paragraph 401 has").unwrap();
-        let ctx = egui::Context::default();
-        let (wide, narrow) = (egui::vec2(640.0, 400.0), egui::vec2(300.0, 400.0));
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-
-        tab.set_view_mode(ViewMode::Split);
-        let top = place_editor(&ctx, &mut tab);
-        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
-        assert!(tab.sync_split_panes(true), "the preview follows");
-        for _ in 0..2 {
-            preview_pass_measuring(&ctx, &mut tab, narrow, Some(1));
-        }
-        assert!(tab.cache.shows_place_ahead(tab.id), "the place shows");
-        let measured = tab.cache.measured_source_end(tab.id).expect("measuring");
-        // The bootstrap pass measures 8 ms at least, two screens or more.
-        assert!(measured < reading / 4, "measured to {measured} only");
-        let (source, delta) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            (reading..after).contains(&source),
-            "the preview shows Paragraph 400: {:?}",
-            &tab.content[source..source + 16]
-        );
-
-        // The measurement catches up; the text stays at the top.
-        let mut passes = 0;
-        while tab.cache.shows_place_ahead(tab.id) {
-            passes += 1;
-            assert!(passes < 200, "the measurement never took over");
-            preview_pass_measuring(&ctx, &mut tab, narrow, Some(32));
-            let (now, now_delta) = tab.preview_top().expect("a unit at the top");
-            assert_eq!(now, source, "pass {passes}: the top unit stays");
-            assert!(
-                (now_delta - delta).abs() <= 1.0,
-                "pass {passes}: {now_delta:.1} into it, was {delta:.1}"
-            );
-        }
-        assert!(
-            tab.cache
-                .measured_source_end(tab.id)
-                .is_none_or(|end| end > after),
-            "measured past the place"
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]
@@ -25531,388 +23463,14 @@ mod tests {
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
+    /// An edited text is parsed on a thread (devlog 227). What it gives
+    /// belongs to the text it copied.
     #[test]
-    fn a_divider_drag_keeps_the_preview_layout_kept_for_preview() {
-        // Devlog 230: dragging the divider gives Split's preview another
-        // width, which measures anew; the Preview column's layout, kept
-        // aside at the switch, stays kept. A width that rounds to the same
-        // pixel keeps the Split layout too.
-        let document = reload_test_folder("keep-layout-divider");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        let narrow = |width: f32| egui::vec2(width, 400.0);
-        assert!(!tab.keep_split_places(300.0, 360.0), "the first widths");
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow(360.0));
-        }
-        scroll_preview_to(&ctx, &mut tab, reading, narrow(360.0));
-        assert!(preview_measured_whole(&tab));
-
-        // Less than a pixel: the same layout, at the same text.
-        assert!(tab.keep_split_places(300.0, 360.2));
-        preview_pass_sized(&ctx, &mut tab, narrow(360.2));
-        assert!(
-            preview_measured_whole(&tab),
-            "a sub-pixel width kept the layout"
-        );
-
-        // The divider dragged: the pane measures its new width.
-        assert!(tab.keep_split_places(260.0, 400.0));
-        preview_pass_sized(&ctx, &mut tab, narrow(400.0));
-        assert!(!preview_measured_whole(&tab), "a new width measures anew");
-
-        place_editor(&ctx, &mut tab);
-        tab.set_view_mode(ViewMode::Preview);
-        preview_pass_sized(&ctx, &mut tab, wide);
-        assert!(
-            preview_measured_whole(&tab),
-            "the Preview column's layout outlived the drag"
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_mode_keeps_the_sidebars_from_squeezing_both_panes() {
-        let window = 2400.0;
-        assert_eq!(sidebar_cap_for(window, 2, false), sidebar_cap(window, 2));
-        let split = sidebar_cap_for(window, 2, true);
-        assert_eq!(
-            window - 2.0 * split,
-            2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP,
-            "two reading columns and the gap"
-        );
-        // A smaller window still keeps 60 % for the document.
-        assert_eq!(sidebar_cap_for(1280.0, 1, true), 1280.0 - 0.6 * 1280.0);
-        assert!(sidebar_cap_for(f32::NAN, 1, true).is_infinite());
-    }
-
-    #[test]
-    fn split_mode_opens_at_the_text_being_read_and_the_preview_follows_the_editor() {
-        let document = reload_test_folder("split-position");
-        let old = format!(
-            "# Report\n\n{}## Later\n\n{}",
-            numbered_paragraphs("Paragraph", 20),
-            numbered_paragraphs("Later", 40)
-        );
-        fs::write(&document, &old).unwrap();
-        let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
-        let reading = old.find("Paragraph 11 has").unwrap();
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("Paragraph 11 is measured");
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let into = tab.scroll_offset - unit.top;
-
-        // Preview -> Split: the editor opens at the unit the pane showed,
-        // as Preview -> Edit does, and the preview stays shown.
-        let version = tab.content_version;
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.view_mode, ViewMode::Split);
-        assert!(tab.is_editing() && tab.shows_preview());
-        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
-        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
-        assert_eq!(tab.split_sync, SplitSync::default(), "the editor leads");
-        assert_ne!(tab.content_version, version, "the preview lays out anew");
-
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        // The editor's first frame places it; nothing syncs meanwhile.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        assert!(!tab.sync_split_panes(false));
-        assert_eq!(tab.reload_anchor, None);
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        let (top, _) = tab.edit_top.expect("the editor's top");
-        assert!(tab.content[top..].starts_with("Paragraph 11 has"));
-
-        // Placed: the preview is anchored at the editor's top, once.
-        assert!(tab.sync_split_panes(true));
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == top
-        ));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-            assert!(!tab.sync_split_panes(true), "no feedback from the preview");
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            tab.content[source..].starts_with("Paragraph 11 has"),
-            "the preview shows Paragraph 11"
-        );
-
-        // The reader scrolls the editor down: the preview follows.
-        let later = old.find("Paragraph 15 has").unwrap();
-        let later_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                later,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
-        assert!(tab.sync_split_panes(true));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-            tab.sync_split_panes(true);
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(tab.content[source..].starts_with("Paragraph 15 has"));
-
-        // The reader scrolls the preview: the editor follows.
-        tab.split_sync.leader = SplitPane::Preview;
-        assert!(!tab.sync_split_panes(true), "the lead alone moves nothing");
-        let target = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&old.find("Paragraph 18 has").unwrap()))
-            .expect("Paragraph 18 is measured");
-        tab.pending_scroll_offset = Some(target.top);
-        tab.reload_anchor = None;
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        assert!(tab.sync_split_panes(true));
-        assert_eq!(
-            tab.pending_edit_target.map(|(s, _)| s),
-            Some(target.source.start)
-        );
-
-        // Split -> Edit: the editor keeps its text; Edit -> Split too.
-        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
-        tab.set_view_mode(ViewMode::Edit);
-        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
-        assert!(tab.is_editing() && !tab.shows_preview());
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
-
-        // Split -> Preview: anchored at the editor's top, as leaving Edit.
-        tab.pending_edit_target = None;
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == later
-        ));
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_mode_parses_edits_for_the_outline_and_the_preview() {
-        let document = reload_test_folder("split-edits");
+    fn an_edit_parse_applies_to_the_text_it_read() {
+        let document = reload_test_folder("edit-parse");
         fs::write(&document, "# One\n\nText.\n").unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
         let ctx = egui::Context::default();
-        // Outside Split mode nothing is parsed again.
-        tab.outline_stale = true;
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert!(tab.pending_split_parse.is_none());
-        tab.outline_stale = false;
-
-        tab.set_view_mode(ViewMode::Split);
-        let version = tab.content_version;
-        tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
-        tab.outline_stale = true;
-        tab.words_dirty = true;
-        tab.split_edited(10.0);
-        assert_ne!(tab.content_version, version, "the preview parses the edit");
-        assert!(tab.search_matches.is_empty());
-        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
-
-        // The parse runs on the `split-parse` thread (devlog 227).
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert_eq!(tab.outline_headers.len(), 1, "not landed yet");
-        assert!(tab.wait_split_parse());
-        let titles: Vec<&str> = tab
-            .outline_headers
-            .iter()
-            .map(|h| h.title.as_str())
-            .collect();
-        assert_eq!(titles, ["One", "Two"]);
-        assert!(!tab.outline_stale && !tab.words_dirty);
-        assert!(tab.local_links.contains(&"guide.md".to_owned()));
-        assert_eq!(tab.cache.get_link_hook("guide.md"), Some(false), "hooked");
-
-        // Another edit waits out the interval.
-        tab.content.push_str("\n## Three\n");
-        tab.outline_stale = true;
-        let wait = tab.refresh_split_parse(&ctx, 10.1).unwrap_err();
-        assert!((wait - (WORD_RECOUNT_INTERVAL - 0.1)).abs() < 1e-9);
-        assert_eq!(
-            tab.refresh_split_parse(&ctx, 10.0 + WORD_RECOUNT_INTERVAL),
-            Ok(false)
-        );
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 3);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn a_slow_split_preview_keeps_its_text_until_typing_pauses() {
-        // Devlog 215: a preview whose pass on a new text is slower than
-        // SPLIT_LIVE_BUDGET keeps its text while the reader types.
-        assert_eq!(split_pause(0.01), 0.15);
-        assert!((split_pause(0.2) - 0.4).abs() < 1e-9);
-        assert_eq!(split_pause(3.0), 1.0);
-
-        let document = reload_test_folder("split-pause");
-        let shown = "# One\n\nText.\n";
-        fs::write(&document, shown).unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        // The load's first pass took 0.2 s; later passes are not timed.
-        tab.preview_pass_timed(0.2);
-        tab.preview_pass_timed(0.001);
-        assert!(tab.split_preview_slow());
-        assert!(
-            tab.split_preview.is_none(),
-            "Preview mode shows the content"
-        );
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.split_preview.as_deref(), Some(shown));
-        // A mode switch lays the same text out again without parsing it.
-        tab.preview_pass_timed(0.001);
-        assert!(tab.split_preview.is_some());
-
-        let version = tab.content_version;
-        for (typed, now) in [("x", 10.0), ("x", 10.1), ("\n## Two\n", 10.2)] {
-            tab.content.push_str(typed);
-            tab.outline_stale = true;
-            tab.words_dirty = true;
-            tab.split_edited(now);
-            assert_eq!(tab.content_version, version, "no parse while typing");
-            assert_eq!(tab.preview_text(), shown);
-        }
-        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
-        assert!(!tab.sync_split_panes(true), "the panes' bytes differ");
-        // The find bar's matches are the preview's text's.
-        tab.rebuild_search("Two", SearchOptions::default());
-        assert!(tab.search_matches.is_empty());
-        // The outline and the word count wait for the pause as well.
-        assert_eq!(tab.refresh_word_count(10.3), None);
-        assert!(tab.words_dirty);
-        let ctx = egui::Context::default();
-        let wait = tab.refresh_split_parse(&ctx, 10.3).unwrap_err();
-        assert!((wait - 0.3).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.outline_headers.len(), 1);
-        assert!(tab.pending_split_parse.is_none());
-
-        // Typing paused: the preview takes the text, and so does the
-        // outline, once the `split-parse` thread lands (devlog 227).
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
-        assert_ne!(tab.content_version, version);
-        assert_eq!(tab.preview_text(), tab.content);
-        assert!(tab.split_edited_at.is_none() && tab.time_next_pass);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 2);
-        assert!(!tab.words_dirty);
-        tab.rebuild_search("Two", SearchOptions::default());
-        assert_eq!(tab.search_matches.len(), 1);
-
-        // That pass was fast: the preview follows each keystroke again.
-        tab.preview_pass_timed(0.01);
-        assert!(tab.split_preview.is_none());
-        let version = tab.content_version;
-        tab.content.push('y');
-        tab.split_edited(11.0);
-        assert_ne!(
-            tab.content_version, version,
-            "a live preview parses the edit"
-        );
-        // A slow pass on it: the preview keeps the text it just showed.
-        tab.preview_pass_timed(0.1);
-        assert_eq!(tab.split_preview.as_deref(), Some(tab.content.as_str()));
-
-        // An edit, then Preview mode: the preview shows the content again.
-        tab.content.push('z');
-        tab.split_edited(12.0);
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(tab.split_preview.is_none() && tab.split_edited_at.is_none());
-        assert_eq!(tab.preview_text(), tab.content);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    /// Devlog 227: Split's parse of the edited text runs on a `split-parse`
-    /// thread. What it gives belongs to the text it copied.
-    #[test]
-    fn a_split_parse_applies_to_the_text_it_read() {
-        let document = reload_test_folder("split-thread");
-        fs::write(&document, "# One\n\nText.\n").unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
-        let edit = |tab: &mut Tab, typed: &str, now: f64| {
-            tab.content.push_str(typed);
-            tab.outline_stale = true;
-            tab.words_edited(now);
-            tab.split_edited(now);
-        };
-        edit(&mut tab, "\n## Two\n", 10.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert!(tab.pending_split_parse.is_some());
-        // Typed into while it runs.
-        edit(&mut tab, "\n## Three\n", 10.1);
-        // The interval passed, but a live preview's next parse waits for
-        // the running one (not polled here, so it is still pending).
-        assert_eq!(tab.start_split_parse_when_due(&ctx, 10.5), Ok(false));
-        assert_eq!(tab.split_parsed_at, 10.0, "no second parse");
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 2, "the text it read");
-        assert!(tab.outline_stale && tab.words_dirty, "an older text's");
-        // The next refresh parses the current text.
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
-        assert_eq!(tab.split_parsed_at, 10.6);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 3);
-        assert!(!tab.outline_stale && !tab.words_dirty);
-
-        // A slow preview: the pause gives the preview a new text, and its
-        // parse replaces one still running on an older text.
-        tab.preview_pass_timed(0.2);
-        assert!(tab.split_preview_slow());
-        edit(&mut tab, "\n## Four\n", 20.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 21.0), Ok(false));
-        assert_eq!(tab.split_parsed_at, 21.0);
-        edit(&mut tab, "\n## Five\n", 21.1);
-        assert_eq!(tab.start_split_parse_when_due(&ctx, 22.0), Ok(false));
-        assert_eq!(tab.split_parsed_at, 22.0, "the pause parses at once");
-        assert_eq!(tab.preview_text(), tab.content);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 5, "the preview's text");
-        assert!(!tab.outline_stale);
-        tab.rebuild_search("Five", SearchOptions::default());
-        assert_eq!(tab.search_matches.len(), 1);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn a_split_parse_lands_after_split_mode_and_asks_for_a_frame() {
-        let document = reload_test_folder("split-thread-mode");
-        fs::write(&document, "# One\n\nText.\n").unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
-        tab.content.push_str("\n## Two\n");
-        tab.outline_stale = true;
-        tab.split_edited(10.0);
         // A new context asks for its first frames; run them.
         for _ in 0..5 {
             if !ctx.has_requested_repaint() {
@@ -25923,40 +23481,45 @@ mod tests {
                 .clear();
         }
         assert!(!ctx.has_requested_repaint());
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        // Back to Preview before it lands: it still applies, being the
-        // outline of the text the preview now shows.
-        tab.set_view_mode(ViewMode::Preview);
+        tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
+        tab.outline_stale = true;
+        tab.start_edit_parse(&ctx);
+        // Changed again while it runs.
+        tab.content.push_str("\n## Three\n");
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while tab.refresh_split_parse(&ctx, 10.1) != Ok(true) {
+        while !tab.poll_edit_parse() {
             assert!(Instant::now() < deadline, "the parse never landed");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(tab.outline_headers.len(), 2);
-        assert!(!tab.outline_stale);
+        assert_eq!(tab.outline_headers.len(), 2, "the text it read");
+        assert!(tab.outline_stale, "an older text's");
+        assert!(tab.local_links.contains(&"guide.md".to_owned()));
+        assert_eq!(tab.cache.get_link_hook("guide.md"), Some(false), "hooked");
         // The thread asked for the frame that applies it, after sending.
         while !ctx.has_requested_repaint() {
             assert!(Instant::now() < deadline, "no repaint was asked for");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        tab.start_edit_parse(&ctx);
+        assert!(tab.wait_edit_parse());
+        assert_eq!(tab.outline_headers.len(), 3);
+        assert!(!tab.outline_stale);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]
-    fn a_load_drops_a_split_parse_of_the_text_it_replaced() {
+    fn a_load_drops_an_edit_parse_of_the_text_it_replaced() {
         let document = reload_test_folder("split-thread-load");
         let other = document.with_file_name("other.md");
         fs::write(&document, "# One\n\nText.\n").unwrap();
         fs::write(&other, "# Other\n").unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
         let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
         tab.content.push_str("\n## Two\n\n## Three\n");
         tab.outline_stale = true;
-        tab.split_edited(10.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        tab.start_edit_parse(&ctx);
         tab.load_file(&other).unwrap();
-        assert!(!tab.wait_split_parse(), "nothing left to land");
+        assert!(!tab.wait_edit_parse(), "nothing left to land");
         let titles: Vec<&str> = tab
             .outline_headers
             .iter()
@@ -25964,17 +23527,6 @@ mod tests {
             .collect();
         assert_eq!(titles, ["Other"]);
         fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn standard_input_has_no_split_mode() {
-        let root = std::env::temp_dir().join(format!("mdv-split-stdin-{}", std::process::id()));
-        let mut tab = Tab::from_stdin("# Piped\n", &root);
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.view_mode, ViewMode::Preview);
-        assert!(!tab.is_editing());
-        tab.set_view_mode(ViewMode::Edit);
-        assert_eq!(tab.view_mode, ViewMode::Preview);
     }
 
     #[test]
@@ -26052,46 +23604,6 @@ mod tests {
         );
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1_000_000), "1,000,000");
-    }
-
-    #[test]
-    fn edit_mode_counts_the_words_once_typing_pauses() {
-        // Devlog 221: a count of a long document stalls a frame, so Edit
-        // mode waits for a pause in the typing, longer the more it costs.
-        assert_eq!(word_count_pause(0.0), 0.15);
-        assert!((word_count_pause(0.048) - 0.48).abs() < 1e-9);
-        assert_eq!(word_count_pause(0.5), 1.0);
-
-        let mut tab = Tab::with_content(PathBuf::from("/tmp/doc.md"), "one two".to_owned());
-        assert_eq!(tab.word_count, 2);
-        assert_eq!(tab.refresh_word_count(10.0), None);
-        // Words typed 0.1 s apart: nothing is counted while they come.
-        for (i, word) in [" three", " four", " five"].into_iter().enumerate() {
-            let now = 10.0 + 0.1 * i as f64;
-            tab.content.push_str(word);
-            tab.words_edited(now);
-            let wait = tab.refresh_word_count(now).expect("typing");
-            assert!((wait - 0.15).abs() < 1e-9, "{wait}");
-            assert_eq!(tab.word_count, 2);
-        }
-        let wait = tab
-            .refresh_word_count(10.3)
-            .expect("not paused long enough");
-        assert!((wait - 0.05).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.refresh_word_count(10.36), None);
-        assert_eq!(tab.word_count, 5);
-        assert!(!tab.words_dirty);
-
-        // A count that took 48 ms waits for a pause of 0.48 s.
-        tab.word_count_cost = 0.048;
-        tab.content.push_str(" six");
-        tab.words_edited(20.0);
-        let wait = tab.refresh_word_count(20.3).expect("a short pause");
-        assert!((wait - 0.18).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.word_count, 5);
-        assert_eq!(tab.refresh_word_count(20.5), None);
-        assert_eq!(tab.word_count, 6);
-        assert!(tab.word_count_cost < 0.048, "the count's own time is kept");
     }
 
     #[test]
@@ -26221,229 +23733,6 @@ mod tests {
                 ]
             })
             .collect()
-    }
-
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture editor_typing_cost"]
-    fn editor_typing_cost_on_a_large_document() {
-        // Devlog 221: what a frame costs while typing in a 3 MB document,
-        // with the cursor at the top and at the end, one key or five per
-        // frame (a busy window takes the keys that queued up together).
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        let document = reload_test_folder("editor-typing-cost");
-        let text = large_document(3_000_000);
-        let start = Instant::now();
-        let words = count_words(&text);
-        eprintln!("count_words: {:.1} ms ({words} words)", ms(start));
-        for mode in [ViewMode::Edit, ViewMode::Split] {
-            fs::write(&document, &text).unwrap();
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
-            app.tabs[app.active_tab].set_view_mode(mode);
-            for _ in 0..10 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            let at = egui::pos2(
-                app.document_rect.left() + 120.0,
-                app.document_rect.top() + 60.0,
-            );
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            app_frame(
-                &ctx,
-                &mut app,
-                vec![egui::Event::PointerMoved(at), button(true)],
-            );
-            app_frame(&ctx, &mut app, vec![button(false)]);
-            assert!(ctx.text_edit_focused(), "the editor has the keyboard");
-            // `joined`: through `raw_input_hook`, as eframe runs a frame;
-            // otherwise the keys reach egui as winit sent them (main).
-            let timed = |app: &mut MarkdownApp, events: Vec<egui::Event>, joined: bool| {
-                let start = Instant::now();
-                if joined {
-                    app_frame(&ctx, app, events);
-                } else {
-                    app_frame_unhooked(&ctx, app, events);
-                }
-                ms(start)
-            };
-            let median = |mut v: Vec<f64>| {
-                v.sort_by(f64::total_cmp);
-                v[v.len() / 2]
-            };
-            for place in ["top", "end"] {
-                if place == "end" {
-                    let end = |pressed| egui::Event::Key {
-                        key: egui::Key::End,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::CTRL,
-                    };
-                    timed(&mut app, vec![end(true), end(false)], true);
-                }
-                for _ in 0..90 {
-                    timed(&mut app, vec![], true);
-                }
-                let idle: Vec<f64> = (0..10).map(|_| timed(&mut app, vec![], true)).collect();
-                let worst = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
-                let mut line = format!(
-                    "{mode:?}, cursor at the {place}: idle frame {:.1} ms",
-                    median(idle)
-                );
-                for joined in [false, true] {
-                    let mut one = Vec::new();
-                    let mut five = Vec::new();
-                    for _ in 0..8 {
-                        one.push(timed(&mut app, typed_keys("x"), joined));
-                        timed(&mut app, vec![], true);
-                        five.push(timed(&mut app, typed_keys("abcde"), joined));
-                        timed(&mut app, vec![], true);
-                    }
-                    line += &format!(
-                        "; {}: 1 key {:.1} ms (worst {:.1}), 5 keys {:.1} ms (worst {:.1})",
-                        if joined { "joined" } else { "as sent" },
-                        median(one.clone()),
-                        worst(&one),
-                        median(five.clone()),
-                        worst(&five),
-                    );
-                }
-                eprintln!("{line}");
-            }
-            let tab = &app.tabs[app.active_tab];
-            assert_eq!(tab.content.matches("abcde").count(), 32, "every key typed");
-            // Devlog 240: a fence opened at the top turns every line below it
-            // into code and back, spread over frames.
-            let home = |pressed| egui::Event::Key {
-                key: egui::Key::Home,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: egui::Modifiers::CTRL,
-            };
-            timed(&mut app, vec![home(true), home(false)], true);
-            timed(
-                &mut app,
-                press(egui::Key::Enter, egui::Modifiers::NONE),
-                true,
-            );
-            timed(&mut app, vec![home(true), home(false)], true);
-            let mut frames = vec![timed(&mut app, typed_keys("```"), true)];
-            frames.extend((0..200).map(|_| timed(&mut app, vec![], true)));
-            let slow = frames.iter().filter(|&&frame| frame > 15.0).count();
-            eprintln!(
-                "{mode:?}, a fence opened at the top: first frame {:.1} ms, worst {:.1} ms, {slow} frames over 15 ms",
-                frames[0],
-                frames.iter().copied().fold(0.0, f64::max),
-            );
-        }
-        let _ = fs::remove_dir_all(document.parent().unwrap());
-    }
-
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture mode_switch_cost"]
-    fn mode_switch_cost_on_a_large_document() {
-        // Devlog 230: how long each switch between Preview, Split and Edit
-        // takes to show the reader's place again in a 3 MB document, read
-        // at 80 % of its height in the whole app's 1200 × 800 window. A
-        // switch is done when the pane it opens has the place at its top:
-        // the preview's top unit (`preview_top`), or the editor's top line
-        // (`edit_top`), within a few sections of the byte read before.
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        let median = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        const NEAR: usize = 2_000;
-        const MAX_FRAMES: usize = 2_000;
-        let document = reload_test_folder("mode-switch-cost");
-        fs::write(&document, large_document(3_000_000)).unwrap();
-        let steps = [
-            ViewMode::Split,
-            ViewMode::Preview,
-            ViewMode::Split,
-            ViewMode::Edit,
-            ViewMode::Preview,
-        ];
-        // Per step: the switch frame, the frames until the place shows,
-        // and their time.
-        let mut first = vec![Vec::new(); steps.len()];
-        let mut frames = vec![Vec::new(); steps.len()];
-        let mut total = vec![Vec::new(); steps.len()];
-        let place_of = |tab: &Tab| match tab.view_mode {
-            ViewMode::Edit => tab.edit_top.map(|(byte, _)| byte),
-            _ => tab.preview_top().map(|(byte, _)| byte),
-        };
-        for run in 0..5 {
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
-            // An offset past the end measures the whole document at once.
-            app.tabs[app.active_tab].pending_scroll_offset = Some(1.0e9);
-            for _ in 0..MAX_FRAMES {
-                app_frame(&ctx, &mut app, vec![]);
-                let tab = &app.tabs[app.active_tab];
-                if tab.cache.measured_source_end(tab.id).is_none() {
-                    break;
-                }
-            }
-            let tab = &mut app.tabs[app.active_tab];
-            assert!(
-                tab.cache.measured_source_end(tab.id).is_none(),
-                "measured whole"
-            );
-            tab.pending_scroll_offset = Some(tab.last_content_height * 0.8);
-            for _ in 0..5 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            for (step, &mode) in steps.iter().enumerate() {
-                let tab = &mut app.tabs[app.active_tab];
-                let from = tab.view_mode;
-                let target = place_of(tab).expect("a place before the switch");
-                tab.set_view_mode(mode);
-                let start = Instant::now();
-                let mut reached = None;
-                for frame in 1..=MAX_FRAMES {
-                    app_frame(&ctx, &mut app, vec![]);
-                    if frame == 1 {
-                        first[step].push(ms(start));
-                    }
-                    let tab = &app.tabs[app.active_tab];
-                    if place_of(tab).is_some_and(|byte| byte.abs_diff(target) < NEAR) {
-                        reached = Some(frame);
-                        break;
-                    }
-                }
-                let reached = reached.unwrap_or_else(|| {
-                    panic!("run {run}: {from:?}→{mode:?} never showed byte {target}")
-                });
-                frames[step].push(reached as f64);
-                total[step].push(ms(start));
-                // Let the follower settle before the next switch.
-                for _ in 0..5 {
-                    app_frame(&ctx, &mut app, vec![]);
-                }
-            }
-        }
-        let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
-        eprintln!("load: {}", load.trim());
-        let mut from = ViewMode::Preview;
-        for (step, &mode) in steps.iter().enumerate() {
-            eprintln!(
-                "{from:?}→{mode:?}: first frame {:.0} ms; place shown after {} frames, {:.0} ms (median of 5)",
-                median(first[step].clone()),
-                median(frames[step].clone()),
-                median(total[step].clone()),
-            );
-            from = mode;
-        }
-        let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
     fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
@@ -26684,6 +23973,7 @@ mod tests {
         let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
         app.show_outline = false;
         app.show_explorer = false;
+        app.tabs[0].set_view_mode(ViewMode::Edit);
         // Past the window's own first frames, whose clicks do not count.
         for _ in 0..30 {
             app_frame(&ctx, &mut app, vec![]);
@@ -26863,13 +24153,13 @@ mod tests {
     }
 
     #[test]
-    fn clicks_that_end_a_selection_or_with_the_option_off_edit_nothing() {
+    fn clicks_in_preview_or_that_end_a_selection_edit_nothing() {
         let (_, ctx, mut app) = in_place_app("in-place-off", IN_PLACE);
         let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
-        app.click_to_edit = false;
+        app.tabs[0].set_view_mode(ViewMode::Preview);
         in_place_click(&ctx, &mut app, at);
         assert!(!app.tabs[0].edits_block());
-        app.click_to_edit = true;
+        app.tabs[0].set_view_mode(ViewMode::Edit);
         app_frame(&ctx, &mut app, vec![]);
         // A drag over the text selects it, and the click after only ends that.
         let over = |x: f32| at - egui::vec2(x, 0.0);
@@ -26902,8 +24192,8 @@ mod tests {
         assert!(!app.tabs[0].edits_block());
         in_place_click(&ctx, &mut app, at);
         assert!(app.tabs[0].edits_block());
-        // Another mode, and nothing typed: nothing to save.
-        app.tabs[0].set_view_mode(ViewMode::Edit);
+        // Back to Preview, and nothing typed: nothing to save.
+        app.tabs[0].set_view_mode(ViewMode::Preview);
         assert!(!app.tabs[0].edits_block());
         assert!(!app.tabs[0].has_unsaved_edits());
     }
@@ -26964,22 +24254,6 @@ mod tests {
     }
 
     #[test]
-    fn the_arrows_move_split_modes_divider_when_it_has_the_keyboard() {
-        let (_, ctx, mut app) = in_place_app("split-keys", IN_PLACE);
-        app.tabs[0].set_view_mode(ViewMode::Split);
-        app_frame(&ctx, &mut app, vec![]);
-        let divider = app.tabs[0].id.with("split-divider");
-        ctx.memory_mut(|m| m.request_focus(divider));
-        app_frame(&ctx, &mut app, vec![]);
-        in_place_key(&ctx, &mut app, egui::Key::ArrowRight, false);
-        in_place_key(&ctx, &mut app, egui::Key::ArrowRight, false);
-        assert!((app.split_ratio - 0.54).abs() < 1e-4, "{}", app.split_ratio);
-        in_place_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
-        assert!((app.split_ratio - 0.52).abs() < 1e-4, "{}", app.split_ratio);
-        assert_eq!(ctx.memory(|m| m.focused()), Some(divider));
-    }
-
-    #[test]
     fn a_narrow_window_draws_the_sidebar_opened_last() {
         let (_, _, mut app) = in_place_app("one-sidebar", IN_PLACE);
         app.toggle_explorer();
@@ -27003,12 +24277,6 @@ mod tests {
         app.toggle_explorer();
         app.size_up_window(1000.0);
         assert_eq!(drawn(&app), (true, true));
-        app.tabs[0].set_view_mode(ViewMode::Split);
-        app.size_up_window(1000.0);
-        assert_ne!(drawn(&app), (true, true), "two panes need more room");
-        app.size_up_window(760.0);
-        assert_eq!(drawn(&app), (false, false));
-        app.tabs[0].set_view_mode(ViewMode::Preview);
         app.size_up_window(420.0);
         assert_eq!(drawn(&app), (false, false), "the document comes first");
         app.toggle_outline();
@@ -27316,28 +24584,6 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_opens_at_the_top_of_front_matter() {
-        let text = format!("---\ntitle: A\n---\n\n{}", "A line.\n\n".repeat(200));
-        for mode in [ViewMode::Edit, ViewMode::Split] {
-            let document = reload_test_folder("front-matter-top");
-            fs::write(&document, &text).unwrap();
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
-            for _ in 0..4 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            app.tabs[app.active_tab].set_view_mode(mode);
-            for _ in 0..6 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            let tab = &app.tabs[app.active_tab];
-            assert_eq!(tab.edit_top.map(|(byte, _)| byte), Some(0), "{mode:?}");
-            let _ = fs::remove_dir_all(document.parent().unwrap());
-        }
-    }
-
-    #[test]
     fn esc_closes_the_settings_and_ctrl_comma_opens_them() {
         use egui::{Key, Modifiers};
         let (ctx, mut app, _) = editing_app("esc-dialogs", "Text\n");
@@ -27493,9 +24739,11 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.text_column.unwrap().x, column);
 
-        app.tabs[0].set_view_mode(ViewMode::Edit);
+        // Nothing moves when editing goes on or off.
+        app.tabs[0].set_view_mode(ViewMode::Preview);
         settle(&mut app);
-        assert!(app.footnotes.beside.is_none());
+        assert!(app.footnotes.beside.is_some());
+        assert_eq!(app.text_column.unwrap().x, column);
     }
 
     /// An open tooltip goes when something covers the page, and comes back
@@ -27586,10 +24834,13 @@ mod tests {
     #[test]
     fn the_slash_menu_takes_the_keys_while_it_is_open() {
         use egui::{Key, Modifiers};
-        let (ctx, mut app, document) = editing_app("slash-menu", "Text\n\n");
+        let (ctx, mut app, document) = editing_app("slash-menu", "Text");
         let text = |app: &MarkdownApp| app.tabs[app.active_tab].content.clone();
         let slash = || vec![egui::Event::Text("/".to_owned())];
 
+        for _ in 0..2 {
+            app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        }
         app_frame(&ctx, &mut app, slash());
         app_frame(&ctx, &mut app, press(Key::ArrowDown, Modifiers::NONE));
         app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
@@ -27614,6 +24865,78 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// Nothing to click in an empty document: Edit opens it at once.
+    #[test]
+    fn an_empty_document_is_typed_into() {
+        for text in ["", "\n\n"] {
+            let (document, ctx, mut app) = in_place_app("in-place-empty", text);
+            assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+            // Closed with nothing typed, a click opens it again.
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            app_frame(&ctx, &mut app, vec![]);
+            assert!(!app.tabs[0].edits_block());
+            assert_eq!(app.tabs[0].content, text);
+            let middle = app.document_rect.center();
+            in_place_click(&ctx, &mut app, middle);
+            assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+            app_frame(&ctx, &mut app, typed_keys("Hello"));
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            app_frame(&ctx, &mut app, vec![]);
+            let saved = fs::read_to_string(&document).unwrap();
+            assert_eq!(saved.trim_end(), "Hello");
+            assert_eq!(app.tabs[0].preview_text(), saved);
+        }
+    }
+
+    /// A block opened at the end of a long document, `wait` frames after End,
+    /// stays open and takes every key while the text above it is measured in
+    /// the background (devlog 272).
+    fn typing_while_measuring(wait: usize) {
+        let folder = format!("in-place-measured-{wait}");
+        let (_, ctx, mut app) = in_place_app(&folder, &large_document(300_000));
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        for _ in 0..wait {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(app.tabs[0].edits_block(), "F2 opens a block");
+        let typed: String = ('a'..='z').chain('A'..='Z').collect();
+        for letter in typed.chars() {
+            app_frame(&ctx, &mut app, typed_keys(&letter.to_string()));
+            assert!(app.tabs[0].edits_block(), "closed at {letter}");
+        }
+        for _ in 0..5 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].content.contains(&typed), "every key arrived");
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_26() {
+        typing_while_measuring(26);
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_40() {
+        typing_while_measuring(40);
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_55() {
+        typing_while_measuring(55);
+    }
+
+    /// F2 reads and edits: it switches Edit on.
+    #[test]
+    fn f2_in_preview_starts_editing() {
+        let (_, ctx, mut app) = in_place_app("in-place-f2", IN_PLACE);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(app.tabs[0].is_editing() && app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::E, true);
+        assert!(!app.tabs[0].is_editing() && !app.tabs[0].edits_block());
+    }
+
     #[test]
     fn a_checkbox_click_writes_the_file_only_when_that_is_safe() {
         let document = reload_test_folder("task-click");
@@ -27621,24 +24944,23 @@ mod tests {
         fs::write(&document, text).unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
         let one = text.find("[ ]").unwrap();
-        tab.toggle_task(one, 0.0).unwrap();
+        tab.toggle_task(one).unwrap();
         let ticked = text.replace("[ ] one", "[x] one");
         assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
         assert!(!tab.has_unsaved_edits());
         assert!(matches!(tab.save_flash, Some((true, _))));
 
-        // With the editor open it is one more unsaved edit.
-        tab.set_view_mode(ViewMode::Split);
-        tab.toggle_task(one, 0.0).unwrap();
-        assert_eq!(tab.content, text);
+        // With edits not saved yet it is one more.
+        tab.content.push_str("More.\n");
+        tab.toggle_task(one).unwrap();
+        assert_eq!(tab.content, format!("{text}More.\n"));
         assert!(tab.has_unsaved_edits());
         assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
 
         // Someone else's change is not overwritten.
         tab.content.clone_from(&tab.saved_content);
-        tab.set_view_mode(ViewMode::Preview);
         fs::write(&document, "other\n").unwrap();
-        assert!(tab.toggle_task(one, 0.0).is_err());
+        assert!(tab.toggle_task(one).is_err());
         assert_eq!(fs::read_to_string(&document).unwrap(), "other\n");
         assert!(!tab.has_unsaved_edits());
         let _ = fs::remove_dir_all(document.parent().unwrap());
@@ -28053,9 +25375,9 @@ mod tests {
         assert!(tab.reload().unwrap().is_some());
         assert_eq!(marked(&tab), ["Paragraph 20"]);
 
-        // Edit mode, and another document, clear them.
-        tab.set_edit_mode(true);
-        assert!(tab.change_marks.is_empty() && tab.cache.change_marks().is_empty());
+        // Edit mode shows the same page, marks and all.
+        tab.set_view_mode(ViewMode::Edit);
+        assert_eq!(marked(&tab), ["Paragraph 20"]);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
@@ -28086,12 +25408,6 @@ mod tests {
         preview_pass(&ctx, &mut tab, 400.0);
         assert!(!tab.has_unseen_changes(), "shown: the mark goes");
         assert!(!tab.change_marks.is_empty(), "the change bars stay");
-
-        // In Edit mode the reloaded text is not shown as a preview.
-        tab.set_edit_mode(true);
-        fs::write(&document, &old).unwrap();
-        assert!(tab.reload().unwrap().is_some());
-        assert!(!tab.has_unseen_changes());
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
@@ -28231,139 +25547,6 @@ mod tests {
         assert!((chosen - drawn).abs() < 0.5, "chosen {chosen}");
         let (drawn, _) = sidebar_frame(&ctx, 2000.0, &mut chosen, vec![]);
         assert!((drawn - (200.0 + step)).abs() < 0.5, "kept: drawn {drawn}");
-    }
-
-    #[test]
-    fn edge_autoscroll_speed_is_zero_inside_and_signed_at_the_edges() {
-        let (top, bottom) = (100.0, 700.0);
-        assert_eq!(edge_autoscroll_speed(400.0, top, bottom), 0.0);
-        assert_eq!(
-            edge_autoscroll_speed(top + EDGE_AUTOSCROLL_ZONE + 1.0, top, bottom),
-            0.0
-        );
-        let near_bottom = edge_autoscroll_speed(bottom - 1.0, top, bottom);
-        let past_bottom = edge_autoscroll_speed(bottom + 100.0, top, bottom);
-        assert!(near_bottom > 0.0, "inside the bottom band scrolls down");
-        assert!(past_bottom > near_bottom, "speed grows past the edge");
-        assert!(
-            edge_autoscroll_speed(top - 50.0, top, bottom) < 0.0,
-            "above scrolls up"
-        );
-        assert_eq!(
-            edge_autoscroll_speed(bottom + 1.0e6, top, bottom),
-            3000.0,
-            "capped"
-        );
-        // A very short area keeps a usable middle instead of being all edge.
-        assert_eq!(edge_autoscroll_speed(110.0, 100.0, 120.0), 0.0);
-    }
-
-    /// Drives one frame of an editor laid out like md-viewer's: a vertical
-    /// ScrollArea holding a multiline TextEdit, followed by the focus keeper.
-    fn editor_frame(
-        ctx: &egui::Context,
-        text: &mut String,
-        focus: &mut EditorFocus,
-        events: Vec<egui::Event>,
-    ) -> (egui::Id, egui::Rect) {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 600.0),
-            )),
-            events,
-            ..Default::default()
-        };
-        let mut ids = None;
-        let mut out = ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    let out = egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| ui.add(egui::TextEdit::multiline(text)));
-                    focus.keep_through_scrollbar_press(ui, out.inner.id, out.inner_rect);
-                    ids = Some((out.inner.id, out.inner_rect));
-                });
-            });
-        });
-        out.textures_delta.clear();
-        ids.expect("editor shown")
-    }
-
-    #[test]
-    fn a_click_on_the_editor_scrollbar_keeps_focus_and_selection() {
-        let ctx = egui::Context::default();
-        let mut text: String = (0..300).map(|i| format!("line {i:03}\n")).collect();
-        let mut focus = EditorFocus::default();
-        let (id, inner) = editor_frame(&ctx, &mut text, &mut focus, vec![]);
-
-        let selection = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(9),
-            egui::text::CCursor::new(45),
-        );
-        ctx.memory_mut(|m| m.request_focus(id));
-        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(selection));
-        state.store(&ctx, id);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(ctx.memory(|m| m.has_focus(id)), "setup: editor focused");
-
-        // A quick click on the scrollbar track: press and release in one frame.
-        let pos = egui::pos2(inner.right() - 3.0, inner.bottom() - 40.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        editor_frame(
-            &ctx,
-            &mut text,
-            &mut focus,
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-        );
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-
-        assert!(
-            ctx.memory(|m| m.has_focus(id)),
-            "editor lost focus to its scrollbar"
-        );
-        let kept = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
-        assert_eq!(kept, Some(selection), "selection collapsed");
-    }
-
-    #[test]
-    fn a_click_outside_the_scrollbar_still_takes_the_focus() {
-        let ctx = egui::Context::default();
-        let mut text: String = (0..300).map(|i| format!("line {i:03}\n")).collect();
-        let mut focus = EditorFocus::default();
-        let (id, _inner) = editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        ctx.memory_mut(|m| m.request_focus(id));
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(ctx.memory(|m| m.has_focus(id)), "setup: editor focused");
-        // The editor fills the panel, so press on the panel's margin, outside
-        // both the TextEdit and the scrollbar strip.
-        let pos = egui::pos2(2.0, 2.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        editor_frame(
-            &ctx,
-            &mut text,
-            &mut focus,
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-        );
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(
-            !ctx.memory(|m| m.has_focus(id)),
-            "a click elsewhere must still unfocus"
-        );
     }
 
     /// #266: on compositors without server-side decorations (GNOME/mutter on

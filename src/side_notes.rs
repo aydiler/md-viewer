@@ -6,7 +6,7 @@ use std::{ops::Range, sync::Arc};
 
 use egui_commonmark_extended::{follow_link, CommonMarkCache, FootnoteIndex};
 
-use crate::{egui, icons, MarkdownApp, PageWidth, Tab, ViewMode};
+use crate::{egui, icons, MarkdownApp, PageWidth, Tab};
 
 /// How wide notes beside the text are, where there is room.
 const NOTE_WIDTH: f32 = 300.0;
@@ -71,7 +71,7 @@ impl SideNotes {
 
     /// Before a preview pass: which footnotes stand beside the text.
     pub(crate) fn mark(&self, tab: &mut Tab) {
-        let beside = self.beside.is_some() && tab.view_mode == ViewMode::Preview;
+        let beside = self.beside.is_some();
         let notes = self.notes.iter().filter(|_| beside);
         tab.cache
             .set_footnotes_beside(notes.map(|note| note.at).collect(), self.lit);
@@ -260,7 +260,7 @@ impl MarkdownApp {
         if self.has_sheet() {
             pane -= 2.0 * f32::from(crate::SHEET_GAP);
         }
-        if !self.side_notes || !self.footnotes.any() || tab.view_mode != ViewMode::Preview {
+        if !self.side_notes || !self.footnotes.any() {
             return;
         }
         self.footnotes.beside = Beside::width(pane, self.page_width).filter(|width| {
