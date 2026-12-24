@@ -33,8 +33,14 @@ pub(crate) fn edges(page: Rangef, area: Rangef, sheet: bool) -> [Edge; 2] {
     let left = (page.min - out).max(area.min + SIDEBAR + 5.0);
     let mut right = page.max + out;
     let bar = Rangef::new(area.max - BAR.max, area.max - BAR.min);
-    if right > bar.min {
-        right = area.max - SIDEBAR - 4.0;
+    // Not against the scroll bar: before it, or where there is no gap, past it.
+    const APART: f32 = 6.0;
+    if right > bar.min - APART {
+        right = if page.max + APART <= bar.min - APART {
+            bar.min - APART
+        } else {
+            area.max - SIDEBAR - 4.0
+        };
     }
     let mut grab = Rangef::new(right - GRAB, right + GRAB);
     grab.min = grab.min.max(page.max + CLEAR).min(right - 4.0);
@@ -144,7 +150,7 @@ mod tests {
     #[test]
     fn the_lines_have_room_of_their_own() {
         let area = Rangef::new(346.0, 1146.0);
-        for column in [360.0, 560.0, 640.0, 660.0, 687.0, 700.0, 736.0] {
+        for column in (360..=736).map(|column| column as f32) {
             let middle = area.center();
             let text = Rangef::new(middle - column / 2.0, middle + column / 2.0);
             let page = Rangef::new(text.min - 32.0, text.max + 32.0);
@@ -158,6 +164,7 @@ mod tests {
                 assert!(right.grab.max <= area.max - SIDEBAR);
                 let bar = Rangef::new(area.max - BAR.max, area.max - BAR.min);
                 assert!(right.grab.max <= bar.min || right.grab.min >= bar.max);
+                assert!(right.x <= bar.min - 5.0 || right.x >= bar.max + 5.0);
                 // Text that fills the area has no margin.
                 if !sheet && page.min - CLEAR > area.min + 10.0 {
                     assert!(left.x < page.min - CLEAR && right.x > page.max + CLEAR);
