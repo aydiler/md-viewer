@@ -44,7 +44,7 @@ In Edit, a click on a checkbox ticks it and saves the file.
 
 ## Editing
 
-In Edit, click a paragraph, heading, list or other block to change its Markdown where it stands. The block a click would open has a faint frame. An empty document opens at once.
+In Edit, click a paragraph, heading, list or other block to change its Markdown where it stands. The block a click would open has a thin frame. An empty document opens at once.
 
 | Shortcut | Action |
 |----------|--------|

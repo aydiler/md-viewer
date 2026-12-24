@@ -10237,12 +10237,17 @@ impl MarkdownApp {
                         (
                             "Edit",
                             ViewMode::Edit,
-                            "Click the text to change it (Ctrl+E)",
+                            "Click the text to change it (Ctrl+E). Esc or a click elsewhere \
+                             saves it, Ctrl+Z then takes it back.",
                         ),
                         ("Preview", ViewMode::Preview, "Read only (Ctrl+E)"),
                     ] {
                         let active = tab.view_mode == mode;
-                        let text_color = if active {
+                        // The page looks the same: Edit is in the accent.
+                        let editing = active && mode == ViewMode::Edit;
+                        let text_color = if editing {
+                            ui.visuals().panel_fill
+                        } else if active {
                             ui.visuals().strong_text_color()
                         } else {
                             ui.visuals().weak_text_color()
@@ -10250,7 +10255,9 @@ impl MarkdownApp {
                         let mut button =
                             egui::Button::new(egui::RichText::new(label).small().color(text_color))
                                 .corner_radius(5);
-                        if active {
+                        if editing {
+                            button = button.fill(ui.visuals().hyperlink_color);
+                        } else if active {
                             button = button.fill(theme::raised_fill(ui.visuals()));
                         }
                         let response = ui.add(button).on_hover_text(hint);

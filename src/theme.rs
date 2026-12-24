@@ -385,6 +385,14 @@ pub(crate) fn raised_fill(visuals: &egui::Visuals) -> Color32 {
     palette_of(visuals).raised
 }
 
+/// The frame around the block a click in Edit would open: the accent, but
+/// quieter than around the open one.
+pub(crate) fn pointed_edge(visuals: &egui::Visuals) -> Color32 {
+    visuals
+        .panel_fill
+        .lerp_to_gamma(visuals.hyperlink_color, 0.7)
+}
+
 /// The bar at the start of a selected row, in a look that has one.
 pub(crate) fn row_marker(visuals: &egui::Visuals) -> Option<Color32> {
     palette_of(visuals).marker
@@ -529,6 +537,18 @@ mod tests {
             assert!(contrast(p.text, p.chip) >= 4.5);
             assert!(contrast(p.text, p.selection) >= 4.5);
             assert!(contrast(p.strong, p.active) >= 4.5);
+        }
+    }
+
+    /// WCAG for what is no text: 3:1.
+    #[test]
+    fn the_frame_of_the_block_pointed_at_can_be_seen() {
+        for look in Look::ALL {
+            for (dark, framed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let visuals = visuals(look, dark, framed);
+                let ratio = contrast(pointed_edge(&visuals), visuals.panel_fill);
+                assert!(ratio >= 3.0, "{look:?} dark: {dark}: {ratio:.2}");
+            }
         }
     }
 }

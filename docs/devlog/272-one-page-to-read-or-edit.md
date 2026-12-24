@@ -52,3 +52,11 @@ click anywhere in the pane.
 - `EditParse` (was `SplitParse`) brings outline, links and word count after an
   edit; `shown_text` (was `split_preview`) is what the page shows meanwhile.
 - `scripts/typing-regression.sh` types into the first block and one near the end.
+
+## After the review
+
+Edit at rest looked just like Preview: the switch's chosen half had 1.5:1
+against the other, and the frame around the block pointed at 1.4:1. Edit is in
+the accent now, like the main button of a dialog, and the frame has at least
+3:1 in every look (`theme::pointed_edge`, with a test). Pointing at "Edit" says
+how an edit is saved and taken back.

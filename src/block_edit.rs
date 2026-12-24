@@ -681,7 +681,7 @@ impl Tab {
         ui.ctx().request_repaint();
     }
 
-    /// A faint frame around the block a click would open, which tells Edit
+    /// A thin frame around the block a click would open, which tells Edit
     /// from Preview: the page itself looks the same (devlog 272). None while a
     /// block is open, where it would only distract from the typing.
     fn outline_hovered(&mut self, ui: &egui::Ui, pane: egui::Rect, column: egui::Rangef) {
@@ -736,7 +736,7 @@ impl Tab {
         ui.painter().with_clip_rect(pane).rect_stroke(
             rect.expand2(egui::vec2(9.0, 5.0)),
             6.0,
-            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::Stroke::new(1.0, crate::theme::pointed_edge(ui.visuals())),
             egui::StrokeKind::Inside,
         );
     }
