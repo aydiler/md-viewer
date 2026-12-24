@@ -84,6 +84,7 @@ impl Session {
     pub(crate) fn in_test(mailbox: PathBuf, folder: PathBuf) -> Self {
         fs::create_dir_all(&mailbox).unwrap();
         fs::write(mailbox.join("alive"), "").unwrap();
+        let folder = real(folder);
         Self { mailbox, folder }
     }
 
@@ -91,6 +92,12 @@ impl Session {
         let name = self.folder.file_name().unwrap_or(self.folder.as_os_str());
         name.to_string_lossy().into_owned()
     }
+}
+
+/// `folder` as `Tab::new` writes a document's path, for `sessions_for` to
+/// compare: Windows' current folder is `C:\…`, the canonical one `\\?\C:\…`.
+fn real(folder: PathBuf) -> PathBuf {
+    folder.canonicalize().unwrap_or(folder)
 }
 
 /// A name no other file or comment has.
@@ -278,7 +285,7 @@ impl Server {
         let server = Self {
             mailbox: root.join("sessions").join(new_id()),
             root,
-            folder,
+            folder: real(folder),
             ready: false,
             open: Vec::new(),
         };
@@ -532,6 +539,15 @@ mod tests {
     fn ask(server: &mut Server, method: &str, params: Value) -> Value {
         let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         server.answer(&line.to_string()).unwrap()["result"].clone()
+    }
+
+    #[test]
+    fn the_agents_folder_is_written_as_the_documents_is() {
+        let root = Folder::new("real");
+        let work = root.0.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let server = Server::new(root.0.clone(), work.join("..").join("work")).unwrap();
+        assert_eq!(server.folder, work.canonicalize().unwrap());
     }
 
     #[test]

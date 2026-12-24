@@ -28,6 +28,10 @@ up in the review.
 - A dropped message gives no error. The window therefore says "Sent, no answer
   yet" and what to type. `read_comments` is an ordinary tool and needs no
   channel.
+- The agent's folder and the document's are compared as canonical paths. On Windows
+  the current folder is not one (`C:\…`, not `\\?\C:\…`), so no session was the obvious
+  choice there and Send to AI always opened the menu. Linux shows it with `TMPDIR`
+  pointing at a symlink.
 - Channels do not work with protocol revision 2026-07-28; the server answers
   with 2025-11-25 at most.
 

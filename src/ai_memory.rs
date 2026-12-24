@@ -118,6 +118,8 @@ fn repository(folder: &Path) -> Option<(PathBuf, PathBuf)> {
 /// The name of `folder`'s folder under Claude Code's `projects`.
 fn project_name(folder: &Path) -> String {
     let folder = folder.to_string_lossy();
+    // How Windows begins a canonical path; Claude Code names `C:\Users\…`.
+    let folder = folder.strip_prefix(r"\\?\").unwrap_or(&folder);
     let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
     folder.chars().map(plain).collect()
 }
@@ -617,6 +619,13 @@ mod tests {
         let text = "See @docs/a.md and mail@b.md.\n@~/c.md @My\\ Notes/d.md\n\n\
                     `@e.md`\n\n```\n@f.md\n```\n";
         assert_eq!(imports(text), ["docs/a.md", "~/c.md", "My Notes/d.md"]);
+    }
+
+    #[test]
+    fn a_windows_folder_has_the_name_claude_gives_it() {
+        for folder in [r"C:\work\my_app", r"\\?\C:\work\my_app"] {
+            assert_eq!(project_name(Path::new(folder)), "C--work-my-app");
+        }
     }
 
     #[test]

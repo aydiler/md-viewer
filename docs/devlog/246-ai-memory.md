@@ -31,7 +31,8 @@ four levels deep.
   worktrees. The name comes from the folder that holds the shared Git folder
   (`commondir`), every character but ASCII letters and digits a `-`. The
   documentation does not spell the rule out; it was checked against existing
-  folders.
+  folders, on Linux. A canonical Windows path begins with `\\?\`, which is not part
+  of the name.
 - Only the first 200 lines or 25 KB of `MEMORY.md` are loaded at the start.
   Whatever stands below is not read, so the row says so.
 - `@name` in prose looks like an import. Only an existing Markdown or text
