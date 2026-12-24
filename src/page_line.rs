@@ -91,8 +91,9 @@ fn faded(painter: &egui::Painter, at: Pos2, colour: Color32, thick: f32) {
     painter.add(mesh);
 }
 
-/// Draw the line at `x` of the document area `area`.
-pub(crate) fn paint(ui: &egui::Ui, x: f32, held: &egui::Response, area: Rect) {
+/// Draw the line at `x` of the document area `area`, beside the page's edge at
+/// `page` or something wider.
+pub(crate) fn paint(ui: &egui::Ui, x: f32, page: f32, held: &egui::Response, area: Rect) {
     let visuals = ui.visuals();
     let painter = ui.painter().with_clip_rect(area);
     let mixed = |share| {
@@ -111,7 +112,7 @@ pub(crate) fn paint(ui: &egui::Ui, x: f32, held: &egui::Response, area: Rect) {
         let y = pointer.map_or(area.center().y, |p| area.y_range().clamp(p.y));
         // Wide tables and pictures can lie under it.
         faded(&painter, pos2(x, y), visuals.panel_fill, THICK + 2.0);
-        faded(&painter, pos2(x, y), mixed(0.6), THICK);
+        faded(&painter, pos2(x, y), mixed(0.75), THICK);
     } else if held.has_focus() {
         // Who uses the keyboard has no pointer to look at.
         faded(
@@ -128,13 +129,15 @@ pub(crate) fn paint(ui: &egui::Ui, x: f32, held: &egui::Response, area: Rect) {
                 .ctx()
                 .layer_id_at(p)
                 .is_none_or(|layer| layer == ui.layer_id());
-        let away = (p.x - x).abs() / NEAR;
+        // From the page's edge on: beside a wide picture that is far from it.
+        let between = Rangef::new(x.min(page), x.max(page));
+        let away = (p.x - between.clamp(p.x)).abs() / NEAR;
         if free && away < 1.0 {
             let strength = (1.0 - away).sqrt();
             faded(
                 &painter,
                 pos2(x, p.y),
-                mixed(0.35).gamma_multiply(strength),
+                mixed(0.5).gamma_multiply(strength),
                 THICK,
             );
         }

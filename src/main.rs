@@ -11503,7 +11503,8 @@ impl MarkdownApp {
             if edge.hovered() || edge.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            page_line::paint(ui, x, &edge, area);
+            let page_edge = if side == "left" { page.min } else { page.max };
+            page_line::paint(ui, x, page_edge, &edge, area);
         }
     }
 
