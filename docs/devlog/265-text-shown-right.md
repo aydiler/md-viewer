@@ -46,8 +46,9 @@ A look through the open faults of the page. Most are older than the redesign.
 
 - Renderer: `parsers/dollars.rs`, `ReadText`, `whole_quote`, `code_gap` /
   `code_gaps`, `Image::name_missing`; `render_math_in_table` is gone.
-- App: `NoteSize` in `src/comments.rs`: a comment whose last row is full has room
-  for its buttons below it.
+- App: `make_room_below` in `src/comments.rs`: the comments after the one pointed
+  at move down for its buttons. Keeping that room all the time pushed crowded
+  comments up to 30 pt away from their lines.
 
 ## Future improvements
 

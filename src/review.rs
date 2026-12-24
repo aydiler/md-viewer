@@ -565,7 +565,11 @@ impl Tab {
         });
         if count > 0 {
             if count > 1 && !one_row {
-                ui.horizontal(|ui| action = action.or(all_changes_buttons(ui)));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    action = action.or(all_changes_buttons(ui));
+                });
             }
             ui.label(egui::RichText::new(&hint).small().weak());
         }
