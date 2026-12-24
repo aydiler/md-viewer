@@ -134,6 +134,9 @@ pub struct CommonMarkOptions<'f> {
     /// the app reads the source byte clicked from
     /// `CommonMarkCache::take_text_click`. Off by default.
     pub text_clicks: bool,
+    /// Tell where the text on screen lies and which source bytes it shows
+    /// (md-viewer devlog 274): `CommonMarkCache::text_rows`. Off by default.
+    pub text_places: bool,
     /// Leave a gap where one top-level block would be drawn (md-viewer
     /// devlog 241), for the app to draw an editor there.
     pub block_gap: Option<crate::pulldown::BlockGap>,
@@ -200,6 +203,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("code_line_numbers", &self.code_line_numbers)
             .field("clickable_tasks", &self.clickable_tasks)
             .field("text_clicks", &self.text_clicks)
+            .field("text_places", &self.text_places)
             .field("block_gap", &self.block_gap)
             .field("top_padding", &self.top_padding)
             .field("side_room", &self.side_room)
@@ -247,6 +251,7 @@ impl Default for CommonMarkOptions<'_> {
             code_line_numbers: false,
             clickable_tasks: false,
             text_clicks: false,
+            text_places: false,
             block_gap: None,
             top_padding: 0.0,
             side_room: 0.0,
@@ -1788,6 +1793,7 @@ impl Link {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
         });
+        let shown = std::sync::Arc::clone(&galley);
         if ui.is_rect_visible(response.rect) {
             let color = ui.style().interact(&response).text_color();
             let underline = if response.has_focus() || response.highlighted() {
@@ -1811,6 +1817,7 @@ impl Link {
         }
 
         crate::elements::paint_focus_ring(ui, &response);
+        crate::text_places::note_label(ui, &response, pos, &shown, None);
 
         let is_hook = cache.link_hooks().contains_key(&destination);
 
@@ -4622,6 +4629,10 @@ pub struct CommonMarkCache {
     clicked_task: Option<usize>,
     /// The source byte of the text clicked in the last pass (devlog 241).
     text_click: Option<usize>,
+    /// The rows of text of the last pass, with `text_places`.
+    text_rows: Vec<crate::text_places::TextRow>,
+    /// A button was down on the text in the last pass.
+    text_pressed: bool,
     /// Where the last pass left the gap of `block_gap`, on screen.
     block_gap_rect: Option<egui::Rect>,
     /// The hooked link the pointer was on, recorded while it is drawn and
@@ -4825,6 +4836,8 @@ impl Default for CommonMarkCache {
             footnote_jump: None,
             clicked_task: None,
             text_click: None,
+            text_rows: Vec::new(),
+            text_pressed: false,
             block_gap_rect: None,
             hovered_link: None,
             link_preview: None,
@@ -5797,6 +5810,37 @@ impl CommonMarkCache {
     /// Returns `Some` once per click.
     pub fn take_text_click(&mut self) -> Option<usize> {
         self.text_click.take()
+    }
+
+    #[doc(hidden)]
+    pub fn set_text_rows(&mut self, rows: Vec<crate::text_places::TextRow>, pressed: bool) {
+        self.text_rows = rows;
+        self.text_pressed = pressed;
+    }
+
+    /// The rows of text on screen in the last pass with `text_places`
+    /// (md-viewer devlog 274), in the order of the source. Pictures,
+    /// formulas and HTML have none.
+    pub fn text_rows(&self) -> &[crate::text_places::TextRow] {
+        &self.text_rows
+    }
+
+    /// Whether a button was down on the text, or on the empty page around
+    /// it, in the last pass with `text_places`.
+    pub fn text_pressed(&self) -> bool {
+        self.text_pressed
+    }
+
+    /// Give `run` the parsed events of the top-level blocks that `range`
+    /// touches, with their source bytes.
+    pub fn with_events<R>(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        range: &std::ops::Range<usize>,
+        run: impl FnOnce(&[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)]) -> R,
+    ) -> Option<R> {
+        let sc = self.scroll.get(&egui::Id::unique(source_id))?;
+        Some(run(sc.events_of(range)))
     }
 
     #[doc(hidden)]

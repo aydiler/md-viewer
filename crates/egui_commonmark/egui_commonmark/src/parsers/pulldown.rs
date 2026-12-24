@@ -19,6 +19,7 @@ use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece}
 use egui_commonmark_backend_extended::html_table::HtmlCell;
 use egui_commonmark_backend_extended::misc::*;
 use egui_commonmark_backend_extended::pulldown::*;
+use egui_commonmark_backend_extended::text_places;
 use pulldown_cmark::{CowStr, HeadingLevel};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1277,6 +1278,7 @@ fn render_rtl_block(
             None => note_text_click(ui, &response, galley_pos, &galley, None),
         }
     }
+    text_places::note(ui, &response, galley_pos, &galley, pieces.clone());
     let placed = Some((galley.clone(), response.rect, pieces));
     if link_spans.is_empty() {
         return placed;
@@ -2341,9 +2343,10 @@ fn note_text_click(
     ui: &Ui,
     response: &egui::Response,
     galley_pos: Pos2,
-    galley: &egui::Galley,
+    galley: &std::sync::Arc<egui::Galley>,
     source: Option<Range<usize>>,
 ) {
+    text_places::note_label(ui, response, galley_pos, galley, source.clone());
     if !response.clicked() {
         return;
     }
@@ -3939,6 +3942,7 @@ fn paint_change_marks(
     at_end: bool,
     content_left: f32,
     wide: &[egui::Rect],
+    gap: Option<BlockGap>,
     origin: f32,
 ) {
     let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
@@ -3964,7 +3968,10 @@ fn paint_change_marks(
             .take_while(|mark| mark.start < source.end)
             .any(|mark| !mark.is_empty() || mark.start > source.start);
         if touched {
-            let bottom = (block.bottom - half_row).max(block.top + half_row);
+            let empty = gap
+                .filter(|gap| source.contains(&gap.source))
+                .map_or(0.0, |gap| gap.empty);
+            let bottom = (block.bottom - half_row - empty).max(block.top + half_row);
             let rows = egui::Rangef::new(origin + block.top, origin + bottom);
             let right = bar_right(content_left, wide, rows);
             let left = right - CHANGE_BAR_WIDTH;
@@ -7826,6 +7833,9 @@ impl CommonMarkViewerInternal {
                 )
             });
             cache.set_block_gap_rect(None);
+            if options.text_places {
+                text_places::begin(ui);
+            }
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -7909,6 +7919,24 @@ impl CommonMarkViewerInternal {
                 },
             );
             self.place_pass = false;
+            if options.text_places {
+                // The blocks laid out here, found by their y.
+                let sc = scroll_cache(cache, &source_id);
+                let top = viewport.min.y.min(slice_top - content_top);
+                let blocks = sc.view_layout().measured_blocks(top..viewport.max.y + 1.0);
+                let range = blocks.first().map_or(0, |block| block.source.start)
+                    ..blocks.last().map_or(text.len(), |block| block.source.end);
+                // Makes the list `events_of` looks in.
+                sc.top_level_block(range.start, BlockPick::At);
+                let (rows, pressed) = text_places::end(ui, text, sc.events_of(&range));
+                let pressed = pressed
+                    || background
+                        .as_ref()
+                        .is_some_and(egui::Response::is_pointer_button_down_on);
+                cache.set_text_rows(rows, pressed);
+            } else {
+                cache.set_text_rows(Vec::new(), false);
+            }
             if let Some(background) = background {
                 let row_at = |cache: &mut CommonMarkCache, y: f32| {
                     let y = y - content_top;
@@ -7967,6 +7995,7 @@ impl CommonMarkViewerInternal {
                     at_end,
                     content_left,
                     &wide,
+                    options.block_gap,
                     ui.max_rect().top(),
                 );
             }
@@ -9563,6 +9592,15 @@ let indent = match place {
                 let footnotes = cache.footnotes();
                 let definition = footnotes.definitions.get(footnote.as_ref());
                 let response = footnote_reference(ui, &footnote, definition.is_some());
+                if text_places::wanted(ui) {
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let color = ui.visuals().text_color();
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(footnote.to_string(), font, color);
+                    let piece = (0..footnote.len(), Some(src_span.clone()));
+                    text_places::note(ui, &response, response.rect.min, &galley, vec![piece]);
+                }
                 egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
                 if let Some(definition) = definition {
                     let beside = cache.footnote_beside(src_span.start);
@@ -10799,6 +10837,7 @@ let indent = match place {
                 .inner;
             if let (Some(code), Some(lines)) = (&code, &self.code_lines) {
                 note_code_click(ui, code, &block.content, lines);
+                text_places::note_code_lines(ui, &lines.lines);
             }
             let text_rect = code.map(|code| code.rect);
             // Where each line lies, for a scroll anchor in the block (devlog

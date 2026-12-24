@@ -660,6 +660,11 @@ pub fn code_block_with_line_numbers(
                 egui::ScrollArea::horizontal()
                     .id_salt(id)
                     .show(ui, |ui| {
+                        let noted = crate::text_places::wanted(ui).then(|| {
+                            let mut job = layout_job.clone();
+                            job.wrap.max_width = f32::INFINITY;
+                            job
+                        });
                         let label = ui.add(
                             egui::Label::new(layout_job)
                                 .selectable(true)
@@ -667,6 +672,9 @@ pub fn code_block_with_line_numbers(
                         );
                         if let Some(lines) = box_lines {
                             lines.paint(ui, label.rect.min);
+                        }
+                        if let Some(job) = noted {
+                            crate::text_places::note_code(ui, &label, job);
                         }
                         label
                     })

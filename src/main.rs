@@ -43,6 +43,7 @@ mod link_preview;
 mod md_edit;
 mod one_window;
 mod page_line;
+mod page_select;
 mod print_pdf;
 mod reload_diff;
 mod settings;
@@ -4479,6 +4480,7 @@ impl Tab {
             return;
         }
         self.close_block();
+        self.clear_page_selection();
         self.view_mode = to;
         if self.is_editing() && self.content.trim().is_empty() {
             // Nothing to click: type at once.
@@ -11764,6 +11766,7 @@ impl MarkdownApp {
                     .code_line_numbers(self.code_line_numbers)
                     .clickable_tasks(editing)
                     .text_clicks(editing)
+                    .text_places(editing)
                     .block_gap(block_gap)
                     .top_padding(DOCUMENT_TOP_PADDING)
                     .side_room(side_room)
@@ -14442,6 +14445,19 @@ impl eframe::App for MarkdownApp {
         let mut heading_jump: Option<bool> = None;
         // A focused text field (the find bar, the editor) keeps Space,
         // Home, End and Ctrl+↑/↓ for itself (devlog 178).
+        // The keys for text selected on the page come first: they change it
+        // (devlog 274).
+        if self.lightbox.is_none()
+            && !self.quick_open.is_open
+            && !self.folder_search.is_open
+            && self.unsaved_prompt.is_none()
+            && !self.settings_open
+        {
+            let typing = ctx.text_edit_focused();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.page_selection_keys(ctx, typing);
+            }
+        }
         let typing = ctx.text_edit_focused();
         let editing_block = self.tabs.get(self.active_tab).is_some_and(Tab::edits_block);
         let mut save_request = false;
@@ -24074,6 +24090,321 @@ mod tests {
         assert_eq!(app.error_message, None);
     }
 
+    /// Where byte `at` of the page's text is on screen.
+    fn page_spot(app: &MarkdownApp, at: usize) -> egui::Pos2 {
+        let tab = &app.tabs[app.active_tab];
+        let next = at + tab.content[at..].chars().next().map_or(1, char::len_utf8);
+        let mark = tab
+            .cache
+            .text_rows()
+            .iter()
+            .flat_map(|row| row.marked(&(at..next)))
+            .next()
+            .expect("the byte is on screen");
+        egui::pos2(mark.left() + 0.5, mark.center().y)
+    }
+
+    fn page_button(pos: egui::Pos2, pressed: bool, shift: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: if shift {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            },
+        ]
+    }
+
+    fn page_drag(ctx: &egui::Context, app: &mut MarkdownApp, from: egui::Pos2, to: egui::Pos2) {
+        app_frame(ctx, app, page_button(from, true, false));
+        for part in [0.3, 0.6, 1.0] {
+            let at = from + (to - from) * part;
+            app_frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        }
+        app_frame(ctx, app, vec![egui::Event::PointerMoved(to)]);
+        app_frame(ctx, app, page_button(to, false, false));
+        app_frame(ctx, app, vec![]);
+    }
+
+    const ACROSS: &str =
+        "# Title\n\nSome **bold** text here.\n\nSecond one.\n\n- item\n- more\n\nThe end.\n";
+
+    #[test]
+    fn text_selected_over_blocks_is_deleted_and_comes_back() {
+        let (document, ctx, mut app) = in_place_app("across-delete", ACROSS);
+        let from = page_spot(&app, ACROSS.find("ld**").unwrap());
+        let to = page_spot(&app, ACROSS.find("one.").unwrap());
+        page_drag(&ctx, &mut app, from, to);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&ACROSS[range], "ld** text here.\n\nSecond ");
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let cut = "# Title\n\nSome **bo**one.\n\n- item\n- more\n\nThe end.\n";
+        assert_eq!(app.tabs[0].content, cut);
+        assert_eq!(fs::read_to_string(&document).unwrap(), cut);
+        // The caret is where the text was, and the keys go there.
+        assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, cut.replace("bo**one", "bo**xone"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        }
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+        assert_eq!(app.error_message, None);
+    }
+
+    /// Cut lower down, the text stays where it was on screen.
+    #[test]
+    fn a_deletion_does_not_move_the_page() {
+        let text: String = (0..60).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (_, ctx, mut app) = in_place_app("across-still", &text);
+        app.tabs[0].pending_scroll_offset = Some(300.0);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let offset = app.tabs[0].scroll_offset;
+        let spot = |n: usize| text.find(&format!("number {n}.")).unwrap();
+        let from = page_spot(&app, spot(20));
+        let to = page_spot(&app, spot(22));
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        for _ in 0..5 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].scroll_offset, offset);
+    }
+
+    #[test]
+    fn ctrl_z_right_after_a_deletion_takes_it_back() {
+        let (document, ctx, mut app) = in_place_app("across-undo", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "# Title\n\nSome **bold** text here.\n\nend.\n"
+        );
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+        assert!(!app.tabs[0].edits_block());
+    }
+
+    #[test]
+    fn typing_replaces_what_is_selected_and_loses_no_key() {
+        let (document, ctx, mut app) = in_place_app("across-type", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("more").unwrap() + 2);
+        page_drag(&ctx, &mut app, from, to);
+        // The keys come faster than the frames, a space among them.
+        app_frame(&ctx, &mut app, typed_keys("new te"));
+        app_frame(&ctx, &mut app, typed_keys("xt"));
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "# Title\n\nSome **bold** text here.\n\nnew textre\n\nThe end.\n"
+        );
+        assert_eq!(app.tabs[0].scroll_offset, 0.0, "the space does not scroll");
+    }
+
+    #[test]
+    fn a_drag_out_of_the_open_block_goes_on_over_the_page() {
+        let (document, ctx, mut app) = in_place_app("across-block", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        let gap = app.tabs[0].cache.block_gap_rect().unwrap();
+        let to = page_spot(&app, ACROSS.find("more").unwrap() + 2);
+        page_drag(&ctx, &mut app, gap.left_center() + egui::vec2(1.0, 0.0), to);
+        assert!(!app.tabs[0].edits_block());
+        // What was typed is saved, and the selection is on the new text.
+        let edited = ACROSS.replace("Second", "abcSecond");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&edited[range], "abcSecond one.\n\n- item\n- mo");
+    }
+
+    #[test]
+    fn a_drag_elsewhere_closes_the_open_block_and_keeps_its_text() {
+        let (document, ctx, mut app) = in_place_app("across-other", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Some").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        let edited = ACROSS.replace("Some", "abcSome");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert!(!app.tabs[0].edits_block());
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&edited[range], "Second one.\n\n- item\n- more\n\nThe ");
+    }
+
+    #[test]
+    fn ctrl_a_takes_the_block_and_then_the_document() {
+        let (document, ctx, mut app) = in_place_app("across-all", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].page_selection(), Some(0..ACROSS.len()));
+        assert_eq!(app.tabs[0].page_selection_text().as_deref(), Some(ACROSS));
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content.trim(), "");
+        assert!(
+            ctx.text_edit_focused(),
+            "an empty page is typed into at once"
+        );
+        app_frame(&ctx, &mut app, typed_keys("new"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap().trim(), "new");
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        }
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+    }
+
+    #[test]
+    fn shift_extends_a_selection_by_mouse_and_by_block() {
+        let (_, ctx, mut app) = in_place_app("across-shift", ACROSS);
+        let selected = |app: &MarkdownApp| {
+            let tab = &app.tabs[0];
+            tab.page_selection()
+                .map(|range| tab.content[range].to_owned())
+        };
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        let down = || press(egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        let up = || press(egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+        for events in [down(), vec![], vec![]] {
+            app_frame(&ctx, &mut app, events);
+        }
+        assert!(!app.tabs[0].edits_block());
+        let one = "Second one.";
+        assert_eq!(selected(&app).as_deref(), Some(one));
+        app_frame(&ctx, &mut app, down());
+        assert_eq!(
+            selected(&app).as_deref(),
+            Some("Second one.\n\n- item\n- more")
+        );
+        app_frame(&ctx, &mut app, up());
+        app_frame(&ctx, &mut app, up());
+        assert!(!selected(&app).unwrap_or_default().contains("item"));
+        // Shift and a click take it there.
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        app_frame(&ctx, &mut app, page_button(to, true, true));
+        app_frame(&ctx, &mut app, page_button(to, false, true));
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            selected(&app).as_deref(),
+            Some("Second one.\n\n- item\n- more\n\nThe ")
+        );
+        assert_eq!(app.tabs[0].content, ACROSS);
+    }
+
+    #[test]
+    fn bold_on_a_selection_in_one_block_makes_it_bold() {
+        let (document, ctx, mut app) = in_place_app("across-bold", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("one.").unwrap() + 3);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            ACROSS.replace("Second one", "**Second one**")
+        );
+        // Over several blocks it does nothing, a bookmark neither.
+        let from = page_spot(&app, app.tabs[0].content.find("Second").unwrap());
+        let to = page_spot(&app, app.tabs[0].content.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        assert!(app.tabs[0].page_selection().is_some());
+        assert!(!app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.tabs[0].page_selection(), None);
+    }
+
+    #[test]
+    fn keys_leave_the_text_alone_once_the_reader_is_elsewhere() {
+        let (document, ctx, mut app) = in_place_app("across-elsewhere", ACROSS);
+        let select = |app: &mut MarkdownApp| {
+            let from = page_spot(app, ACROSS.find("Second").unwrap());
+            let to = page_spot(app, ACROSS.find("The end").unwrap() + 4);
+            page_drag(&ctx, app, from, to);
+            assert!(app.tabs[0].page_selection().is_some());
+        };
+        // A click outside the page.
+        select(&mut app);
+        in_place_click(&ctx, &mut app, egui::pos2(700.0, 6.0));
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        // The find bar.
+        select(&mut app);
+        in_place_key(&ctx, &mut app, egui::Key::F, true);
+        app_frame(&ctx, &mut app, typed_keys("one"));
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        // Preview.
+        in_place_key(&ctx, &mut app, egui::Key::E, true);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        assert_eq!(app.tabs[0].content, ACROSS);
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_scrolls_and_keeps_the_start() {
+        let text: String = (0..120).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("across-scroll", &text);
+        let from = page_spot(&app, text.find("number 3.").unwrap());
+        app_frame(&ctx, &mut app, page_button(from, true, false));
+        let below = egui::pos2(from.x, 795.0);
+        for _ in 0..60 {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
+        }
+        app_frame(&ctx, &mut app, page_button(below, false, false));
+        app_frame(&ctx, &mut app, vec![]);
+        let (offset, pane) = (app.tabs[0].scroll_offset, app.document_rect);
+        assert!(
+            offset > 200.0,
+            "{offset} {pane:?} {:?}",
+            app.tabs[0].page_selection()
+        );
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(range.start, text.find("number 3.").unwrap());
+        assert!(
+            range.end > text.find("Line number 20.").unwrap(),
+            "{range:?}"
+        );
+        let kept = format!("{}{}", &text[..range.start], &text[range.end..]);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), kept);
+    }
+
     /// Esc that ends editing does nothing else.
     #[test]
     fn esc_closes_only_the_block() {
@@ -24178,7 +24509,7 @@ mod tests {
     }
 
     #[test]
-    fn clicks_in_preview_or_that_end_a_selection_edit_nothing() {
+    fn a_click_in_preview_edits_nothing_and_one_in_edit_ends_a_selection() {
         let (_, ctx, mut app) = in_place_app("in-place-off", IN_PLACE);
         let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
         app.tabs[0].set_view_mode(ViewMode::Preview);
@@ -24186,36 +24517,16 @@ mod tests {
         assert!(!app.tabs[0].edits_block());
         app.tabs[0].set_view_mode(ViewMode::Edit);
         app_frame(&ctx, &mut app, vec![]);
-        // A drag over the text selects it, and the click after only ends that.
-        let over = |x: f32| at - egui::vec2(x, 0.0);
-        let button = |pos, pressed| {
-            let button = egui::PointerButton::Primary;
-            let modifiers = egui::Modifiers::NONE;
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers,
-                },
-            ]
-        };
-        let column = editor_column(app.document_rect.width(), PageWidth::Normal).1;
-        let text = egui::pos2(app.document_rect.center().x - column / 2.0 + 10.0, at.y);
-        app_frame(&ctx, &mut app, button(text, true));
-        for x in [600.0, 500.0, 400.0] {
-            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(over(x))]);
-        }
-        app_frame(&ctx, &mut app, button(over(400.0), false));
-        app_frame(&ctx, &mut app, vec![]);
-        let selected = ctx.with_plugin(|state: &mut egui::text_selection::LabelSelectionState| {
-            state.has_selection()
-        });
-        assert_eq!(selected, Some(true));
-        in_place_click(&ctx, &mut app, at);
+        // A drag over the text selects it, and the click after puts the caret
+        // where it lands.
+        let from = page_spot(&app, IN_PLACE.find("First").unwrap());
+        let to = page_spot(&app, IN_PLACE.find("one.").unwrap());
+        page_drag(&ctx, &mut app, from, to);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&IN_PLACE[range], "First ");
         assert!(!app.tabs[0].edits_block());
         in_place_click(&ctx, &mut app, at);
+        assert_eq!(app.tabs[0].page_selection(), None);
         assert!(app.tabs[0].edits_block());
         // Back to Preview, and nothing typed: nothing to save.
         app.tabs[0].set_view_mode(ViewMode::Preview);
@@ -24888,6 +25199,91 @@ mod tests {
         app_frame(&ctx, &mut app, burst);
         assert_eq!(text(&app), "Text\n\n## title\n/\n- [ ] ");
         let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A table's rows stay whole while it is open, and the caret is followed
+    /// to their ends (devlog 274).
+    #[test]
+    fn an_open_table_keeps_each_row_on_one_line() {
+        let cell = "some longer words in a cell";
+        let row = format!("| {} |\n", [cell; 12].join(" | "));
+        let rule = format!("|{}\n", "---|".repeat(12));
+        let text = format!("Before.\n\n{row}{rule}{row}{row}\nAfter.\n");
+        let (document, ctx, mut app) = in_place_app("in-place-wide-table", &text);
+        let at = page_spot(&app, text.rfind(cell).unwrap());
+        in_place_click(&ctx, &mut app, at);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        let height = app.tabs[0].in_place.block.as_ref().unwrap().text_height();
+        assert!(height < 5.0 * 30.0, "four rows: {height}");
+        // End, then typing: at the row's end, in sight.
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let caret = ctx.output(|o| o.ime).map(|ime| ime.cursor_rect);
+        if let Some(caret) = caret {
+            assert!(
+                app.document_rect.x_range().contains(caret.center().x),
+                "{caret:?}"
+            );
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let edited = text.replacen(
+            &format!("{row}\nAfter"),
+            &format!("{}x\n\nAfter", row.trim_end()),
+            1,
+        );
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    /// In a window too low for all its entries the `/` menu is as high as the
+    /// room beside the line and scrolls (devlog 274).
+    #[test]
+    fn the_slash_menu_never_covers_the_line_typed_in() {
+        for zoom in [1.0, 2.0, 2.8] {
+            for above in [0, 3, 9] {
+                let text = format!("{}Last.\n", "Line.\n\n".repeat(above));
+                let name = format!("slash-menu-low-{zoom}-{above}");
+                let (_, ctx, mut app) = in_place_app(&name, &text);
+                app.set_zoom(zoom);
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                app.tabs[0].jump_to_source(text.find("Last").unwrap());
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                let at = page_spot(&app, text.find("Last").unwrap());
+                in_place_click(&ctx, &mut app, at);
+                in_place_key(&ctx, &mut app, egui::Key::End, false);
+                in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+                app_frame(&ctx, &mut app, typed_keys("/"));
+                in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                let block = app.tabs[0].in_place.block.as_ref().unwrap();
+                let menu = ctx
+                    .memory(|m| m.area_rect(block.id().with("slash-menu")))
+                    .expect("the menu");
+                let line = block.frame().bottom() - 5.0 - 20.0;
+                let line = egui::Rangef::new(line, line + 16.0);
+                let window = ctx.content_rect();
+                assert!(
+                    menu.bottom() <= line.min || line.max <= menu.top(),
+                    "{zoom} {above}: {menu:?} over {line:?}"
+                );
+                assert!(
+                    window.expand(1.0).contains_rect(menu),
+                    "{menu:?} in {window:?}"
+                );
+                assert!(menu.height() > 30.0, "{menu:?}");
+            }
+        }
     }
 
     /// Nothing to click in an empty document: Edit opens it at once.

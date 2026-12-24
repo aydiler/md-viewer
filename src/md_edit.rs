@@ -545,6 +545,11 @@ fn action_of(key: egui::Key, m: egui::Modifiers) -> Option<Action> {
     }
 }
 
+/// Whether a chord formats the text selected in the editor.
+pub(crate) fn is_command(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    action_of(key, modifiers).is_some()
+}
+
 /// The open `/` menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlashMenu {
@@ -552,6 +557,8 @@ struct SlashMenu {
     slash: usize,
     query: String,
     selected: usize,
+    /// The keys moved the selection: bring it into view.
+    moved: bool,
 }
 
 /// A frame of the editor as [`EditorAssist::after`] needs it.
@@ -720,6 +727,7 @@ impl EditorAssist {
         ui.input_mut(|i| i.events = kept);
         if let Some(menu) = &mut self.menu {
             if entries > 0 {
+                menu.moved |= step != 0;
                 menu.selected =
                     (menu.selected as isize + step).rem_euclid(entries as isize) as usize;
             }
@@ -838,6 +846,7 @@ impl EditorAssist {
                 if menu.query != query {
                     query.clone_into(&mut menu.query);
                     menu.selected = 0;
+                    menu.moved = true;
                 }
             }
             _ => {
@@ -847,6 +856,7 @@ impl EditorAssist {
                             slash,
                             query: query.to_owned(),
                             selected: 0,
+                            moved: true,
                         }
                     });
             }
@@ -870,9 +880,20 @@ impl EditorAssist {
             .galley
             .pos_from_cursor(egui::text::CCursor::new(index))
             .translate(pass.galley_pos.to_vec2());
-        // Below the line, or above it where the window ends.
-        let height = ROW * blocks.len() as f32 + 14.0;
-        let below = at.bottom() + 6.0 + height <= ui.ctx().content_rect().bottom();
+        // Below the line, or above it where the window ends. Where neither has
+        // room for all, on the roomier side and as high as that: it never
+        // covers what is typed (devlog 274).
+        // Above it stays on the page: the tabs keep their place.
+        let window = ui.ctx().content_rect();
+        let top = window.top().max(ui.clip_rect().top());
+        let list = ROW * blocks.len() as f32;
+        let around = 14.0;
+        let room_below = window.bottom() - at.bottom() - 6.0 - around;
+        let room_above = at.top() - 6.0 - around - top;
+        let below = list <= room_below || room_above <= room_below;
+        let room = if below { room_below } else { room_above };
+        // Whole rows only.
+        let list = list.min((room / ROW).floor().max(1.0) * ROW);
         let (corner, pivot) = if below {
             (
                 at.left_bottom() + egui::vec2(-6.0, 6.0),
@@ -892,61 +913,77 @@ impl EditorAssist {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_width(WIDTH);
-                    for (index, block) in blocks.iter().enumerate() {
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(WIDTH, ROW), egui::Sense::click());
-                        let selected = index == menu.selected;
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::Button,
-                                true,
-                                selected,
-                                block.name,
-                            )
+                    // With entries out of view the bar says so.
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.dormant_handle_opacity = 0.6;
+                    scroll.dormant_background_opacity = 0.2;
+                    let moved = std::mem::take(&mut menu.moved);
+                    egui::ScrollArea::vertical()
+                        .max_height(list)
+                        .min_scrolled_height(ROW)
+                        .show(ui, |ui| {
+                            for (index, block) in blocks.iter().enumerate() {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(WIDTH, ROW),
+                                    egui::Sense::click(),
+                                );
+                                let selected = index == menu.selected;
+                                if selected && moved {
+                                    response.scroll_to_me(None);
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        true,
+                                        selected,
+                                        block.name,
+                                    )
+                                });
+                                // The pointer moves the selection, but one that only
+                                // rests there leaves it to the arrow keys.
+                                if response.hovered()
+                                    && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+                                {
+                                    menu.selected = index;
+                                }
+                                let visuals = ui.visuals();
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        6.0,
+                                        crate::theme::selected_fill(visuals),
+                                    );
+                                }
+                                let font = egui::TextStyle::Button.resolve(ui.style());
+                                ui.painter().text(
+                                    rect.left_center() + egui::vec2(8.0, 0.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    block.name,
+                                    font,
+                                    if selected {
+                                        visuals.strong_text_color()
+                                    } else {
+                                        visuals.text_color()
+                                    },
+                                );
+                                ui.painter().text(
+                                    rect.right_center() - egui::vec2(8.0, 0.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    block.hint,
+                                    egui::TextStyle::Monospace.resolve(ui.style()),
+                                    if selected {
+                                        visuals.strong_text_color()
+                                    } else {
+                                        visuals.weak_text_color()
+                                    },
+                                );
+                                if response.clicked() {
+                                    out.clicked = Some(index);
+                                }
+                                #[cfg(feature = "mcp")]
+                                out.rows.push((block.name, response));
+                            }
                         });
-                        // The pointer moves the selection, but one that only
-                        // rests there leaves it to the arrow keys.
-                        if response.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
-                        {
-                            menu.selected = index;
-                        }
-                        let visuals = ui.visuals();
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect,
-                                6.0,
-                                crate::theme::selected_fill(visuals),
-                            );
-                        }
-                        let font = egui::TextStyle::Button.resolve(ui.style());
-                        ui.painter().text(
-                            rect.left_center() + egui::vec2(8.0, 0.0),
-                            egui::Align2::LEFT_CENTER,
-                            block.name,
-                            font,
-                            if selected {
-                                visuals.strong_text_color()
-                            } else {
-                                visuals.text_color()
-                            },
-                        );
-                        ui.painter().text(
-                            rect.right_center() - egui::vec2(8.0, 0.0),
-                            egui::Align2::RIGHT_CENTER,
-                            block.hint,
-                            egui::TextStyle::Monospace.resolve(ui.style()),
-                            if selected {
-                                visuals.strong_text_color()
-                            } else {
-                                visuals.weak_text_color()
-                            },
-                        );
-                        if response.clicked() {
-                            out.clicked = Some(index);
-                        }
-                        #[cfg(feature = "mcp")]
-                        out.rows.push((block.name, response));
-                    }
                 });
             });
         out.pointed = ui

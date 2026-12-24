@@ -23,6 +23,8 @@ mod mermaid_theme;
 pub mod misc;
 #[doc(hidden)]
 pub mod pulldown;
+#[doc(hidden)]
+pub mod text_places;
 pub mod typography;
 
 #[cfg(feature = "embedded_image")]

@@ -216,6 +216,8 @@ pub struct BlockGap {
     /// The gap's height, without the spacing around the block. It is as wide
     /// as the content column.
     pub height: f32,
+    /// How much of the gap's foot stays empty: the bar of a change ends above.
+    pub empty: f32,
 }
 
 /// Which block `CommonMarkCache::top_level_block` looks for.
@@ -520,6 +522,25 @@ impl ScrollableCache {
         let starts = std::sync::Arc::new(starts);
         self.top_level_starts = Some(std::sync::Arc::clone(&starts));
         starts
+    }
+
+    /// The events of the top-level blocks that `range` touches.
+    pub fn events_of(
+        &self,
+        range: &Range<usize>,
+    ) -> &[(pulldown_cmark::Event<'_>, Range<usize>)] {
+        let events = self.events.events();
+        // Made by `top_level_starts`, which every caller of a block had.
+        let Some(starts) = &self.top_level_starts else {
+            return events;
+        };
+        let first = starts.partition_point(|(_, start)| *start <= range.start);
+        let first = starts
+            .get(first.saturating_sub(1))
+            .map_or(0, |(index, _)| *index);
+        let last = starts.partition_point(|(_, start)| *start < range.end);
+        let last = starts.get(last).map_or(events.len(), |(index, _)| *index);
+        &events[first..last.max(first)]
     }
 
     /// See `CommonMarkCache::top_level_block`.

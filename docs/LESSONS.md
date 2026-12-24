@@ -2433,3 +2433,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Context:** Devlog 272 — a block edited in place closed by itself in a long document, and what was typed next was lost.
 **Gotcha:** egui drops the focus of a widget that was not drawn in a pass, and the pass `request_discard` asks for gets no input events: only the first one has them.
 **Fix:** Tell "the reader scrolled it away" (`time_since_last_scroll`, a button down) from "the layout moved". In the second case ask for the focus again and keep the pass's typing for the next one (`InPlace::held`).
+
+### What is painted over text takes its contrast
+
+**Problem:** a translucent selection painted after the page made the letters grey; painted before the page, the ground of code blocks hid it.
+**Fix:** put the marks into the paint list right before the text shape they belong to (`paint_under_text`, `PaintList::mutate_shape`), found by the rows of its galley. (devlog 274)
+
+### A block opened after the page's pass has no gap in it yet
+
+**Problem:** the open block was drawn in the pass that opened it, found no gap, took it for lost and scrolled the page to it.
+**Fix:** skip drawing it in that pass; the discarded pass after it has the gap. (devlog 274)

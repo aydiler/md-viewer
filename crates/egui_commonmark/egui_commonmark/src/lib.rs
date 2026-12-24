@@ -112,6 +112,7 @@ pub use egui_commonmark_backend_extended::pulldown::{
     front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,
     ScrollAnchorStatus,
 };
+pub use egui_commonmark_backend_extended::text_places::{source_at, TextRow};
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::warm_math_fonts;
@@ -452,6 +453,14 @@ impl<'f> CommonMarkViewer<'f> {
     /// [`show_scrollable`](Self::show_scrollable).
     pub fn text_clicks(mut self, enabled: bool) -> Self {
         self.options.text_clicks = enabled;
+        self
+    }
+
+    /// Tell where the text on screen lies and which source bytes it shows:
+    /// [`CommonMarkCache::text_rows`] after the pass. Off by default, and
+    /// only with [`show_scrollable`](Self::show_scrollable).
+    pub fn text_places(mut self, enabled: bool) -> Self {
+        self.options.text_places = enabled;
         self
     }
 

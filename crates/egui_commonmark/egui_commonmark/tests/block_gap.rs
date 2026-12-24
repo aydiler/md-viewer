@@ -131,6 +131,7 @@ fn a_gap_replaces_its_block_and_nothing_else() {
         let gap = BlockGap {
             source,
             height: 77.0,
+            empty: 0.0,
         };
         let (_, gapped, left) = settled(DOC, Some(gap));
         let rect = gapped.block_gap_rect().expect("a gap on screen");
@@ -159,6 +160,7 @@ fn a_gap_as_tall_as_its_paragraph_moves_nothing() {
     let gap = BlockGap {
         source: DOC.find("First").unwrap(),
         height: first.height(),
+        empty: 0.0,
     };
     let (_, cache, left) = settled(DOC, Some(gap));
     let rect = cache.block_gap_rect().unwrap();
@@ -176,6 +178,7 @@ fn a_gap_as_tall_as_a_heading_moves_nothing() {
         let gap = BlockGap {
             source,
             height: was.height(),
+            empty: 0.0,
         };
         let (_, cache, left) = settled(doc, Some(gap));
         let rect = cache.block_gap_rect().unwrap();
@@ -190,7 +193,11 @@ fn a_gap_that_opens_grows_and_closes_ends_as_a_fresh_layout_does() {
     let (ctx, mut cache, before) = settled(DOC, None);
     let source = DOC.find("- one").unwrap();
     for height in [30.0, 60.0, 45.0] {
-        let gap = Some(BlockGap { source, height });
+        let gap = Some(BlockGap {
+            source,
+            height,
+            empty: 0.0,
+        });
         let mut now = Vec::new();
         for _ in 0..3 {
             now = pass(&ctx, &mut cache, DOC, gap, vec![]);
@@ -298,6 +305,7 @@ fn a_gap_in_a_long_document_keeps_the_layout_above() {
     let gap = Some(BlockGap {
         source,
         height: 200.0,
+        empty: 0.0,
     });
     pass(&ctx, &mut cache, &text, gap, vec![]);
     let now = cache.measured_units("doc", 0.0..FULL);

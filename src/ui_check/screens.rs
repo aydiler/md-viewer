@@ -363,6 +363,20 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.press(Key::Enter, Modifiers::NONE);
         b.type_text("/");
     }),
+    ("wide table open", false, |b| {
+        b.agent_writes(|text| {
+            let row = format!("| {} |\n", ["a few words in a cell"; 9].join(" | "));
+            let rule = format!("|{}\n", " --- |".repeat(9));
+            text.replacen("## What", &format!("{row}{rule}{row}{row}\n## What"), 1)
+        });
+        b.edit_block("a few words");
+    }),
+    ("text selected", false, |b| {
+        b.tab().set_view_mode(ViewMode::Edit);
+        b.settle();
+        b.press(Key::A, Modifiers::COMMAND | Modifiers::CTRL);
+        assert!(b.tab().page_selection().is_some());
+    }),
     ("changed", false, |b| {
         b.agent_writes(|text| text.replacen("We open", "We will open", 1));
         b.spot("1 change");

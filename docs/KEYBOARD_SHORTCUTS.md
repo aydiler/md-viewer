@@ -51,7 +51,12 @@ In Edit, click a paragraph, heading, list or other block to change its Markdown 
 | F2 | Edit the first block in view (from Preview too) |
 | Esc or a click elsewhere | Close the block and save the file |
 | ↑ on the first row / ↓ on the last | Go on to the block above / below |
-| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open: undo / redo the last edit |
+| Drag over the page | Select text over several blocks, also out of an open one |
+| Shift+Click, Shift+↑ / ↓ | Extend the selection (in an open block: from its first or last row on into the next) |
+| Ctrl+A | The open block, again: the whole document |
+| Delete, Ctrl+X, typing, Ctrl+V | Remove or replace what is selected |
+| Ctrl+C | Copy it as Markdown |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open, or nothing typed in it yet: undo / redo the last edit |
 | Ctrl+S | Save an edit that could not be saved by itself |
 
 ## Quick Open

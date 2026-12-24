@@ -523,6 +523,21 @@ fn code_block_parts(text: &str) -> Option<(&str, usize, usize)> {
     Some((lang, first, text.len()))
 }
 
+/// Whether a block is a table: its rows are not wrapped, or nobody could tell
+/// which cell belongs to which column (devlog 274).
+pub(crate) fn is_table(text: &str) -> bool {
+    let mut lines = text.lines();
+    let has_cells = lines.next().is_some_and(|line| line.contains('|'));
+    has_cells
+        && lines.next().is_some_and(|line| {
+            line.contains('|')
+                && line.contains('-')
+                && line
+                    .bytes()
+                    .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        })
+}
+
 /// How far a block's text is in from the sides of the block.
 pub(crate) fn block_indent(text: &str) -> f32 {
     code_block_parts(text).map_or(0.0, |_| CODE_INDENT)
@@ -591,6 +606,7 @@ impl EditorText {
         self.preview_headings = true;
         let Some((lang, code, end)) = code_block_parts(text) else {
             self.code = None;
+            let width = if is_table(text) { f32::INFINITY } else { width };
             return self.layout(ui, text, width);
         };
         let mono = egui::TextStyle::Monospace.resolve(ui.style());
