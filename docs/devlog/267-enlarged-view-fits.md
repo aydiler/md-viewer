@@ -40,4 +40,4 @@ window changes.
 
 ## Limits
 
-- A very long picture is moved by dragging: the wheel zooms.
+- A very long picture is moved by dragging: the wheel zooms. (Changed in devlog 268.)

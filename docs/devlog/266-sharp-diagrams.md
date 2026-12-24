@@ -39,6 +39,5 @@ Two points of the calmer page (devlog 250) that were planned and not done.
 ## Limits
 
 - No drawing has more than 16 million pixels; zoomed in further it goes soft.
-- A wrapped link in a heading stands above its line, by about 2 pt in Folio and by
-  3 to 7 pt without a configured line height: `body_row` takes the body's size there.
+- A wrapped link in a heading stands above its line. (Fixed in devlog 268.)
 - A wide diagram's text stays small on the page: it is sharp, not larger.

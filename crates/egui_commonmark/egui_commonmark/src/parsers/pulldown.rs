@@ -9877,8 +9877,8 @@ if let Some((galley, rect, pieces)) = placed {
     /// Where body text on `ui`'s current row stands.
     fn body_row(&self, ui: &Ui, options: &CommonMarkOptions) -> BodyRow {
         BodyRow {
-            size: egui::TextStyle::Body.resolve(ui.style()).size,
-            line_height: body_line_height(ui, options),
+            font: egui::TextStyle::Body.resolve(ui.style()),
+            line_height: Some(body_line_height(ui, options)),
             valign: self.inline_text_valign(ui),
         }
     }
@@ -10574,18 +10574,17 @@ if let Some((galley, rect, pieces)) = placed {
                                 egui::FontSelection::Default,
                                 ui.text_valign(),
                             );
-                            let line_height = probe.sections[0].format.line_height;
+                            let format = &probe.sections[0].format;
                             let row = BodyRow {
-                                size: probe.sections[0].format.font_id.size,
-                                line_height: line_height
-                                    .unwrap_or_else(|| body_line_height(ui, options)),
+                                font: format.font_id.clone(),
+                                line_height: format.line_height,
                                 valign: ui.text_valign(),
                             };
                             for (piece, glue) in pieces.into_iter().zip(&glue) {
                                 let rt = match piece {
                                     HeadingPiece::Text(text) => text,
                                     HeadingPiece::Link(link) => {
-                                        link.end_before(ui, cache, Some(glue), Some(row));
+                                        link.end_before(ui, cache, Some(glue), Some(row.clone()));
                                         continue;
                                     }
                                 };
@@ -10600,7 +10599,7 @@ if let Some((galley, rect, pieces)) = placed {
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
                                 let (response, pos, galley) =
-                                    add_prose_label(ui, job, Some(glue), row);
+                                    add_prose_label(ui, job, Some(glue), row.clone());
                                 if let Some(mark) = &heading_noted {
                                     tint_notes(ui, std::slice::from_ref(mark), pos, &galley, None);
                                 }

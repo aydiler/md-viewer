@@ -161,11 +161,12 @@ pub fn layout_label(
 /// How the body text around a piece in another font is laid out, so that the
 /// piece stands on the same line (md-viewer devlog 248): egui centres each
 /// font in the row, which put links and inline code a pixel higher.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BodyRow {
-    /// The size of the text around the piece.
-    pub size: f32,
-    pub line_height: f32,
+    /// The font of the text around the piece: a heading can have its own.
+    pub font: egui::FontId,
+    /// `None` for the font's own.
+    pub line_height: Option<f32>,
     pub valign: egui::Align,
 }
 
@@ -177,8 +178,8 @@ impl BodyRow {
         };
         let own = section.format.clone();
         let body = egui::TextFormat {
-            font_id: egui::FontId::new(self.size, egui::TextStyle::Body.resolve(ui.style()).family),
-            line_height: Some(self.line_height),
+            font_id: self.font,
+            line_height: self.line_height,
             valign: self.valign,
             ..Default::default()
         };
@@ -193,6 +194,60 @@ impl BodyRow {
         };
         let down = |height: f32| baseline(&body, height) - baseline(&own, height);
         (down(ui.cursor().height()), down(0.0))
+    }
+
+    /// Keep the rows of a link as low as the line around it (md-viewer devlog
+    /// 268). It has no line height, and in a font taller than its line it made
+    /// its row higher: the text after it, centred in that row, stood lower
+    /// than the text before.
+    ///
+    /// egui underlines at the row's bottom, which is then too near the
+    /// letters. Returns how far below the baseline the line belongs, for the
+    /// caller to draw; `None` if the rows were low enough.
+    pub(crate) fn limit_rows(&self, ui: &Ui, job: &mut egui::text::LayoutJob) -> Option<f32> {
+        let line_height = self.line_height?;
+        let mut below = None;
+        for section in &mut job.sections {
+            let format = &mut section.format;
+            let natural = egui::text::LayoutJob::single_section("x".to_owned(), format.clone());
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(natural));
+            let row = &galley.rows[0];
+            if row.height() > line_height {
+                format.line_height = Some(line_height);
+                let baseline = row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y);
+                below = Some((row.height() - baseline).max(below.unwrap_or(0.0)));
+            }
+        }
+        if below.is_some() {
+            for section in &mut job.sections {
+                section.format.underline = egui::Stroke::NONE;
+            }
+        }
+        below
+    }
+}
+
+/// Underline the words of each row of `galley`, `below` points under their
+/// baseline.
+pub(crate) fn underline_rows(
+    ui: &Ui,
+    pos: Pos2,
+    galley: &egui::Galley,
+    below: f32,
+    stroke: egui::Stroke,
+) {
+    for row in &galley.rows {
+        let words = || row.glyphs.iter().filter(|glyph| !glyph.chr.is_whitespace());
+        let Some(first) = words().next() else {
+            continue;
+        };
+        let left = words().map(|glyph| glyph.pos.x).fold(f32::MAX, f32::min);
+        let right = words().map(|glyph| glyph.max_x()).fold(f32::MIN, f32::max);
+        let origin = pos + row.pos.to_vec2();
+        let mut y = origin.y + first.pos.y + below;
+        stroke.round_center_to_pixel(ui.ctx().pixels_per_point(), &mut y);
+        ui.painter()
+            .hline(origin.x + left..=origin.x + right, y, stroke);
     }
 }
 

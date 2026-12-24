@@ -109,9 +109,10 @@ Click an image or a diagram to open it enlarged. It opens as large as the window
 | Shortcut | Action |
 |----------|--------|
 | ← / → | Previous / next image of the document (wraps around) |
-| Scroll / Ctrl++ / Ctrl+- | Zoom |
+| Scroll / Ctrl++ / Ctrl+- | Zoom (a picture that opens taller than the window: scroll it; Ctrl+Scroll zooms) |
 | Double-click | 100 % at the pointer, and back to fitted |
 | Ctrl+0 | Fit to the window |
+| ↑ / ↓, Page Up / Down, Space, Home / End | Scroll a picture that opens taller than the window |
 | Drag | Pan a zoomed image |
 | Esc or click outside | Close |
 

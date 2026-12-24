@@ -8465,6 +8465,9 @@ struct LightboxState {
     drawn_zoom: Option<f32>,
     /// The zoom was changed with a double-click: from where it was.
     zoom_at_pointer: bool,
+    /// The picture opened taller than the window and still is: the wheel and
+    /// the document's keys scroll it, and Ctrl+wheel zooms (devlog 268).
+    wheel_scrolls: bool,
     /// The picture was clicked: the next click can be a double-click on it,
     /// and not the second half of the one that opened it.
     was_clicked: bool,
@@ -8492,6 +8495,7 @@ impl LightboxState {
             fitted: true,
             drawn_zoom: None,
             zoom_at_pointer: false,
+            wheel_scrolls: false,
             was_clicked: false,
             open_id,
             scroll_offset: egui::Vec2::ZERO,
@@ -8561,6 +8565,26 @@ fn fitting_zoom(size: egui::Vec2, area: egui::Vec2, least: f32) -> f32 {
     };
     // A window with no room at all still needs a size to draw at.
     zoom.max(0.001)
+}
+
+/// Where the document's scroll keys take an enlarged picture scrolled `from`
+/// its top, `page` points of which show; `None` without such a key.
+fn tall_picture_scroll(input: &egui::InputState, from: f32, page: f32, range: f32) -> Option<f32> {
+    let (key, modifiers) = key_presses(&input.events).into_iter().next()?;
+    if modifiers.ctrl || modifiers.alt || modifiers.command {
+        return None;
+    }
+    let to = match key {
+        egui::Key::ArrowDown => from + 60.0,
+        egui::Key::ArrowUp => from - 60.0,
+        egui::Key::Space if modifiers.shift => from - page * 0.9,
+        egui::Key::PageDown | egui::Key::Space => from + page * 0.9,
+        egui::Key::PageUp => from - page * 0.9,
+        egui::Key::Home => 0.0,
+        egui::Key::End => range,
+        _ => return None,
+    };
+    Some(to.clamp(0.0, range.max(0.0)))
 }
 
 /// The image after (or before) `index` among `len`, wrapping around.
@@ -14721,7 +14745,7 @@ impl MarkdownApp {
         .rect_filled(
             screen_rect,
             0.0,
-            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 230),
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 245),
         );
 
         // 2. Full-screen input sink at Tooltip order — blocks all input to lower layers.
@@ -14746,16 +14770,21 @@ impl MarkdownApp {
             // ~10% per scroll notch, smooth with proportional delta
             lightbox.zoom_by((1.0_f32 + self.lightbox_scroll * 0.08).clamp(0.5, 2.0));
         }
+        // A diagram is there to be read: not smaller than on the page. A tall
+        // photo is better seen whole.
+        let on_page = page_width.min(lightbox.base_size.x);
+        let least = match lightbox.texture {
+            LightboxTexture::Diagram(_) => on_page,
+            LightboxTexture::Loaded(_) => on_page / 2.0,
+        };
+        let fitting = fitting_zoom(lightbox.base_size, area_size, least);
         if lightbox.fitted {
-            // A diagram is there to be read: not smaller than on the page. A
-            // tall photo is better seen whole.
-            let on_page = page_width.min(lightbox.base_size.x);
-            let least = match lightbox.texture {
-                LightboxTexture::Diagram(_) => on_page,
-                LightboxTexture::Loaded(_) => on_page / 2.0,
-            };
-            lightbox.zoom = fitting_zoom(lightbox.base_size, area_size, least);
+            lightbox.zoom = fitting;
         }
+        // Not by the zoom now alone: else a picture zoomed in by the wheel
+        // would start to scroll halfway.
+        let least_zoom = lightbox.zoom.min(fitting);
+        lightbox.wheel_scrolls = lightbox.base_size.y * least_zoom > area_size.y + 0.5;
         // Also what a key or a double-click changed since the last frame.
         let old_zoom = lightbox.drawn_zoom.unwrap_or(lightbox.zoom);
         let zoom_changed = (lightbox.zoom - old_zoom).abs() > f32::EPSILON;
@@ -14817,6 +14846,13 @@ impl MarkdownApp {
             )
         });
 
+        let pre_offset = pre_offset.or_else(|| {
+            let range = display_size.y - area_size.y;
+            let from = lightbox.scroll_offset;
+            let to = ctx.input(|i| tall_picture_scroll(i, from.y, area_size.y, range))?;
+            lightbox.wheel_scrolls.then_some(egui::vec2(from.x, to))
+        });
+
         if let Some(offset) = pre_offset {
             lightbox.scroll_offset = offset;
         }
@@ -14828,6 +14864,8 @@ impl MarkdownApp {
             .show(ctx, |ui| {
                 ui.set_min_size(area_size);
                 ui.set_max_size(area_size);
+                // The scroll bar lies on the dark backdrop in light looks too.
+                ui.visuals_mut().widgets = egui::style::Widgets::dark();
 
                 // Only enable scroll/drag on axes where image overflows the viewport
                 let mut scroll_area = egui::ScrollArea::new([
@@ -14837,7 +14875,11 @@ impl MarkdownApp {
                 .id_salt(egui::Id::unique("lightbox_scroll").with(oid))
                 .max_width(area_size.x)
                 .max_height(area_size.y)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .scroll_bar_visibility(if lightbox.wheel_scrolls {
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                } else {
+                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                })
                 .scroll_source(egui::scroll_area::ScrollSource {
                     // Mouse drag pans the zoomed image (not only on touch).
                     drag: egui::scroll_area::DragScroll::Always,
@@ -15451,17 +15493,23 @@ impl eframe::App for MarkdownApp {
 
         // When lightbox is open, intercept scroll events before they reach InputState.
         // This prevents the document's ScrollArea from scrolling while letting us
-        // use the captured delta for lightbox zoom.
+        // use the captured delta for lightbox zoom. Those that scroll a tall
+        // picture go through: the lightbox lies over everything else.
         self.lightbox_scroll = 0.0;
-        if self.lightbox.is_some() {
-            for event in &raw_input.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    self.lightbox_scroll += delta.y;
+        if let Some(lightbox) = &self.lightbox {
+            let scrolls = lightbox.wheel_scrolls;
+            raw_input.events.retain(|event| match event {
+                egui::Event::MouseWheel { modifiers, .. }
+                    if scrolls && !(modifiers.ctrl || modifiers.command) =>
+                {
+                    true
                 }
-            }
-            raw_input
-                .events
-                .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+                egui::Event::MouseWheel { delta, .. } => {
+                    self.lightbox_scroll += delta.y;
+                    false
+                }
+                _ => true,
+            });
         }
     }
 

@@ -341,3 +341,51 @@ fn a_missing_picture_is_named() {
     text_with(&painted, "Could not load image: Floor plan (plan b.png)");
     text_with(&painted, "Could not load image: c.png");
 }
+
+/// A link that wraps to a heading's second row stands on the line of what
+/// follows it, also with a heading font of its own and without a line height
+/// (devlog 268).
+#[test]
+fn a_wrapped_link_in_a_heading_stands_on_its_line() {
+    let heading = egui::FontFamily::Name(egui_commonmark_extended::HEADING_FONT_FAMILY.into());
+    for own_font in [false, true] {
+        for line_height in [None, Some(1.0), Some(1.5)] {
+            let ctx = context();
+            let mut fonts = egui::FontDefinitions::default();
+            let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+            fonts.families.insert(heading.clone(), mono);
+            ctx.set_fonts(fonts);
+            let mut cache = CommonMarkCache::default();
+            for level in ["#", "##", "###"] {
+                let before = match level {
+                    "#" => "A heading with enough words before",
+                    "##" => "A heading with enough words before it",
+                    _ => "A heading with quite enough words before its own",
+                };
+                let markdown = format!("{level} {before} [neighbourhood](x.md), and more\n");
+                let viewer = || {
+                    let viewer = CommonMarkViewer::new().use_heading_font_family(own_font);
+                    match line_height {
+                        Some(height) => viewer.line_height(height),
+                        None => viewer,
+                    }
+                };
+                let mut painted = Painted::default();
+                for _ in 0..3 {
+                    painted = frame_of(&ctx, &mut cache, &markdown, viewer);
+                }
+                let what = format!("{level}, own font {own_font}, line height {line_height:?}");
+                let first = text_with(&painted, "A heading").1;
+                let link = text_with(&painted, "neighbourhood").1;
+                assert!(link > first + 10.0, "{what}: the link wrapped");
+                assert_one_baseline(&painted, &["and more", "neighbourhood"], &what);
+                // And in the middle of a row.
+                let markdown = format!("{level} One [two](x.md) three\n");
+                for _ in 0..3 {
+                    painted = frame_of(&ctx, &mut cache, &markdown, viewer);
+                }
+                assert_one_baseline(&painted, &["One", "two", "three"], &what);
+            }
+        }
+    }
+}

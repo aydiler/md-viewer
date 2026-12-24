@@ -1772,6 +1772,10 @@ impl Link {
             section.format.line_height = None;
         }
 
+        let own_line = body
+            .as_ref()
+            .and_then(|body| body.limit_rows(ui, &mut layout_job));
+
         // Use clickable label to preserve our custom underline styling
         let (pos, galley, response) = crate::glue::layout_label(
             ui,
@@ -1791,8 +1795,19 @@ impl Link {
             } else {
                 egui::Stroke::NONE
             };
-            ui.painter()
-                .add(egui::epaint::TextShape::new(pos, galley, color).with_underline(underline));
+            if let Some(below) = own_line {
+                let line = if underline.is_empty() {
+                    egui::Stroke::new(1.0_f32, link_color)
+                } else {
+                    underline
+                };
+                crate::glue::underline_rows(ui, pos, &galley, below, line);
+                ui.painter().galley(pos, galley, color);
+            } else {
+                ui.painter().add(
+                    egui::epaint::TextShape::new(pos, galley, color).with_underline(underline),
+                );
+            }
         }
 
         crate::elements::paint_focus_ring(ui, &response);

@@ -1080,6 +1080,61 @@ fn an_enlarged_picture_opens_fitted_and_zooms_in_place() {
     assert!(fits(&b), "and another the whole picture");
 }
 
+#[test]
+fn the_wheel_scrolls_a_tall_picture_and_zooms_the_others() {
+    let mut b = Bench::new("wheel", false);
+    let open = |b: &mut Bench, size: Vec2| {
+        let texture = crate::LightboxTexture::Loaded(egui::TextureId::default());
+        b.app.lightbox = Some(crate::LightboxState::new(texture, size, size.y as u64));
+        let at = b.app.document_rect.center();
+        b.frame(vec![egui::Event::PointerMoved(at)]);
+        b.settle();
+    };
+    let wheel = |b: &mut Bench, lines: f32, modifiers: Modifiers| {
+        b.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            source: egui::MouseWheelSource::Wheel,
+            delta: vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        }]);
+        b.settle();
+        let lightbox = b.app.lightbox.as_ref().unwrap();
+        (lightbox.zoom, lightbox.scroll_offset.y)
+    };
+    let page = b.tab().scroll_offset;
+
+    open(&mut b, vec2(600.0, 4000.0));
+    let (zoom, down) = wheel(&mut b, -3.0, Modifiers::NONE);
+    assert_eq!(zoom, 1.0);
+    assert!(down > 50.0, "scrolled down: {down}");
+    let (zoom, _) = wheel(&mut b, -3.0, Modifiers::CTRL);
+    assert!(zoom < 1.0, "Ctrl zooms: {zoom}");
+    b.press(Key::End, Modifiers::NONE);
+    b.settle();
+    let end = b.app.lightbox.as_ref().unwrap().scroll_offset.y;
+    b.press(Key::PageUp, Modifiers::NONE);
+    b.settle();
+    let up = b.app.lightbox.as_ref().unwrap().scroll_offset.y;
+    assert!(end > down && up < end, "keys: {end}, then {up}");
+    for _ in 0..12 {
+        wheel(&mut b, -3.0, Modifiers::CTRL);
+    }
+    let (small, _) = wheel(&mut b, 0.0, Modifiers::NONE);
+    let (larger, _) = wheel(&mut b, 3.0, Modifiers::NONE);
+    assert!(
+        larger > small,
+        "small enough to show whole, the wheel zooms"
+    );
+
+    open(&mut b, vec2(1000.0, 500.0));
+    let (zoom, _) = wheel(&mut b, 3.0, Modifiers::NONE);
+    assert!(zoom > 1.0, "one that opened whole is zoomed: {zoom}");
+    let (closer, _) = wheel(&mut b, 3.0, Modifiers::NONE);
+    assert!(closer > zoom, "also once it is taller than the window");
+    assert_eq!(b.tab().scroll_offset, page, "the page behind stays");
+}
+
 /// Each problem once, with every window it was found in.
 type Findings = BTreeMap<(Kind, String), (Problem, Vec<String>)>;
 
