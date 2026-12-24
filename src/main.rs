@@ -5205,6 +5205,24 @@ impl Tab {
         (fits.clamp(1.0, 1.25) * 50.0).floor() / 50.0
     }
 
+    /// How much further than the page something wide reaches on both sides,
+    /// `y` below the pane's top or up to `around` from it.
+    fn wide_at(&self, y: f32, around: f32) -> f32 {
+        // With notes on the right it only reaches past the text there.
+        if self.wide[0] == 0.0 || self.view_mode != ViewMode::Preview {
+            return 0.0;
+        }
+        let y = y + self.scroll_offset;
+        let reach = self
+            .cache
+            .wide_block_places(self.id)
+            .into_iter()
+            .filter(|block| block.top - around < y && y < block.bottom + around)
+            .map(|block| block.right)
+            .fold(0.0, f32::max);
+        (reach - f32::from(CONTENT_SIDE_MARGIN)).max(0.0)
+    }
+
     /// Preview mode, before the preview's pass: `room` points right of the
     /// text go to the notes (devlog 256), and what needs it may reach `wide`
     /// past the text. When that moves or narrows the
@@ -11410,7 +11428,19 @@ impl MarkdownApp {
         }
         let page = text.page(area.x_range());
         let id = egui::Id::unique("page edge");
-        let edges = page_line::edges(page, text.x, area.x_range(), sheet);
+        // Beside a table or picture that is wider than the page, the lines
+        // stand beside that.
+        let past = ui
+            .input(|i| i.pointer.latest_pos())
+            .zip(self.tabs.get(self.active_tab))
+            .map_or(0.0, |(pointer, tab)| {
+                tab.wide_at(pointer.y - area.top(), page_line::REACH)
+            });
+        let around = TextColumn {
+            x: egui::Rangef::new(text.x.min - past, text.x.max + past),
+            ..text
+        };
+        let edges = page_line::edges(around.page(area.x_range()), area.x_range(), sheet);
         for (page_line::Edge { x, grab }, side) in edges.into_iter().zip(["left", "right"]) {
             if side == "right" && text.pinned {
                 continue;

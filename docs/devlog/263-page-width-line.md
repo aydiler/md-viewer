@@ -21,8 +21,9 @@ points and is clear once it can be dragged.
 - The strip is now up to 24 points wide (`page_line::edges`), between the sidebar's
   handle and the text's margin, and leaves the scroll bar alone. It is held where it
   was taken (`page edge` / `taken`), or the text would jump by twice the distance.
-- Pictures and tables can reach past the line. It has an edge in the page's colour,
-  so it shows on them too.
+- Pictures and tables can reach past the page. Beside one the line stands outside it
+  (`Tab::wide_at`, from the measured `wide_block_places`), or it crosses the first
+  column and takes its clicks. Dragged, it stays under the pointer.
 
 ## Limits
 

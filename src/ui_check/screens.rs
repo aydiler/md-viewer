@@ -367,7 +367,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         let page = b.app.document_rect;
         let area = page.x_range();
         let around = b.app.text_column.unwrap().page(area);
-        let [left, _] = crate::page_line::edges(around, text, area, b.app.has_sheet());
+        let [left, _] = crate::page_line::edges(around, area, b.app.has_sheet());
         let edge = Pos2::new(left.x, page.center().y);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
