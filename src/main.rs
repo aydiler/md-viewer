@@ -45,6 +45,7 @@ mod icons;
 mod link_preview;
 mod md_edit;
 mod one_window;
+mod page_line;
 mod print_pdf;
 mod reload_diff;
 mod review;
@@ -8714,6 +8715,10 @@ struct MarkdownApp {
     document_rect: egui::Rect,
     /// The document's text this frame, `None` in Split mode and without one.
     text_column: Option<TextColumn>,
+    /// What the text's width is dragged by.
+    page_line: page_line::PageLine,
+    /// The bar to choose it with is shown.
+    page_line_trial: bool,
     /// The sheet's right edge, in a look that has one.
     sheet_right: Option<f32>,
     // File watcher state (inotify for local, poll for GVFS/remote)
@@ -9148,6 +9153,8 @@ impl MarkdownApp {
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
             text_column: None,
+            page_line: page_line::PageLine::default(),
+            page_line_trial: std::env::var_os("MDV_LINE_TRIAL").is_some(),
             sheet_right: None,
             watcher: None,
             watcher_rx: None,
@@ -11400,7 +11407,7 @@ impl MarkdownApp {
     /// wide the text is, and both move. A double-click brings the normal
     /// width back.
     fn page_edges(&mut self, ui: &mut egui::Ui, area: egui::Rect, sheet: bool) {
-        const GRAB: f32 = 4.0;
+        const GRAB: f32 = 5.0;
         const STEP: f32 = 16.0;
         let Some(text) = self.text_column else {
             return;
@@ -11411,12 +11418,18 @@ impl MarkdownApp {
         let page = text.page(area.x_range());
         // Without a sheet the sidebar's own handle is at the area's edge.
         let inset = if sheet { 0.0 } else { 2.0 * GRAB };
+        // Clear of wide tables and pictures, which reach the page's edge.
+        let out = if sheet || self.page_line == page_line::PageLine::Full {
+            0.0
+        } else {
+            page_line::OUT
+        };
         let edges = [
-            (page.min.max(area.left() + inset), "left"),
-            (page.max.min(area.right() - inset), "right"),
+            ((page.min - out).max(area.left() + inset), "left"),
+            ((page.max + out).min(area.right() - inset), "right"),
         ];
         let id = egui::Id::unique("page edge");
-        let mut lit = false;
+        let mut lines = Vec::with_capacity(2);
         for (x, side) in edges {
             if side == "right" && text.pinned {
                 continue;
@@ -11446,7 +11459,11 @@ impl MarkdownApp {
                 wanted = PageWidth::Normal;
             } else if edge.dragged() {
                 if let Some(pointer) = edge.interact_pointer_pos() {
-                    wanted = text.dragged(pointer.x);
+                    let out = if side == "left" { out } else { -out };
+                    wanted = text.dragged(pointer.x + out);
+                    if self.page_line == page_line::PageLine::Measures {
+                        wanted = page_line::held(wanted);
+                    }
                 }
             } else if edge.has_focus() {
                 // The arrows move it instead of the focus.
@@ -11471,17 +11488,18 @@ impl MarkdownApp {
             if edge.hovered() || edge.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            lit |= edge.hovered() || edge.dragged() || edge.has_focus();
+            lines.push(page_line::Edge {
+                x,
+                hovered: edge.hovered(),
+                dragged: edge.dragged(),
+                focused: edge.has_focus(),
+            });
         }
-        if lit {
-            // Both, as both move.
-            let stroke = egui::Stroke::new(2.0, ui.visuals().hyperlink_color);
-            let corner = if sheet { SHEET_CORNER } else { 0.0 };
-            let y = area.y_range().shrink(corner);
-            for (x, side) in edges {
-                if side == "left" || !text.pinned {
-                    ui.painter().vline(x, y, stroke);
-                }
+        let corner = if sheet { SHEET_CORNER } else { 0.0 };
+        page_line::paint(ui, self.page_line, &lines, area.y_range(), corner);
+        if self.page_line == page_line::PageLine::Measures {
+            if let Some(line) = lines.iter().find(|line| line.dragged) {
+                page_line::show_width(ui, line.x, self.page_width, area);
             }
         }
     }
@@ -17360,6 +17378,9 @@ impl eframe::App for MarkdownApp {
             let right = sheet.then_some(self.text_column).flatten();
             self.sheet_right = right.map(|text| text.page(area.x_range()).max);
             self.page_edges(ui, area, sheet);
+            if self.page_line_trial {
+                page_line::trial_bar(ui.ctx(), &mut self.page_line);
+            }
             page.response
         });
         let page_rect = if sheet {
@@ -27760,7 +27781,7 @@ mod tests {
         let before = top(&app);
         assert!(before > 80);
         let column = app.text_column.unwrap().x;
-        let edge = egui::pos2(column.max + 32.0, 400.0);
+        let edge = egui::pos2(column.max + 32.0 + page_line::OUT, 400.0);
         let button = |pressed| egui::Event::PointerButton {
             pos: edge,
             button: egui::PointerButton::Primary,
