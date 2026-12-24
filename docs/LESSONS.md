@@ -344,6 +344,12 @@ painter.rect_filled(rect, rounding, color);
 ```
 **Files:** `src/main.rs`
 
+### Every label is part of a selection, a label of blanks too
+**Context:** Selected text in Preview lost the first letter of its rows (devlog 275)
+**Gotcha:** egui marks each selectable label the selection passes, also one that is only there for room (`ui.label("\n")`): its mark is painted over what was drawn before it in that place. A text painted with `painter().galley(..)` is the opposite: neither marked nor copied.
+**Fix:** `Label::new(..).selectable(false)` for room, `LabelSelectionState::label_text_selection` for text painted by hand.
+**Files:** `egui_commonmark_backend/src/elements.rs` (`blank`), `misc.rs` (`Link::end_before`)
+
 ### Text selection clears when content leaves viewport (BY DESIGN)
 **Context:** Implementing scroll-while-selecting feature
 **Problem:** Text selection disappears when selected content scrolls out of view

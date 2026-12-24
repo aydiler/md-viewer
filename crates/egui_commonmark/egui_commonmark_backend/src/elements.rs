@@ -71,13 +71,17 @@ pub fn newline(ui: &mut Ui) {
         Some(QuoteEdge::Top) => {}
         Some(QuoteEdge::Bottom) => {
             let row = RichText::new("\n").size(1.0);
-            ui.label(row.line_height(Some(f32::from(QUOTE_PAD))));
+            blank(ui, row.line_height(Some(f32::from(QUOTE_PAD))));
         }
 
-        None => {
-            ui.label("\n");
-        }
+        None => blank(ui, "\n"),
     }
+}
+
+/// Room without text. Not selectable: egui painted a selection's mark over
+/// the first letter of the row below it (md-viewer devlog 275).
+fn blank(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    ui.add(egui::Label::new(text).selectable(false));
 }
 
 /// The room between a quote's edge and its text, in place of the empty row

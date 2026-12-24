@@ -1782,11 +1782,12 @@ impl Link {
             .and_then(|body| body.limit_rows(ui, &mut layout_job));
 
         // Use clickable label to preserve our custom underline styling
+        let selectable = ui.style().interaction.selectable_labels;
         let (pos, galley, response) = crate::glue::layout_label(
             ui,
             layout_job,
             Some(egui::Sense::click()),
-            false,
+            selectable,
             glue,
             body,
         );
@@ -1808,7 +1809,17 @@ impl Link {
                     underline
                 };
                 crate::glue::underline_rows(ui, pos, &galley, below, line);
-                ui.painter().galley(pos, galley, color);
+            }
+            let underline = if own_line.is_some() {
+                egui::Stroke::NONE
+            } else {
+                underline
+            };
+            if selectable {
+                // Marked and copied with the text around it (devlog 275).
+                egui::text_selection::LabelSelectionState::label_text_selection(
+                    ui, &response, pos, galley, color, underline,
+                );
             } else {
                 ui.painter().add(
                     egui::epaint::TextShape::new(pos, galley, color).with_underline(underline),
