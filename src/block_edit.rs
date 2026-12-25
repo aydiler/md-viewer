@@ -18,7 +18,7 @@ use egui_commonmark_extended::{BlockGap, BlockPick, ScrollAnchor};
 use crate::{
     edit_text::{block_indent, is_table, CodeStyle, EditorText},
     md_edit,
-    page_select::{PageSelection, Press},
+    page_select::{Clicks, PageSelection, Press},
     ReloadAnchor, Tab,
 };
 
@@ -192,6 +192,7 @@ pub(crate) struct InPlace {
     pub(crate) ignore_click: bool,
     window_focused: bool,
     window_focused_at: f64,
+    pub(crate) clicks: Clicks,
 }
 
 /// The bytes of the block at `span` that the editor shows: whole lines
@@ -927,8 +928,16 @@ impl Tab {
             self.in_place.window_focused_at = now;
         }
         self.in_place.window_focused = focused;
-        // The page has its own selection here.
-        ctx.with_plugin(|state: &mut LabelSelectionState| state.clear_selection());
+        // The page has its own selection. In Preview egui's is left to the
+        // text whose source it does not know, as in tables written in HTML:
+        // there is one of the two at a time.
+        ctx.with_plugin(|state: &mut LabelSelectionState| {
+            if self.is_editing() || self.in_place.press.is_some() {
+                state.clear_selection();
+            } else if state.has_selection() {
+                self.clear_page_selection();
+            }
+        });
         if pressed {
             let fresh = now > FOCUS_GRACE && now - self.in_place.window_focused_at < FOCUS_GRACE;
             self.in_place.ignore_click = self.in_place.busy || fresh;

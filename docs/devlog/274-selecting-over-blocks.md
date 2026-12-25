@@ -11,7 +11,7 @@ Three flaws of editing on the page (devlog 272).
 - [x] In Edit a drag over the page selects text over any number of blocks, also out of an open block, and scrolls at the pane's edges. Shift+click and Shift+↑ / ↓ extend it, Ctrl+A takes the open block and then the document.
 - [x] Delete, Backspace, Cut, typing, Enter and Paste change what is selected; Copy gives Markdown. One Ctrl+Z takes a change back, also right after it with the block still open.
 - [x] Ctrl+B and its like work on a selection within one block, and do nothing over several.
-- [x] Preview keeps egui's own selection.
+- [x] Preview keeps egui's own selection (until devlog 276).
 
 ### How
 

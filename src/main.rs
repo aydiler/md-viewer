@@ -44,6 +44,7 @@ mod md_edit;
 mod one_window;
 mod page_line;
 mod page_select;
+mod page_text;
 mod print_pdf;
 mod reload_diff;
 mod settings;
@@ -4774,6 +4775,7 @@ impl Tab {
             .and_then(|held| held.base.as_ref())
             .map(|base| TextChange::new(&base.text, &content));
         let anchor = self.reload_anchor_for(&change, from_base.as_ref(), held);
+        let selection = self.selection_after(&change, &content);
         // A jump in progress survives when the line it goes to did; it then
         // decides where the view goes. Their offsets are for the old text.
         let header_jump = self
@@ -4792,6 +4794,7 @@ impl Tab {
             .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
+        self.keep_selection(selection);
         // Against the reader's text when a staged rewrite is under way: the
         // stages in between (an empty file) would mark everything.
         let marks = match &from_base {
@@ -11698,9 +11701,8 @@ impl MarkdownApp {
                 let (code_theme_dark, code_theme_light) = self.code_themes.prepare(&mut tab.cache);
                 // A click edits (devlogs 241, 272).
                 let editing = tab.is_editing();
-                if editing {
-                    tab.watch_presses(ui.ctx());
-                }
+                tab.watch_presses(ui.ctx());
+                let text_places = tab.wants_text_places(ui.ctx());
                 let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
                 let column = beside.as_ref().map_or_else(
                     || editor_column(content_rect.width(), self.page_width).1,
@@ -11765,8 +11767,9 @@ impl MarkdownApp {
                     .load_remote_images(load_remote_images)
                     .code_line_numbers(self.code_line_numbers)
                     .clickable_tasks(editing)
-                    .text_clicks(editing)
-                    .text_places(editing)
+                    // A press anywhere may begin a selection (devlog 276).
+                    .text_clicks(true)
+                    .text_places(text_places)
                     .block_gap(block_gap)
                     .top_padding(DOCUMENT_TOP_PADDING)
                     .side_room(side_room)
@@ -11807,9 +11810,13 @@ impl MarkdownApp {
                 if tab.update_active_header(body_line_height) {
                     ui.ctx().request_repaint();
                 }
-                if editing {
-                    let pane = so.inner_rect;
-                    let column = self.text_column.map_or(pane.x_range(), |column| column.x);
+                let pane = so.inner_rect;
+                let column = self.text_column.map_or(pane.x_range(), |column| column.x);
+                if !editing {
+                    // Read only: it can be selected and copied.
+                    tab.page_select_pass(ui, pane, column);
+                    let _ = tab.cache.take_text_click();
+                } else {
                     tab.block_edit_pass(ui, &mut self.editor_text, pane, &code_style, column);
                     #[cfg(feature = "mcp")]
                     for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
@@ -24461,6 +24468,240 @@ mod tests {
         let kept = format!("{}{}", &text[..range.start], &text[range.end..]);
         in_place_key(&ctx, &mut app, egui::Key::Delete, false);
         assert_eq!(fs::read_to_string(&document).unwrap(), kept);
+    }
+
+    /// [`app_frame`] in Preview, and what it puts on the clipboard.
+    fn copied(ctx: &egui::Context, app: &mut MarkdownApp) -> Option<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0) / ctx.zoom_factor(),
+            )),
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out.platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+    }
+
+    /// Where bytes of the page are, found in Edit, and then Preview.
+    fn preview_spots<const N: usize>(
+        ctx: &egui::Context,
+        app: &mut MarkdownApp,
+        at: [usize; N],
+    ) -> [egui::Pos2; N] {
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        app_frame(ctx, app, vec![]);
+        let spots = at.map(|at| page_spot(app, at));
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        app_frame(ctx, app, vec![]);
+        spots
+    }
+
+    /// Text selected in Preview stays selected when it leaves the screen, and
+    /// all of it is copied (devlog 276).
+    #[test]
+    fn a_selection_in_preview_outlives_scrolling_and_copies_every_screen() {
+        let text: String = (0..120).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("preview-scroll", &text);
+        let [from] = preview_spots(&ctx, &mut app, [text.find("number 3.").unwrap()]);
+        app_frame(&ctx, &mut app, page_button(from, true, false));
+        let below = egui::pos2(from.x, 795.0);
+        for _ in 0..60 {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
+        }
+        app_frame(&ctx, &mut app, page_button(below, false, false));
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(range.start, text.find("number 3.").unwrap());
+        assert!(range.end > text.find("Line number 20.").unwrap());
+        // Neither end on screen, and none of it.
+        for offset in [500.0, 3000.0, 0.0, 3000.0] {
+            app.tabs[0].pending_scroll_offset = Some(offset);
+            for _ in 0..4 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(app.tabs[0].page_selection(), Some(range.clone()));
+        }
+        let expected = text[range.clone()].trim_end_matches('\n');
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+        // Shift and a click take it on to there.
+        let further = app.document_rect.center();
+        app_frame(&ctx, &mut app, page_button(further, true, true));
+        app_frame(&ctx, &mut app, page_button(further, false, true));
+        let longer = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(longer.start, range.start);
+        assert!(longer.end > range.end + 200, "{longer:?}");
+        // Only read: no key changes anything.
+        for key in [egui::Key::Delete, egui::Key::Backspace, egui::Key::Enter] {
+            in_place_key(&ctx, &mut app, key, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![egui::Event::Cut]);
+        app_frame(&ctx, &mut app, vec![egui::Event::Paste("x".to_owned())]);
+        assert_eq!(app.tabs[0].content, text);
+        assert_eq!(fs::read_to_string(&document).unwrap(), text);
+        assert_eq!(app.tabs[0].page_selection(), Some(longer));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.tabs[0].page_selection(), None);
+        assert_eq!(copied(&ctx, &mut app), None);
+    }
+
+    #[test]
+    fn preview_copies_the_text_it_shows() {
+        let text = "# Title here\n\nSome **bold** and [a link](https://a.b) with `code` &amp; \
+            :rocket: and $x^2$ math[^1]\nsoft next.  \nhard next.\n\n- item one\n- item two\n  \
+            - nested\n- [ ] task\n\n1. first\n\n2. second\n\n   more\n\n> quoted text\n\n\
+            ```rust\nfn main() {\n\n    x();\n}\n```\n\n| A | B | C |\n|---|---|---|\n\
+            | one | two | |\n| | three | x |\n\n<table><tr><td>in</td><td>html</td></tr></table>\n\n\
+            <details><summary>Closed</summary>\n\nNot shown.\n\n</details>\n\n\
+            ```mermaid\ngraph TD; A-->B\n```\n\nThe end.\n\n[^1]: The note.\n";
+        let (_, ctx, mut app) = in_place_app("preview-copy", text);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert_eq!(app.tabs[0].page_selection(), Some(0..text.len()));
+        let shown = "Title here\n\nSome bold and a link with code & \u{1f680} and $x^2$ math[1] \
+            soft next.\nhard next.\n\nitem one\nitem two\nnested\ntask\n\nfirst\nsecond\n\nmore\n\n\
+            quoted text\n\nfn main() {\n\n    x();\n}\n\nA\tB\tC\none\ttwo\n\tthree\tx\n\n\
+            in\thtml\n\nClosed\n\nThe end.\n\nThe note.";
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(shown));
+        // Edit copies the Markdown.
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn a_part_of_a_block_is_copied_as_marked_in_preview() {
+        let text = "Some **bold** text &amp; [a link](https://a.b) here.\n\n\
+            ```\none line\ntwo line\n```\n\n| Ab | Cd |\n|---|---|\n| ef | gh |\n";
+        let (_, ctx, mut app) = in_place_app("preview-part", text);
+        for (from, to, expected) in [
+            ("ld**", "link](", "ld text & a "),
+            ("text &", "ne line", "text & a link here.\n\no"),
+            ("line\ntwo", "ine\n```", "line\ntwo l"),
+            ("wo line", "d |", "wo line\n\nAb\tC"),
+            ("b |", "h |", "b\tCd\nef\tg"),
+        ] {
+            let at = [text.find(from).unwrap(), text.find(to).unwrap()];
+            let [from, to] = preview_spots(&ctx, &mut app, at);
+            for (from, to) in [(from, to), (to, from)] {
+                page_drag(&ctx, &mut app, from, to);
+                assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+            }
+        }
+        assert_eq!(app.tabs[0].content, text);
+    }
+
+    #[test]
+    fn a_double_click_in_preview_takes_a_word_and_a_triple_click_the_text() {
+        let text = "Some **bo**ld text, and a [link here](x.md).\n\n\
+            ```\none line\ntwo lines\n```\n\nLast words here.\n";
+        let (_, ctx, mut app) = in_place_app("preview-clicks", text);
+        let selected = |app: &MarkdownApp| {
+            let tab = &app.tabs[0];
+            tab.page_selection()
+                .map(|range| tab.content[range].to_owned())
+        };
+        let click = |app: &mut MarkdownApp, at: egui::Pos2, times: usize| {
+            // Long after the last one.
+            for _ in 0..40 {
+                app_frame(&ctx, app, vec![]);
+            }
+            for _ in 0..times {
+                app_frame(&ctx, app, page_button(at, true, false));
+                app_frame(&ctx, app, page_button(at, false, false));
+            }
+        };
+        let at = ["o**ld", "ne line", "wo lines", "words"].map(|part| text.find(part).unwrap());
+        let [bold, one, two, last] = preview_spots(&ctx, &mut app, at);
+        click(&mut app, bold, 1);
+        assert_eq!(selected(&app), None);
+        click(&mut app, bold, 2);
+        assert_eq!(selected(&app).as_deref(), Some("bo**ld"));
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("bold"));
+        click(&mut app, bold, 3);
+        assert_eq!(
+            copied(&ctx, &mut app).as_deref(),
+            Some("Some bold text, and a link here.")
+        );
+        click(&mut app, one, 3);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("one line"));
+        // Held at the second press, it grows by words, either way.
+        click(&mut app, two, 1);
+        app_frame(&ctx, &mut app, page_button(two, true, false));
+        for (to, expected) in [
+            (last, "two lines\n\nLast words"),
+            (one, "one line\ntwo"),
+            (two, "two"),
+        ] {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+        }
+        app_frame(&ctx, &mut app, page_button(two, false, false));
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("two"));
+        // A click beside the text ends it.
+        let beside = egui::pos2(app.document_rect.right() - 60.0, last.y + 40.0);
+        click(&mut app, beside, 1);
+        assert_eq!(selected(&app), None);
+    }
+
+    /// egui's own selection is left for text whose source is not known: one
+    /// of the two at a time.
+    #[test]
+    fn text_in_an_html_table_is_still_selected_by_egui() {
+        let text = "Above it.\n\n<table><tr><td>inside html</td></tr></table>\n\nBelow it.\n";
+        let (_, ctx, mut app) = in_place_app("preview-html", text);
+        let at = [text.find("Above").unwrap(), text.find("Below").unwrap()];
+        let [above, below] = preview_spots(&ctx, &mut app, at);
+        let inside = egui::pos2(above.x + 12.0, (above.y + below.y) / 2.0);
+        let to = inside + egui::vec2(300.0, 0.0);
+        page_drag(&ctx, &mut app, inside, inside + egui::vec2(30.0, 0.0));
+        let part = copied(&ctx, &mut app).expect("a selection of egui's");
+        assert!("inside html".contains(&part) && !part.is_empty(), "{part}");
+        assert_eq!(app.tabs[0].page_selection(), None);
+        page_drag(&ctx, &mut app, above, above + egui::vec2(25.0, 0.0));
+        let ours = app.tabs[0].page_selection().expect("the page's");
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(&text[ours]));
+        page_drag(&ctx, &mut app, inside, to);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].page_selection(), None);
+        // One that spans the table copies its text.
+        page_drag(&ctx, &mut app, above, below);
+        assert_eq!(
+            copied(&ctx, &mut app).as_deref(),
+            Some("Above it.\n\ninside html")
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_selection_if_it_left_the_text_alone() {
+        let text: String = (0..30).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("preview-reload", &text);
+        let at = ["number 3.", "number 6."].map(|part| text.find(part).unwrap());
+        let [from, to] = preview_spots(&ctx, &mut app, at);
+        page_drag(&ctx, &mut app, from, to);
+        let before = copied(&ctx, &mut app).expect("a selection");
+        let grown = format!("New first.\n\n{text}New last.\n");
+        fs::write(&document, &grown).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, grown);
+        assert_eq!(copied(&ctx, &mut app), Some(before));
+        fs::write(&document, grown.replace("number 5", "number five")).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].page_selection(), None);
     }
 
     /// Esc that ends editing does nothing else.

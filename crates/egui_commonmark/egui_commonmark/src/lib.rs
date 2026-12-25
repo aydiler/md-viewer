@@ -98,6 +98,7 @@ pub use egui_commonmark_backend_extended::details;
 pub use egui_commonmark_backend_extended::diagram::{on_pixels, Diagram};
 pub use egui_commonmark_backend_extended::elements::{set_task_fill, COPIED_ICON, COPY_ICON};
 pub use egui_commonmark_backend_extended::html;
+pub use egui_commonmark_backend_extended::html_table;
 pub use egui_commonmark_backend_extended::misc::paint_page_fades;
 #[cfg(feature = "better_syntax_highlighting")]
 pub use egui_commonmark_backend_extended::misc::{
@@ -136,6 +137,7 @@ pub use egui_commonmark_backend_extended::{
     cached_inline_math_height, cached_inline_math_size, render_math, seed_inline_math_size_for_test,
 };
 pub use parsers::latex_delimiters::ReadText;
+pub use parsers::pulldown::shown_text;
 pub use parsers::wikilinks::wikilink_destinations;
 
 #[doc(hidden)]

@@ -135,6 +135,18 @@ fn visit_emoji_text_segments<'a>(
     }
 }
 
+/// The pieces that the text of an event shows, with the source bytes of each:
+/// `:rocket:` shows as an emoji (md-viewer devlog 276).
+pub fn shown_text<'a>(
+    text: &'a str,
+    span: &Range<usize>,
+    mut visit: impl FnMut(&'a str, Range<usize>),
+) {
+    visit_emoji_text_segments(text, span, |piece| {
+        visit(piece.rendered, piece.source_range);
+    });
+}
+
 /// Only ordinary visible text may expand; image alt text and code blocks stay literal.
 fn emoji_expansion_is_eligible(in_image: bool, in_code_block: bool) -> bool {
     !in_image && !in_code_block

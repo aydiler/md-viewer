@@ -59,6 +59,17 @@ In Edit, click a paragraph, heading, list or other block to change its Markdown 
 | Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open, or nothing typed in it yet: undo / redo the last edit |
 | Ctrl+S | Save an edit that could not be saved by itself |
 
+## Selecting in Preview
+
+| Shortcut | Action |
+|----------|--------|
+| Drag over the page | Select text, also over more than one screen |
+| Double-click / triple-click | Select a word / a paragraph or line of code; dragged on, more of them |
+| Shift+Click, Shift+↑ / ↓ | Extend the selection |
+| Ctrl+A | The whole document |
+| Ctrl+C | Copy the text as shown (in Edit: as Markdown) |
+| Esc or a click | Drop the selection |
+
 ## Quick Open
 
 | Shortcut | Action |
@@ -148,7 +159,7 @@ The find bar also has on-screen `↑` and `↓` buttons next to the match count 
 | Ctrl+D | Toggle dark/light mode |
 | Ctrl+Shift+E | Toggle file explorer |
 | Ctrl+Shift+O | Toggle outline sidebar |
-| Ctrl+Shift+W | Page width: Normal, Wide, Full |
+| Ctrl+Shift+W | Page width: Normal, Wide, Full (or drag the text's edge, on a side without a sidebar) |
 | F9 | Reading mode: only the page (F9 or Esc to leave) |
 | Ctrl+, | Settings |
 | Ctrl++ / Ctrl+= | Zoom in |

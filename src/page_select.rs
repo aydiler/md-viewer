@@ -1,9 +1,10 @@
-//! Selecting text over several blocks of the page in Edit mode (devlog 274).
+//! Selecting text on the page, over several blocks (devlogs 274, 276).
 //!
 //! egui selects what labels show, on one screen, and does not know the source
 //! behind it. Here the selection is a range of the document's own bytes: it
-//! holds while the page scrolls, and Delete, Cut and typing change exactly
-//! what is marked. This half works on text: what a removal leaves, with the
+//! holds while the page scrolls, and in Edit mode Delete, Cut and typing
+//! change exactly what is marked. Preview only copies it, as the text it
+//! shows (`page_text`). This half works on text: what a removal leaves, with the
 //! signs of what was cut in half put right. `Tab` below has the mouse, the
 //! keys and the drawing.
 
@@ -15,7 +16,10 @@ use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
 use crate::{
     block_edit::{closing_change, take_typing, Caret, Change},
-    md_edit, Tab,
+    md_edit,
+    page_text::{self, Hidden},
+    reload_diff::TextChange,
+    Tab,
 };
 
 type Events<'a> = [(Event<'a>, Range<usize>)];
@@ -565,6 +569,43 @@ pub(crate) struct PageSelection {
     taken: Option<Taken>,
     /// The keyboard moved its end: bring that into view.
     reveal: bool,
+    /// It grows by words or lines, always with the one first clicked.
+    grows_by: Option<(Unit, Range<usize>)>,
+}
+
+/// What a double or a triple click takes in Preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Word,
+    /// A line of code, else all of a paragraph's, an item's or a cell's text.
+    Line,
+}
+
+/// The clicks made in one place, one right after the other. egui keeps this
+/// count of the press at hand to itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Clicks {
+    count: u32,
+    pos: egui::Pos2,
+    /// When the button was last down.
+    time: f64,
+}
+
+impl Clicks {
+    fn press(&mut self, ctx: &egui::Context, pos: egui::Pos2) -> u32 {
+        let (delay, away) = ctx.options(|options| {
+            let input = &options.input_options;
+            (input.max_double_click_delay, input.max_click_dist)
+        });
+        let again = ctx.input(|i| i.time) - self.time < delay && self.pos.distance(pos) < away;
+        self.count = if again && self.count > 0 {
+            self.count + 1
+        } else {
+            1
+        };
+        self.pos = pos;
+        self.count
+    }
 }
 
 /// What a selection takes.
@@ -601,6 +642,41 @@ impl Tab {
         self.in_place.press = None;
     }
 
+    /// Whether the next pass has to tell where the text lies.
+    pub(crate) fn wants_text_places(&self, ctx: &egui::Context) -> bool {
+        self.is_editing()
+            || self.in_place.selection.is_some()
+            || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed())
+    }
+
+    /// The selection as it is in `text`, which a reload brings, if that left
+    /// what is selected alone.
+    pub(crate) fn selection_after(&self, change: &TextChange, text: &str) -> Option<PageSelection> {
+        let range = self.page_selection()?;
+        let selection = self.in_place.selection.as_ref()?;
+        let start = change.map(range.start).offset;
+        if text.get(start..start + range.len()) != self.content.get(range.clone()) {
+            return None;
+        }
+        let map = |at: usize| start + (at - range.start);
+        Some(PageSelection {
+            anchor: map(selection.anchor),
+            head: map(selection.head),
+            dragging: selection.dragging,
+            version: 0,
+            taken: None,
+            reveal: false,
+            grows_by: None,
+        })
+    }
+
+    pub(crate) fn keep_selection(&mut self, kept: Option<PageSelection>) {
+        self.in_place.selection = kept.map(|kept| PageSelection {
+            version: self.content_version,
+            ..kept
+        });
+    }
+
     fn select_page(&mut self, anchor: usize, head: usize, dragging: bool) {
         self.in_place.selection = Some(PageSelection {
             anchor,
@@ -609,6 +685,7 @@ impl Tab {
             version: self.content_version,
             taken: None,
             reveal: false,
+            grows_by: None,
         });
     }
 
@@ -618,18 +695,58 @@ impl Tab {
             .unwrap_or_default()
     }
 
-    /// The selection as Markdown.
+    /// The selection for the clipboard: as Markdown in Edit, as the text it
+    /// shows in Preview.
     pub(crate) fn page_selection_text(&self) -> Option<String> {
         let range = self.page_selection()?;
-        Some(self.shape_of(&range).copied(&self.content, range))
+        if self.is_editing() {
+            return Some(self.shape_of(&range).copied(&self.content, range));
+        }
+        let folded = |at| self.cache.closed_range_at(self.id, at);
+        let hidden = Hidden {
+            folded: &folded,
+            tags: &self.details_hidden,
+        };
+        self.cache.with_events(self.id, &range, |events| {
+            page_text::plain(&self.content, events, &hidden, &range)
+        })
+    }
+
+    /// The word or line at source byte `at`.
+    fn unit_at(&self, unit: Unit, at: usize) -> Option<Range<usize>> {
+        let text = &self.content;
+        let near = at.saturating_sub(1)..(at + 1).min(text.len());
+        let shape = self.shape_of(&near);
+        let stretch = shape
+            .stretches
+            .iter()
+            .find(|stretch| (stretch.text.start..=stretch.text.end).contains(&at))?;
+        let mut line = stretch.text.clone();
+        if stretch.table.is_none() && shape.closed.iter().any(|block| block.contains(&line.start)) {
+            // Code: one of its lines.
+            let start = text[line.start..at].rfind('\n');
+            line.start = start.map_or(line.start, |found| line.start + found + 1);
+            line.end = text[at..line.end]
+                .find('\n')
+                .map_or(line.end, |found| at + found);
+        }
+        match unit {
+            Unit::Line => (!line.is_empty()).then_some(line),
+            Unit::Word => {
+                let hidden = Hidden {
+                    folded: &|_| None,
+                    tags: &[],
+                };
+                self.cache.with_events(self.id, &near, |events| {
+                    page_text::word_at(text, events, &hidden, &line, at)
+                })?
+            }
+        }
     }
 
     /// Before the shortcuts look at the frame's keys: take those meant for the
     /// selection. `typing` tells that a text field has the keyboard.
     pub(crate) fn page_selection_keys(&mut self, ctx: &egui::Context, typing: bool) {
-        if !self.is_editing() {
-            return;
-        }
         if self.edits_block() {
             // Several keys taken together, as a busy computer sends them: what
             // follows the one that closes the block is for the page.
@@ -661,6 +778,7 @@ impl Tab {
     /// The first of the frame's keys from `from` on that is meant for the
     /// selection. Returns where the next one may be.
     fn page_selection_key(&mut self, ctx: &egui::Context, from: usize) -> Option<usize> {
+        let read_only = !self.is_editing();
         let events = ctx.input(|i| i.events.clone());
         for (index, event) in events.iter().enumerate().skip(from) {
             if is_select_all(event) {
@@ -668,7 +786,7 @@ impl Tab {
                 self.select_page(0, self.content.len(), false);
                 return Some(index);
             }
-            if let Some(redo) = undo_or_redo(event) {
+            if let Some(redo) = undo_or_redo(event).filter(|_| !read_only) {
                 ctx.input_mut(|i| drop(i.events.remove(index)));
                 self.undo_in_place(redo);
                 ctx.request_repaint();
@@ -678,7 +796,9 @@ impl Tab {
                 continue;
             };
             let typed = match event {
-                egui::Event::Copy => {
+                egui::Event::Copy | egui::Event::Cut
+                    if read_only || matches!(event, egui::Event::Copy) =>
+                {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
                     ctx.input_mut(|i| drop(i.events.remove(index)));
                     return Some(index);
@@ -687,6 +807,7 @@ impl Tab {
                     ctx.copy_text(self.page_selection_text().unwrap_or_default());
                     String::new()
                 }
+                egui::Event::Text(_) | egui::Event::Paste(_) if read_only => continue,
                 egui::Event::Text(text) if !text.chars().all(char::is_control) => text.clone(),
                 egui::Event::Paste(text) => text.replace("\r\n", "\n"),
                 egui::Event::Key {
@@ -695,8 +816,6 @@ impl Tab {
                     modifiers,
                     ..
                 } => match key {
-                    egui::Key::Delete | egui::Key::Backspace if !modifiers.alt => String::new(),
-                    egui::Key::Enter if modifiers.is_none() => String::new(),
                     egui::Key::Escape if modifiers.is_none() => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.clear_page_selection();
@@ -707,6 +826,9 @@ impl Tab {
                         self.extend_by_block(*key == egui::Key::ArrowDown);
                         return Some(index);
                     }
+                    _ if read_only => continue,
+                    egui::Key::Delete | egui::Key::Backspace if !modifiers.alt => String::new(),
+                    egui::Key::Enter if modifiers.is_none() => String::new(),
                     _ if md_edit::is_command(*key, *modifiers) => {
                         ctx.input_mut(|i| drop(i.events.remove(index)));
                         self.format_selected(&range, event.clone());
@@ -914,6 +1036,14 @@ impl Tab {
             self.follow_drag(ui, pane, pos);
         } else if !down {
             self.in_place.press = None;
+        }
+        if dragged {
+            // No click.
+            self.in_place.clicks = Clicks::default();
+        } else if down || pressed {
+            self.in_place.clicks.time = ui.input(|i| i.time);
+        }
+        if !down {
             let ended = self.in_place.selection.as_mut().is_some_and(|selection| {
                 std::mem::take(&mut selection.dragging) && selection.anchor != selection.head
             });
@@ -936,6 +1066,10 @@ impl Tab {
         shift: bool,
     ) {
         self.in_place.press = None;
+        let clicks = self
+            .in_place
+            .clicks
+            .press(ui.ctx(), pos.unwrap_or_default());
         let Some(pos) = pos.filter(|pos| pane.contains(*pos)) else {
             // Elsewhere: Delete belongs to what was clicked there.
             self.clear_page_selection();
@@ -947,16 +1081,44 @@ impl Tab {
             self.in_place.press = Some(Press::Block);
             return;
         }
-        if !self.cache.text_pressed() || self.in_place.ignore_click {
+        if !self.cache.text_pressed() || self.in_place.ignore_click && self.is_editing() {
             // On the scroll bar, a picture, a button: the selection stays.
             return;
         }
         let Some(at) = source_at(self.cache.text_rows(), pos) else {
             return;
         };
+        if !self.is_editing() {
+            // The label under the pointer began one of egui's own.
+            ui.ctx()
+                .with_plugin(|state: &mut LabelSelectionState| state.clear_selection());
+            let unit = match clicks {
+                _ if shift => None,
+                1 => None,
+                2 => Some(Unit::Word),
+                _ => Some(Unit::Line),
+            };
+            if let Some((unit, first)) = unit.and_then(|unit| Some((unit, self.unit_at(unit, at)?)))
+            {
+                self.select_page(first.start, first.end, true);
+                if let Some(selection) = &mut self.in_place.selection {
+                    selection.grows_by = Some((unit, first));
+                }
+                // Without what egui painted for its own.
+                ui.ctx().request_discard("the page selects the word");
+                return;
+            }
+        }
         let version = self.content_version;
         match &mut self.in_place.selection {
             Some(selection) if shift && selection.version == version => {
+                if let Some((_, first)) = selection.grows_by.take() {
+                    selection.anchor = if at < first.start {
+                        first.end
+                    } else {
+                        first.start
+                    };
+                }
                 selection.head = at;
                 selection.dragging = true;
             }
@@ -1013,17 +1175,31 @@ impl Tab {
 
     fn follow_drag(&mut self, ui: &egui::Ui, pane: egui::Rect, pos: egui::Pos2) {
         let version = self.content_version;
-        let Some(selection) = self
+        let Some(grows_by) = self
             .in_place
             .selection
-            .as_mut()
+            .as_ref()
             .filter(|selection| selection.dragging && selection.version == version)
+            .map(|selection| selection.grows_by.clone())
         else {
             return;
         };
         ui.set_cursor_icon(egui::CursorIcon::Text);
         let inside = pane.shrink(1.0).clamp(pos);
-        if let Some(head) = source_at(self.cache.text_rows(), inside) {
+        let head = source_at(self.cache.text_rows(), inside);
+        let ends = head.map(|at| match &grows_by {
+            None => (None, at),
+            Some((unit, first)) => {
+                let here = self.unit_at(*unit, at).unwrap_or(at..at);
+                if here.start < first.start {
+                    (Some(first.end), here.start)
+                } else {
+                    (Some(first.start), here.end.max(first.end))
+                }
+            }
+        });
+        if let (Some((anchor, head)), Some(selection)) = (ends, &mut self.in_place.selection) {
+            selection.anchor = anchor.unwrap_or(selection.anchor);
             selection.head = head;
         }
         let past = (pos.y - pane.bottom() + SCROLL_EDGE).max(0.0)
@@ -1056,7 +1232,12 @@ impl Tab {
             None => {
                 let shape = self.shape_of(&range);
                 let taken = Taken {
-                    range: shape.taken(&self.content, range.clone()),
+                    // Preview takes the letters marked, no more.
+                    range: if self.is_editing() {
+                        shape.taken(&self.content, range.clone())
+                    } else {
+                        range.clone()
+                    },
                     of: range,
                     pictures: shape.pictures,
                 };

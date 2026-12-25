@@ -39,5 +39,6 @@ which is what marks a label and adds its text to a copy. egui's own `Hyperlink` 
 ## Not done
 
 - egui's selection still holds only what is drawn, and ends when one of its ends is scrolled out
-  of view (`docs/LESSONS.md`). Edit's own selection (devlog 274) has no such limit.
+  of view (`docs/LESSONS.md`). Edit's own selection (devlog 274) has no such limit, and
+  since devlog 276 Preview uses that one.
 - The indentation of a nested item is text, so that a copy keeps it, and shows a small mark.
