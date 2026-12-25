@@ -391,6 +391,9 @@ fn page_margins(area: f32, page: PageWidth, notes: f32) -> (i8, i8) {
     )
 }
 
+/// How far from the text a sidebar's line may be to take its edge along.
+const FARTHEST_LINE: f32 = 200.0;
+
 /// The widths before a sidebar was dragged.
 #[derive(Clone, Copy, Debug)]
 struct BeforeResize {
@@ -10688,7 +10691,9 @@ impl MarkdownApp {
         let Some(before) = self.before_resize.filter(|_| self.sidebar_resizing) else {
             return;
         };
-        if before.page_width == PageWidth::Full {
+        // A line far from the text is not the text's: it keeps its width.
+        let far = before.area - before.text > 2.0 * FARTHEST_LINE;
+        if far || before.page_width == PageWidth::Full {
             return;
         }
         let text = before.text + area - before.area;
@@ -25708,6 +25713,12 @@ mod tests {
         assert!(app.tabs[0].is_editing() && !app.tabs[0].edits_block());
         assert_eq!(app.page_width, PageWidth::Normal);
         assert_eq!(app.explorer_width, SIDEBAR_MIN_WIDTH);
+
+        // With much room between them the text is not made narrower.
+        app.page_width = PageWidth::Custom(500);
+        drag(&mut app, 160.0, &[170.0, 250.0], &mut |_, _| {});
+        assert_eq!(app.explorer_width, 250.0);
+        assert_eq!(app.page_width, PageWidth::Custom(500));
     }
 
     #[test]

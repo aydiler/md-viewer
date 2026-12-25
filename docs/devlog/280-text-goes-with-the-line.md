@@ -47,5 +47,6 @@ Around it, what made resizing look rough:
 
 ## Limits
 
-- Widening a sidebar narrows the text, also in a window with much free room beside it.
+- Only a line at most 200 points from the text (`FARTHEST_LINE`) takes its edge along. In a wider window
+  the text keeps its width and stays in the middle, or it would get narrower beside empty room.
 - egui counts a movement as a drag after 6 points; the line catches up with the pointer then.
