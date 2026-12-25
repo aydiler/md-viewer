@@ -905,7 +905,9 @@ impl EditorAssist {
                 egui::Align2::LEFT_BOTTOM,
             )
         };
-        let area = egui::Area::new(pass.id.with("slash-menu"))
+        let id = pass.id.with("slash-menu");
+        let last = ui.ctx().memory(|m| m.area_rect(id));
+        let area = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(corner)
             .pivot(pivot)
@@ -918,6 +920,9 @@ impl EditorAssist {
                     scroll.dormant_handle_opacity = 0.6;
                     scroll.dormant_background_opacity = 0.2;
                     let moved = std::mem::take(&mut menu.moved);
+                    // The popup is laid out in the size it had last: without
+                    // this the list, once short, never grew again.
+                    ui.set_height(list);
                     egui::ScrollArea::vertical()
                         .max_height(list)
                         .min_scrolled_height(ROW)
@@ -986,6 +991,10 @@ impl EditorAssist {
                         });
                 });
             });
+        // It was placed by the height it had last.
+        if last.is_some_and(|last| last.height() != area.response.rect.height()) {
+            ui.ctx().request_discard("the menu's height changed");
+        }
         out.pointed = ui
             .ctx()
             .pointer_latest_pos()

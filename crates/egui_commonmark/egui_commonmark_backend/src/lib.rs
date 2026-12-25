@@ -6,6 +6,8 @@
 pub mod alerts;
 #[doc(hidden)]
 mod box_lines;
+#[cfg(feature = "better_syntax_highlighting")]
+mod code_colours;
 pub mod details;
 #[doc(hidden)]
 #[cfg(feature = "mermaid")]

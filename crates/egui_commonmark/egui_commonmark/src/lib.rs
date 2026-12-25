@@ -492,6 +492,15 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Colour code blocks on a thread of their own, ahead of the reader, so
+    /// that the first block of a language does not hold up the frame it comes
+    /// into view in. Off by default: a block's colours may then come a few
+    /// frames after its text.
+    pub fn colour_code_ahead(mut self, enabled: bool) -> Self {
+        self.options.colour_code_ahead = enabled;
+        self
+    }
+
     /// See [`CommonMarkOptions::inline_code_scale`].
     pub fn inline_code_scale(mut self, scale: f32) -> Self {
         self.options.inline_code_scale = scale;

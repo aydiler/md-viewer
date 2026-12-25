@@ -2500,6 +2500,16 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Problem:** the page's widgets lie over half of the divider. egui looks for the drag and the click target apart, so drags work and clicks go to the page.
 **Fix:** a strip that only senses clicks, added after the page (`sidebar_dividers`). (devlog 280)
 
+### Single frames of 20 to 160 ms at random places
+
+**Problem:** on a busy computer the kernel puts a large memory page together while the app waits, because mimalloc asks for them with `madvise(MADV_HUGEPAGE)`. A profile of the app's own code shows nothing.
+**Fix:** mimalloc's `no_thp` feature. To tell such a stall from waiting for a processor, compare the two numbers of `/proc/thread-self/schedstat` around the frame. (devlog 284)
+
+### A list in a popup shrinks but never grows back
+
+**Problem:** an `egui::Area` lays its contents out in the size they had last, and a `ScrollArea` in it takes no more than that. Once short, the `/` menu stayed one row high.
+**Fix:** give the list's height with `ui.set_height`, and ask for a second pass when it changed. (devlog 284)
+
 ### Moving a column beside where it belongs lays it out again
 
 **Problem:** a column that glides sideways through its margins has another layout signature in every frame.

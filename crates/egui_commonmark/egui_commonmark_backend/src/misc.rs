@@ -20,10 +20,8 @@ use crate::pulldown::ScrollableCache;
 
 #[cfg(feature = "better_syntax_highlighting")]
 use syntect::{
-    easy::HighlightLines,
     highlighting::{Theme, ThemeSet},
     parsing::{SyntaxDefinition, SyntaxSet},
-    util::LinesWithEndings,
 };
 
 #[cfg(any(
@@ -126,6 +124,10 @@ pub struct CommonMarkOptions<'f> {
     /// 189). Off by default. The numbers are painted, not text: selecting the
     /// code or its copy button never includes them.
     pub code_line_numbers: bool,
+    /// Colour code blocks on a thread of their own, ahead of the reader
+    /// (devlog 284). Off by default: a block's colours may then come a few
+    /// frames after its text.
+    pub colour_code_ahead: bool,
     /// Task items' checkboxes take clicks (devlog 239): the app reads the
     /// clicked one from `CommonMarkCache::take_clicked_task` and changes the
     /// text. Off by default.
@@ -204,6 +206,7 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
+            .field("colour_code_ahead", &self.colour_code_ahead)
             .field("clickable_tasks", &self.clickable_tasks)
             .field("text_clicks", &self.text_clicks)
             .field("text_places", &self.text_places)
@@ -253,6 +256,7 @@ impl Default for CommonMarkOptions<'_> {
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
+            colour_code_ahead: false,
             clickable_tasks: false,
             text_clicks: false,
             text_places: false,
@@ -2447,10 +2451,8 @@ impl CodeBlock {
             // the rendered output: content text, language tag, theme, font
             // size, and the resolved line height (which depends on
             // typography config + mono_font_size).
-            let cache_key = {
+            let style_key = {
                 let mut h = DefaultHasher::new();
-                self.content.hash(&mut h);
-                self.lang.hash(&mut h);
                 ui.style().visuals.dark_mode.hash(&mut h);
                 ui.visuals().extreme_bg_color.hash(&mut h);
                 #[cfg(feature = "better_syntax_highlighting")]
@@ -2459,6 +2461,22 @@ impl CodeBlock {
                 code_line_height.map(f32::to_bits).hash(&mut h);
                 h.finish()
             };
+            let cache_key = {
+                let mut h = DefaultHasher::new();
+                self.content.hash(&mut h);
+                self.lang.hash(&mut h);
+                style_key.hash(&mut h);
+                h.finish()
+            };
+            // Colours another thread worked out: there now, or asked for.
+            let by_thread = self.colours_by_thread(
+                cache,
+                options,
+                ui,
+                cache_key,
+                style_key,
+                code_line_height,
+            );
 
             // A block that cannot be on screen gets a plain job and is
             // highlighted the first time it is painted where it shows. The
@@ -2476,7 +2494,7 @@ impl CodeBlock {
             // visible code blocks ever pay the syntect cost.
             let mut job = if let Some(cached) = cache.syntax_layouts.get(&cache_key).cloned() {
                 cached
-            } else if offscreen {
+            } else if offscreen || by_thread {
                 // Not cached: the highlighted job is built once it is visible.
                 plain_highlighting(ui, &self.content, code_line_height)
             } else {
@@ -4417,6 +4435,18 @@ impl CodeBlock {
         ui.style_mut().visuals.extreme_bg_color = ui.visuals().extreme_bg_color;
     }
 
+    fn colours_by_thread(
+        &self,
+        _cache: &mut CommonMarkCache,
+        _options: &CommonMarkOptions,
+        _ui: &Ui,
+        _key: u64,
+        _style: u64,
+        _code_line_height: Option<f32>,
+    ) -> bool {
+        false
+    }
+
     fn syntax_highlighting(
         &self,
         _cache: &mut CommonMarkCache,
@@ -4451,6 +4481,49 @@ impl CodeBlock {
         if let Some(color) = curr_theme.settings.selection_foreground {
             style.visuals.selection.bg_fill = syntect_color_to_egui(color);
         }
+    }
+
+    /// With `colour_code_ahead`: put the colours that are ready into the
+    /// cache and ask for this block's, if it has none yet. Returns whether
+    /// its colours are a thread's to work out.
+    fn colours_by_thread(
+        &self,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        ui: &Ui,
+        key: u64,
+        style: u64,
+        code_line_height: Option<f32>,
+    ) -> bool {
+        if !options.colour_code_ahead || cfg!(target_arch = "wasm32") {
+            return false;
+        }
+        while let Some((key, job)) = cache.code_colours.take() {
+            cache.syntax_layouts.insert(key, job);
+        }
+        let Some(lang) = &self.lang else { return false };
+        if cache.syntax_layouts.contains_key(&key) || cache.ps.find_syntax_by_token(lang).is_none()
+        {
+            return false;
+        }
+        let paint = cache.code_colours.paint(style, || {
+            code_paint(&cache.ps, &cache.ts, options, ui, code_line_height)
+        });
+        let offscreen = code_block_is_offscreen(ui, &self.content, code_line_height);
+        if offscreen {
+            cache
+                .code_colours
+                .ahead(ui.ctx(), key, &self.content, lang, &paint);
+            return true;
+        }
+        let offset = cache.current_scroll_offset;
+        let Some(came) =
+            (cache.code_colours).shown(ui.ctx(), key, &self.content, lang, &paint, offset)
+        else {
+            return false;
+        };
+        cache.syntax_layouts.extend(came);
+        true
     }
 
     fn syntax_highlighting(
@@ -4490,43 +4563,41 @@ fn highlighted_job(
     // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
     // export's `highlight_code_html` does: an extension-only lookup left
     // ```rust and ```python to egui's plain highlighter (devlog 197).
-    if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
-        let mut job = egui::text::LayoutJob::default();
-        let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
-        // The default themes' comments are too pale to read. A theme the
-        // reader chose stays as its author made it.
-        let own = [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
-        let background = ui.visuals().extreme_bg_color;
-        let color_of = |color| {
-            let color = syntect_color_to_egui(color);
-            if own {
-                crate::alerts::readable_on(color, background)
-            } else {
-                color
-            }
-        };
+    let paint = code_paint(&cache.ps, &cache.ts, options, ui, code_line_height);
+    crate::code_colours::coloured(text, extension, &paint)
+        .unwrap_or_else(|| simple_highlighting(ui, text, extension, code_line_height))
+}
 
-        for line in LinesWithEndings::from(text) {
-            let ranges = h.highlight_line(line, &cache.ps).unwrap();
-            for v in ranges {
-                let front = v.0.foreground;
-                let mut format = egui::TextFormat::simple(
-                    TextStyle::Monospace.resolve(ui.style()),
-                    color_of(front),
-                );
-                // Apply code line height if configured
-                if let Some(line_height) = code_line_height {
-                    format.line_height = Some(line_height);
-                }
-                job.append(v.1, 0.0, format);
-            }
-        }
-
-        job
-    } else {
-        simple_highlighting(ui, text, extension, code_line_height)
+/// What the colours of a code block drawn in `ui` depend on.
+#[cfg(feature = "better_syntax_highlighting")]
+fn code_paint(
+    syntaxes: &Arc<SyntaxSet>,
+    themes: &ThemeSet,
+    options: &CommonMarkOptions,
+    ui: &Ui,
+    line_height: Option<f32>,
+) -> crate::code_colours::Paint {
+    // The default themes' comments are too pale to read. A theme the reader
+    // chose stays as its author made it.
+    let own = [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
+    crate::code_colours::Paint {
+        syntaxes: Arc::clone(syntaxes),
+        theme: Arc::new(theme_in_use(themes, ui, options).clone()),
+        font: TextStyle::Monospace.resolve(ui.style()),
+        line_height,
+        readable_on: own.then(|| ui.visuals().extreme_bg_color),
     }
 }
+
+#[cfg(feature = "better_syntax_highlighting")]
+fn theme_in_use<'a>(themes: &'a ThemeSet, ui: &Ui, options: &CommonMarkOptions) -> &'a Theme {
+    themes
+        .themes
+        .get(options.curr_theme(ui))
+        // Since we have called load_defaults, the default theme *should* always be available..
+        .unwrap_or_else(|| &themes.themes[default_theme(ui)])
+}
+
 fn simple_highlighting(
     ui: &Ui,
     text: &str,
@@ -4686,6 +4757,9 @@ pub struct CommonMarkCache {
     /// Theme/zoom changes naturally key in new entries; old ones become dead
     /// weight until the cache is reset on file load.
     syntax_layouts: HashMap<u64, LayoutJob>,
+    /// The colours other threads work out (`colour_code_ahead`).
+    #[cfg(feature = "better_syntax_highlighting")]
+    code_colours: crate::code_colours::CodeColours,
     pub(self) has_installed_loaders: bool,
 
     /// Stores the y-position of each header (by normalized title) for scroll navigation.
@@ -4869,6 +4943,8 @@ impl Default for CommonMarkCache {
             fold_states_digest: None,
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
+            #[cfg(feature = "better_syntax_highlighting")]
+            code_colours: Default::default(),
         }
     }
 }
@@ -5324,11 +5400,7 @@ impl CommonMarkCache {
 
     #[cfg(feature = "better_syntax_highlighting")]
     fn curr_theme(&self, ui: &Ui, options: &CommonMarkOptions) -> &Theme {
-        self.ts
-            .themes
-            .get(options.curr_theme(ui))
-            // Since we have called load_defaults, the default theme *should* always be available..
-            .unwrap_or_else(|| &self.ts.themes[default_theme(ui)])
+        theme_in_use(&self.ts, ui, options)
     }
 
     /// Set the current scroll offset before rendering.
@@ -6012,6 +6084,8 @@ pub fn layout_cache<'a>(
 
 /// Should be called before any rendering
 pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
+    #[cfg(feature = "better_syntax_highlighting")]
+    (cache.code_colours).begin(ctx.cumulative_frame_nr(), cache.current_scroll_offset);
     if !cache.has_installed_loaders {
         // Even though the install function can be called multiple times, its not the cheapest
         // so we ensure that we only call it once.

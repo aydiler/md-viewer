@@ -11780,6 +11780,8 @@ impl MarkdownApp {
                     .math_scale(self.math_scale)
                     .load_remote_images(load_remote_images)
                     .code_line_numbers(self.code_line_numbers)
+                    // No code block holds up the scrolling (devlog 284).
+                    .colour_code_ahead(true)
                     .clickable_tasks(editing)
                     // A press anywhere may begin a selection (devlog 276).
                     .text_clicks(true)
@@ -25812,6 +25814,142 @@ mod tests {
                 assert!(menu.height() > 30.0, "{menu:?}");
             }
         }
+    }
+
+    /// The `/` menu that a longer query made short is as high as before once
+    /// the query is taken back, or typed anew in another line.
+    #[test]
+    fn the_slash_menu_grows_back() {
+        let (_, ctx, mut app) = in_place_app("slash-menu-grows", "First.\n\nLast.\n");
+        let at = page_spot(&app, 2);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let height = |app: &mut MarkdownApp| {
+            for _ in 0..3 {
+                app_frame(&ctx, app, vec![]);
+            }
+            let block = app.tabs[0].in_place.block.as_ref().unwrap();
+            ctx.memory(|m| m.area_rect(block.id().with("slash-menu")))
+                .expect("the menu")
+                .height()
+        };
+        app_frame(&ctx, &mut app, typed_keys("/"));
+        let whole = height(&mut app);
+        app_frame(&ctx, &mut app, typed_keys("tab"));
+        let one = height(&mut app);
+        assert!(one < whole / 3.0, "{one} of {whole}");
+        for _ in 0..3 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        assert_eq!(height(&mut app), whole);
+
+        app_frame(&ctx, &mut app, typed_keys("tab"));
+        assert_eq!(height(&mut app), one);
+        for _ in 0..4 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        app_frame(&ctx, &mut app, typed_keys("/"));
+        assert_eq!(height(&mut app), whole);
+    }
+
+    /// What each frame costs while the wheel turns fast, down a document and
+    /// up again: `MDV_SCROLL_DOC=<file> cargo test --profile release-dev
+    /// scroll_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn scroll_cost() {
+        let document = std::env::var("MDV_SCROLL_DOC").unwrap_or("README.md".to_owned());
+        let document = fs::canonicalize(document).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document), false);
+        app.show_outline = true;
+        app.show_explorer = true;
+        let wheel = |points: f32| {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(575.0, 700.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, points),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // How long this thread ran, and how long it stood in line for a
+        // processor other programs had (Linux only).
+        let on_processor = || {
+            let stat = fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+            let mut fields = stat
+                .split(' ')
+                .map(|n| n.parse::<f64>().unwrap_or(0.0) * 1e-6);
+            [fields.next().unwrap_or(0.0), fields.next().unwrap_or(0.0)]
+        };
+        let mut run = |what: &str, frames: usize, points: f32| {
+            let mut costs = Vec::new();
+            for index in 0..frames {
+                let events = if points == 0.0 { vec![] } else { wheel(points) };
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1151.0, 1348.0),
+                    )),
+                    events,
+                    max_texture_side: Some(16384),
+                    ..Default::default()
+                };
+                let before = app.tabs[0].cache.layout_revision();
+                let [ran, in_line] = on_processor();
+                let started = Instant::now();
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+                let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+                let laid_out = started.elapsed().as_secs_f64() * 1e3;
+                let shapes = std::mem::take(&mut out.shapes);
+                let meshes = ctx.tessellate(shapes, 1.0);
+                let whole = started.elapsed().as_secs_f64() * 1e3;
+                let [ran_after, in_line_after] = on_processor();
+                let (ran, in_line) = (ran_after - ran, in_line_after - in_line);
+                // What the app is to blame for: its work and its waiting.
+                let cost = whole - in_line;
+                let pixels: usize = (out.textures_delta.set.values())
+                    .flat_map(|deltas| deltas.iter())
+                    .map(|delta| delta.image.width() * delta.image.height())
+                    .sum();
+                out.textures_delta.clear();
+                drop(meshes);
+                let after = app.tabs[0].cache.layout_revision();
+                if cost > 8.0 || pixels > 1_000_000 || after != before {
+                    eprintln!(
+                        "  {what} {index}: {cost:.1} ms ({ran:.1} at work, and {in_line:.1} in line; {laid_out:.1} laid out), at {:.0} of {:.0}, {:.1} MB of pictures, layout {before}->{after}",
+                        app.tabs[0].scroll_offset,
+                        app.tabs[0].last_content_height,
+                        pixels as f64 * 4e-6,
+                    );
+                }
+                costs.push(cost);
+                let rest = 16.0 - whole;
+                if rest > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(rest * 1e-3));
+                }
+            }
+            costs.sort_by(f64::total_cmp);
+            eprintln!(
+                "{what}: middle {:.1} ms, 95 % {:.1} ms, worst {:.1} ms, over 16 ms: {}",
+                costs[frames / 2],
+                costs[frames * 95 / 100],
+                costs[frames - 1],
+                costs.iter().filter(|cost| **cost > 16.0).count(),
+            );
+        };
+        run("opening", 20, 0.0);
+        run("down", 120, -300.0);
+        run("up", 120, 300.0);
+        run("down again", 120, -300.0);
+        run("resting", 60, 0.0);
     }
 
     /// Nothing to click in an empty document: Edit opens it at once.

@@ -62,7 +62,9 @@ notify-debouncer-mini = "0.4"
 clap = { version = "4", features = ["derive"] }
 
 # Performance
-mimalloc = "0.1"
+# Without asking Linux for large pages: on a busy computer it makes room for them
+# while the app waits, up to 150 ms in the middle of scrolling (devlog 284).
+mimalloc = { version = "0.1", features = ["no_thp"] }
 
 # Serialization for persistence
 serde = { version = "1", features = ["derive"] }
