@@ -150,8 +150,11 @@ pub struct CommonMarkOptions<'f> {
     pub wide: [f32; 2],
     /// The first level's headings, against their usual size.
     pub title_scale: f32,
-    /// How visible a scrollable viewer's own bar is while not pointed at.
-    pub bar_opacity: f32,
+    /// Whether a scrollable viewer has a bar of its own.
+    pub scroll_bar: bool,
+    /// Where a scrollable viewer draws the column, from where its width puts
+    /// it. No part of the layout (md-viewer devlog 281).
+    pub column_shift: f32,
     /// Where across the screen a scrollable viewer fades out at its top and
     /// bottom, `None` for its whole width (md-viewer devlog 259).
     pub fade_x: Option<egui::Rangef>,
@@ -209,7 +212,8 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("side_room", &self.side_room)
             .field("wide", &self.wide)
             .field("title_scale", &self.title_scale)
-            .field("bar_opacity", &self.bar_opacity)
+            .field("scroll_bar", &self.scroll_bar)
+            .field("column_shift", &self.column_shift)
             .field("fade_x", &self.fade_x)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
@@ -257,7 +261,8 @@ impl Default for CommonMarkOptions<'_> {
             side_room: 0.0,
             wide: [0.0; 2],
             title_scale: 1.0,
-            bar_opacity: 1.0,
+            scroll_bar: true,
+            column_shift: 0.0,
             fade_x: None,
             inline_code_color: None,
             inline_code_scale: 1.0,

@@ -4,6 +4,8 @@
 **Branch:** `feature/visual-redesign`
 **Date:** 2026-12-25
 
+> Devlog 281 replaced the text that goes with a line; the rest stays.
+
 ## Summary
 
 Dragging a sidebar's line moved the text half as far, since it was centred again, so the line's distance

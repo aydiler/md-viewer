@@ -263,7 +263,7 @@ impl MarkdownApp {
         if !self.side_notes || !self.footnotes.any() {
             return;
         }
-        self.footnotes.beside = Beside::width(pane, self.page_width).filter(|width| {
+        self.footnotes.beside = Beside::width(pane, self.text_place.page).filter(|width| {
             let notes = self.footnotes.notes.iter();
             let needed: f32 = notes.map(|note| note.height(*width) + BETWEEN_NOTES).sum();
             needed <= tab.last_content_height.max(tab.last_viewport_height)

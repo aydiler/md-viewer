@@ -95,8 +95,9 @@ enum Drawn {
         color: Color32,
         size: f32,
     },
-    /// A picture: its colours are not known here.
-    Picture(Rect),
+    /// A picture, or what fades: only its strongest colour is known, to tell
+    /// whether it changed.
+    Picture(Rect, Color32),
 }
 
 #[derive(Clone, Debug)]
@@ -115,7 +116,7 @@ impl Item {
             Drawn::Edge { rect, .. }
             | Drawn::Line { rect, .. }
             | Drawn::Text { ink: rect, .. }
-            | Drawn::Picture(rect) => *rect,
+            | Drawn::Picture(rect, _) => *rect,
         }
     }
 
@@ -125,7 +126,7 @@ impl Item {
             | Drawn::Edge { color, .. }
             | Drawn::Line { color, .. }
             | Drawn::Text { color, .. } => Some(color),
-            Drawn::Picture(_) => None,
+            Drawn::Picture(..) => None,
         }
     }
 }
@@ -273,7 +274,7 @@ impl Window {
                         break;
                     }
                 }
-                Drawn::Picture(rect) if rect.contains(at) => return None,
+                Drawn::Picture(rect, _) if rect.contains(at) => return None,
                 _ => {}
             }
         }
@@ -292,7 +293,7 @@ impl Window {
                 Drawn::Fill { area, color } => {
                     color.a() > 200 && item.clip.contains(at) && area.contains(at)
                 }
-                Drawn::Picture(rect) => item.clip.contains(at) && rect.contains(at),
+                Drawn::Picture(rect, _) => item.clip.contains(at) && rect.contains(at),
                 _ => false,
             })
     }
@@ -574,7 +575,10 @@ impl Window {
         self.items
             .iter()
             .filter(|item| rect.expand(5.0).contains_rect(item.rect()))
-            .map(|item| format!("{:?}", item.drawn))
+            .map(|item| match &item.drawn {
+                Drawn::Picture(rect, strongest) => format!("{rect:?} {strongest:?}"),
+                drawn => format!("{drawn:?}"),
+            })
             .collect()
     }
 
@@ -720,7 +724,7 @@ fn read_shape(shape: &Shape, clip: Rect, items: &mut Vec<Item>) {
                 return;
             }
             if rect.brush.is_some() {
-                add(Drawn::Picture(rect.rect));
+                add(Drawn::Picture(rect.rect, rect.fill));
             } else if rect.fill.a() > 0 {
                 add(Drawn::Fill {
                     area: Area::Box(rect.rect),
@@ -782,7 +786,9 @@ fn read_mesh(mesh: &Mesh, add: &mut impl FnMut(Drawn)) {
             color: first.color,
         });
     } else {
-        add(Drawn::Picture(mesh.calc_bounds()));
+        let colors = mesh.vertices.iter().map(|vertex| vertex.color);
+        let strongest = colors.max_by_key(|color| color.a()).unwrap_or_default();
+        add(Drawn::Picture(mesh.calc_bounds(), strongest));
     }
 }
 

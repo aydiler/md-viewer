@@ -181,10 +181,8 @@ impl MarkdownApp {
     fn text_settings(&mut self, ui: &mut egui::Ui, height: f32) {
         heading(ui, "Page width (Ctrl+Shift+W)");
         let widths = PageWidth::ALL.map(|width| (width, width.label(), ""));
-        let own = matches!(self.page_width, PageWidth::Custom(_))
-            .then(|| (self.page_width, self.page_width.label(), ""));
-        choice(ui, &mut self.page_width, widths.into_iter().chain(own));
-        ui.weak("Or drag the edge of the text, on a side without a sidebar.");
+        choice(ui, &mut self.page_width, widths);
+        ui.weak("The widest the text gets. Sidebars can leave it less.");
         switch(
             ui,
             &mut self.side_notes,

@@ -7328,7 +7328,9 @@ impl CommonMarkViewerInternal {
         // the column width, which flips the layout signature and re-measures
         // the document — two nearby extents alternating is visible as flicker
         // at the bottom.
-        let bar_visibility = if ui.spacing().scroll.allocated_width() <= 0.0 {
+        let bar_visibility = if !options.scroll_bar {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else if ui.spacing().scroll.allocated_width() <= 0.0 {
             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
         } else {
             egui::scroll_area::ScrollBarVisibility::AlwaysVisible
@@ -7575,11 +7577,8 @@ impl CommonMarkViewerInternal {
         if options.fade_x.is_some() {
             ui.spacing_mut().scroll.fade.strength = 0.0;
         }
-        let bar_opacity = ui.spacing().scroll.active_handle_opacity;
-        ui.spacing_mut().scroll.active_handle_opacity *= options.bar_opacity;
         let out = make_scroll_area(pending_scroll_offset).show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().scroll.fade = fade;
-            ui.spacing_mut().scroll.active_handle_opacity = bar_opacity;
             // The cursor inside show_viewport is viewport-relative; adding
             // this offset recovers content-relative heading/search positions.
             cache.set_scroll_offset(viewport.min.y);
@@ -7606,6 +7605,7 @@ impl CommonMarkViewerInternal {
                 .unwrap_or_else(|| options.max_width(ui));
             let content_left =
                 ui.max_rect().left() + recorded_geometry.map_or(0.0, |g| g.left_offset);
+            let content_left = content_left + options.column_shift;
             self.pane_x = Some((
                 ui.max_rect().left(),
                 ui.max_rect().right() - self.scrollbar_gutter,

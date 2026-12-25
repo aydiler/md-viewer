@@ -235,12 +235,43 @@ pub(crate) struct SideRow<'a> {
     pub(crate) icon: Option<Icon>,
     /// A dot after the text.
     pub(crate) dot: Option<Color32>,
+    /// On screen: in the text's own colour.
+    pub(crate) near: bool,
+    /// How much of an open row's chevron shows; a closed one always does.
+    pub(crate) chevron_shown: f32,
 }
 
 pub(crate) struct SideRowResponse {
     pub(crate) row: egui::Response,
     /// The chevron's own click area, when it has one to click.
     pub(crate) chevron: Option<egui::Response>,
+}
+
+/// How wide a `SideRow` needs to be to show all of `text`.
+pub(crate) fn side_row_width(
+    ui: &egui::Ui,
+    text: &str,
+    indent: f32,
+    chevron: bool,
+    icon: bool,
+) -> f32 {
+    let mut font = egui::TextStyle::Button.resolve(ui.style());
+    if crate::theme::row_fill(ui.visuals()).is_none() {
+        // The row of the document shown is bold.
+        font.family = strong_family(ui.ctx());
+    }
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let before = if chevron { 18.0 } else { 0.0 } + if icon { 20.0 } else { 0.0 };
+    // Room for the dot too, or it cuts the text when it appears.
+    12.0 + indent + before + text.size().x + 13.0
+}
+
+/// The rows' fills let the outline's band behind them through.
+fn soft_fill(visuals: &egui::Visuals, strength: f32) -> Color32 {
+    let strength = strength * if visuals.dark_mode { 1.0 } else { 0.6 };
+    visuals.strong_text_color().gamma_multiply(strength)
 }
 
 impl SideRow<'_> {
@@ -304,11 +335,9 @@ impl SideRow<'_> {
             let visuals = ui.visuals();
             let over_chevron = chevron.as_ref().is_some_and(|(_, r)| r.hovered());
             let hovered = row.hovered() || over_chevron;
-            let hover_fill = visuals.widgets.hovered.weak_bg_fill;
             if self.selected {
-                if let Some(fill) = row_fill.or(hovered.then_some(hover_fill)) {
-                    ui.painter().rect_filled(rect, 6.0, fill);
-                }
+                let fill = soft_fill(visuals, if hovered { 0.13 } else { 0.09 });
+                ui.painter().rect_filled(rect, 6.0, fill);
                 if let Some(marker) = crate::theme::row_marker(visuals) {
                     let bar = Rect::from_min_size(
                         pos2(rect.left(), rect.top() + 5.0),
@@ -317,9 +346,15 @@ impl SideRow<'_> {
                     ui.painter().rect_filled(bar, 1.5, marker);
                 }
             } else if hovered {
-                ui.painter().rect_filled(rect, 6.0, hover_fill);
+                let fill = soft_fill(visuals, 0.06);
+                ui.painter().rect_filled(rect, 6.0, fill);
             }
             if let Some((open, response)) = &chevron {
+                let shown = if *open && !response.has_focus() {
+                    self.chevron_shown
+                } else {
+                    1.0
+                };
                 paint(
                     ui.painter(),
                     Rect::from_center_size(chevron_rect.center(), egui::Vec2::splat(12.0)),
@@ -332,7 +367,8 @@ impl SideRow<'_> {
                         visuals.strong_text_color()
                     } else {
                         visuals.weak_text_color()
-                    },
+                    }
+                    .gamma_multiply(shown),
                 );
             }
             let mut x = rect.left() + lead + chevron_width;
@@ -352,6 +388,8 @@ impl SideRow<'_> {
             let text_pos = pos2(x, rect.center().y - galley.size().y * 0.5);
             let color = if self.selected {
                 visuals.strong_text_color()
+            } else if self.near {
+                visuals.text_color()
             } else {
                 crate::theme::row_text(visuals)
             };

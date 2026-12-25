@@ -428,11 +428,19 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
-    /// How visible the document's own scroll bar is while not pointed at,
-    /// from 0 to 1; those of its tables and code are not touched. Only for
+    /// Whether the document has a scroll bar of the viewer's; without, the app
+    /// draws one. Those of its tables and code stay. Only for
     /// `show_scrollable`.
-    pub fn bar_opacity(mut self, opacity: f32) -> Self {
-        self.options.bar_opacity = opacity;
+    pub fn scroll_bar(mut self, shown: bool) -> Self {
+        self.options.scroll_bar = shown;
+        self
+    }
+
+    /// Draw the column `points` further right than its width puts it, or left
+    /// where negative. No part of the layout. Only for `show_scrollable` with
+    /// progressive measuring.
+    pub fn column_shift(mut self, points: f32) -> Self {
+        self.options.column_shift = points;
         self
     }
 

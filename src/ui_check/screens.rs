@@ -305,39 +305,25 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.agent_writes(|_| format!("```mermaid\nflowchart TD\n{text}```\n"));
         open_diagram(b);
     }),
-    ("page width", false, |b| {
-        b.click("View");
-        b.click("Page Width");
-        b.spot("Wide");
-    }),
-    ("page dragged", false, |b| {
+    ("sidebar dragged", false, |b| {
         if b.size.x < 700.0 {
             return;
         }
-        // Notes beside the text pin one edge.
-        b.app.side_notes = false;
-        // With the explorer open its own edge is the one to drag there.
-        b.app.show_explorer = false;
+        b.app.outline_in_front = false;
+        b.app.show_explorer = true;
         b.settle();
-        let text = b.app.text_column.unwrap().x;
-        let page = b.app.document_rect;
-        let area = page.x_range();
-        let around = b.app.text_column.unwrap().page(area);
-        let [left, _] = crate::page_line::edges(around, area, b.app.has_sheet());
-        let edge = Pos2::new(left.x, page.center().y);
+        let edge = b.app.document_rect.left_center();
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let to = edge + vec2(60.0, 0.0);
         b.frame(vec![egui::Event::PointerMoved(edge)]);
         b.frame(vec![button(edge, true)]);
-        b.frame(vec![egui::Event::PointerMoved(to)]);
+        b.frame(vec![egui::Event::PointerMoved(edge - vec2(30.0, 0.0))]);
         b.settle();
-        let now = b.app.text_column.unwrap().x;
-        assert!(now.span() < text.span() - 20.0, "{text:?} {now:?}");
+        assert!(b.app.document_rect.left() < edge.x, "it follows");
     }),
     ("preview end", false, |b| {
         b.press(Key::End, Modifiers::NONE);

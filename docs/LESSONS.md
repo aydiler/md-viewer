@@ -2489,3 +2489,18 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** egui's fade at a scroll area's edge uses the ui stack's background. A ground painted by hand is not in the stack, and the edge shows a strip in the page's colour.
 **Fix:** give the `Frame` around the scroll area the fill. (devlog 279)
+
+### A panel leaves an unpainted bar beside it
+
+**Problem:** egui clips a panel to its dragged width but moves the parent's cursor past what its contents need. Contents wider than the panel leave a strip nobody paints.
+**Fix:** lay them out in a child ui that does not report its size (`SidebarSizing::inside`). (devlog 280)
+
+### A click on a sidebar's divider reaches the page
+
+**Problem:** the page's widgets lie over half of the divider. egui looks for the drag and the click target apart, so drags work and clicks go to the page.
+**Fix:** a strip that only senses clicks, added after the page (`sidebar_dividers`). (devlog 280)
+
+### Moving a column beside where it belongs lays it out again
+
+**Problem:** a column that glides sideways through its margins has another layout signature in every frame.
+**Fix:** shift it when drawing only (`CommonMarkViewer::column_shift`). (devlog 281)

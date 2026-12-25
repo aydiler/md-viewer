@@ -42,7 +42,7 @@ A fast, lightweight markdown viewer and editor for Linux, with Windows and macOS
 - **File Explorer** - Hierarchical sidebar with lazy-loading directories, sorted by name or date; freely resizable, width remembered
 - **Open Folder** - Use File → Open Folder… or `md-viewer <folder>` to choose and persist the file explorer root
 - **Standard Input** - `some-command | md-viewer -` shows Markdown piped in from another program
-- **Outline Sidebar** - Click-to-navigate table of contents from document headers; freely resizable, width remembered
+- **Outline Sidebar** - Click-to-navigate table of contents from document headers; a band shows which part is on screen and scrolls the document when dragged; freely resizable, width remembered
 - **Navigation Buttons** - Back/forward buttons in title bar for quick history navigation
 - **Per-Tab History** - Independent back/forward navigation within each tab (Alt+Left/Right)
 - **Internal Links** - Navigate between markdown files with relative links
