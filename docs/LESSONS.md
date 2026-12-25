@@ -2464,3 +2464,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** a series of screenshots of a drag looked steady in a build that jumped 40 times.
 **Fix:** record the virtual display (`ffmpeg -f x11grab -framerate 60`) and compare the rows of neighbouring frames; check a handle was really taken by looking for its line under the pointer. (devlog 277)
+
+### A key pressed while the edited block has no keyboard is taken by the page
+
+**Problem:** the block was out of view for one frame, which can last a second on a busy computer. Ctrl+Z in that time was the page's undo, which closes the block, and all later typing was lost.
+**Fix:** ask "is a block open that will get the keyboard back" (`Tab::block_seeks`), not only "does a text field have it". (devlog 278)
+
+### egui runs two passes a frame, and the third `request_discard` is ignored
+
+**Problem:** a change that needs three passes to settle paints the unfinished second one.
+**Fix:** `Options::max_passes`. A test shows it by checking the state after every single frame; setting it to 1 in a test gives the frames of a busy computer. (devlog 278)

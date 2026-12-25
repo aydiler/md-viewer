@@ -8140,6 +8140,10 @@ impl MarkdownApp {
             // egui derives Ctrl+wheel's zoom from the same distance: at this
             // speed a notch went from 100 % to 223 %. Now it is 10 %.
             opt.input_options.scroll_zoom_speed = 1.1_f32.ln() / WHEEL_LINE_SCROLL_SPEED;
+            // Passes run only as asked for. Two are not enough for an edit far
+            // down a document still being measured: the new height, the place
+            // laid out again, the view moved there (devlog 278).
+            opt.max_passes = std::num::NonZeroUsize::new(4).expect("not zero");
         });
 
         // Set constant styles once at init (never changes at runtime)
@@ -14494,7 +14498,8 @@ impl eframe::App for MarkdownApp {
                 tab.page_selection_keys(ctx, typing);
             }
         }
-        let typing = ctx.text_edit_focused();
+        let typing =
+            ctx.text_edit_focused() || self.tabs.get(self.active_tab).is_some_and(Tab::block_seeks);
         let editing_block = self.tabs.get(self.active_tab).is_some_and(Tab::edits_block);
         let mut save_request = false;
         let mut open_quick_open = false;
@@ -24166,6 +24171,91 @@ mod tests {
         app_frame(ctx, app, vec![egui::Event::PointerMoved(to)]);
         app_frame(ctx, app, page_button(to, false, false));
         app_frame(ctx, app, vec![]);
+    }
+
+    /// An app with a document so long that its end shows long before the
+    /// measurement gets there.
+    fn long_in_place_app(name: &str) -> (PathBuf, String, egui::Context, MarkdownApp) {
+        let text: String = (0..9000)
+            .map(|i| {
+                format!("## Section {i}\n\nParagraph {i} of a long text.\n\n- one\n- two\n\n> A quote.\n\n")
+            })
+            .collect();
+        let document = reload_test_folder(name);
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        (document, text, ctx, app)
+    }
+
+    /// An edit that changes a block's height takes several passes in a long
+    /// document that is still being measured: the frame waits for all of them
+    /// and never shows an empty page (devlog 278).
+    #[test]
+    fn editing_at_the_end_of_a_long_document_never_blanks_the_page() {
+        use egui::{Key, Modifiers};
+        let (document, text, ctx, mut app) = long_in_place_app("edit-at-end");
+        let steps = [
+            press(Key::E, Modifiers::CTRL),
+            press(Key::End, Modifiers::NONE),
+            press(Key::F2, Modifiers::NONE),
+            press(Key::Enter, Modifiers::NONE),
+            press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND),
+            typed_keys("typed"),
+        ];
+        for (step, events) in steps.into_iter().enumerate() {
+            app_frame(&ctx, &mut app, events);
+            let tab = &app.tabs[0];
+            assert!(!tab.cache.text_rows().is_empty(), "blank after step {step}");
+            assert_eq!(tab.edits_block(), step >= 2, "step {step}");
+            assert!(
+                step == 0 || tab.cache.shows_place_ahead(tab.id),
+                "too short"
+            );
+        }
+        let edited = &app.tabs[0].content;
+        assert!(edited.contains("typed"), "it was lost");
+        assert!(edited.replacen("typed", "", 1) == text, "more changed");
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// Where the frame's passes do not suffice, the open block is out of view
+    /// for some frames: the keys of that time are its own, Ctrl+Z included,
+    /// which on the page would close it (devlog 278).
+    #[test]
+    fn a_block_out_of_view_for_a_moment_keeps_its_keys() {
+        use egui::{Key, Modifiers};
+        let (document, text, ctx, mut app) = long_in_place_app("edit-one-pass");
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        app_frame(&ctx, &mut app, press(Key::E, Modifiers::CTRL));
+        app_frame(&ctx, &mut app, press(Key::End, Modifiers::NONE));
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        app_frame(&ctx, &mut app, press(Key::F2, Modifiers::NONE));
+        for _ in 0..10 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(!app.tabs[0].block_seeks());
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        app_frame(&ctx, &mut app, vec![]);
+        let tab = &app.tabs[0];
+        assert!(tab.cache.shows_place_ahead(tab.id), "too short");
+        assert!(tab.block_seeks(), "it stayed in view: nothing is tested");
+        let undo = press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND);
+        app_frame(&ctx, &mut app, undo);
+        for c in ["a", "b", "c"] {
+            app_frame(&ctx, &mut app, typed_keys(c));
+        }
+        for _ in 0..10 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let tab = &app.tabs[0];
+        assert!(tab.edits_block(), "it closed");
+        assert!(tab.content.contains("abc"), "it was lost");
+        assert!(tab.content.replacen("abc", "", 1) == text, "more changed");
+        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     const ACROSS: &str =

@@ -311,6 +311,24 @@ pub(crate) fn take_typing(events: &mut Vec<egui::Event>, from: usize) -> Vec<egu
     typing
 }
 
+/// Take every key from the frame's events, shortcuts too: for a block that is
+/// out of view for a moment. The app's own shortcuts have had them by then.
+fn take_keys(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
+    let (keys, others) = std::mem::take(events).into_iter().partition(|event| {
+        matches!(
+            event,
+            egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Ime(_)
+        )
+    });
+    *events = others;
+    keys
+}
+
 impl Tab {
     /// The gap the preview leaves for the block being edited, as tall as
     /// its text. Called before the preview's pass.
@@ -498,6 +516,15 @@ impl Tab {
             .block
             .as_ref()
             .is_some_and(|block| ctx.memory(|m| m.has_focus(block.id)))
+    }
+
+    /// Whether the open block is out of view for a moment and has no keyboard:
+    /// the keys are still meant for it, not for the page (devlog 278).
+    pub(crate) fn block_seeks(&self) -> bool {
+        self.in_place
+            .block
+            .as_ref()
+            .is_some_and(|block| !block.had_focus && block.seen_at.is_some())
     }
 
     pub(crate) fn can_undo_in_place(&self) -> bool {
@@ -962,7 +989,11 @@ impl Tab {
                 std::mem::swap(held, &mut i.events);
             });
         } else {
-            ui.input_mut(|i| held.extend(take_typing(&mut i.events, 0)));
+            let seen = block.seen_at.is_some();
+            ui.input_mut(|i| match seen {
+                true => held.extend(take_keys(&mut i.events)),
+                false => held.extend(take_typing(&mut i.events, 0)),
+            });
         }
         ui.ctx().request_repaint();
     }
@@ -997,11 +1028,16 @@ impl Tab {
                     .map_or(0, |range| range.primary.index.into());
                 let caret = crate::char_index_to_byte(&block.draft, caret);
                 block.caret = Some(caret..caret);
-                let typed = ui.input_mut(|i| take_typing(&mut i.events, 0));
-                self.in_place.held.extend(typed);
                 ui.ctx()
                     .request_discard("the edited block went out of view");
             }
+            // Whichever frame of the search it comes in.
+            let seen = block.seen_at.is_some();
+            let keys = ui.input_mut(|i| match seen {
+                true => take_keys(&mut i.events),
+                false => take_typing(&mut i.events, 0),
+            });
+            self.in_place.held.extend(keys);
             let frames = block.seeking.get_or_insert(0);
             *frames += 1;
             if *frames > SEEK_FRAMES {
