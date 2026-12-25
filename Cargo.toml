@@ -16,6 +16,8 @@ exclude = [
     "docs/superpowers/*",
     "screenshots/*",
     ".claude/*",
+    ".claude-plugin/*",
+    "integrations/*",
     "crates/*",
 ]
 

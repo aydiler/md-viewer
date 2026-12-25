@@ -1,0 +1,12 @@
+{
+  "name": "md-viewer",
+  "owner": { "name": "aydiler" },
+  "description": "Claude Code integration for md-viewer",
+  "plugins": [
+    {
+      "name": "md-links",
+      "source": "./integrations/claude-code",
+      "description": "Click a Markdown file or a folder in a Claude Code reply to open it in md-viewer (Linux)"
+    }
+  ]
+}

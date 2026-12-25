@@ -86,6 +86,7 @@ A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too
 
 ### Usability
 - **Drag and Drop** - Drop markdown files onto the window to open
+- **Claude Code Links** - Click a Markdown file in a Claude Code reply to open it here ([how to set it up](#use-with-claude-code), Linux)
 - **Native Dialogs** - System file and folder picker integration
 - **Welcome Page & Recent Files** - Open files or folders from the idle screen and reopen recent documents
 - **Session Persistence** - Remembers open tabs, theme, zoom, and sidebar state
@@ -256,6 +257,16 @@ Run `md-viewer` with no path to start where the last session left off, or on the
 A folder on the command line becomes the file explorer's root, like File → Open Folder…, and its `README.md` (or `README.markdown`, any letter case) opens as the only tab. `-` reads Markdown until the end of standard input and shows it in a read-only tab named "stdin"; it is not watched, not added to the recent files and not reopened at the next start.
 
 When launched from a terminal, `md-viewer` detaches by default so the shell prompt is available while the window stays open; with `-`, it reads standard input first. Use `--foreground` when you want terminal logs or blocking process behavior.
+
+### Use with Claude Code
+
+On Linux, a click on a Markdown file or a folder in a [Claude Code](https://code.claude.com) reply can open md-viewer instead of the pane inside the terminal. In Claude Code, type:
+
+```
+/plugin install md-links --marketplace aydiler/md-viewer
+```
+
+It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a click opens, and the limits](https://github.com/aydiler/md-viewer/blob/main/integrations/claude-code/README.md)
 
 ## Technical Details
 
