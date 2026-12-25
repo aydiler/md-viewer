@@ -14,18 +14,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Look {
     /// Cool greys and teal, bold headings.
-    #[default]
     Slate,
     /// Warm greys and blue, serif headings.
     Paper,
     /// Green-tinted panels, plain headings.
     Forest,
-    /// A white sheet in a warm frame, set in a book face (devlog 251).
+    /// Neutral greys and blue, set in a book face; framed, the page is a sheet
+    /// (devlog 251). What md-viewer starts with (devlog 283).
+    #[default]
     Folio,
 }
 
 impl Look {
-    pub(crate) const ALL: [Look; 4] = [Look::Slate, Look::Paper, Look::Forest, Look::Folio];
+    /// In the order they are offered in.
+    pub(crate) const ALL: [Look; 4] = [Look::Folio, Look::Slate, Look::Paper, Look::Forest];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -41,7 +43,7 @@ impl Look {
             Look::Slate => "Cool greys and teal, bold headings",
             Look::Paper => "Warm greys and blue, serif headings",
             Look::Forest => "Green panels, plain headings",
-            Look::Folio => "A sheet in a warm frame, book type",
+            Look::Folio => "Neutral greys and blue, book type",
         }
     }
 

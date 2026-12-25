@@ -367,10 +367,10 @@ impl MarkdownApp {
             "",
             "theme mode auto",
         );
+        add(true, C::Look(Look::Folio), "Theme: Folio", "", theme);
         add(true, C::Look(Look::Slate), "Theme: Slate", "", theme);
         add(true, C::Look(Look::Paper), "Theme: Paper", "", theme);
         add(true, C::Look(Look::Forest), "Theme: Forest", "", theme);
-        add(true, C::Look(Look::Folio), "Theme: Folio", "", theme);
         let page = "page frame sheet box border ground rahmen seite";
         add(true, C::Framed(false), "Page: Open", "", page);
         add(true, C::Framed(true), "Page: Framed", "", page);

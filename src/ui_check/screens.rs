@@ -84,7 +84,7 @@ impl Bench {
         let target = StartupTarget::File(folder.join("plan.md"));
         let mut app = MarkdownApp::new(&cc, target, false);
         app.follow_system_theme = false;
-        app.look = Look::Slate;
+        app.look = Look::default();
         app.dark_mode = true;
         app.show_outline = true;
         app.show_explorer = true;
@@ -552,23 +552,23 @@ fn accepted(problem: &Problem, place: &str) -> bool {
 fn windows(all: bool) -> Vec<(Vec2, Look, bool)> {
     if !all {
         return vec![
-            (LAPTOP, Look::Slate, true),
+            (LAPTOP, Look::default(), true),
             // The smallest last, as below.
             (LAPTOP, Look::Paper, false),
-            (SMALLEST, Look::Slate, true),
+            (SMALLEST, Look::default(), true),
         ];
     }
     // The looks first: a block edited in place closes once a smaller window
     // scrolls it out of view.
-    let mut all = vec![(LAPTOP, Look::Slate, true)];
+    let mut all = vec![(LAPTOP, Look::default(), true)];
     for look in Look::ALL {
         for dark in [false, true] {
-            if (look, dark) != (Look::Slate, true) {
+            if (look, dark) != (Look::default(), true) {
                 all.push((LAPTOP, look, dark));
             }
         }
     }
-    all.extend([WIDE, NARROW, SMALLEST].map(|size| (size, Look::Slate, true)));
+    all.extend([WIDE, NARROW, SMALLEST].map(|size| (size, Look::default(), true)));
     all
 }
 

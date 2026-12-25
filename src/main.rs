@@ -16324,7 +16324,7 @@ mod tests {
         assert_eq!(legacy.font_preset, None);
         assert_eq!(legacy.font_preset.unwrap_or_default(), FontPreset::Current);
         assert_eq!(legacy.text_size_class, None);
-        assert_eq!(legacy.look.unwrap_or_default(), theme::Look::Slate);
+        assert_eq!(legacy.look.unwrap_or_default(), theme::Look::Folio);
         assert_eq!(
             legacy.text_size_class.unwrap_or_default(),
             TextSizeClass::Normal
@@ -24335,8 +24335,8 @@ mod tests {
         }
         let offset = app.tabs[0].scroll_offset;
         let spot = |n: usize| text.find(&format!("number {n}.")).unwrap();
-        let from = page_spot(&app, spot(20));
-        let to = page_spot(&app, spot(22));
+        let from = page_spot(&app, spot(15));
+        let to = page_spot(&app, spot(17));
         page_drag(&ctx, &mut app, from, to);
         in_place_key(&ctx, &mut app, egui::Key::Delete, false);
         for _ in 0..5 {
@@ -24544,7 +24544,7 @@ mod tests {
         let from = page_spot(&app, text.find("number 3.").unwrap());
         app_frame(&ctx, &mut app, page_button(from, true, false));
         let below = egui::pos2(from.x, 795.0);
-        for _ in 0..60 {
+        for _ in 0..90 {
             app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
         }
         app_frame(&ctx, &mut app, page_button(below, false, false));
@@ -24611,7 +24611,7 @@ mod tests {
         let [from] = preview_spots(&ctx, &mut app, [text.find("number 3.").unwrap()]);
         app_frame(&ctx, &mut app, page_button(from, true, false));
         let below = egui::pos2(from.x, 795.0);
-        for _ in 0..60 {
+        for _ in 0..90 {
             app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
         }
         app_frame(&ctx, &mut app, page_button(below, false, false));
