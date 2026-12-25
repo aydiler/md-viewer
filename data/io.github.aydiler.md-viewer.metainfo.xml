@@ -40,7 +40,7 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>A plan with a diagram, a table and footnotes beside the text</caption>
+      <caption>A plan with a diagram and a table, its folder and its outline</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/dark-mode.png</image>
     </screenshot>
     <screenshot>
@@ -60,7 +60,7 @@
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/search.png</image>
     </screenshot>
     <screenshot>
-      <caption>Bars and dots mark what another program changed</caption>
+      <caption>Green bars and dots mark what another program changed</caption>
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/changes.png</image>
     </screenshot>
   </screenshots>

@@ -1,6 +1,6 @@
 # Across Kestrel Pass
 
-Three days from the valley station by way of **two huts**, for six people who walk now and then. The pass is free of snow from the middle of June.[^1] Both huts want to know [how many we are](huts/larch-hut.md) a week ahead.[^2] If the weather turns, the forest path leads to the same place an hour later.
+Three days from the valley station by way of **two huts**, for six people who walk now and then. The pass is free of snow from the middle of June. Both huts want to know [how many we are](huts/larch-hut.md) a week ahead. If the weather turns, the forest path leads to the same place an hour later.
 
 ```mermaid
 flowchart LR
@@ -50,6 +50,3 @@ Two nights with supper come to about €120 each. Larch Hut takes no cards.
 ## Who to call
 
 Both wardens answer the phone between eight and ten in the morning.
-
-[^1]: The warden, on 12 May.
-[^2]: Beds nobody claims by six go to other guests.

@@ -8,19 +8,21 @@
 
 A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file the way it is meant to be read, with diagrams, formulas and highlighted code, and lets you change it right there on the page. A native program, written in Rust with egui.
 
-![md-viewer showing a plan with a diagram, a table and footnotes beside the text, the folder's files on the left and the outline on the right](screenshots/dark-mode.png)
+![md-viewer showing a plan with a diagram and a table, the folder's files on the left and the outline on the right](screenshots/dark-mode.png)
 
-**Install:** `curl -fsSL https://raw.githubusercontent.com/aydiler/md-viewer/main/scripts/install.sh | sh`, or [Snap, AUR, Windows, Cargo and more](#installation)
+**Install** on Linux or a Mac with Apple Silicon: `curl -fsSL https://raw.githubusercontent.com/aydiler/md-viewer/main/scripts/install.sh | sh`
+
+[Windows, Snap, AUR, Cargo and more](#installation)
 
 ## Features
 
 ### Edit on the page
-- **Preview and Edit** - One page for both. Preview only shows the document; in Edit (Ctrl+E) a click opens a paragraph, heading, list, quote, table or code block as Markdown where it stands. Esc or a click elsewhere closes it and saves the file
-- **Quick formatting** - Ctrl+B, Ctrl+I and Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of blocks
-- **Across blocks** - Select over several blocks to delete, cut, copy or replace them; Ctrl+Z undoes
+- **Preview and Edit** - One page for both. In Preview you only read. In Edit (Ctrl+E) a click opens a paragraph, heading, list, quote, table or code block as Markdown where it stands. Esc or a click elsewhere closes it and saves the file
+- **Quick formatting** - Ctrl+B, Ctrl+I and Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of headings, lists, tables and more
+- **More than one paragraph** - Select over several paragraphs, lists or tables to delete, cut, copy or replace them; Ctrl+Z undoes
 - **Checkboxes** - A click on a task ticks it in the file
 
-*A click opens a block for editing where it stands; `/` offers what to insert*
+*A click opens a paragraph for editing where it stands; `/` offers what to insert*
 
 ![A paragraph being edited in the page, with the insert menu](screenshots/edit-in-place.png)
 
@@ -28,7 +30,7 @@ A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file 
 - **Live reload** - When another program saves the file, the page updates and the text you are reading stays where it is
 - **Changes marked** - A bar stands beside what changed, dots show it in the outline and on tabs in the background, and F7 goes from change to change
 
-*Another program saved the file: bars mark what changed, and the count at the top goes from change to change*
+*Another program saved the file: green bars mark what changed, green dots the headings above it, and a click on "3 changes" goes from one to the next*
 
 ![Three changes marked after a live reload](screenshots/changes.png)
 
@@ -41,16 +43,20 @@ A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file 
 - **Tables** - Columns share the width and wrap their text; drag a divider to change them, and a table that needs more room scrolls sideways
 - **Images** - PNG, JPEG, GIF, WebP and SVG, from disk or the web; pictures from the web can be set to ask first or be blocked
 - **Front matter** - A leading `---` block shows as a table
-- **Right-to-left text** - Arabic, Hebrew and other right-to-left scripts are right-aligned, and lines that mix directions read in the correct order (not in `cargo install` builds; see [Cargo](#cargo-cratesio--slower-builds-from-source))
+- **Right-to-left text** - Arabic, Hebrew and other right-to-left scripts are right-aligned, and lines that mix directions read in the correct order
 - **Other scripts** - Your system's fonts are used for Chinese, Japanese, Korean and other non-Latin text; an emoji font is included
 
 *Formulas, highlighted code and tables on one page*
 
 ![A page with formulas, a highlighted Python function and a table](screenshots/math-rendering.png)
 
+*Footnotes a document has (`[^1]` in Markdown) stand beside the line they belong to*
+
+![A text with two numbered footnotes beside it](screenshots/footnotes.png)
+
 *Arabic and Hebrew blocks are right-aligned, list markers move to the right, and Latin words inside them keep their place*
 
-![Right-to-left paragraphs, lists and a table](screenshots/rtl.png)
+![Right-to-left headings, paragraphs and lists](screenshots/rtl.png)
 
 ### Find your way
 - **Outline** - The headings on the right show which part is on screen; drag the marked band to scroll, click a heading to go there, double-click to fold it
@@ -60,20 +66,20 @@ A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file 
 - **Command search (F1)** - Run anything the menus do by typing a few letters of its name
 - **Search** - In the document (Ctrl+F) or in the whole folder (Ctrl+Shift+F), with match case, whole word and regular expressions
 - **Linked notes** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` work as in Obsidian and Foam. Point at a link to preview the note; the outline lists the notes that link to this one
-- **Folds and bookmarks** - Fold sections under their heading, and bookmark a line (Ctrl+B)
+- **Folds and bookmarks** - Fold sections under their heading, and bookmark a line (Ctrl+B while nothing is open for editing)
 
 *F1 finds a command by its name*
 
 ![The command search with the two commands that match "export"](screenshots/commands.png)
 
 ### Make it yours
-- **Four looks** - Slate (bold headings), Paper (serif headings), Forest (green) and Folio (set in a book face), each in light and dark; light or dark can follow the system
+- **Four looks** - Folio (set in a book face, the one you start with), Slate (bold headings), Paper (serif headings) and Forest (green), each in light and dark; light or dark can follow the system
 - **Page width** - Normal, Wide or Full (Ctrl+Shift+W)
 - **Reading mode (F9)** - Hides everything but the page
 - **Settings (Ctrl+,)** - Fonts, text and formula size, your own colours, code themes and more, in one window
 - **Zoom** - 50% to 300% (Ctrl++ / Ctrl+- or Ctrl+Scroll)
 
-*The four looks: Slate, Paper, Forest and Folio, here two in dark and two in light; each has both*
+*The four looks: Folio, Slate, Paper and Forest, here two in dark and two in light; each has both*
 
 ![The same document in the four looks](screenshots/looks.png)
 

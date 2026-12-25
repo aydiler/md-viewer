@@ -19,4 +19,4 @@ The README is ordered by what a reader wants to do instead of by component, says
 
 - The store page shows editing and changes instead of `syntax-highlighting.png` and `tables.png`. Those two, `frontmatter.png` and `view-menu.png` stay until the next release, because the published version links to them.
 - Flathub: the section with an install command that does not work yet is gone from the README.
-- The hints in the settings still call Folio "a sheet in a warm frame" and Forest "green panels"; that holds only with the framed page.
+- The hint in the settings calls Forest "green panels"; that holds only with the framed page.

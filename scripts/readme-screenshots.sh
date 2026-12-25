@@ -95,7 +95,7 @@ commands() { key F1; text "export"; away; }
 saved_elsewhere() {
     sed -i -e 's/for six people/for eight people/' \
         -e 's/| 11 km | 700 m | 4 h 55 |/| 13 km | 700 m | 5 h 10 |/' \
-        -e 's/Reserve six beds/Reserve eight beds/' "$notes/tour.md"
+        -e 's/leave out the breaks/count one break a day/' "$notes/tour.md"
     sleep 1.5
 }
 
@@ -103,23 +103,28 @@ only="$*"
 echo "== taking the pictures =="
 tabs="walking-times.md packing.md tour.md"
 size=1400x875
-shot dark-mode "$tabs" Slate true true
-shot light-mode "$tabs" Slate false true
-shot changes "$tabs" Slate false saved_elsewhere
+shot dark-mode "$tabs" Folio true true
+shot light-mode "$tabs" Folio false true
+shot changes tour.md Folio false saved_elsewhere
 size=1280x800
-shot edit-in-place "$tabs" Slate true in_place
-shot math-rendering "tour.md walking-times.md" Slate true true
-shot commands "$tabs" Slate true commands
-shot rtl greetings.md Slate false true
-shot search "$tabs" Slate true search
+shot edit-in-place "$tabs" Folio true in_place
+shot math-rendering "tour.md walking-times.md" Folio true true
+shot commands "$tabs" Folio true commands
+size=1280x680
+shot rtl greetings.md Folio false true
+size=1280x800
+shot search "$tabs" Folio true search
+# Only the page: notes beside a text, which the others leave out.
+size=1000x332 sides=false
+shot footnotes huts/larch-hut.md Folio true reading
 # The four looks in one picture, large enough to read on the page.
 if [ -z "$only" ] || [[ " $only " == *" looks "* ]]; then
-    size=660x376 sides=false only=""
+    size=660x382 sides=false only=""
     out="$home"
-    shot 1 tour.md Slate true reading
-    shot 2 tour.md Paper false reading
-    shot 3 tour.md Forest false reading
-    shot 4 tour.md Folio true reading
+    shot 1 tour.md Folio true reading
+    shot 2 tour.md Slate false reading
+    shot 3 tour.md Paper false reading
+    shot 4 tour.md Forest true reading
     out="$PWD/screenshots"
     magick montage "$home"/[1-4].png -tile 2x2 -geometry +12+12 -background '#808080' "$out/looks.png"
     small "$out/looks.png"
