@@ -16,7 +16,7 @@ description: |
   Rendering:
   - GitHub Flavored Markdown (tables, task lists, footnotes, emoji shortcodes like :pushpin:)
   - LaTeX math, inline and display, rendered via typst + mitex and aligned to the surrounding text
-  - Syntax highlighting for 200+ languages
+  - Syntax highlighting for more than 60 languages
   - Mermaid diagrams (flowcharts, sequence diagrams) rendered natively, click to enlarge
   - Tables fill the pane and re-fit when the window or a sidebar changes size; cell text wraps, and dividers can be dragged to override
   - HTML tables with proper cell padding
@@ -31,14 +31,14 @@ description: |
   - Tabs for multiple documents (Ctrl+Click a link to open it in a new tab)
   - In-document search (Ctrl+F) with inline highlights; Enter/Shift+Enter cycle matches
   - File explorer sidebar, sorted by name or date; File > Open Folder sets its root
-  - Outline sidebar with click-to-navigate table of contents
+  - Outline sidebar that shows which part is on screen; click a heading to go there, drag to scroll
   - Per-tab back/forward history (Alt+Left/Right) and internal links between markdown files
 
   View:
-  - Dark and light themes (Ctrl+D)
+  - Four looks, each in light and dark (Ctrl+D switches), and a reading mode (F9)
   - Zoom 50%-300% (Ctrl++/-/0 or Ctrl+Scroll)
-  - Full Width on by default; Ctrl+Shift+W switches to a reading-width column
-  - Formula size, fonts, highlight and link colours, and smooth text rendering in the View menu
+  - Page width: Normal, Wide or Full (Ctrl+Shift+W)
+  - Formula size, fonts, colours and smooth text rendering in the settings (Ctrl+,)
   - Tab bar can be hidden
   - Shift+Scroll over a wide table scrolls it horizontally
   - Live reload on file changes (enabled by default)

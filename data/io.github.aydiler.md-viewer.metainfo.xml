@@ -14,15 +14,15 @@
     </p>
     <p>Features:</p>
     <ul>
-      <li>GitHub Flavored Markdown: tables, task lists, footnotes and emoji shortcodes</li>
+      <li>GitHub Flavored Markdown: tables, task lists, emoji shortcodes, and footnotes beside the text</li>
       <li>LaTeX math, inline and display, rendered via typst and mitex</li>
-      <li>Syntax highlighting for 200+ languages and native Mermaid diagrams</li>
+      <li>Syntax highlighting for more than 60 languages and native Mermaid diagrams</li>
       <li>Tables that fill the pane and re-fit as the window or sidebars change size</li>
       <li>YAML frontmatter shown as a key/value table; images and SVG, click to enlarge</li>
       <li>Right-to-left text: Arabic and Hebrew blocks are right-aligned and mixed lines read in order</li>
-      <li>Tabs, in-document search, a file explorer and an outline sidebar</li>
-      <li>Dark and light themes, zoom, full-width or reading-width layout, font and colour choices</li>
-      <li>Edit a paragraph, list or table right in the page, and live reload on file changes</li>
+      <li>Tabs, a file explorer, an outline that shows your place and scrolls, search in a document or a folder</li>
+      <li>Four looks, each in light and dark, a reading mode, three page widths, font and colour choices</li>
+      <li>Edit a paragraph, list or table right in the page; live reload marks what changed</li>
       <li>Session persistence and a welcome page with recent files</li>
       <li>Native X11 and Wayland support; Windows and macOS builds are also available</li>
     </ul>
@@ -44,8 +44,8 @@
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/dark-mode.png</image>
     </screenshot>
     <screenshot>
-      <caption>Syntax highlighting in dark mode</caption>
-      <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/syntax-highlighting.png</image>
+      <caption>A click opens a paragraph for editing in the page</caption>
+      <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/edit-in-place.png</image>
     </screenshot>
     <screenshot>
       <caption>The same document in light mode</caption>
@@ -60,8 +60,8 @@
       <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/search.png</image>
     </screenshot>
     <screenshot>
-      <caption>Tables that fill the text column</caption>
-      <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/tables.png</image>
+      <caption>Bars and dots mark what another program changed</caption>
+      <image>https://raw.githubusercontent.com/aydiler/md-viewer/main/screenshots/changes.png</image>
     </screenshot>
   </screenshots>
 

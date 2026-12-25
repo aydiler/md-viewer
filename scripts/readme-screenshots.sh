@@ -6,8 +6,8 @@
 #
 # Needs Xvfb, xdotool, setxkbmap and ImageMagick; pngquant makes them smaller. Look at every picture
 # before committing it. The pictures have twice the window's size, so they stay
-# sharp; dark-mode, light-mode, math-rendering, syntax-highlighting, search and
-# tables are also the software stores' (data/*.metainfo.xml): keep their names.
+# sharp. The software stores show some of them too (data/*.metainfo.xml): keep
+# the names. NAMEs can be split over several calls, which may run side by side.
 set -euo pipefail
 bin="$(realpath "$1")"
 shift
@@ -51,9 +51,10 @@ sides=true    # the outline and, with it, a wider window
 # At most 256 colours, which the window hardly has more of.
 small() { ! command -v pngquant > /dev/null || pngquant --force --skip-if-larger --quality 90-100 --output "$1" -- "$1" || true; }
 
-# shot NAME FILE LOOK DARK [command ...]: open FILE, run the command, take it.
+# shot NAME FILES LOOK DARK [command ...]: open FILES in tabs, the last in
+# front, run the command, take it.
 shot() {
-    local name="$1" file="$2" look="$3" dark="$4"
+    local name="$1" files="$2" file look="$3" dark="$4"
     shift 4
     [ -z "$only" ] || [[ " $only " == *" $name "* ]] || return 0
     echo "  $name"
@@ -62,7 +63,9 @@ shot() {
     cat > "$home/data/md-viewer/app.ron" << RON
 {"md-viewer-state": "(dark_mode:Some($dark),follow_system_theme:Some(false),look:Some($look),show_outline:Some($sides),show_explorer:Some(true),explorer_width:Some(190.0),outline_width:Some(190.0),explorer_root:Some(\"$notes\"))"}
 RON
-    "$bin" "$notes/$file" > /dev/null 2>&1 &
+    local paths=()
+    for file in $files; do paths+=("$notes/$file"); done
+    "$bin" "${paths[@]}" > /dev/null 2>&1 &
     app=$!
     local window=""
     for _ in $(seq 60); do
@@ -98,21 +101,20 @@ saved_elsewhere() {
 
 only="$*"
 echo "== taking the pictures =="
+tabs="walking-times.md packing.md tour.md"
 size=1400x875
-shot dark-mode tour.md Slate true true
-shot light-mode tour.md Slate false true
-shot changes tour.md Slate false saved_elsewhere
+shot dark-mode "$tabs" Slate true true
+shot light-mode "$tabs" Slate false true
+shot changes "$tabs" Slate false saved_elsewhere
 size=1280x800
-shot edit-in-place tour.md Slate true in_place
-shot math-rendering walking-times.md Slate true true
-shot commands tour.md Slate true commands
+shot edit-in-place "$tabs" Slate true in_place
+shot math-rendering "tour.md walking-times.md" Slate true true
+shot commands "$tabs" Slate true commands
 shot rtl greetings.md Slate false true
-shot syntax-highlighting track.md Slate true true
-shot tables packing.md Slate true true
-shot search tour.md Slate true search
+shot search "$tabs" Slate true search
 # The four looks in one picture, large enough to read on the page.
 if [ -z "$only" ] || [[ " $only " == *" looks "* ]]; then
-    size=660x392 sides=false only=""
+    size=660x376 sides=false only=""
     out="$home"
     shot 1 tour.md Slate true reading
     shot 2 tour.md Paper false reading

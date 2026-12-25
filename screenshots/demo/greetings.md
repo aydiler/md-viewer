@@ -1,4 +1,4 @@
-# Greetings for the hut book
+# Greetings
 
 Two of our guests write from right to left.
 
