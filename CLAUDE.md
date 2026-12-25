@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with th
 | CLI | clap |
 | Allocator | mimalloc |
 
-**Binary:** ~50 MB Linux release build, ~23 MB as the release `.tar.gz` (includes syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (v0.3.6).
+**Binary:** ~53 MB Linux release build, ~25 MB as the release `.tar.gz` (includes syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (v0.3.6).
 
 ## Before You Code
 

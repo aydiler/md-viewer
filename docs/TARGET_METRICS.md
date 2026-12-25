@@ -1,6 +1,6 @@
 # Target Metrics
 
-- Binary size: ~50 MB Linux release build, ~23 MB as the release `.tar.gz` (includes full syntax highlighting via syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (measured at v0.3.6).
+- Binary size: ~53 MB Linux release build, ~25 MB as the release `.tar.gz` (includes full syntax highlighting via syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (measured at v0.3.6).
 - Startup time: < 200ms
 - Render: 60 FPS with viewport-based lazy rendering
 - Platform: Linux X11 and Wayland; release builds also for Windows x86_64 and macOS arm64

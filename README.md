@@ -232,7 +232,7 @@ It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a c
 
 ## Technical Details
 
-- **Binary size**: ~50 MB on Linux (~23 MB as the release `.tar.gz`); includes syntax highlighting, the mermaid renderer, math rendering, image support, X11 and Wayland. The snap is a ~90 MB download.
+- **Binary size**: ~53 MB on Linux (~25 MB as the release `.tar.gz`); includes syntax highlighting, the mermaid renderer, math rendering, image support, X11 and Wayland. The snap is a ~90 MB download.
 - **Rendering**: only the visible part of the document is painted each frame
 - **Memory**: Uses mimalloc for improved allocation performance
 - **Platform**: Linux (X11 and Wayland, glow/OpenGL backend), Windows x86_64, macOS arm64
