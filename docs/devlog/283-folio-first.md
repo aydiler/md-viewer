@@ -18,3 +18,4 @@ md-viewer starts in Folio instead of Slate, and Folio is the first in the menus.
 
 - Folio's rows are taller than Slate's, so three tests that counted on a line being on screen, or on how far 60 frames scroll, asked for another line or more frames.
 - Read beside a page without a word about them, the footnotes in the main picture were taken for comments. They have a picture and a line of their own now, and the main picture has none.
+- `visual-regression.sh` took the page's background from one fixed pixel. A letter of Folio's taller rows stood there, and every pixel of the page counted as text. It takes the most frequent colour now; a planted shift of 38 px still fails it.

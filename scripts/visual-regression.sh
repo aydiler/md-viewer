@@ -203,11 +203,13 @@ def analyse(path):
     im = Image.open(path).convert("RGB")
     w, h = im.size
     px = im.load()
-    bg = px[w - 300, h - 30]                     # empty area = background
     def differs(x, y):
         return sum(abs(a - b) for a, b in zip(px[x, y], bg)) > 30
     # Document pane only: right of the file explorer, left of the outline.
     left, right = 230, w - 220
+    # Its background: the colour most of it has. A fixed spot can lie on a
+    # letter, as the rows' height depends on the look.
+    bg = max(im.crop((left, 50, right, h - 20)).getcolors(w * h))[1]
     content = sum(1 for y in range(50, h - 20, 4) for x in range(left, right, 4)
                   if differs(x, y))
     edges = [next((x for x in range(left, right) if differs(x, y)), None)
