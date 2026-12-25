@@ -21,7 +21,10 @@ use egui_commonmark_extended::{
 };
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
 
-use crate::md_edit::{self, Fence};
+use crate::{
+    md_edit::{self, Fence},
+    soft_breaks::{SoftBreaks, NO_ROOM},
+};
 
 /// A longer line is laid out plain: parsing it on every key would add up.
 const MAX_STYLED_LINE: usize = 20_000;
@@ -554,7 +557,14 @@ impl Look {
         state: State,
         caret: Option<usize>,
     ) -> Arc<Galley> {
+        // The signs without room are read as spaces, and drawn as nothing.
+        let signs: Vec<usize> = line.match_indices(NO_ROOM).map(|(at, _)| at).collect();
+        let read = line.replace(NO_ROOM, " ");
+        let line = read.as_str();
         let mut styles = line_styles(line, state);
+        for at in signs {
+            styles.set(at..at + 1, |style| style.hidden = true);
+        }
         // A table's rows are not wrapped, and its cells line up as written.
         if self.preview_headings && self.width.is_finite() {
             for link in std::mem::take(&mut styles.1) {
@@ -668,6 +678,8 @@ pub(crate) struct EditorText {
     code: Option<(u64, LayoutJob)>,
     /// The caret's byte in the block edited in place.
     caret: Option<usize>,
+    /// The line breaks of that block that are none on the page.
+    pub(crate) breaks: SoftBreaks,
 }
 
 /// How the preview draws code blocks, for one edited in place.
@@ -813,7 +825,10 @@ impl EditorText {
         let Some((lang, code, end)) = code_block_parts(text) else {
             self.code = None;
             let width = if is_table(text) { f32::INFINITY } else { width };
-            return self.layout(ui, text, width);
+            let mut breaks = std::mem::take(&mut self.breaks);
+            let galley = self.layout(ui, breaks.shown(text), width);
+            self.breaks = breaks;
+            return galley;
         };
         let mono = egui::TextStyle::Monospace.resolve(ui.style());
         let weak = ui.visuals().weak_text_color();
@@ -1268,7 +1283,7 @@ mod tests {
     fn a_link_shows_its_address_while_the_caret_is_in_it() {
         let ctx = context();
         let address = "https://example.com/".repeat(8);
-        let draft = format!("W [a]({address}) X [b]({address}) Y\nZ");
+        let draft = format!("W [a]({address}) X [b]({address}) Y  \nZ");
         let first = draft.find('[').unwrap();
         let second = draft.rfind('[').unwrap();
         in_ui(&ctx, |ui| {

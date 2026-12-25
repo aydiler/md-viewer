@@ -432,6 +432,7 @@ impl Tab {
         if block.width <= 0.0 {
             block.width = column;
         }
+        editor_text.breaks.open(block.id);
         // Not under a pressed pointer, where the text would move away.
         if ui.input(|i| !i.pointer.any_down()) || block.caret.is_some() {
             editor_text.set_caret(block.caret_byte(ui.ctx()));
@@ -1286,6 +1287,9 @@ impl Tab {
         let code_block = block_indent(&block.draft) > 0.0;
         let before = block.draft.len();
         let assisted = self.edit_assist.before(ui, block.id, &mut block.draft);
+        if block.had_focus && !code_block && !table {
+            keep_out_of_signs(ui, block.id, &block.draft, editor_text);
+        }
         let code_shape = ui.painter().add(egui::Shape::Noop);
         let code_fill = cache
             .code_background(&code.theme)
@@ -1355,7 +1359,9 @@ impl Tab {
             .clicked
             .as_ref()
             .filter(|_| ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
-            .and_then(|click| click.selected(&block.draft));
+            // As laid out: a line there is a line on the page.
+            .filter(|_| editor.galley.text().len() == block.draft.len())
+            .and_then(|click| click.selected(editor.galley.text()));
         if let Some(bytes) = selected {
             let cursor =
                 |byte| egui::text::CCursor::new(crate::byte_to_char_index(&block.draft, byte));
@@ -1424,6 +1430,68 @@ impl Tab {
             }
         }
         leave
+    }
+}
+
+/// Move the caret of the block `id` for the keys of this frame so that a wrapped line's
+/// break and the signs after it, one space on the page, are one step for them.
+fn keep_out_of_signs(ui: &egui::Ui, id: egui::Id, draft: &str, editor_text: &mut EditorText) {
+    use egui::{text::CCursor, Key};
+    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
+        return;
+    };
+    let Some(range) = state.cursor.char_range() else {
+        return;
+    };
+    // The text as it is now: a key taken before may have changed it.
+    editor_text.breaks.shown(draft);
+    let breaks = &editor_text.breaks;
+    let was = range.primary.index.into();
+    let byte = breaks.settled(crate::char_index_to_byte(draft, was));
+    let single = range.is_empty();
+    let cursor = |byte| CCursor::new(crate::byte_to_char_index(draft, byte));
+    let mut next = range;
+    if !ui.input(|i| i.pointer.any_down()) && cursor(byte).index != range.primary.index {
+        next.primary = cursor(byte);
+        if single {
+            next.secondary = next.primary;
+        }
+    }
+    // Only the first thing done in the frame: later ones start elsewhere.
+    let key = ui.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some(Some((*key, *modifiers))),
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => Some(None),
+            _ => None,
+        })
+    });
+    if let Some((key, modifiers)) = key.flatten() {
+        let back = matches!(key, Key::ArrowLeft | Key::Backspace);
+        let space = breaks.space(byte, back);
+        match (key, space) {
+            // One step short of the other side, which the key takes.
+            (Key::ArrowLeft | Key::ArrowRight, Some(space))
+                if modifiers.is_none() && single || modifiers.shift_only() =>
+            {
+                next.primary = cursor(if back { space.start + 1 } else { space.end - 1 });
+                if single && !modifiers.shift {
+                    next.secondary = next.primary;
+                }
+            }
+            (Key::Backspace | Key::Delete, Some(space)) if modifiers.is_none() && single => {
+                next = egui::text::CCursorRange::two(cursor(space.start), cursor(space.end));
+            }
+            _ => {}
+        }
+    }
+    if next != range {
+        state.cursor.set_char_range(Some(next));
+        state.store(ui.ctx(), id);
     }
 }
 

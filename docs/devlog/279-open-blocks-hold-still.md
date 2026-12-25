@@ -52,6 +52,6 @@ Flaws found by using the app, in three groups.
 
 ## Limits
 
-- A paragraph with line breaks in its source still grows when opened, by the rows the breaks make.
+- A paragraph with line breaks in its source still grows when opened, by the rows the breaks make. (No longer: devlog 285.)
 - Moving the caret into a link shows its address, and the paragraph grows for as long as it is there.
 - An open table shows its Markdown, addresses included.

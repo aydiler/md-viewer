@@ -2522,3 +2522,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** CI uses the current stable, and the macro crate's trybuild test compares compiler messages with `egui_commonmark_macros/tests/fail/*.stderr` word for word.
 
 **Fix:** copy "ACTUAL OUTPUT" from the CI log into the `.stderr` file (or run the test with `TRYBUILD=overwrite` on the same Rust version), after checking that only the wording changed. An older Rust then fails the test.
+
+### Adding one syntax to a large syntect set stalls for half a second
+
+**Problem:** `SyntaxSet::into_builder` unpacks every definition and `build` links them all anew. two-face has 220.
+**Fix:** a `SyntaxSet` of its own for the addition, and highlight with the set the definition came from: a `SyntaxReference` works only with its own. (devlog 285)
+
+### Showing an editor's text in another way than it is
+
+**Context:** a line break shown as a space, signs that take no room.
+**Fix:** give the layouter a text of the same bytes and characters (one-byte stand-ins, drawn next to nothing wide). Caret, clicks and selection then need no mapping. `galley.text()` is that text, and egui's double and triple clicks go by it. (devlog 285)

@@ -50,6 +50,7 @@ mod print_pdf;
 mod reload_diff;
 mod settings;
 mod side_notes;
+mod soft_breaks;
 mod system_fonts;
 mod system_theme;
 mod text_place;
@@ -25177,6 +25178,103 @@ mod tests {
         app_frame(&ctx, &mut app, typed_keys("z"));
         in_place_key(&ctx, &mut app, egui::Key::Escape, false);
         assert_eq!(fs::read_to_string(&document).unwrap(), "- p\n\nz- x\n");
+    }
+
+    /// A paragraph, item or quote wrapped in the file opens with the rows
+    /// the page gave it, is edited as if it had no breaks, and keeps them in
+    /// the file (devlog 285).
+    #[test]
+    fn a_block_wrapped_in_the_file_opens_as_tall_as_it_was() {
+        use egui::Key;
+        let wrapped = "one two\nthree four\nfive six.";
+        let item = wrapped.replace('\n', "\n  ");
+        let quote = wrapped.replace('\n', "\n> ");
+        let text = format!("{wrapped}\n\n- {item}\n- b\n\n> {quote}\n\nEnd.\n");
+        for (nth, start) in [(0, 0), (1, 2), (2, 2)] {
+            let name = format!("in-place-wrapped-{nth}");
+            let (document, ctx, mut app) = in_place_app(&name, &text);
+            let end = text.find("End").unwrap();
+            let top = |app: &MarkdownApp| {
+                let tab = &app.tabs[0];
+                tab.cache.measured_block_top(tab.id, end).unwrap()
+            };
+            let before = top(&app);
+            let word = |what: &str| text.match_indices(what).nth(nth).unwrap().0;
+            let at = page_spot(&app, word("three"));
+            in_place_click(&ctx, &mut app, at);
+            assert!(app.tabs[0].edits_block(), "{nth}");
+            assert!(
+                (top(&app) - before).abs() < 1.0,
+                "{nth}: {before} {}",
+                top(&app)
+            );
+            let block = app.tabs[0].in_place.block.as_ref().unwrap();
+            let row = if nth == 1 { 60.0 } else { 40.0 };
+            assert!(block.text_height() < row, "{nth}: {}", block.text_height());
+
+            // Left and Right cross the break in one step each, and Backspace
+            // takes it away.
+            let id = block.id();
+            let caret = |ctx: &egui::Context, app: &MarkdownApp| {
+                let state = egui::TextEdit::load_state(ctx, id).unwrap();
+                let range = state.cursor.char_range().unwrap();
+                assert!(range.is_empty());
+                let from = word("one") - start * usize::from(nth > 0);
+                let chars: String = app.tabs[0].content[from..]
+                    .chars()
+                    .take(range.primary.index.into())
+                    .collect();
+                chars.chars().rev().take(3).collect::<String>()
+            };
+            in_place_key(&ctx, &mut app, Key::Home, false);
+            for _ in 0..start + "one two".len() {
+                in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            }
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            app_frame(&ctx, &mut app, typed_keys("X"));
+            assert_eq!(caret(&ctx, &app).chars().next(), Some('X'), "{nth}");
+            in_place_key(&ctx, &mut app, Key::Backspace, false);
+            in_place_key(&ctx, &mut app, Key::ArrowLeft, false);
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            in_place_key(&ctx, &mut app, Key::Backspace, false);
+            app_frame(&ctx, &mut app, vec![]);
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::Escape, false);
+            let mut wanted = text.clone();
+            let from = word("one") + "one two".len();
+            wanted.replace_range(from..word("three"), "");
+            assert_eq!(fs::read_to_string(&document).unwrap(), wanted, "{nth}");
+        }
+    }
+
+    /// Enter in such a paragraph shows, though the page has a space there.
+    #[test]
+    fn a_break_typed_in_an_open_paragraph_shows() {
+        let text = "one two\nthree four\n\nEnd.\n";
+        let (document, ctx, mut app) = in_place_app("in-place-typed-break", text);
+        let at = page_spot(&app, 0);
+        in_place_click(&ctx, &mut app, at);
+        let height = |app: &MarkdownApp| app.tabs[0].in_place.block.as_ref().unwrap().text_height();
+        let before = height(&app);
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        app_frame(&ctx, &mut app, typed_keys("X"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(height(&app) > 1.8 * before, "{before} {}", height(&app));
+        // Another word at the end of a line of the file, key by key.
+        in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+        in_place_key(&ctx, &mut app, egui::Key::Home, false);
+        for _ in 0.."one two".len() {
+            in_place_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        }
+        for key in [" ", "Y", "Z"] {
+            app_frame(&ctx, &mut app, typed_keys(key));
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let wanted = "one two YZ\nthree four\nX\n\nEnd.\n";
+        assert_eq!(fs::read_to_string(&document).unwrap(), wanted);
     }
 
     #[test]
