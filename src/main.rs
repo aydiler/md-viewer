@@ -25409,6 +25409,10 @@ mod tests {
         for (from, by) in [(text_edge, -5.0), (sidebar_edge, 5.0)] {
             let widths = (app.text_column.unwrap().x.span(), app.explorer_width);
             let at = egui::pos2(from, 400.0);
+            // Scrolled there, not jumped: nothing holds the text yet.
+            app.tabs[0].pending_scroll_offset = Some(app.tabs[0].scroll_offset - 700.0);
+            settle(&mut app);
+            assert!(app.tabs[0].reload_anchor.is_none());
             app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
             app_frame(&ctx, &mut app, page_button(at, true, false));
             let (mut source, mut top) = first_row(&app);
