@@ -159,7 +159,7 @@ The find bar also has on-screen `↑` and `↓` buttons next to the match count 
 | Ctrl+D | Toggle dark/light mode |
 | Ctrl+Shift+E | Toggle file explorer |
 | Ctrl+Shift+O | Toggle outline sidebar |
-| Ctrl+Shift+W | Page width: Normal, Wide, Full (or drag the text's edge, on a side without a sidebar) |
+| Ctrl+Shift+W | Page width: Normal, Wide, Full (or drag the line beside the text; a double-click on it: Normal) |
 | F9 | Reading mode: only the page (F9 or Esc to leave) |
 | Ctrl+, | Settings |
 | Ctrl++ / Ctrl+= | Zoom in |

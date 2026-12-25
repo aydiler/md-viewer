@@ -103,13 +103,17 @@ const EXPLORER_DEFAULT_WIDTH: f32 = 208.0;
 const OUTLINE_DEFAULT_WIDTH: f32 = 208.0; // 200 + 8 margins
 const PANEL_SEPARATORS: f32 = 16.0;
 const OPTIMAL_WINDOW_HEIGHT: f32 = 750.0;
-const SIDEBAR_MIN_WIDTH: f32 = 70.0;
+/// Room for a sidebar's title and buttons in one row, and for names that can
+/// still be told apart. Dragged to less than half of it, a sidebar closes.
+const SIDEBAR_MIN_WIDTH: f32 = 160.0;
 /// A narrower window draws one sidebar at a time: two leave the text
 /// too little room (devlogs 243, 258).
 const BOTH_SIDEBARS_MIN_WIDTH: f32 = 900.0;
 /// A narrower window draws a sidebar only once the reader opens it there.
 const SIDEBAR_WINDOW_MIN_WIDTH: f32 = 600.0;
-const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 3.0;
+const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 5.0;
+/// The same for a table's columns, whose cells are near.
+const COLUMN_RESIZE_GRAB_RADIUS: f32 = 3.0;
 const EXPLORER_RIGHT_RESIZE_GUTTER: i8 = 12;
 const CONTENT_RIGHT_RESIZE_GUTTER: i8 = 10;
 
@@ -363,6 +367,40 @@ fn editor_column(pane: f32, page: PageWidth) -> (f32, f32) {
     let column = page.column().map_or(f32::INFINITY, |width| width as f32);
     let width = room.min(column);
     (((pane - width) * 0.5).clamp(0.0, room - width), width)
+}
+
+/// The room left and right of the text and its scroll bar in a document area
+/// `area` points wide, of which notes beside the text take `notes`.
+fn page_margins(area: f32, page: PageWidth, notes: f32) -> (i8, i8) {
+    // The scrollbar needs less than the text's margin. The same at both
+    // sides puts the text in the middle, where its margin is kept anyway.
+    let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
+    if page
+        .column()
+        .is_some_and(|column| column as f32 + margins + notes <= area)
+    {
+        return (CONTENT_SIDE_MARGIN / 2, CONTENT_SIDE_MARGIN / 2);
+    }
+    // Little by little, or the text jumps while a sidebar is dragged.
+    let share = ((area - 640.0) / 120.0).clamp(0.0, 1.0);
+    let between =
+        |narrow: i8, wide: i8| egui::lerp(f32::from(narrow)..=f32::from(wide), share).round() as i8;
+    (
+        between(CONTENT_LEFT_MARGIN, CONTENT_SIDE_MARGIN),
+        between(CONTENT_RIGHT_RESIZE_GUTTER, CONTENT_SIDE_MARGIN / 2),
+    )
+}
+
+/// The widths before a sidebar was dragged.
+#[derive(Clone, Copy, Debug)]
+struct BeforeResize {
+    /// The document area's.
+    area: f32,
+    /// The text's in it.
+    text: f32,
+    page_width: PageWidth,
+    explorer_width: f32,
+    outline_width: f32,
 }
 
 /// How far a picture or table may reach past a text `column` wide in the
@@ -1372,6 +1410,8 @@ struct SidebarSizing {
     /// The user resizes the panel this frame: drags its divider, lets go of
     /// it, or resizes it through an assistive technology.
     resizing: bool,
+    /// The divider is dragged, with the pointer here.
+    held_at: Option<f32>,
 }
 
 impl SidebarSizing {
@@ -1381,8 +1421,9 @@ impl SidebarSizing {
         // egui's id for a panel's divider (`resize_widget_id` in its
         // `panel.rs`); `paint_sidebar_resize_affordance` reads it too.
         let resize_id = panel_id.with("__resize");
-        let dragging = ctx
-            .read_response(resize_id)
+        let divider = ctx.read_response(resize_id);
+        let dragging = divider
+            .as_ref()
             .is_some_and(|response| response.dragged() || response.drag_stopped());
         let assistive = ctx.input(|input| {
             use egui::accesskit::Action;
@@ -1406,7 +1447,27 @@ impl SidebarSizing {
             width: chosen.min(cap),
             cap,
             resizing,
+            held_at: divider
+                .filter(egui::Response::dragged)
+                .and_then(|response| response.interact_pointer_pos())
+                .map(|pointer| pointer.x),
         }
+    }
+
+    /// Dragged so narrow that the reader wants it gone: less than half its
+    /// minimum from the window's edge at `edge`.
+    fn closes(self, edge: f32) -> bool {
+        self.held_at
+            .is_some_and(|x| (x - edge).abs() < SIDEBAR_MIN_WIDTH / 2.0)
+    }
+
+    /// The room for the contents of the panel whose `ui` this is. What is
+    /// wider than the panel is cut off: egui would leave its width empty
+    /// beside the panel, a bar in the window's own colour (devlog 280).
+    fn inside(ui: &mut egui::Ui) -> egui::Ui {
+        let room = ui.max_rect();
+        ui.expand_to_include_rect(room);
+        ui.new_child(egui::UiBuilder::new().max_rect(room))
     }
 
     /// `panel` with this frame's width and drag range.
@@ -4579,10 +4640,14 @@ impl Tab {
     }
 
     /// How much larger than usual the title may be on a text `column` wide:
-    /// so that it stays on one row, and at most by a quarter.
+    /// so that it stays on one row, and at most by a quarter. On a narrow
+    /// text little by little less, or all below it jumps as it is dragged.
     fn title_scale(&self, ui: &egui::Ui, column: f32) -> f32 {
+        const NONE: f32 = 480.0;
+        const ALL: f32 = CONTENT_OPTIMAL_WIDTH - 72.0;
+        let share = ((column - NONE) / (ALL - NONE)).clamp(0.0, 1.0);
         let title = self.outline_headers.iter().find(|header| header.level == 1);
-        let Some(title) = title else {
+        let Some(title) = title.filter(|_| share > 0.0) else {
             return 1.0;
         };
         let size = egui::TextStyle::Body.resolve(ui.style()).size * 2.0;
@@ -4591,7 +4656,7 @@ impl Tab {
         let text = title.title.clone();
         let galley = ui.fonts_mut(|f| f.layout_no_wrap(text, font, egui::Color32::PLACEHOLDER));
         let fits = (column - 4.0) / galley.size().x.max(1.0);
-        (fits.clamp(1.0, 1.25) * 50.0).floor() / 50.0
+        ((1.0 + (fits.clamp(1.0, 1.25) - 1.0) * share) * 50.0).floor() / 50.0
     }
 
     /// How much further than the page something wide reaches on both sides,
@@ -8000,6 +8065,9 @@ struct MarkdownApp {
     document_rect: egui::Rect,
     /// The document's text this frame, `None` without one.
     text_column: Option<TextColumn>,
+    /// The widths while no sidebar is resized, and whether one is.
+    before_resize: Option<BeforeResize>,
+    sidebar_resizing: bool,
     /// The sheet's right edge, in a look that has one.
     sheet_right: Option<f32>,
     // File watcher state (inotify for local, poll for GVFS/remote)
@@ -8428,6 +8496,8 @@ impl MarkdownApp {
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
             text_column: None,
+            before_resize: None,
+            sidebar_resizing: false,
             sheet_right: None,
             watcher: None,
             watcher_rx: None,
@@ -10611,6 +10681,75 @@ impl MarkdownApp {
         egui::Id::unique("page edge").with(side)
     }
 
+    /// The text's edge goes with the sidebar that is dragged, its other edge
+    /// stays: the line keeps its distance from the text (devlog 280). `area`
+    /// is the document area's width now, before it is laid out.
+    fn text_follows_sidebar(&mut self, area: f32) {
+        let Some(before) = self.before_resize.filter(|_| self.sidebar_resizing) else {
+            return;
+        };
+        if before.page_width == PageWidth::Full {
+            return;
+        }
+        let text = before.text + area - before.area;
+        let own = PageWidth::Custom(text.round().clamp(NARROWEST_COLUMN, 4000.0) as u16);
+        let notes = self.footnotes.beside;
+        let drawn = |page: PageWidth| {
+            let taken = notes.map_or(0.0, side_notes::Beside::taken);
+            let (left, right) = page_margins(area, page, taken);
+            let pane = area - f32::from(left) - f32::from(right);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(pane, 1.0));
+            notes.map_or_else(
+                || editor_column(pane, page).1,
+                |width| side_notes::Beside::new(rect, page, width).column,
+            )
+        };
+        // The width chosen before, where that comes to the same.
+        let same = (drawn(own) - drawn(before.page_width)).abs() < 1.0;
+        self.page_width = if same { before.page_width } else { own };
+    }
+
+    /// Whether a sidebar's divider was dragged to the window's edge `edge`,
+    /// which closes the sidebar: all widths are as before the drag then.
+    fn sidebar_divider(&mut self, sizing: SidebarSizing, edge: f32) -> bool {
+        self.sidebar_resizing |= sizing.resizing;
+        if !sizing.closes(edge) {
+            return false;
+        }
+        if let Some(before) = self.before_resize {
+            self.page_width = before.page_width;
+            self.explorer_width = before.explorer_width;
+            self.outline_width = before.outline_width;
+        }
+        self.sidebar_resizing = false;
+        true
+    }
+
+    /// A click on a sidebar's divider is no click on the page, which lies
+    /// over half of it. A double-click brings the text's normal width back,
+    /// as on the text's own edges.
+    fn divider_clicks(&mut self, ui: &egui::Ui, area: egui::Rect) {
+        let sidebars = [
+            (self.show_explorer && !self.explorer_covered(), area.left()),
+            (
+                self.outline_shown() && !self.outline_covered(),
+                area.right(),
+            ),
+        ];
+        for (side, (shown, x)) in sidebars.into_iter().enumerate() {
+            if !shown {
+                continue;
+            }
+            let x = egui::Rangef::point(x).expand(SIDEBAR_RESIZE_GRAB_RADIUS);
+            let strip = egui::Rect::from_x_y_ranges(x, area.y_range());
+            let id = egui::Id::unique("divider clicks").with(side);
+            if ui.interact(strip, id, egui::Sense::CLICK).double_clicked() {
+                self.page_width = PageWidth::Normal;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     /// The width that the page's edges in the document area `area` are
     /// dragged to; both move. A double-click brings the normal width back.
     ///
@@ -10775,6 +10914,10 @@ impl MarkdownApp {
             self.outline_width,
             self.current_sidebar_cap(ctx),
         );
+        if self.sidebar_divider(sizing, ctx.content_rect().right()) {
+            self.toggle_outline();
+            return;
+        }
         let lines = self.has_panel_lines();
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -10824,6 +10967,7 @@ impl MarkdownApp {
                     }),
             )
             .show(ui, |ui| {
+                let ui = &mut SidebarSizing::inside(ui);
                 // No headings: the panel holds "Linked from" alone, from the
                 // top (devlog 207).
                 if tab.outline_headers.is_empty() {
@@ -10874,11 +11018,7 @@ impl MarkdownApp {
                         });
                     ui.separator();
                 }
-                // The title and, when headings nest, Expand and Collapse All:
-                // in one row, or below the title and wrapped where a capped
-                // outline is narrower than that. A right panel's overflowing
-                // content shifts its rect into the document, which then
-                // covers it (devlog 148).
+                // The title and, when headings nest, Expand and Collapse All.
                 let has_nested = any_header_has_children(&tab.outline_headers);
                 let title = egui::RichText::new("Outline")
                     .text_style(egui::TextStyle::Button)
@@ -10919,28 +11059,16 @@ impl MarkdownApp {
                         tab.collapsed_headers.clear();
                     }
                 };
-                if ui.available_width() >= 2.0 * icons::BUTTON_SIZE + 56.0 {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(icons::BUTTON_SIZE);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            fold_buttons(ui);
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(6.0);
-                                    ui.add(title);
-                                },
-                            );
+                ui.horizontal(|ui| {
+                    ui.set_min_height(icons::BUTTON_SIZE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        fold_buttons(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.add(title);
                         });
                     });
-                } else {
-                    ui.add(title);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            fold_buttons(ui)
-                        });
-                    });
-                }
+                });
                 ui.add_space(4.0);
                 // Pre-compute the visible header indices (skip those hidden
                 // by collapsed ancestors). This lets us virtualize via
@@ -11624,30 +11752,13 @@ impl MarkdownApp {
         let load_remote_images = remote_images.allows(tab.remote_images_allowed);
 
         // Content area (no inner CentralPanel needed - we're already in one)
-        let roomy = ui.available_width() >= 700.0;
-        // The scrollbar needs less than the text's margin. The same at both
-        // sides puts the text in the middle, where its margin is kept anyway.
-        let preview_notes = self.footnotes.beside.map_or(0.0, side_notes::Beside::taken);
-        let page_width = self.page_width;
-        let centred = page_width.column().is_some_and(|column| {
-            let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
-            column as f32 + margins + preview_notes <= ui.available_width()
-        });
+        let notes = self.footnotes.beside.map_or(0.0, side_notes::Beside::taken);
+        let (left, right) = page_margins(ui.available_width(), self.page_width, notes);
         // Left margin for breathing room, right margin prevents scrollbar/resize-handle overlap jitter
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: if roomy && centred {
-                    CONTENT_SIDE_MARGIN / 2
-                } else if roomy {
-                    CONTENT_SIDE_MARGIN
-                } else {
-                    CONTENT_LEFT_MARGIN
-                },
-                right: if roomy {
-                    CONTENT_SIDE_MARGIN / 2
-                } else {
-                    CONTENT_RIGHT_RESIZE_GUTTER
-                },
+                left,
+                right,
                 ..Default::default()
             })
             .show(ui, |ui| {
@@ -11750,7 +11861,7 @@ impl MarkdownApp {
                     // The notes make way for it.
                     Some(beside) => [0.0, beside.past_text()],
                 };
-                let title_scale = if open && column >= CONTENT_OPTIMAL_WIDTH - 72.0 {
+                let title_scale = if open {
                     tab.title_scale(ui, column)
                 } else {
                     1.0
@@ -12226,6 +12337,10 @@ impl MarkdownApp {
             self.explorer_width,
             self.current_sidebar_cap(ctx),
         );
+        if self.sidebar_divider(sizing, ctx.content_rect().left()) {
+            self.toggle_explorer();
+            return action;
+        }
         let panel = sizing
             .size(
                 egui::Panel::left("file_explorer")
@@ -12243,6 +12358,7 @@ impl MarkdownApp {
                     }),
             )
             .show(ui, |ui| {
+                let ui = &mut SidebarSizing::inside(ui);
                 // The folder's name and the buttons - OUTSIDE ScrollArea
                 let Some(root) = self.file_explorer.root.clone() else {
                     self.render_empty_explorer(ui);
@@ -12256,34 +12372,17 @@ impl MarkdownApp {
                     .text_style(egui::TextStyle::Button)
                     .strong();
                 let title = egui::Label::new(title).truncate().selectable(false);
-                // An Explorer too narrow for both puts the buttons below the
-                // name, wrapped (devlog 148).
-                if ui.available_width() >= 4.0 * icons::BUTTON_SIZE + 48.0 {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.explorer_buttons(ui);
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(6.0);
-                                    ui.add(title);
-                                },
-                            );
+                // `SIDEBAR_MIN_WIDTH` leaves room for both.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.explorer_buttons(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.add(title);
                         });
                     });
-                } else {
-                    ui.add(title);
-                    // The same order as in one row.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), icons::BUTTON_SIZE),
-                        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            self.explorer_buttons(ui);
-                        },
-                    );
-                }
+                });
                 ui.add_space(4.0);
 
                 // Take the tree so its rows can be borrowed while `self`
@@ -15912,6 +16011,9 @@ impl eframe::App for MarkdownApp {
 
         // Outline sidebar (right) - at top level for proper layout
         self.render_outline(ui);
+        let gaps = f32::from(SHEET_GAP) * if self.has_sheet() { 2.0 } else { 0.0 };
+        let area_width = ui.available_width() - gaps;
+        self.text_follows_sidebar(area_width);
         self.make_room_for_footnotes(ui.available_width());
 
         // Main content area
@@ -15939,6 +16041,7 @@ impl eframe::App for MarkdownApp {
             let under = ui.painter().add(egui::Shape::Noop);
             let area = ui.available_rect_before_wrap();
             self.drag_page_edges(ui.ctx(), area);
+            ui.style_mut().interaction.resize_grab_radius_side = COLUMN_RESIZE_GRAB_RADIUS;
             let paper = egui::UiStackInfo::new(egui::UiKind::Frame)
                 .with_frame(egui::Frame::NONE.fill(visuals.panel_fill));
             // Off the sheet's outline.
@@ -15968,6 +16071,16 @@ impl eframe::App for MarkdownApp {
             self.page_edges(ui, area, sheet);
             page.response
         });
+        self.divider_clicks(ui, central.response.rect);
+        if !std::mem::take(&mut self.sidebar_resizing) {
+            self.before_resize = self.text_column.map(|text| BeforeResize {
+                area: area_width,
+                text: text.x.span(),
+                page_width: self.page_width,
+                explorer_width: self.explorer_width,
+                outline_width: self.outline_width,
+            });
+        }
         let page_rect = if sheet {
             central.inner.rect
         } else {
@@ -21426,6 +21539,7 @@ mod tests {
             width: 290.0,
             cap: 290.0,
             resizing,
+            held_at: None,
         };
         // Drawn at the cap, or squeezed by a tiny window: not a choice.
         assert_eq!(capped(false).chosen_after(404.0, 290.0), 404.0);
@@ -25479,6 +25593,121 @@ mod tests {
         assert_eq!(lines(&mut app, edge - 8.0), 1, "the text's");
         app.show_explorer = false;
         assert_eq!(lines(&mut app, 20.0), 1, "the text's, on both sides");
+    }
+
+    /// A sidebar's line and the text's edge beside it move together, the
+    /// text's other edge stays, and the page starts where the sidebar ends
+    /// (devlog 280).
+    #[test]
+    fn the_text_goes_with_a_sidebars_line() {
+        let text = format!(
+            "# One\n\n{}\n\n## Two\n\n### Three\n",
+            "Some words. ".repeat(80)
+        );
+        let (_, ctx, mut app) = in_place_app("line-and-text", &text);
+        app.framed_page = false;
+        app.show_explorer = true;
+        app.show_outline = true;
+        app.explorer_width = 180.0;
+        app.outline_width = 200.0;
+        let drag = |app: &mut MarkdownApp,
+                    from: f32,
+                    to: &[f32],
+                    seen: &mut dyn FnMut(&MarkdownApp, f32)| {
+            let at = |x| egui::pos2(x, 400.0);
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+            app_frame(&ctx, app, vec![egui::Event::PointerMoved(at(from))]);
+            app_frame(&ctx, app, page_button(at(from), true, false));
+            for &x in to {
+                app_frame(&ctx, app, vec![egui::Event::PointerMoved(at(x))]);
+                // It takes a few points to be a drag.
+                if (x - from).abs() > 8.0 {
+                    seen(app, x);
+                }
+            }
+            app_frame(
+                &ctx,
+                app,
+                page_button(at(*to.last().unwrap()), false, false),
+            );
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        let edges = |app: &MarkdownApp| {
+            let (text, page) = (app.text_column.unwrap().x, app.document_rect);
+            [
+                text.min - page.left(),
+                page.right() - text.max,
+                text.min,
+                text.max,
+            ]
+        };
+        for _ in 0..30 {
+            app_frame(&ctx, &mut app, Vec::new());
+        }
+        let before = edges(&app);
+        // In, out as far as it goes, and back.
+        let path: Vec<f32> = (180..=260)
+            .chain((165..260).rev())
+            .chain(165..=180)
+            .map(|x| x as f32)
+            .collect();
+        drag(&mut app, 180.0, &path, &mut |app, x| {
+            assert_eq!(app.document_rect.left(), x, "no gap");
+            let now = edges(app);
+            for side in [0, 1, 3] {
+                assert!(
+                    (now[side] - before[side]).abs() <= 1.0,
+                    "{x}: {now:?} {before:?}"
+                );
+            }
+        });
+        assert_eq!(app.page_width, PageWidth::Normal, "as it was");
+        // The outline's.
+        let path: Vec<f32> = (900..1000).rev().map(|x| x as f32).collect();
+        let path: Vec<f32> = path.into_iter().filter(|x| *x >= 940.0).collect();
+        drag(&mut app, 1000.0, &path, &mut |app, x| {
+            assert_eq!(app.document_rect.right(), x, "no gap");
+            let now = edges(app);
+            for side in [0, 1, 2] {
+                assert!(
+                    (now[side] - before[side]).abs() <= 1.0,
+                    "{x}: {now:?} {before:?}"
+                );
+            }
+        });
+        assert_eq!(app.page_width, PageWidth::Custom(612));
+
+        // No narrower than its contents, and a good deal further it closes,
+        // with the widths from before.
+        drag(&mut app, 180.0, &[170.0, 120.0, 100.0], &mut |app, x| {
+            assert_eq!(app.document_rect.left(), x.max(SIDEBAR_MIN_WIDTH));
+        });
+        assert_eq!(app.explorer_width, SIDEBAR_MIN_WIDTH);
+        drag(&mut app, 160.0, &[150.0, 60.0, 40.0], &mut |_, _| {});
+        assert!(!app.show_explorer && app.show_outline);
+        assert_eq!(app.explorer_width, SIDEBAR_MIN_WIDTH);
+        assert_eq!(app.page_width, PageWidth::Custom(632));
+        drag(&mut app, 940.0, &[950.0, 1190.0], &mut |_, _| {});
+        assert!(!app.show_outline);
+
+        // A double-click brings the normal width back.
+        app.show_explorer = true;
+        for _ in 0..30 {
+            app_frame(&ctx, &mut app, Vec::new());
+        }
+        let at = egui::pos2(160.0, 400.0);
+        app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false, true, false] {
+            app_frame(&ctx, &mut app, page_button(at, pressed, false));
+        }
+        app_frame(&ctx, &mut app, Vec::new());
+        assert!(app.tabs[0].is_editing() && !app.tabs[0].edits_block());
+        assert_eq!(app.page_width, PageWidth::Normal);
+        assert_eq!(app.explorer_width, SIDEBAR_MIN_WIDTH);
     }
 
     #[test]
