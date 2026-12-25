@@ -1287,6 +1287,9 @@ impl Tab {
         let before = block.draft.len();
         let assisted = self.edit_assist.before(ui, block.id, &mut block.draft);
         let code_shape = ui.painter().add(egui::Shape::Noop);
+        let code_fill = cache
+            .code_background(&code.theme)
+            .unwrap_or(ui.visuals().extreme_bg_color);
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
             editor_text.layout_block(ui, text.as_str(), gap.width(), code, cache)
         };
@@ -1302,7 +1305,7 @@ impl Tab {
                 scroll.dormant_handle_opacity = 0.6;
                 scroll.dormant_background_opacity = 0.2;
             }
-            egui::ScrollArea::horizontal()
+            let rows = egui::ScrollArea::horizontal()
                 .id_salt("rows")
                 // The bar lies at the block's foot, not on the last row.
                 .auto_shrink([false, false])
@@ -1310,8 +1313,17 @@ impl Tab {
                     scroll_bar: true,
                     drag: egui::scroll_area::DragScroll::Never,
                     mouse_wheel: true,
-                })
-                .show(ui, |ui| edit.show(ui))
+                });
+            // What the rows fade into at the edge: the code's ground, painted
+            // below once its shape is known, or the page.
+            let mut builder = egui::UiBuilder::new();
+            if code_block {
+                builder = builder.ui_stack_info(
+                    egui::UiStackInfo::new(egui::UiKind::Frame)
+                        .with_frame(egui::Frame::NONE.fill(code_fill)),
+                );
+            }
+            ui.scope_builder(builder, |ui| rows.show(ui, |ui| edit.show(ui)).inner)
                 .inner
         } else {
             edit.show(ui)
@@ -1326,9 +1338,7 @@ impl Tab {
             egui::vec2(gap.width(), editor.galley.size().y),
         );
         let ground = if editor_text.block_is_code() {
-            let fill = cache.code_background(&code.theme);
-            let fill = fill.unwrap_or(ui.visuals().extreme_bg_color);
-            egui::Shape::rect_filled(gap.expand2(egui::vec2(8.0, 4.0)), 5.0, fill)
+            egui::Shape::rect_filled(gap.expand2(egui::vec2(8.0, 4.0)), 5.0, code_fill)
         } else {
             editor_text.code_backgrounds(ui, text)
         };
