@@ -6344,8 +6344,14 @@ impl CommonMarkViewerInternal {
         let column_margin = ((ui.available_width() - max_width) / 2.0)
             .min(ui.available_width() - self.scrollbar_gutter - max_width)
             .max(0.0);
+        // On whole pixels: each label is rounded to them by itself, so on
+        // parts of one the letters shift against each other while the pane is
+        // resized (md-viewer devlog 277).
+        let pixels = ui.pixels_per_point();
+        let column_left = ((ui.cursor().left() + column_margin) * pixels).floor() / pixels;
+        let column_left = column_left.max(ui.cursor().left());
         let column_rect = egui::Rect::from_min_size(
-            egui::pos2(ui.cursor().left() + column_margin, ui.cursor().top()),
+            egui::pos2(column_left, ui.cursor().top()),
             egui::vec2(max_width, 0.0),
         );
         self.column_right = column_rect.right();
@@ -8227,13 +8233,17 @@ impl CommonMarkViewerInternal {
         let end = out.state.unclamped_offset().y;
         let begin = requested_offset.or(stored_offset).unwrap_or(0.0);
         let sc = scroll_cache(cache, &source_id);
+        // Only a move takes the view into a place laid out in this pass, also
+        // one to the offset it has already: this pass has nothing to show
+        // there (md-viewer devlog 277).
+        let to_enter = sc.place.as_ref().is_some_and(|place| !place.entered);
         if let Some(state) = sc.anchor.as_mut().filter(|state| state.active()) {
             if (end - begin.clamp(0.0, real_max_scroll)).abs() > 0.5 {
                 state.status = ScrollAnchorStatus::Released;
             } else if let Some(target) = anchor_target {
                 state.status = ScrollAnchorStatus::Placed;
                 let target = target.clamp(0.0, real_max_scroll);
-                if (target - end).abs() > 0.5 {
+                if (target - end).abs() > 0.5 || to_enter {
                     state.pending_move = Some(target);
                     state.moves_in_a_row += 1;
                     if state.moves_in_a_row <= MAX_ANCHOR_DISCARDS {

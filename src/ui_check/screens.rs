@@ -316,6 +316,8 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         }
         // Notes beside the text pin one edge.
         b.app.side_notes = false;
+        // With the explorer open its own edge is the one to drag there.
+        b.app.show_explorer = false;
         b.settle();
         let text = b.app.text_column.unwrap().x;
         let page = b.app.document_rect;

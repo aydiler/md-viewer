@@ -184,7 +184,7 @@ impl MarkdownApp {
         let own = matches!(self.page_width, PageWidth::Custom(_))
             .then(|| (self.page_width, self.page_width.label(), ""));
         choice(ui, &mut self.page_width, widths.into_iter().chain(own));
-        ui.weak("Or drag the left or right edge of the page.");
+        ui.weak("Or drag the edge of the text, on a side without a sidebar.");
         switch(
             ui,
             &mut self.side_notes,

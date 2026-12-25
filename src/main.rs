@@ -482,11 +482,11 @@ fn paint_sidebar_resize_affordance(
     boundary_x: f32,
     y_range: egui::Rangef,
     panel_id: egui::Id,
-) -> bool {
+) {
     // egui reads this same response at the top of `SidePanel::show`, so one
     // frame of latency is already inherent to hover feedback there.
     let Some(held) = ctx.read_response(panel_id.with("__resize")) else {
-        return false;
+        return;
     };
     let painter = ctx
         .layer_painter(egui::LayerId::new(
@@ -497,7 +497,7 @@ fn paint_sidebar_resize_affordance(
             ctx.content_rect().x_range(),
             y_range,
         ));
-    page_line::paint_sidebar(&painter, boundary_x, y_range, &held)
+    page_line::paint_sidebar(&painter, boundary_x, y_range, &held);
 }
 
 /// Height of one Explorer row: the tallest thing a row holds (a folder
@@ -4196,7 +4196,7 @@ struct Tab {
     /// so an anchor still landing when either changes goes on under the new
     /// layout (`keep_preview_anchor`, devlog 231).
     preview_geometry: Option<(f32, f32)>,
-    preview_column: Option<f32>,
+    preview_column: Option<(f32, f32)>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
@@ -4546,11 +4546,12 @@ impl Tab {
         changed
     }
 
-    /// Preview mode, before the preview's pass: the text is `width` wide. The
-    /// row at the top of the pane stays there when that changes.
-    fn keep_column(&mut self, width: f32) {
-        let last = self.preview_column.replace(width);
-        if last.is_none_or(|last| last == width) {
+    /// Before the preview's pass: the text is `width` wide in a pane `pane`
+    /// wide. The row at the top of the pane stays there when one of them
+    /// changes: for a new pane, too, all is laid out again.
+    fn keep_column(&mut self, width: f32, pane: f32) {
+        let last = self.preview_column.replace((width, pane));
+        if last.is_none_or(|last| last == (width, pane)) {
             return;
         }
         if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
@@ -7920,8 +7921,6 @@ struct MarkdownApp {
     reading: bool,
     /// Until when the note on how to leave it shows.
     reading_note_until: f64,
-    /// A sidebar's line shows in this frame, so the text's does not.
-    sidebar_line: bool,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
     highlight_color: Option<egui::Color32>,
@@ -8377,7 +8376,6 @@ impl MarkdownApp {
             page_width,
             reading: false,
             reading_note_until: 0.0,
-            sidebar_line: false,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
             // starts at None), so this just avoids a spurious second rebuild
@@ -10588,20 +10586,85 @@ impl MarkdownApp {
         self.framed_page && !self.look.has_sheet()
     }
 
-    /// The page's edges in the document area `area`: dragged, they set how
-    /// wide the text is, and both move. A double-click brings the normal
-    /// width back.
-    fn page_edges(&mut self, ui: &mut egui::Ui, area: egui::Rect, sheet: bool) {
+    /// The sides of the document area `area` where the text's width can be
+    /// dragged: a side with a sidebar has that one's edge, and one of a kind
+    /// is enough (devlog 277).
+    fn page_edge_sides(&self, ctx: &egui::Context, area: egui::Rect) -> [Option<&'static str>; 2] {
+        let window = ctx.content_rect();
+        let free = |room: f32| room < SIDEBAR_MIN_WIDTH / 2.0;
+        let none = self.reading
+            || self
+                .text_column
+                .is_none_or(|text| text.room < NARROWEST_COLUMN + 2.0 * LEAST_PAGE_GAP);
+        let pinned = self.text_column.is_some_and(|text| text.pinned);
+        [
+            (!none && free(area.left() - window.left())).then_some("left"),
+            (!none && !pinned && free(window.right() - area.right())).then_some("right"),
+        ]
+    }
+
+    fn page_edge_id(side: &str) -> egui::Id {
+        egui::Id::unique("page edge").with(side)
+    }
+
+    /// The width that the page's edges in the document area `area` are
+    /// dragged to; both move. A double-click brings the normal width back.
+    ///
+    /// Before the page is laid out: a width that changes after that is new
+    /// again in the frame's second pass, which then cannot put the text back
+    /// to where it was on screen.
+    fn drag_page_edges(&mut self, ctx: &egui::Context, area: egui::Rect) {
         const STEP: f32 = 16.0;
-        let sidebar_line = std::mem::take(&mut self.sidebar_line);
+        let Some(text) = self.text_column.filter(|_| ctx.current_pass_index() == 0) else {
+            return;
+        };
+        let page = text.page(area.x_range());
+        for side in self.page_edge_sides(ctx, area).into_iter().flatten() {
+            let id = Self::page_edge_id(side);
+            let Some(edge) = ctx.read_response(id) else {
+                continue;
+            };
+            if edge.double_clicked() {
+                self.page_width = PageWidth::Normal;
+            } else if edge.dragged() {
+                if let Some(pointer) = edge.interact_pointer_pos() {
+                    // It is held where it was taken, or the text jumps.
+                    let taken = id.with("taken");
+                    if edge.drag_started() {
+                        let from = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                        let page_edge = if side == "left" { page.min } else { page.max };
+                        ctx.data_mut(|d| d.insert_temp(taken, page_edge - from.x));
+                    }
+                    let to_page: f32 = ctx.data(|d| d.get_temp(taken)).unwrap_or(0.0);
+                    self.page_width = text.dragged(pointer.x + to_page);
+                }
+            } else if edge.has_focus() {
+                // The arrows move it instead of the focus.
+                let filter = egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                };
+                ctx.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+                let wider = ctx.input(|i| {
+                    i.num_presses(egui::Key::ArrowLeft) as f32
+                        - i.num_presses(egui::Key::ArrowRight) as f32
+                });
+                if wider != 0.0 {
+                    let margin = f32::from(CONTENT_SIDE_MARGIN);
+                    self.page_width = text.dragged(text.x.min - margin - wider * STEP);
+                }
+            }
+        }
+    }
+
+    /// The handles at the page's edges in the document area `area`, and the
+    /// line that shows them.
+    fn page_edges(&mut self, ui: &mut egui::Ui, area: egui::Rect, sheet: bool) {
         let Some(text) = self.text_column else {
             return;
         };
-        if self.reading || text.room < NARROWEST_COLUMN + 2.0 * LEAST_PAGE_GAP {
-            return;
-        }
+        let sides = self.page_edge_sides(ui.ctx(), area);
         let page = text.page(area.x_range());
-        let id = egui::Id::unique("page edge");
         // Beside a table or picture that is wider than the page, the lines
         // stand beside that.
         let past = ui
@@ -10615,19 +10678,20 @@ impl MarkdownApp {
             ..text
         };
         let edges = page_line::edges(around.page(area.x_range()), area.x_range(), sheet);
-        for (page_line::Edge { x, grab }, side) in edges.into_iter().zip(["left", "right"]) {
-            if side == "right" && text.pinned {
+        // One stop for the keyboard is enough.
+        let mut stop = true;
+        for (page_line::Edge { x, grab }, side) in edges.into_iter().zip(sides) {
+            let Some(side) = side else {
                 continue;
-            }
+            };
             let handle = egui::Rect::from_x_y_ranges(grab, area.y_range());
-            // One stop for the keyboard is enough.
-            let sense = if side == "left" {
+            let sense = if stop {
                 egui::Sense::click_and_drag()
             } else {
                 egui::Sense::CLICK | egui::Sense::DRAG
             };
-            let edge = ui.interact(handle, id.with(side), sense);
-            if side == "left" {
+            let edge = ui.interact(handle, Self::page_edge_id(side), sense);
+            if std::mem::take(&mut stop) {
                 edge.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Page width")
                 });
@@ -10639,49 +10703,11 @@ impl MarkdownApp {
                 &edge,
                 Some(self.page_width.label()),
             );
-            let mut wanted = self.page_width;
-            if edge.double_clicked() {
-                wanted = PageWidth::Normal;
-            } else if edge.dragged() {
-                if let Some(pointer) = edge.interact_pointer_pos() {
-                    // It is held where it was taken, or the text jumps.
-                    let taken = id.with("taken");
-                    if edge.drag_started() {
-                        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
-                        let page_edge = if side == "left" { page.min } else { page.max };
-                        ui.data_mut(|d| d.insert_temp(taken, page_edge - from.x));
-                    }
-                    let to_page: f32 = ui.data(|d| d.get_temp(taken)).unwrap_or(0.0);
-                    wanted = text.dragged(pointer.x + to_page);
-                }
-            } else if edge.has_focus() {
-                // The arrows move it instead of the focus.
-                let filter = egui::EventFilter {
-                    horizontal_arrows: true,
-                    ..Default::default()
-                };
-                ui.memory_mut(|m| m.set_focus_lock_filter(edge.id, filter));
-                let steps = ui.input(|i| {
-                    i.num_presses(egui::Key::ArrowLeft) as f32
-                        - i.num_presses(egui::Key::ArrowRight) as f32
-                });
-                if steps != 0.0 {
-                    let margin = f32::from(CONTENT_SIDE_MARGIN);
-                    wanted = text.dragged(text.x.min - margin - steps * STEP);
-                }
-            }
-            if wanted != self.page_width {
-                self.page_width = wanted;
-                ui.ctx().request_repaint();
-            }
             if edge.hovered() || edge.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             let page_edge = if side == "left" { page.min } else { page.max };
-            // One line at a time.
-            if !sidebar_line {
-                page_line::paint(ui, x, page_edge, &edge, area);
-            }
+            page_line::paint(ui, x, page_edge, &edge, area);
         }
     }
 
@@ -11148,7 +11174,7 @@ impl MarkdownApp {
             });
         self.outline_width = sizing.chosen_after(self.outline_width, panel.response.rect.width());
         // Right panel: the draggable edge is its left border.
-        self.sidebar_line |= paint_sidebar_resize_affordance(
+        paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.left(),
             panel.response.rect.y_range(),
@@ -11649,7 +11675,10 @@ impl MarkdownApp {
                     .map(|width| side_notes::Beside::new(content_rect, self.page_width, width));
                 self.text_column = Some({
                     let (side, width) = editor_column(content_rect.width(), self.page_width);
-                    let left = content_rect.left() + side;
+                    // As the renderer: on a whole pixel.
+                    let pixels = ui.pixels_per_point();
+                    let left = ((content_rect.left() + side) * pixels).floor() / pixels;
+                    let left = left.max(content_rect.left());
                     let room = editor_column(content_rect.width(), PageWidth::Full).1;
                     let centred = TextColumn {
                         x: egui::Rangef::new(left, left + width),
@@ -11723,7 +11752,7 @@ impl MarkdownApp {
                     1.0
                 };
                 tab.keep_side_room(side_room, wide);
-                tab.keep_column(column);
+                tab.keep_column(column, content_rect.width());
                 let code_theme = if ui.visuals().dark_mode {
                     &code_theme_dark
                 } else {
@@ -12315,7 +12344,7 @@ impl MarkdownApp {
             });
         self.explorer_width = sizing.chosen_after(self.explorer_width, panel.response.rect.width());
         // Left panel: the draggable edge is its right border.
-        self.sidebar_line |= paint_sidebar_resize_affordance(
+        paint_sidebar_resize_affordance(
             ctx,
             panel.response.rect.right(),
             panel.response.rect.y_range(),
@@ -15904,6 +15933,7 @@ impl eframe::App for MarkdownApp {
             // only once that is laid out; what is on it asks for its colour.
             let under = ui.painter().add(egui::Shape::Noop);
             let area = ui.available_rect_before_wrap();
+            self.drag_page_edges(ui.ctx(), area);
             let paper = egui::UiStackInfo::new(egui::UiKind::Frame)
                 .with_frame(egui::Frame::NONE.fill(visuals.panel_fill));
             // Off the sheet's outline.
@@ -25260,10 +25290,10 @@ mod tests {
         assert_eq!(own.next(), PageWidth::Normal);
     }
 
-    /// The sidebar's line and the text's look alike, so only one shows
-    /// (devlog 271).
+    /// Each side has one line to drag by: the sidebar's where there is one,
+    /// else the text's (devlog 277).
     #[test]
-    fn one_line_at_a_time_to_drag_by() {
+    fn one_line_on_each_side_to_drag_by() {
         let (_, ctx, mut app) = in_place_app("one-line", "Text\n");
         app.show_explorer = true;
         app.framed_page = false;
@@ -25296,8 +25326,12 @@ mod tests {
         };
         let edge = app.document_rect.left();
         assert_eq!(lines(&mut app, edge), 1, "the sidebar's");
-        assert_eq!(lines(&mut app, edge + 20.0), 1, "the text's");
+        assert_eq!(lines(&mut app, edge + 20.0), 0, "no second one");
         assert_eq!(lines(&mut app, edge + 400.0), 0);
+        let edge = app.document_rect.right();
+        assert_eq!(lines(&mut app, edge - 8.0), 1, "the text's");
+        app.show_explorer = false;
+        assert_eq!(lines(&mut app, 20.0), 1, "the text's, on both sides");
     }
 
     #[test]
@@ -25340,6 +25374,68 @@ mod tests {
         assert_eq!(now.span(), column.span() - 200.0);
         assert!((now.center() - column.center()).abs() < 1.0);
         assert_eq!(top(&app), before);
+    }
+
+    /// No frame of a drag shows the text away from its place, and its letters
+    /// stay on whole pixels (devlog 277).
+    #[test]
+    fn nothing_jumps_while_the_width_is_dragged() {
+        let text: String = (0..100)
+            .map(|i| {
+                let words = "with some more words ".repeat(12);
+                let table = "| Key | What it does |\n|---|---|\n| One | Some more words here |\n";
+                format!("Paragraph {i} {words}\n\n{table}\n")
+            })
+            .collect();
+        let (_, ctx, mut app) = in_place_app("page-steady", &text);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        app.show_explorer = true;
+        settle(&mut app);
+        app.tabs[0].jump_to_source(text.find("Paragraph 60 ").unwrap());
+        settle(&mut app);
+        let first_row = |app: &MarkdownApp| {
+            let rows = app.tabs[0].cache.text_rows().iter();
+            assert!(rows.len() > 15, "a full page: {} rows", rows.len());
+            let row = rows.clone().find(|row| row.rect.top() > 100.0).unwrap();
+            (row.source().start, row.rect.top())
+        };
+        let text_edge = app.text_column.unwrap().x.max + 40.0;
+        let sidebar_edge = app.document_rect.left();
+        for (from, by) in [(text_edge, -5.0), (sidebar_edge, 5.0)] {
+            let widths = (app.text_column.unwrap().x.span(), app.explorer_width);
+            let at = egui::pos2(from, 400.0);
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+            app_frame(&ctx, &mut app, page_button(at, true, false));
+            let (mut source, mut top) = first_row(&app);
+            let to = at + egui::vec2(by * 30.0, 0.0);
+            for step in 1..=30 {
+                let to = at + egui::vec2(by * step as f32, 0.0);
+                app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+                let now = first_row(&app);
+                // The sidebar's too, though the text stays as wide.
+                assert!(
+                    step < 3 || app.tabs[0].reload_anchor.is_some(),
+                    "it is held"
+                );
+                if now.0 == source {
+                    assert!((now.1 - top).abs() < 1.0, "{step}: {top} {now:?}");
+                }
+                (source, top) = now;
+                assert_eq!(app.text_column.unwrap().x.min.fract(), 0.0);
+                let rows = app.tabs[0].cache.text_rows();
+                let left = app.text_column.unwrap().x.min;
+                assert!(rows.iter().any(|row| row.rect.left() == left));
+            }
+            app_frame(&ctx, &mut app, page_button(to, false, false));
+            settle(&mut app);
+            let after = (app.text_column.unwrap().x.span(), app.explorer_width);
+            assert_ne!(after, widths, "it was dragged");
+        }
     }
 
     /// Footnotes stand beside the text from the first frame that shows it, give

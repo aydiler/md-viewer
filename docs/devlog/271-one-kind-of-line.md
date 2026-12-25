@@ -10,7 +10,7 @@ A sidebar's edge showed a hard line over the window's full height, the text's
 edge the short faint one of devlog 263. Side by side they read as two lines for
 one thing. Both have the short one now, and only one shows at a time.
 
-They stay two handles: one sets how wide the sidebar is, the other how wide the
+They stay two handles (until devlog 277): one sets how wide the sidebar is, the other how wide the
 text is.
 
 ## Architecture

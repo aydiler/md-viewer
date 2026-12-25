@@ -1,6 +1,7 @@
 //! The line the text's width is dragged by (devlog 263): short, faint and
 //! level with the pointer. It comes up as the pointer gets near and is clear
-//! once it can be dragged. The sidebars have the same line (devlog 271).
+//! once it can be dragged. The sidebars have the same line (devlog
+//! 271), and a side of the document has one of the two (devlog 277).
 
 use crate::egui::{self, epaint, pos2, Color32, Pos2, Rangef, Rect};
 
@@ -105,13 +106,7 @@ fn clear(painter: &egui::Painter, visuals: &egui::Visuals, at: Pos2) {
 }
 
 /// Draw the line a sidebar is dragged by, at its edge `x`, like the text's.
-/// Says whether it shows: the text's line keeps away then.
-pub(crate) fn paint_sidebar(
-    painter: &egui::Painter,
-    x: f32,
-    y: Rangef,
-    held: &egui::Response,
-) -> bool {
+pub(crate) fn paint_sidebar(painter: &egui::Painter, x: f32, y: Rangef, held: &egui::Response) {
     let style = painter.ctx().global_style();
     if held.hovered() || held.dragged() {
         let pointer = painter.ctx().input(|i| i.pointer.latest_pos());
@@ -120,10 +115,7 @@ pub(crate) fn paint_sidebar(
     } else if held.has_focus() {
         let colour = style.visuals.hyperlink_color;
         faded(painter, pos2(x, y.center()), colour, THICK);
-    } else {
-        return false;
     }
-    true
 }
 
 /// Draw the line at `x` of the document area `area`, beside the page's edge at

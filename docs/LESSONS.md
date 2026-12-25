@@ -2454,3 +2454,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** the open block was drawn in the pass that opened it, found no gap, took it for lost and scrolled the page to it.
 **Fix:** skip drawing it in that pass; the discarded pass after it has the gap. (devlog 274)
+
+### What a drag changes has to be known before the layout
+
+**Problem:** a width read from a handle after the page was laid out changed between the two passes of one frame. The second pass, asked for to put the text back in its place, was a new layout again and showed the wrong place.
+**Fix:** read the handle's response (`Context::read_response`) before the layout, and only in the first pass (`current_pass_index() == 0`), as egui's panels do. (devlog 277)
+
+### Pictures ten times a second do not show a jump of one frame
+
+**Problem:** a series of screenshots of a drag looked steady in a build that jumped 40 times.
+**Fix:** record the virtual display (`ffmpeg -f x11grab -framerate 60`) and compare the rows of neighbouring frames; check a handle was really taken by looking for its line under the pointer. (devlog 277)
