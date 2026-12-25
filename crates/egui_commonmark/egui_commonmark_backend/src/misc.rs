@@ -24,16 +24,11 @@ use syntect::{
     parsing::{SyntaxDefinition, SyntaxSet},
 };
 
-#[cfg(any(
-    feature = "better_syntax_highlighting",
-    feature = "mermaid",
-    feature = "math"
-))]
+#[cfg(any(feature = "mermaid", feature = "math"))]
 use std::sync::LazyLock;
 
 #[cfg(feature = "better_syntax_highlighting")]
-static GLOBAL_SYNTAX_SET: LazyLock<Arc<SyntaxSet>> =
-    LazyLock::new(|| Arc::new(SyntaxSet::load_defaults_newlines()));
+use crate::code_languages::{self, BUNDLED};
 
 #[cfg(feature = "better_syntax_highlighting")]
 const DEFAULT_THEME_LIGHT: &str = "InspiredGitHub";
@@ -2469,14 +2464,8 @@ impl CodeBlock {
                 h.finish()
             };
             // Colours another thread worked out: there now, or asked for.
-            let by_thread = self.colours_by_thread(
-                cache,
-                options,
-                ui,
-                cache_key,
-                style_key,
-                code_line_height,
-            );
+            let by_thread =
+                self.colours_by_thread(cache, options, ui, cache_key, style_key, code_line_height);
 
             // A block that cannot be on screen gets a plain job and is
             // highlighted the first time it is painted where it shows. The
@@ -2594,10 +2583,10 @@ pub fn parse_syntax_theme(bytes: &[u8]) -> Result<SyntaxTheme, String> {
 /// know, or when highlighting fails.
 #[cfg(feature = "better_syntax_highlighting")]
 pub fn highlight_code_html(code: &str, lang: &str) -> Option<String> {
-    let syntax = GLOBAL_SYNTAX_SET.find_syntax_by_token(lang)?;
+    let (syntax, syntaxes) = code_languages::find(&BUNDLED, lang)?;
     let mut html = syntect::html::ClassedHTMLGenerator::new_with_class_style(
         syntax,
-        &GLOBAL_SYNTAX_SET,
+        syntaxes,
         EXPORT_CLASS_STYLE,
     );
     for line in syntect::util::LinesWithEndings::from(code) {
@@ -4502,7 +4491,8 @@ impl CodeBlock {
             cache.syntax_layouts.insert(key, job);
         }
         let Some(lang) = &self.lang else { return false };
-        if cache.syntax_layouts.contains_key(&key) || cache.ps.find_syntax_by_token(lang).is_none()
+        if cache.syntax_layouts.contains_key(&key)
+            || code_languages::find(&cache.ps, lang).is_none()
         {
             return false;
         }
@@ -4877,7 +4867,7 @@ impl Default for CommonMarkCache {
 
         Self {
             #[cfg(feature = "better_syntax_highlighting")]
-            ps: Arc::clone(&GLOBAL_SYNTAX_SET),
+            ps: Arc::clone(&BUNDLED),
             #[cfg(feature = "better_syntax_highlighting")]
             ts: ThemeSet::load_defaults(),
             link_hooks: HashMap::new(),

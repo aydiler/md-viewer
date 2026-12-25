@@ -39,7 +39,7 @@ A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file 
 - **Footnotes beside the text** - Next to the line that refers to them where the window has room, else at the end
 - **LaTeX math** - Inline `$…$` and display `$$…$$` formulas, set on the line of the text around them
 - **Mermaid diagrams** - Flowcharts, sequence diagrams and more, drawn without a browser in the colours of the theme; a click enlarges them
-- **Syntax highlighting** - More than 60 languages, among them Python, Rust, JavaScript, Go, Java, C, C++ and SQL, with code themes of your choice and line numbers if you want them
+- **Syntax highlighting** - More than 150 languages and file types, among them Python, Rust, TypeScript, Go, Java, C++, SQL, TOML and Dockerfile, with code themes of your choice and line numbers if you want them
 - **Tables** - Columns share the width and wrap their text; drag a divider to change them, and a table that needs more room scrolls sideways
 - **Images** - PNG, JPEG, GIF, WebP and SVG, from disk or the web; pictures from the web can be set to ask first or be blocked
 - **Front matter** - A leading `---` block shows as a table
@@ -250,7 +250,7 @@ It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a c
 - [emojis](https://crates.io/crates/emojis) - GitHub/gemoji shortcode lookup data (`(MIT OR Apache-2.0) AND Unicode-3.0`; see `THIRD_PARTY_NOTICES`)
 - [typst](https://github.com/typst/typst) + [mitex](https://github.com/mitex-rs/mitex) - LaTeX math rendering (LaTeX → typst → rasterized inline)
 - [merman](https://github.com/Latias94/merman) - Mermaid diagram rendering
-- [syntect](https://github.com/trishume/syntect) - Syntax highlighting
+- [syntect](https://github.com/trishume/syntect) + [two-face](https://codeberg.org/CosmicHarper/two-face) - Syntax highlighting, with the language definitions of [bat](https://github.com/sharkdp/bat) (see `THIRD_PARTY_NOTICES`)
 - [notify](https://github.com/notify-rs/notify) - File watching
 - [rfd](https://github.com/PolyMeilex/rfd) - Native file dialogs
 

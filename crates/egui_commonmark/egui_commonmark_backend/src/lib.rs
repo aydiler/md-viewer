@@ -8,6 +8,8 @@ pub mod alerts;
 mod box_lines;
 #[cfg(feature = "better_syntax_highlighting")]
 mod code_colours;
+#[cfg(feature = "better_syntax_highlighting")]
+mod code_languages;
 pub mod details;
 #[doc(hidden)]
 #[cfg(feature = "mermaid")]

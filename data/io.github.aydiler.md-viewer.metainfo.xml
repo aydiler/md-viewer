@@ -16,7 +16,7 @@
     <ul>
       <li>GitHub Flavored Markdown: tables, task lists, emoji shortcodes, and footnotes beside the text</li>
       <li>LaTeX math, inline and display, rendered via typst and mitex</li>
-      <li>Syntax highlighting for more than 60 languages and native Mermaid diagrams</li>
+      <li>Syntax highlighting for more than 150 languages and file types and native Mermaid diagrams</li>
       <li>Tables that fill the pane and re-fit as the window or sidebars change size</li>
       <li>YAML frontmatter shown as a key/value table; images and SVG, click to enlarge</li>
       <li>Right-to-left text: Arabic and Hebrew blocks are right-aligned and mixed lines read in order</li>

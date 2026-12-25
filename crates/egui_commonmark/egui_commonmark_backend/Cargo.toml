@@ -25,6 +25,10 @@ data-url = {  version = "0.3.1", optional = true }
 syntect = { version = "5.0.0", optional = true, default-features = false, features = [
     "default-fancy",
 ] }
+# The code languages syntect lacks (devlog 285).
+two-face = { version = "0.5.3", optional = true, default-features = false, features = [
+    "syntect-fancy",
+] }
 merman = { version = "0.3", features = ["render"], optional = true }
 resvg = { version = "0.45", optional = true }
 mitex = { version = "0.2", optional = true }
@@ -40,7 +44,7 @@ typst-kit = { version = "0.14", optional = true, default-features = false, featu
 mitex-spec-gen = "0.2.4"
 
 [features]
-better_syntax_highlighting = ["dep:syntect"]
+better_syntax_highlighting = ["dep:syntect", "dep:two-face"]
 embedded_image = ["dep:data-url"]
 mermaid = ["dep:merman", "dep:resvg"]
 math = ["dep:mitex", "dep:typst-as-lib", "dep:typst-render", "dep:typst-svg", "dep:typst", "dep:typst-kit"]

@@ -16,7 +16,7 @@ description: |
   Rendering:
   - GitHub Flavored Markdown (tables, task lists, footnotes, emoji shortcodes like :pushpin:)
   - LaTeX math, inline and display, rendered via typst + mitex and aligned to the surrounding text
-  - Syntax highlighting for more than 60 languages
+  - Syntax highlighting for more than 150 languages and file types
   - Mermaid diagrams (flowcharts, sequence diagrams) rendered natively, click to enlarge
   - Tables fill the pane and re-fit when the window or a sidebar changes size; cell text wraps, and dividers can be dragged to override
   - HTML tables with proper cell padding

@@ -55,14 +55,14 @@ fn coloured_while(
     paint: &Paint,
     wanted: impl Fn() -> bool,
 ) -> Option<LayoutJob> {
-    let syntax = paint.syntaxes.find_syntax_by_token(lang)?;
+    let (syntax, syntaxes) = crate::code_languages::find(&paint.syntaxes, lang)?;
     let mut lines = HighlightLines::new(syntax, &paint.theme);
     let mut job = LayoutJob::default();
     for line in syntect::util::LinesWithEndings::from(text) {
         if !wanted() {
             return None;
         }
-        for (style, piece) in lines.highlight_line(line, &paint.syntaxes).unwrap() {
+        for (style, piece) in lines.highlight_line(line, syntaxes).unwrap() {
             let front = style.foreground;
             let mut colour = Color32::from_rgb(front.r, front.g, front.b);
             if let Some(ground) = paint.readable_on {
@@ -337,7 +337,7 @@ mod tests {
 
     fn paint() -> Paint {
         Paint {
-            syntaxes: Arc::new(SyntaxSet::load_defaults_newlines()),
+            syntaxes: Arc::clone(&crate::code_languages::BUNDLED),
             theme: Arc::new(
                 syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"]
                     .clone(),
