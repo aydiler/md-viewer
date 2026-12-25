@@ -2354,3 +2354,11 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Context:** Devlog 232 — selecting the light style after setting Huge text changed the body from 24 px to 13 px.
 
 **Fix:** apply text sizes with `Context::all_styles_mut`, as for the shared chrome settings. `global_style_mut` changes only the active light or dark style; the other retains its defaults.
+
+### A new stable Rust can fail the renderer job without a code change
+
+**Context:** 2026-12-25 — `renderer` failed on a pull request that touched no Rust. CI had moved from Rust 1.100.1 to 1.101.0, whose E0308 message adds "help: consider using `&mut` instead".
+
+**Root cause:** CI uses the current stable, and the macro crate's trybuild test compares compiler messages with `egui_commonmark_macros/tests/fail/*.stderr` word for word.
+
+**Fix:** copy "ACTUAL OUTPUT" from the CI log into the `.stderr` file (or run the test with `TRYBUILD=overwrite` on the same Rust version), after checking that only the wording changed. An older Rust then fails the test.

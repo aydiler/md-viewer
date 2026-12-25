@@ -14,3 +14,7 @@ note: function defined here
   |
   | pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
   |        ^^^^^^^^^^^^
+help: consider using `&mut` instead
+  |
+7 |         commonmark!(ui, &mut cache, "# Hello");
+  |                          +++
