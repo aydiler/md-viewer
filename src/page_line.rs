@@ -70,6 +70,8 @@ const SOLID: f32 = 14.0;
 const THICK: f32 = 3.0;
 /// From how far away the pointer brings it up.
 const NEAR: f32 = 90.0;
+/// The same for a sidebar's: its rows and the text can lie right beside it.
+const NEAR_SIDEBAR: f32 = 40.0;
 
 /// A line `REACH` up and down from `at` that fades at both ends.
 fn faded(painter: &egui::Painter, at: Pos2, colour: Color32, thick: f32) {
@@ -115,6 +117,19 @@ pub(crate) fn paint_sidebar(painter: &egui::Painter, x: f32, y: Rangef, held: &e
     } else if held.has_focus() {
         let colour = style.visuals.hyperlink_color;
         faded(painter, pos2(x, y.center()), colour, THICK);
+    } else if let Some(p) = painter.ctx().input(|i| i.pointer.latest_pos()) {
+        // Not for a pointer that drags something else or is over a menu.
+        let ctx = painter.ctx();
+        let free = y.contains(p.y)
+            && !ctx.input(|i| i.pointer.any_down())
+            && ctx
+                .layer_id_at(p)
+                .is_none_or(|layer| layer.order == egui::Order::Background);
+        let away = (p.x - x).abs() / NEAR_SIDEBAR;
+        if free && away < 1.0 {
+            let colour = mixed(&style.visuals, 0.5).gamma_multiply((1.0 - away).sqrt());
+            faded(painter, pos2(x, p.y), colour, THICK);
+        }
     }
 }
 

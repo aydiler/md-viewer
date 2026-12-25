@@ -46,6 +46,9 @@ Flaws found by using the app, in three groups.
 - `paint_copy_icon` fades the line that runs under the copy button. The sixth heading level has the weak
   text colour, as on GitHub.
 - The frame around the block under the pointer has its left side in a narrow window too.
+- `page_line::paint_sidebar` brings a sidebar's line up faintly from `NEAR_SIDEBAR` (40 pt) away, as the
+  text's line has done since devlog 263. Before, nothing showed between the scroll bar and the line.
+- The open code block's scroll area fades into the code's ground (`code_fill`), as the page's does.
 
 ## Limits
 

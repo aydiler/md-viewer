@@ -25470,7 +25470,10 @@ mod tests {
         };
         let edge = app.document_rect.left();
         assert_eq!(lines(&mut app, edge), 1, "the sidebar's");
-        assert_eq!(lines(&mut app, edge + 20.0), 0, "no second one");
+        // It comes up before the pointer is on it.
+        for x in [edge - 20.0, edge + 20.0] {
+            assert_eq!(lines(&mut app, x), 1, "the sidebar's alone");
+        }
         assert_eq!(lines(&mut app, edge + 400.0), 0);
         let edge = app.document_rect.right();
         assert_eq!(lines(&mut app, edge - 8.0), 1, "the text's");
