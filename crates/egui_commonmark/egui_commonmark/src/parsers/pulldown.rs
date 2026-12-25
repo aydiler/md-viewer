@@ -3068,23 +3068,38 @@ fn word_floor(
     longest: usize,
     factor: f32,
 ) -> Option<f32> {
+    // With the space after it: without room for that, the next row would start
+    // with it.
+    let space = bounds.body.sum(ui, " ")?;
     let mut floor = 0.0_f32;
+    let mut keep = |ui: &Ui, word: &str| {
+        let width = bounds.body.sum(ui, word)?;
+        floor = floor.max((width + space + WIDTH_BOUND_MARGIN) * factor + TABLE_CELL_INSET);
+        Some(())
+    };
     // Rows break after a hyphen too, which stays with its word.
     for word in text
         .split_whitespace()
         .flat_map(|word| word.split_inclusive('-'))
     {
         if word.chars().count() <= longest {
-            let width = bounds.body.sum(ui, word)?;
-            floor = floor.max((width + WIDTH_BOUND_MARGIN) * factor + TABLE_CELL_INSET);
+            keep(ui, word)?;
+            continue;
+        }
+        // A longer one breaks at its punctuation: not `CONFIGURATIO` / `N_`.
+        for part in word.split_inclusive(|c: char| c.is_ascii_punctuation()) {
+            if part.chars().count() <= longest {
+                keep(ui, part)?;
+            }
         }
     }
     Some(floor)
 }
 
-/// `minimums` with the columns in which `floors` keeps the words whole, as
-/// many as the budget has room for, those that need the least more first.
-/// Where all fit only without the minimums' spare room, that goes.
+/// `minimums` raised to `floors`, which keep the words whole. Where not all
+/// have the room, the table scrolls: a word cut in two reads worse than a
+/// column to the side (md-viewer devlog 279). Where all fit only without the
+/// minimums' spare room, that goes.
 fn with_whole_words(minimums: &[f32], floors: &[f32], desired: &[f32], budget: f32) -> Vec<f32> {
     // Never more than the column wants.
     let floors: Vec<f32> = floors
@@ -3092,27 +3107,16 @@ fn with_whole_words(minimums: &[f32], floors: &[f32], desired: &[f32], budget: f
         .zip(desired)
         .map(|(floor, desired)| floor.min(*desired))
         .collect();
-    let both = floors.iter().zip(minimums).map(|(a, b)| a.max(*b));
-    if both.sum::<f32>() > budget && floors.iter().sum::<f32>() <= budget {
-        return floors;
-    }
-    let mut widths = minimums.to_vec();
-    let mut raises: Vec<(f32, usize)> = minimums
+    let both: Vec<f32> = floors
         .iter()
-        .enumerate()
-        .map(|(column, minimum)| (floors[column] - minimum, column))
-        .filter(|(raise, _)| *raise > 0.0)
+        .zip(minimums)
+        .map(|(floor, minimum)| floor.max(*minimum))
         .collect();
-    raises.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut room = budget - minimums.iter().sum::<f32>();
-    for (raise, column) in raises {
-        if raise > room {
-            break;
-        }
-        room -= raise;
-        widths[column] += raise;
+    if both.iter().sum::<f32>() > budget && floors.iter().sum::<f32>() <= budget {
+        floors
+    } else {
+        both
     }
-    widths
 }
 
 /// Inline code at most this many characters long sets a minimum column width.
@@ -4860,6 +4864,21 @@ fn framed_table_widths(
     let column_budget = (table_bound - frame_width - column_space).max(0.0);
     let widths = fit_column_widths(desired, column_budget, minimums);
     (frame, widths, column_budget)
+}
+
+/// A table wider than its room has its scroll bar in sight, not only under the
+/// pointer: a column that lies wholly outside gives no other sign.
+fn show_table_scroll_bar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.dormant_handle_opacity = 0.6;
+    scroll.dormant_background_opacity = 0.2;
+}
+
+/// The column widths a table was last drawn with, unless it has another number
+/// of columns now.
+fn last_column_widths(ui: &Ui, table_id: Id, columns: usize) -> Option<Vec<f32>> {
+    ui.data(|data| data.get_temp::<Vec<f32>>(table_id.with("_column_widths")))
+        .filter(|widths| widths.len() == columns)
 }
 
 /// Shadow the column widths `TableBuilder` resolved this frame so
@@ -8893,8 +8912,8 @@ impl CommonMarkViewerInternal {
                 let [left, right] = options.wide;
                 (table_bound - column) * left / (left + right).max(1.0)
             };
-            // Words stay whole where all columns have the room for that; a
-            // table is not made to scroll for it (md-viewer devlog 261).
+            // Words stay whole, and the table scrolls where that needs more
+            // than the room there is.
             let word_floors = measurements
                 .as_ref()
                 .and_then(|measured| measured.word_floors.clone())
@@ -9020,7 +9039,7 @@ impl CommonMarkViewerInternal {
             // Column widths persist across stable panes, but reflow and scale
             // when the display or pane width changes (window resize, full width toggle,
             // or sidebar adjustments).
-            let last_widths = ui.data(|data| data.get_temp::<Vec<f32>>(id.with("_column_widths")));
+            let last_widths = last_column_widths(ui, id, num_cols);
             let initial_widths = if bound_changed {
                 baseline_widths.clone()
             } else {
@@ -9120,6 +9139,7 @@ impl CommonMarkViewerInternal {
             let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_scope_rect));
             {
                 let ui = &mut table_ui;
+                show_table_scroll_bar(ui);
                 egui::ScrollArea::horizontal()
                         .id_salt(id.with("_scroll"))
                         .max_width(table_bound)
@@ -11730,6 +11750,18 @@ let indent = match place {
                     .fold(40.0, f32::max)
             })
             .collect();
+        // Words of the body stay whole too, as in a Markdown table.
+        let mut width_bounds = TableWidthBounds::new(ui);
+        let word_floors: Vec<f32> = (0..num_cols)
+            .map(|column| {
+                let cells = table.rows.iter().filter_map(|row| row.get(column));
+                cells
+                    .filter_map(|cell| {
+                        word_floor(ui, &mut width_bounds, &cell.text, WHOLE_WORD_CHARS, 1.0)
+                    })
+                    .fold(minimum_widths[column], f32::max)
+            })
+            .collect();
         let desired_widths: Vec<f32> = (0..num_cols)
             .map(|column| {
                 table_rows
@@ -11739,6 +11771,12 @@ let indent = match place {
                     .fold(40.0, f32::max)
             })
             .collect();
+        let minimum_widths = with_whole_words(
+            &minimum_widths,
+            &word_floors,
+            &desired_widths,
+            f32::INFINITY,
+        );
         let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
             ui,
             &desired_widths,
@@ -11793,7 +11831,7 @@ let indent = match place {
         let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
         store_table_bound(ui, id, table_bound);
 
-        let last_widths = ui.data(|data| data.get_temp::<Vec<f32>>(id.with("_column_widths")));
+        let last_widths = last_column_widths(ui, id, num_cols);
         let initial_widths = if bound_changed {
             baseline_widths.clone()
         } else {
@@ -11827,6 +11865,7 @@ let indent = match place {
         table_scope_rect.max.y = ui.max_rect().bottom();
         let _ = ui
             .scope_builder(egui::UiBuilder::new().max_rect(table_scope_rect), |ui| {
+                show_table_scroll_bar(ui);
                 let scroll_out = egui::ScrollArea::horizontal()
                     .id_salt(id.with("_scroll"))
                     .max_width(table_bound)
@@ -13428,6 +13467,30 @@ pub(crate) mod tests {
         assert!((widths.iter().sum::<f32>() - 120.0).abs() < 0.1);
         assert!(widths[0] >= 40.0 && widths[1] >= 40.0);
         assert!(widths[1] > widths[0]);
+    }
+
+    /// A table scrolls rather than cutting a word in two (md-viewer devlog
+    /// 279). A long name breaks at its signs.
+    #[test]
+    fn table_columns_hold_their_longest_word() {
+        let floors = [120.0, 90.0, 300.0];
+        let desired = [400.0, 90.0, 250.0];
+        let narrow = with_whole_words(&[60.0, 100.0, 40.0], &floors, &desired, 200.0);
+        assert_eq!(narrow, [120.0, 100.0, 250.0]);
+        // All fit without the spare room of the second.
+        let tight = with_whole_words(&[60.0, 100.0, 40.0], &floors, &desired, 465.0);
+        assert_eq!(tight, [120.0, 90.0, 250.0]);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut bounds = TableWidthBounds::new(ui);
+            let mut floor = |text| word_floor(ui, &mut bounds, text, WHOLE_WORD_CHARS, 1.0);
+            let name = floor("a APPLICATION_CONFIGURATION_DIRECTORY b").unwrap();
+            assert_eq!(name, floor("CONFIGURATION_").unwrap());
+            assert!(name > floor("APPLICATION_").unwrap());
+            assert_eq!(floor(&"x".repeat(40)), Some(0.0));
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

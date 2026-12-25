@@ -134,7 +134,11 @@ pub fn export_page(input: &ExportInput, target: PageTarget) -> String {
     };
     // Only the first block can be front matter (#390).
     let read = egui_commonmark_extended::ReadText::new(&input.markdown, Options::all());
-    let events: Vec<Event> = read.events().map(|(event, _)| event).collect();
+    let events: Vec<Event> = read
+        .events_with_all_cells()
+        .into_iter()
+        .map(|(event, _)| event)
+        .collect();
     let ids = heading_ids(&events);
     let events = rewrite_events(events, &ids, &document_dir, links, &input.wikilinks);
 
@@ -738,6 +742,18 @@ mod tests {
             wikilinks: HashMap::new(),
             code_colours: None,
         }
+    }
+
+    #[test]
+    fn cells_past_a_tables_columns_are_written() {
+        let dir = test_dir("extra-cells");
+        let page = export_html(
+            &input("| a | b |\n|---|---|\n| 1 | 2 | *three* |\n", &dir),
+            &dir,
+        );
+        assert!(page.contains("<td><em>three</em></td>"), "{page}");
+        assert_eq!(page.matches("<th>").count(), 3);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Not a test: writes a page with everything in it, for `ui-check`.

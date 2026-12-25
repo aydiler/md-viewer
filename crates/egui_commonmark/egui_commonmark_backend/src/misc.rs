@@ -537,6 +537,11 @@ impl Style {
             if level == 0 {
                 rich_text = rich_text.heading();
             }
+            if level == 5 {
+                // Little smaller than the fifth, it is told apart by standing
+                // back, as on GitHub.
+                rich_text = rich_text.weak();
+            }
 
             // Apply heading-specific line height (tighter than body per research)
             // Headings use 1.2-1.3× line height vs 1.5× for body text

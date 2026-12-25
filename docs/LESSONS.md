@@ -2474,3 +2474,18 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** a change that needs three passes to settle paints the unfinished second one.
 **Fix:** `Options::max_passes`. A test shows it by checking the state after every single frame; setting it to 1 in a test gives the frames of a busy computer. (devlog 278)
+
+### A double click that opens something lands on moved text
+
+**Problem:** the first click opened the block, its signs moved the words, and egui's double click selected whatever was under the pointer by then.
+**Fix:** keep what the first click was on and select that at the second press (`OpeningClick`). (devlog 279)
+
+### `TableBuilder` cannot gain columns under the same id
+
+**Problem:** widths kept from the last frame were used for a table that had more columns now: "Added more `Table` columns than were pre-allocated", an assertion in debug builds.
+**Fix:** drop kept widths of another length (`last_column_widths`). (devlog 279)
+
+### A scroll fade in the wrong colour
+
+**Problem:** egui's fade at a scroll area's edge uses the ui stack's background. A ground painted by hand is not in the stack, and the edge shows a strip in the page's colour.
+**Fix:** give the `Frame` around the scroll area the fill. (devlog 279)

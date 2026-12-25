@@ -11780,7 +11780,7 @@ impl MarkdownApp {
                     // horizontal scroller still handles minimum-width or
                     // user-resized overflow (#110).
                     .table_max_width(Some(content_width))
-                    .indentation_spaces(2)
+                    .indentation_spaces(edit_text::LIST_SPACES)
                     .use_strong_font_family(true)
                     .use_heading_font_family(true)
                     .use_emphasis_font_family(system_fonts::has_italics(ui.ctx()))
@@ -24988,24 +24988,78 @@ mod tests {
         assert_eq!(saved, "aFirst.\n\nbSecond.\n\ncThird.d\n");
     }
 
+    /// Links' addresses, long lines of code and the spaces before a nested
+    /// item take no room of their own in an open block (devlog 279).
     #[test]
-    fn a_code_block_stays_as_it_is_while_edited() {
-        let text = "Before.\n\n```rust\nfn main() {\n    let a = 1;\n}\n```\n\nAfter.\n";
-        let (_, ctx, mut app) = in_place_app("in-place-code", text);
-        let after = text.find("After").unwrap();
-        let top = |app: &MarkdownApp| app.tabs[0].cache.measured_block_top(app.tabs[0].id, after);
-        let before = top(&app).unwrap();
-        let code = text.find("```").unwrap();
-        assert!(app.tabs[0].open_block(
-            code,
-            egui_commonmark_extended::BlockPick::At,
-            block_edit::Caret::Start
-        ));
-        for _ in 0..3 {
-            app_frame(&ctx, &mut app, vec![]);
+    fn a_block_is_as_high_open_as_closed() {
+        let address = "https://example.com/a/long/address".repeat(6);
+        let code = "let long = first + second;".repeat(9);
+        let lead = "Before.\n\n";
+        for block in [
+            "```rust\nfn main() {\n    let a = 1;\n}\n```".to_owned(),
+            format!("```rust\n{code}\n```"),
+            format!("Words and [a link]({address}) and [one]({address}) more."),
+            format!("- a [link]({address}) here\n  - below\n    1. deeper\n- last"),
+        ] {
+            let text = format!("{lead}{block}\n\nAfter.\n");
+            let (document, ctx, mut app) = in_place_app("in-place-height", &text);
+            let after = text.rfind("After").unwrap();
+            let top =
+                |app: &MarkdownApp| app.tabs[0].cache.measured_block_top(app.tabs[0].id, after);
+            let before = top(&app).unwrap();
+            assert!(app.tabs[0].open_block(
+                lead.len(),
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start
+            ));
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let now = top(&app).unwrap();
+            assert!((now - before).abs() < 1.0, "{before} -> {now}: {block}");
+            fs::remove_dir_all(document.parent().unwrap()).ok();
         }
-        let now = top(&app).unwrap();
-        assert!((now - before).abs() < 1.0, "{before} -> {now}");
+    }
+
+    /// The first click opens the block, and what shows in it moves the words
+    /// on: the second one is still for the word that was clicked.
+    #[test]
+    fn a_double_click_selects_the_word_it_was_on() {
+        let bold = "**a** ".repeat(8);
+        let text = format!("{bold}seven eight nine\n\n| a | b |\n|---|---|\n| one | two |\n");
+        let (_, ctx, mut app) = in_place_app("in-place-double", &text);
+        let words = ["eight", "two"];
+        let at = words.map(|word| text.find(word).unwrap() + 1);
+        let spots = preview_spots(&ctx, &mut app, at);
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        let selected = |app: &MarkdownApp| {
+            let block = app.tabs[0].in_place.block.as_ref().expect("open");
+            let state = egui::TextEdit::load_state(&ctx, block.id()).unwrap();
+            let [from, to] = state.cursor.char_range().unwrap().sorted_cursors();
+            block.draft_part(usize::from(from.index)..usize::from(to.index))
+        };
+        for (spot, word) in spots.into_iter().zip(words) {
+            for _ in 0..40 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            for click in 0..2 {
+                app_frame(&ctx, &mut app, page_button(spot, true, false));
+                if click == 1 {
+                    assert_eq!(selected(&app), word, "from the press on");
+                }
+                app_frame(&ctx, &mut app, page_button(spot, false, false));
+            }
+            assert_eq!(selected(&app), word);
+            app_frame(&ctx, &mut app, typed_keys("X"));
+            app_frame(&ctx, &mut app, typed_keys("Y"));
+            assert!(app.tabs[0].content.contains("XY"), "typed over it");
+            assert!(!app.tabs[0].content.contains(word));
+            let content = app.tabs[0].content.replacen("XY", word, 1);
+            assert_eq!(content, text, "nothing else changed");
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+            assert_eq!(app.tabs[0].content, text);
+        }
     }
 
     #[test]
@@ -25728,6 +25782,49 @@ mod tests {
             1,
         );
         assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    /// Cells past the header's columns show, and their text belongs to its
+    /// place in the file (devlog 279).
+    #[test]
+    fn cells_past_the_columns_of_a_table_are_drawn() {
+        let text = "| a | b |\n|---|---|\n| one | two | three | four |\n| five | six |\n\nEnd.\n";
+        let (_, ctx, mut app) = in_place_app("table-extra", text);
+        let [two, three, four] = preview_spots(
+            &ctx,
+            &mut app,
+            ["two", "three", "four"].map(|word| text.find(word).unwrap()),
+        );
+        assert!(two.x < three.x && three.x < four.x, "{two} {three} {four}");
+        assert!((two.y - four.y).abs() < 1.0);
+    }
+
+    /// A table that gains a column while it shows, as a file being written
+    /// does, is not drawn with the widths of the columns it had: egui_extras
+    /// asserts that in a debug build.
+    #[test]
+    fn a_table_can_gain_and_lose_a_column() {
+        let table = |columns: usize| {
+            let row = "| cell ".repeat(columns);
+            let rule = "|---".repeat(columns);
+            let html = "<td>cell</td>".repeat(columns);
+            format!(
+                "{row}|\n{rule}|\n{row}|\n\n<table><tr>{html}</tr><tr>{html}</tr></table>\n\nEnd.\n"
+            )
+        };
+        let (document, ctx, mut app) = in_place_app("table-columns", &table(2));
+        for columns in [4, 3] {
+            fs::write(&document, table(columns)).unwrap();
+            app.tabs[0].reload().unwrap();
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let shown = app.tabs[0].cache.text_rows();
+            let cells = shown
+                .iter()
+                .filter(|row| app.tabs[0].content[row.source()].contains("cell"));
+            assert!(cells.count() >= 2 * columns, "{columns}");
+        }
     }
 
     /// In a window too low for all its entries the `/` menu is as high as the

@@ -282,7 +282,6 @@ pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
     ));
 }
 
-/// Two sheets, or a check mark once copied.
 /// The ring around something in the document that has the keyboard.
 pub fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
     if response.has_focus() {
@@ -295,6 +294,10 @@ pub fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
     }
 }
 
+/// How far before the copy button a line of code running under it fades.
+const COPY_ICON_FADE: f32 = 24.0;
+
+/// Two sheets, or a check mark once copied.
 fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
     if !ui.is_rect_visible(button.rect) {
         return;
@@ -307,8 +310,21 @@ fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
     let stroke = egui::Stroke::new(1.3_f32, color);
     let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(14.0));
     // A long line of code runs under the button: its own ground, the block's.
-    ui.painter()
-        .rect_filled(rect.expand(5.0), 0.0, ui.visuals().extreme_bg_color);
+    // The line fades into it instead of ending within a letter.
+    let ground = rect.expand(5.0);
+    let fill = ui.visuals().extreme_bg_color;
+    ui.painter().rect_filled(ground, 0.0, fill);
+    let mut fade = egui::Mesh::default();
+    for (x, color) in [
+        (ground.left() - COPY_ICON_FADE, fill.gamma_multiply(0.0)),
+        (ground.left(), fill),
+    ] {
+        fade.colored_vertex(egui::pos2(x, ground.top()), color);
+        fade.colored_vertex(egui::pos2(x, ground.bottom()), color);
+    }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(1, 2, 3);
+    ui.painter().add(fade);
     let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
     let painter = ui.painter();
     if copied {
@@ -338,6 +354,18 @@ fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
 pub fn list_marker_width(ui: &Ui) -> f32 {
     (width_body_space(ui) * 4.0).max(task_box_size(height_body(ui)))
 }
+
+/// How far in a list item's text is from its marker's place, and how much
+/// further in the marker of an item one level deeper is, with
+/// `indentation_spaces` set to `spaces`: for an app that edits a list where it
+/// is drawn.
+pub fn list_insets(ui: &Ui, spaces: usize) -> [f32; 2] {
+    let marker = list_marker_width(ui) + LIST_MARKER_GAP;
+    [marker, marker + body_spaces_width(ui, spaces)]
+}
+
+/// The room after a list marker's slot.
+pub const LIST_MARKER_GAP: f32 = 4.0;
 
 /// The side of a task's checkbox beside text `raw` points high. A face with
 /// narrow spaces, as md-viewer's book face, has less than that in four.
@@ -645,13 +673,14 @@ pub fn code_block_with_line_numbers(
 
     let box_lines = crate::box_lines::take(&mut layout_job);
 
-    // Reserve space for background drawing
-    let where_to_put_background = ui.painter().add(egui::Shape::Noop);
-
     // Use a Frame with horizontal scroll for wide code blocks.
     // All code blocks use the same width with horizontal scrolling
     // for content that exceeds it.
+    // The frame has the block's colour: a scroll area fades its edges to the
+    // ground its frame says it is on (md-viewer devlog 279).
     let frame_response = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(ui.style().noninteractive().corner_radius)
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             // Force all code blocks to fill the available width, but never
@@ -699,18 +728,6 @@ pub fn code_block_with_line_numbers(
         });
 
     let frame_rect = frame_response.response.rect;
-
-    // Draw background color + frame
-    ui.painter().set(
-        where_to_put_background,
-        epaint::RectShape::new(
-            frame_rect,
-            ui.style().noninteractive().corner_radius,
-            ui.visuals().extreme_bg_color,
-            egui::Stroke::NONE,
-            egui::StrokeKind::Outside,
-        ),
-    );
 
     // Copy icon, in a slot at the block's top-right corner (#256).
     //

@@ -24,7 +24,7 @@ All notable changes to markdown-viewer will be documented in this file.
 - Headings of the second to fourth level are a little larger, so each level can be told from the next.
 - A short line sets the footnotes a text ends with apart from it. Tables that need more room than the text end where wide pictures do, and the scroll bar fades while you read.
 - A table keeps filling its width after a change of theme or font.
-- Words in Markdown tables are no longer cut in two while the columns have room for them.
+- Words in tables are no longer cut in two. A table with too little room for them scrolls sideways, and its scroll bar stays in sight.
 - Fractions in running text are 20 % larger, in the HTML and PDF export too. Those in a formula of their own stay as they are.
 - The description of a picture, or any other tooltip, closes when Quick Open, the folder search or the question about unsaved edits opens over it.
 - **Tables and italics in Folio.** Tables have a fine line under each row instead of a frame around every cell, and italic text is set in Literata's own italic instead of slanted letters.
@@ -46,7 +46,8 @@ All notable changes to markdown-viewer will be documented in this file.
 - **Select and change text over several blocks.** In Edit, drag over paragraphs, lists, tables and code, also out of an open block; Shift+click and Shift+↑ / ↓ extend the selection, and Ctrl+A twice takes the whole document. Delete, Cut, typing and Paste change just that text and keep the Markdown around it whole, Copy gives Markdown, and one Ctrl+Z brings it back.
 - In Preview, selected text no longer loses the first letter of a row, and links are marked and copied with the text around them. Before, their text was missing from the copy.
 - **Select more than one screen in Preview.** The selection stays while the page scrolls, Ctrl+A takes the whole document, and Copy gives all of its text as shown, tables with a tab between their cells.
-- An open table keeps each row on one line and scrolls sideways, so its columns can be followed.
+- An open table or code block keeps each line whole and scrolls sideways.
+- **An open block stays where it was.** Lists keep their indentation, and a link shows its address only while the cursor is in it, so the text below hardly moves. A double-click selects the word it was on, also when it opens the block.
 - In a low window the `/` menu scrolls beside the line you type in instead of covering it.
 - **An open block shows Markdown's structure.** Headings are larger, bold and italic text look it, links and code stand out, and the signs around them step back; every character of the file stays visible.
 - **Write Markdown faster.** In an open block Ctrl+B, Ctrl+I and `` Ctrl+` `` make the selection or the word at the caret bold, italic or code (again to undo it), and Ctrl+K makes it a link. Enter continues a list, a checklist or a quote and ends it on an empty item; Tab and Shift+Tab indent list items. A `/` at the start of a line opens a menu of headings, lists, checkbox, quote, code block, table and divider. With none open, Ctrl+B still adds a bookmark.
@@ -55,6 +56,8 @@ All notable changes to markdown-viewer will be documented in this file.
 - **A new look.** md-viewer now has one top bar, with the menus, the tabs, the document's folder and the Preview / Edit switch in one row, calm colours in light and dark, and its own icons in place of symbols and emoji. View → Theme offers three looks, each in light and dark: Slate, the default, with cool greys, teal and bold headings; Paper, with warm greys, blue and serif headings; and Forest, with green panels and plain headings. Documents read better: tables with thin lines and a tinted header, checkboxes in place of the bullet beside them, rounded inline code and more air around the text. The find bar is a small card in the corner of the document, and the side panels stay where they are when it opens. A new install shows documents in a centred reading column; an existing one keeps the full width, and Ctrl+Shift+W switches. The default light code theme is now InspiredGitHub, which is easier to read; the old one, base16-ocean.light, is still under View → Code Theme.
 
 ### Fixed
+- **Table cells beyond the header's columns are shown**, in columns without a name, on the page and in exports. Their text was missing without a sign.
+- A long line of code fades out at the edge and before the copy button instead of ending in a lighter strip or within a letter. The smallest heading is grey, so it can be told from the one above it.
 - Several prices on a line keep their dollar signs ("$50 vs $60" lost them or became a formula), and formulas such as `$a+b$` are drawn. The outline, the word count and the exports read `\(…\)` as the page does.
 - A quote inside a quote is indented and has a bar of its own, and the outer quote goes on after it. A quote in a list item stands below the item's text.
 - Formulas in running text and in table cells stand on the line of the text; they were a little above it.

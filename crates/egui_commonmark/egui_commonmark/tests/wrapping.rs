@@ -229,7 +229,8 @@ fn markdown_table_uses_height_aware_column_widths() {
 
 #[test]
 fn html_table_uses_height_aware_column_widths() {
-    let markdown = "<table><tr><th>Key</th><th>Description</th></tr><tr><td>A</td><td>ALPHA long prose that wraps over several lines and benefits from extra width in this column</td></tr><tr><td>LongerKey</td><td>BETA another differently sized explanation that should determine the actual row maximum</td></tr></table>";
+    // No key is so long that it takes room to stay whole (devlog 279).
+    let markdown = "<table><tr><th>Key</th><th>Description</th></tr><tr><td>A</td><td>ALPHA long prose that wraps over several lines and benefits from extra width in this column</td></tr><tr><td>Two</td><td>BETA another differently sized explanation that should determine the actual row maximum</td></tr></table>";
     let (body, _, painted) = render_geometry(markdown, 360.0);
     let alpha = painted
         .iter()

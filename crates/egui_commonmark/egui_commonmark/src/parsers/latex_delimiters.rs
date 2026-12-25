@@ -104,8 +104,9 @@ pub fn parse_events(
 
 /// Call `visit` with every event `parse_events` would read from `text`, in
 /// order, as pulldown-cmark gives them (wikilinks settled, inline HTML not,
-/// adjacent text not joined, ranges not mapped back): for a reader that looks at events and
-/// keeps none, without making each one owned (devlog 224).
+/// adjacent text not joined, ranges not mapped back, without the cells a row
+/// has past its table's columns): for a reader that looks at events and keeps
+/// none, without making each one owned (devlog 224).
 pub(crate) fn visit_events(
     text: &str,
     math_enabled: bool,
@@ -168,6 +169,17 @@ impl<'a> ReadText<'a> {
             (event, range)
         })
     }
+
+    /// [`Self::events`], with the cells rows have past their table's columns,
+    /// as the viewer shows them.
+    pub fn events_with_all_cells(&self) -> Vec<(Event<'_>, Range<usize>)> {
+        let mut events: Vec<_> = parse_with_front_matter(&self.text, self.options).collect();
+        super::table_rest::keep_extra_cells(&self.text, &mut events, self.options);
+        for (_, range) in &mut events {
+            self.map.map_range(range);
+        }
+        events
+    }
 }
 
 /// The pulldown-cmark options of the viewer's parse.
@@ -206,6 +218,7 @@ fn parse_stream(
         } else {
             coalesce_adjacent_text(source, events)
         };
+        super::table_rest::keep_extra_cells(source, &mut events, options);
         super::inline_html::settle_inline_html(&mut events);
         events
     })
@@ -572,8 +585,10 @@ pub(crate) mod tests {
             } else {
                 owned_coalesce(events)
             };
+            super::super::table_rest::keep_extra_cells(text, &mut events, options);
             super::super::inline_html::settle_inline_html(&mut events);
-            events
+            let owned = events.into_iter();
+            owned.map(|(event, range)| (event.into_static(), range)).collect()
         }
         let options = viewer_options(math_enabled, frontmatter_enabled, wikilinks_enabled);
         let Some((normalized, map)) = normalized(text, options) else {
@@ -877,6 +892,8 @@ pub(crate) mod tests {
             .map(str::to_owned),
         );
         for text in &corpus {
+            // Only the kept events have the cells past a table's columns.
+            let text = &text.replace("\\(|t|\\)", "\\(t\\)");
             for flags in 0..8 {
                 let (math, frontmatter, wikilinks) =
                     (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);

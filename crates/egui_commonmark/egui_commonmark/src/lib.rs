@@ -96,7 +96,9 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 pub use egui_commonmark_backend_extended::details;
 #[cfg(feature = "mermaid")]
 pub use egui_commonmark_backend_extended::diagram::{on_pixels, Diagram};
-pub use egui_commonmark_backend_extended::elements::{set_task_fill, COPIED_ICON, COPY_ICON};
+pub use egui_commonmark_backend_extended::elements::{
+    list_insets, set_task_fill, COPIED_ICON, COPY_ICON,
+};
 pub use egui_commonmark_backend_extended::html;
 pub use egui_commonmark_backend_extended::html_table;
 pub use egui_commonmark_backend_extended::misc::paint_page_fades;
@@ -1077,7 +1079,7 @@ impl List {
             unreachable!();
         }
 
-        ui.add_space(4.0);
+        ui.add_space(LIST_MARKER_GAP);
         None
     }
 

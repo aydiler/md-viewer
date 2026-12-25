@@ -69,6 +69,7 @@ pub(crate) struct BlockEdit {
     id: egui::Id,
     /// The caret's byte in the draft, or the bytes selected, until placed.
     caret: Option<Range<usize>>,
+    clicked: Option<OpeningClick>,
     had_focus: bool,
     /// The caret was on the text's first or last row last frame, so Up or
     /// Down there leads to the block above or below.
@@ -92,6 +93,73 @@ pub(crate) struct BlockEdit {
     frame: egui::Rect,
 }
 
+/// The click that opened a block. The text may have moved since, away from
+/// under the pointer: a double click still takes the word it was on.
+struct OpeningClick {
+    /// Where in the draft it was.
+    at: usize,
+    pos: egui::Pos2,
+    /// When the last press there was.
+    time: f64,
+    /// Presses since.
+    more: u8,
+}
+
+impl OpeningClick {
+    /// How far apart the clicks of a double click may be.
+    const REACH: f32 = 6.0;
+
+    /// Note a press. `false` when it is not one more click at the same place.
+    fn goes_on(&mut self, ui: &egui::Ui) -> bool {
+        let delay = ui
+            .ctx()
+            .options(|options| options.input_options.max_double_click_delay);
+        ui.input(|i| {
+            if !i.pointer.primary_pressed() {
+                return !i.pointer.is_decidedly_dragging() && !i.events.iter().any(is_key_press);
+            }
+            let near = i
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| pos.distance(self.pos) < Self::REACH);
+            // A pass the frame runs again sees the same press.
+            if i.time > self.time {
+                self.more += 1;
+            }
+            // From release to press; `time` is when it was pressed.
+            let soon = i.time - self.time < 1.5 * delay;
+            self.time = i.time;
+            near && soon && i.modifiers.is_none()
+        })
+    }
+
+    /// What a double or triple click there selects in `draft`.
+    fn selected(&self, draft: &str) -> Option<Range<usize>> {
+        let line = draft[..self.at].rfind('\n').map_or(0, |at| at + 1)
+            ..draft[self.at..]
+                .find('\n')
+                .map_or(draft.len(), |len| self.at + len);
+        match self.more {
+            0 => None,
+            1 => Some(word_around(
+                &draft[line.clone()],
+                self.at - line.start,
+                line.start,
+            )),
+            _ => Some(line),
+        }
+    }
+}
+
+/// The word of `line` at byte `at`, as egui finds it, with `start` added.
+fn word_around(line: &str, at: usize, start: usize) -> Range<usize> {
+    use egui::text_selection::text_cursor_state::{ccursor_next_word, ccursor_previous_word};
+    let cursor = egui::text::CCursor::new(crate::byte_to_char_index(line, at));
+    let byte =
+        |cursor: egui::text::CCursor| start + crate::char_index_to_byte(line, cursor.index.into());
+    byte(ccursor_previous_word(line, cursor))..byte(ccursor_next_word(line, cursor))
+}
+
 /// The open block as the keys and drags that leave it need it.
 pub(crate) struct BlockState {
     pub(crate) id: egui::Id,
@@ -110,9 +178,30 @@ impl BlockEdit {
         self.id
     }
 
+    /// The characters `part` of the draft.
+    #[cfg(test)]
+    pub(crate) fn draft_part(&self, part: Range<usize>) -> String {
+        let chars = self.draft.chars();
+        chars.skip(part.start).take(part.len()).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn text_height(&self) -> f32 {
         self.height - self.slack
+    }
+
+    /// The byte of the draft the caret is at, or will be.
+    fn caret_byte(&self, ctx: &egui::Context) -> Option<usize> {
+        if let Some(caret) = &self.caret {
+            return Some(caret.end);
+        }
+        let range = egui::TextEdit::load_state(ctx, self.id)?
+            .cursor
+            .char_range()?;
+        Some(crate::char_index_to_byte(
+            &self.draft,
+            range.primary.index.into(),
+        ))
     }
 
     /// Its frame on screen.
@@ -343,6 +432,10 @@ impl Tab {
         if block.width <= 0.0 {
             block.width = column;
         }
+        // Not under a pressed pointer, where the text would move away.
+        if ui.input(|i| !i.pointer.any_down()) || block.caret.is_some() {
+            editor_text.set_caret(block.caret_byte(ui.ctx()));
+        }
         let text = editor_text.layout_block(ui, &block.draft, block.width, code, &self.cache);
         let scrolls = text.size().x > block.width;
         let text = text.size().y;
@@ -436,6 +529,7 @@ impl Tab {
             clean: !self.has_unsaved_edits(),
             id: self.id.with(("block-edit", self.in_place.opened)),
             caret: Some(at),
+            clicked: None,
             draft,
             had_focus: false,
             first_row: false,
@@ -853,6 +947,19 @@ impl Tab {
             };
             let next = next.map(|(at, below)| (map(at), below));
             self.open_span(map(span.start)..map(span.end), caret, next);
+            if let Some(block) = self.in_place.block.as_mut().filter(|_| click.is_some()) {
+                let (pos, time) = ui.input(|i| (i.pointer.interact_pos(), i.time));
+                block.clicked = block
+                    .caret
+                    .as_ref()
+                    .zip(pos)
+                    .map(|(caret, pos)| OpeningClick {
+                        at: caret.start,
+                        pos,
+                        time,
+                        more: 0,
+                    });
+            }
             // The label under the pointer is gone, and its selection.
             ui.ctx()
                 .with_plugin(|state: &mut LabelSelectionState| state.clear_selection());
@@ -914,7 +1021,9 @@ impl Tab {
             column.min - left..=column.max + past,
             to_screen + top..=to_screen + bottom,
         );
-        ui.painter().with_clip_rect(pane).rect_stroke(
+        // It reaches past text that fills the pane, as an open block's does.
+        let clip = pane.expand2(egui::vec2(9.0, 0.0));
+        ui.painter().with_clip_rect(clip).rect_stroke(
             rect.expand2(egui::vec2(9.0, 5.0)),
             6.0,
             egui::Stroke::new(1.0, crate::theme::pointed_edge(ui.visuals())),
@@ -1108,6 +1217,10 @@ impl Tab {
             gap.max.y = gap.max.y.min(foot);
             inner.max.y = inner.max.y.min(foot);
         }
+        if block_indent(&block.draft) > 0.0 {
+            // Its scroll bar lies below the closing fence.
+            inner.max.y += 3.0;
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(block.id).max_rect(inner));
         child.set_clip_rect(pane.intersect(ui.clip_rect()));
         let ui = &mut child;
@@ -1170,6 +1283,7 @@ impl Tab {
                 }
             }
         }
+        let code_block = block_indent(&block.draft) > 0.0;
         let before = block.draft.len();
         let assisted = self.edit_assist.before(ui, block.id, &mut block.draft);
         let code_shape = ui.painter().add(egui::Shape::Noop);
@@ -1182,10 +1296,12 @@ impl Tab {
             .desired_width(inner.width())
             .desired_rows(1)
             .frame(egui::Frame::NONE);
-        let editor = if table {
-            let scroll = &mut ui.spacing_mut().scroll;
-            scroll.dormant_handle_opacity = 0.6;
-            scroll.dormant_background_opacity = 0.2;
+        let editor = if table || code_block {
+            if table {
+                let scroll = &mut ui.spacing_mut().scroll;
+                scroll.dormant_handle_opacity = 0.6;
+                scroll.dormant_background_opacity = 0.2;
+            }
             egui::ScrollArea::horizontal()
                 .id_salt("rows")
                 // The bar lies at the block's foot, not on the last row.
@@ -1216,7 +1332,34 @@ impl Tab {
         } else {
             editor_text.code_backgrounds(ui, text)
         };
-        ui.painter().set(code_shape, ground);
+        // As the frame, it reaches into the margin.
+        painter.set(code_shape, ground);
+        if block
+            .clicked
+            .as_mut()
+            .is_some_and(|click| !click.goes_on(ui))
+        {
+            block.clicked = None;
+        }
+        let selected = block
+            .clicked
+            .as_ref()
+            .filter(|_| ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
+            .and_then(|click| click.selected(&block.draft));
+        if let Some(bytes) = selected {
+            let cursor =
+                |byte| egui::text::CCursor::new(crate::byte_to_char_index(&block.draft, byte));
+            let range = egui::text::CCursorRange::two(cursor(bytes.start), cursor(bytes.end));
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), block.id) {
+                if state.cursor.char_range() != Some(range) {
+                    state.cursor.set_char_range(Some(range));
+                    state.store(ui.ctx(), block.id);
+                    // Never painted with another word marked.
+                    ui.ctx()
+                        .request_discard("a word selected by a double click");
+                }
+            }
+        }
         let changed = self.edit_assist.after(
             ui,
             &md_edit::EditorPass {
@@ -1227,16 +1370,25 @@ impl Tab {
             &mut block.draft,
         ) | assisted
             | editor.response.response.changed();
-        if changed || before != block.draft.len() {
+        let edited = changed || before != block.draft.len();
+        if edited {
             self.content
                 .replace_range(block.range.clone(), &block.draft);
             block.range.end = block.range.start + block.draft.len();
             self.outline_stale = true;
+        }
+        // The link the caret came to shows its address, the one it left does not.
+        let caret_moved = ui.input(|i| !i.pointer.any_down())
+            && editor_text.set_caret(block.caret_byte(ui.ctx()));
+        if edited || caret_moved {
             let text = editor_text.layout_block(ui, &block.draft, gap.width(), code, cache);
             let height = text.size().y + block.slack;
             if (height - block.height).abs() > 0.5 {
                 // The rest of the document moves in the same frame.
                 ui.ctx().request_discard("the edited block's height");
+            } else if !edited && text.size() != editor.galley.size() {
+                ui.ctx()
+                    .request_discard("a link's address in the edited block");
             }
             ui.ctx().request_repaint();
         }
