@@ -4,7 +4,7 @@ use super::{key, keyboard_walk, picture::Painter, Kind, Problem, Window};
 use crate::{
     egui::{self, vec2, Key, Modifiers, Pos2, Rect, Vec2},
     theme::Look,
-    AfterPrompt, MarkdownApp, StartupTarget, Tab, ViewMode,
+    AfterPrompt, MarkdownApp, RemoteImages, StartupTarget, Tab, ViewMode,
 };
 use std::{
     collections::BTreeMap,
@@ -465,7 +465,11 @@ const SCREENS: &[(&str, bool, Setup)] = &[
     ("settings general", true, |b| {
         b.press(Key::Comma, Modifiers::CTRL);
         b.click("General");
-        b.spot("Open files in this window");
+        b.spot(RemoteImages::ALL[0].label());
+        // Windows has no such switch.
+        if cfg!(unix) {
+            b.spot("Open files in this window");
+        }
     }),
     ("open url", true, |b| b.app.open_url_dialog.open = true),
     ("unsaved question", true, |b| {

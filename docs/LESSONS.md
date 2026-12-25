@@ -6,6 +6,11 @@ Reusable fixes and non-obvious solutions discovered during development. Check he
 
 ## egui_commonmark
 
+### A test that passes here and fails in CI: the fonts, the system, the compiler
+**Context:** Three CI jobs failed at once on a commit whose tests all passed locally (PR #436)
+**Gotcha:** CI's Ubuntu has hardly any fonts, so letters are wider and the last column of a wide table was out of view; the window check asked for a setting Windows does not have; and `dtolnay/rust-toolchain@stable` had moved to Rust 1.101, whose diagnostics have a line more than the macro crate's `.stderr` files.
+**Fix:** Run the tests with CI's fonts: a `fonts.conf` whose only `<dir>` holds DejaVu Sans, its bold and DejaVu Sans Mono, given as `FONTCONFIG_FILE`. Click what is in view at any letter width. Compare the `rustc` version in the last green log before looking for the cause in a change. A test of progressive measurement waits for `measured_source_end` to be `None`, never for a number of frames: a busy runner measures less in each.
+
 ### A small panel: what pushes its content out of view
 **Context:** A low panel under the document, tried during the redesign
 **Gotcha:** `with_layout(right_to_left(Align::TOP))` takes all the height left, and a vertical `ScrollArea` is at least 64 points high. Either one pushed the rest of a low panel below its edge, and the window check found nothing, because what is not drawn has no faults.

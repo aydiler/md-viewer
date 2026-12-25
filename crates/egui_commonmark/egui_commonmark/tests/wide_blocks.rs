@@ -104,9 +104,14 @@ fn render(
 fn settled(md: &str, height: f32, progressive: bool, wide: f32) -> Painted {
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
-    for _ in 0..60 {
+    // A busy computer measures less in a frame, so not a number of frames.
+    for frame in 0..2000 {
         render(&ctx, &mut cache, md, height, progressive, None, wide);
+        if frame >= 10 && cache.measured_source_end("doc").is_none() {
+            break;
+        }
     }
+    assert_eq!(cache.measured_source_end("doc"), None, "measured whole");
     render(&ctx, &mut cache, md, height, progressive, None, wide)
 }
 

@@ -25268,7 +25268,8 @@ mod tests {
         let rule = format!("|{}\n", "---|".repeat(12));
         let text = format!("Before.\n\n{row}{rule}{row}{row}\nAfter.\n");
         let (document, ctx, mut app) = in_place_app("in-place-wide-table", &text);
-        let at = page_spot(&app, text.rfind(cell).unwrap());
+        // The last row's first cell: with wide letters the last one is out of view.
+        let at = page_spot(&app, text.rfind(&row).unwrap() + 2);
         in_place_click(&ctx, &mut app, at);
         for _ in 0..3 {
             app_frame(&ctx, &mut app, vec![]);
