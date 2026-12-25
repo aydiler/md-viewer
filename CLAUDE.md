@@ -36,7 +36,7 @@ See `docs/EGUI_WORKFLOW.md` for the complete guide.
 This is a **bare repository** setup. The git database lives in `.bare/` and all working copies are in `worktrees/`.
 
 ```
-~/markdown-viewer/
+~/dev/apps/markdown-viewer/
 ├── .bare/                      # Bare git repository (don't edit directly)
 ├── .claude -> worktrees/main/.claude  # Symlink to tracked config
 ├── worktrees/
@@ -86,13 +86,13 @@ cargo build
 cargo run -- file.md       # File watching enabled by default
 
 # Worktrees
-git -C ~/markdown-viewer/.bare worktree list
+git -C ~/dev/apps/markdown-viewer/.bare worktree list
 
-git -C ~/markdown-viewer/.bare worktree add \
-    ~/markdown-viewer/worktrees/<name> -b feature/<name> main
+git -C ~/dev/apps/markdown-viewer/.bare worktree add \
+    ~/dev/apps/markdown-viewer/worktrees/<name> -b feature/<name> main
 
-git -C ~/markdown-viewer/.bare worktree remove \
-    ~/markdown-viewer/worktrees/<name>
+git -C ~/dev/apps/markdown-viewer/.bare worktree remove \
+    ~/dev/apps/markdown-viewer/worktrees/<name>
 ```
 
 ## Branch Protection

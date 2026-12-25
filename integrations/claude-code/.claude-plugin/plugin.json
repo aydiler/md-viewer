@@ -1,0 +1,9 @@
+{
+  "name": "md-links",
+  "version": "0.1.0",
+  "description": "Click a Markdown file or a folder in a Claude Code reply to open it in md-viewer (Linux)",
+  "author": { "name": "aydiler", "url": "https://github.com/aydiler" },
+  "homepage": "https://github.com/aydiler/md-viewer",
+  "repository": "https://github.com/aydiler/md-viewer",
+  "license": "MIT"
+}

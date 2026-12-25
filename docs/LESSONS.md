@@ -2504,3 +2504,11 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Problem:** a column that glides sideways through its margins has another layout signature in every frame.
 **Fix:** shift it when drawing only (`CommonMarkViewer::column_shift`). (devlog 281)
+
+### A new stable Rust can fail the renderer job without a code change
+
+**Context:** 2026-12-25 — `renderer` failed on a pull request that touched no Rust. CI had moved from Rust 1.100.1 to 1.101.0, whose E0308 message adds "help: consider using `&mut` instead".
+
+**Root cause:** CI uses the current stable, and the macro crate's trybuild test compares compiler messages with `egui_commonmark_macros/tests/fail/*.stderr` word for word.
+
+**Fix:** copy "ACTUAL OUTPUT" from the CI log into the `.stderr` file (or run the test with `TRYBUILD=overwrite` on the same Rust version), after checking that only the wording changed. An older Rust then fails the test.
