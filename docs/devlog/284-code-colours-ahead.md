@@ -21,6 +21,7 @@ Scrolling fast through a document for the first time stuttered at its code block
 - `MIMALLOC_ALLOW_THP=0` does it too, but through `prctl`, which every program md-viewer starts would inherit. The crate's `no_thp` feature only leaves the `madvise` out.
 - An `egui::Area` lays its contents out in the size they had in the last frame, also when it is shown again later. A `ScrollArea` in it takes no more than that, so its list can shrink but never grow. The height has to be given: `ui.set_height`.
 - Two threads on one queue: the one that leaves the blocks further on alone must not take them off the queue either. `no_block_ahead_is_forgotten` holds that.
+- The threads are shared by the whole app, and by all tests of a binary: a test that asked for a megabyte of code held up the one beside it for 20 seconds, on GitHub's slower computers only. The app had the same flaw, so a block is given up line by line once its document is closed (`coloured_while`).
 
 ## Architecture
 

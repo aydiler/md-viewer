@@ -44,10 +44,24 @@ pub(crate) struct Paint {
 /// `text` in the colours of `lang`, or `None` for a language syntect does not
 /// know.
 pub(crate) fn coloured(text: &str, lang: &str, paint: &Paint) -> Option<LayoutJob> {
+    coloured_while(text, lang, paint, || true)
+}
+
+/// The same, given up with `None` before the first line at which nobody wants
+/// it any more.
+fn coloured_while(
+    text: &str,
+    lang: &str,
+    paint: &Paint,
+    wanted: impl Fn() -> bool,
+) -> Option<LayoutJob> {
     let syntax = paint.syntaxes.find_syntax_by_token(lang)?;
     let mut lines = HighlightLines::new(syntax, &paint.theme);
     let mut job = LayoutJob::default();
     for line in syntect::util::LinesWithEndings::from(text) {
+        if !wanted() {
+            return None;
+        }
         for (style, piece) in lines.highlight_line(line, &paint.syntaxes).unwrap() {
             let front = style.foreground;
             let mut colour = Color32::from_rgb(front.r, front.g, front.b);
@@ -77,10 +91,9 @@ struct Request {
 
 impl Request {
     fn run(self) {
-        if self.wanted_by.strong_count() == 0 {
-            return;
-        }
-        let Some(job) = coloured(&self.text, &self.lang, &self.paint) else {
+        // A long block of a document closed meanwhile holds up no other.
+        let wanted = || self.wanted_by.strong_count() > 0;
+        let Some(job) = coloured_while(&self.text, &self.lang, &self.paint, wanted) else {
             return;
         };
         let sent = self.done.send((self.key, job)).is_ok();
@@ -376,6 +389,17 @@ mod tests {
                 .expect("a block was forgotten");
             came.insert(key);
         }
+    }
+
+    /// Work on a block ends in the middle when its document is closed.
+    #[test]
+    fn a_closed_document_is_not_coloured_on() {
+        let lines = std::cell::Cell::new(0);
+        let job = coloured_while(&"let a = 1;\n".repeat(50), "rust", &paint(), || {
+            lines.set(lines.get() + 1);
+            lines.get() < 5
+        });
+        assert_eq!((job, lines.get()), (None, 5));
     }
 
     /// While the page moves, a long block does not hold up the frame.
