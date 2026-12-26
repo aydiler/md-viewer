@@ -2541,4 +2541,4 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 ### A Windows build of the app runs under Wine
 
 **Context:** Windows-only faults without a Windows machine.
-**Fix:** `rustup target add x86_64-pc-windows-gnu`, `cargo build --target x86_64-pc-windows-gnu`, and start the `.exe` with a `WINEPREFIX` of its own on a private X display. (devlog 286)
+**Fix:** `rustup target add x86_64-pc-windows-gnu`, `cargo build --target x86_64-pc-windows-gnu`, and start the `.exe` with a `WINEPREFIX` of its own on a private X display. The test program runs too, but tests that look up fonts on several threads crash inside Wine: run those one per process (`--exact --test-threads 1`). (devlog 286)
