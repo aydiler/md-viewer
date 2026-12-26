@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.aydiler.md-viewer</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>GPL-3.0-or-later</project_license>
   <name>Markdown Viewer</name>
   <summary>Fast, lightweight markdown viewer for Linux</summary>
 

@@ -4,7 +4,7 @@ pkgrel=2
 pkgdesc="Fast, lightweight markdown viewer with LaTeX math, mermaid diagrams, tabs, file explorer and live reload"
 arch=('x86_64')
 url="https://github.com/aydiler/md-viewer"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
     'gcc-libs'
     'libxcb'

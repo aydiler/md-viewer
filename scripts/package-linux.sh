@@ -82,7 +82,7 @@ Name:    md-viewer
 Version: ${VERSION}
 Release: 1
 Summary: ${SUMMARY}
-License: MIT
+License: GPL-3.0-or-later
 URL:     ${URL}
 EOF
     for lib in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXrender.so.1 libXi.so.6 \
