@@ -81,6 +81,8 @@ sys-locale = "0.3.2"
 ttf-parser = "0.25"
 url = "2.5"
 percent-encoding = "2.3"
+# Windows' paths without the `\\?\` that `canonicalize` puts there (devlog 286).
+dunce = "1"
 # Line diff of a reloaded document: keeps the reader in place, marks changes (devlog 157).
 similar = "3.2"
 # Open a web address as a document (devlog 212). Already in the graph through

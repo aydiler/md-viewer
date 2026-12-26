@@ -447,18 +447,25 @@ fn detach(_command: &mut Command) {}
 /// drive letter.
 pub fn file_uri(path: &Path) -> String {
     let text = path.to_string_lossy();
-    let mut text = text.replace('\\', "/");
-    if !text.starts_with('/') {
-        text.insert(0, '/');
-    }
-    let mut uri = String::from("file://");
+    let text = text.replace('\\', "/");
+    // Windows' long form, for a path that has no other (devlog 286).
+    let text = match text.strip_prefix("//?/") {
+        Some(path) => path.replacen("UNC/", "//", 1),
+        None => text,
+    };
+    // A share's server is the URI's host: `file://server/share`.
+    let mut uri = String::from(match (text.starts_with("//"), text.starts_with('/')) {
+        (true, _) => "file:",
+        (_, true) => "file://",
+        _ => "file:///",
+    });
     for byte in text.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 uri.push(byte as char)
             }
             // The drive letter's colon stays readable: `file:///C:/x`.
-            b':' if uri.len() == "file:///".len() + 1 => uri.push(':'),
+            b':' if uri.len() == "file:///x".len() => uri.push(':'),
             _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -707,6 +714,14 @@ mod tests {
             file_uri(Path::new(r"C:\Notes\x.md")),
             "file:///C:/Notes/x.md"
         );
+        // Long names keep the long form; a link must not show it.
+        assert_eq!(
+            file_uri(Path::new(r"\\?\C:\My Notes\x.md")),
+            "file:///C:/My%20Notes/x.md"
+        );
+        for share in [r"\\nas\notes\x.md", r"\\?\UNC\nas\notes\x.md"] {
+            assert_eq!(file_uri(Path::new(share)), "file://nas/notes/x.md");
+        }
     }
 
     /// `launch` goes on past a program that does not exist and a launcher

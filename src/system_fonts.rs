@@ -1738,6 +1738,8 @@ mod tests {
                     .into_iter()
                     .any(|script| script.tag == ttf_parser::Tag::from_bytes(b"arab"))
             });
+            // Apple's fonts have their rules in a table of their own.
+            let joins = joins || face.tables().morx.is_some();
             assert!(joins, "{key} draws Arabic letters unjoined in {family:?}");
         }
     }

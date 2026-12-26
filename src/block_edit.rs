@@ -755,7 +755,8 @@ impl Tab {
         let path = self.path.display().to_string();
         let failed = match fs::read(&self.path) {
             Ok(on_disk) if on_disk != self.saved_content.as_bytes() => Some(format!(
-                "{path} changed on disk; your edit is not saved (Ctrl+S overwrites the file)"
+                "{path} changed on disk; your edit is not saved ({} overwrites the file)",
+                crate::keys::named("Ctrl+S")
             )),
             Ok(_) => self
                 .save_to_disk()

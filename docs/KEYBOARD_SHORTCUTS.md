@@ -1,5 +1,7 @@
 # Keyboard Shortcuts
 
+On a Mac, Cmd does what Ctrl does here (Ctrl works too, except where macOS takes it: use Cmd+↑ / ↓ for the headings). Ctrl+Tab stays Ctrl+Tab.
+
 ## Tab Management
 
 | Shortcut | Action |
