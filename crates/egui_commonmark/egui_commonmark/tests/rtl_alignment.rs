@@ -426,6 +426,51 @@ fn rtl_table_cell_aligns_its_text_right() {
     }
 }
 
+/// A cell that wraps aligns each of its rows as its column says, whatever
+/// inline text it holds, and lines up with the cells of one row (md-viewer
+/// devlog 253).
+#[test]
+fn wrapped_table_cells_follow_their_columns_alignment() {
+    let long = "long words that have to **wrap over** some rows of `the column` here ".repeat(5);
+    let doc = format!(
+        "{ENGLISH}\n\n| Head | Middle | Right |\n|---|:---:|---:|\n\
+         | a | one | two |\n| b | centred {long} | flush {long} |\n\
+         | c | [link](https://example.com) {long} | end |\n"
+    );
+    for (pass, painted) in ["bootstrap", "slice"].iter().zip(render(&doc)) {
+        let row_edges = |cell: &Painted| -> Vec<(f32, f32)> {
+            let rows = cell.galley.rows.iter();
+            rows.map(|row| {
+                // The space a row wraps at hangs over its end.
+                let ink = row.glyphs.iter().filter(|glyph| glyph.chr != ' ');
+                let (left, right) = ink.fold((f32::MAX, f32::MIN), |(left, right), glyph| {
+                    let x = cell.pos.x + row.pos.x + glyph.pos.x;
+                    (left.min(x), right.max(x + glyph.advance_width))
+                });
+                (left, right)
+            })
+            .collect()
+        };
+        let (left, right) = row_edges(find(&painted, "one"))[0];
+        let middle = (left + right) / 2.0;
+        let centred = row_edges(find(&painted, "centred"));
+        assert!(centred.len() > 2, "{pass}: the cell does not wrap");
+        for (left, right) in centred {
+            let off = (left + right) / 2.0 - middle;
+            assert!(off.abs() < 1.5, "{pass}: a centred row is {off} off");
+        }
+        let edge = row_edges(find(&painted, "two"))[0].1;
+        let flush = row_edges(find(&painted, "flush"));
+        assert!(flush.len() > 2, "{pass}: the cell does not wrap");
+        for (_, right) in flush {
+            assert!(
+                (right - edge).abs() < 1.5,
+                "{pass}: a row ends at {right}, the column at {edge}"
+            );
+        }
+    }
+}
+
 /// Square rectangles of checkbox size: the boxes of task-list checkboxes.
 fn checkboxes(ctx: &Context, cache: &mut CommonMarkCache, markdown: &str) -> Vec<Rect> {
     fn walk(shape: &Shape, out: &mut Vec<Rect>) {
@@ -495,10 +540,10 @@ fn rtl_task_item_mirrors_the_ltr_task_item() {
     let rtl = find(&painted, "שלום");
     let rtl_box = on_row(&boxes, rtl);
     let rtl_mid = rtl.pos.y + rtl.galley.rect.center().y;
-    let marker = bullets
-        .iter()
-        .find(|c| (c.y - rtl_mid).abs() < 12.0)
-        .unwrap_or_else(|| panic!("no bullet on the RTL task's row; bullets {bullets:?}"));
+    assert!(
+        !bullets.iter().any(|c| (c.y - rtl_mid).abs() < 12.0),
+        "a bullet beside the RTL task's checkbox; bullets {bullets:?}"
+    );
     assert!(
         rtl.left() > left + 100.0 && rtl.right() > right - 100.0,
         "RTL task text at {:.1}..{:.1} is not at the right of the column {left:.1}..{right:.1}",
@@ -507,12 +552,10 @@ fn rtl_task_item_mirrors_the_ltr_task_item() {
     );
     let rtl_text_right = first_row_glyphs(rtl).1;
     assert!(
-        rtl_text_right <= rtl_box.left() && rtl_box.right() < marker.x && marker.x <= right,
-        "expected text {rtl_text_right:.1} <= checkbox {:.1}..{:.1} < marker {:.1} <= right \
-         edge {right:.1}",
+        rtl_text_right <= rtl_box.left() && rtl_box.right() <= right,
+        "expected text {rtl_text_right:.1} <= checkbox {:.1}..{:.1} <= right edge {right:.1}",
         rtl_box.left(),
         rtl_box.right(),
-        marker.x
     );
     let rtl_gap = rtl_box.left() - rtl_text_right;
     assert!(
@@ -762,8 +805,8 @@ fn rtl_inline_math_is_painted_over_a_patch_after_its_text() {
 }
 
 /// A formula in a right-to-left table cell is painted over a patch of what
-/// lies under the cell: the page background, and in a striped row the stripe
-/// over it, as egui_extras paints the row (devlog 140).
+/// lies under the cell: the page background, and in the header row its fill
+/// over it (devlogs 140, 237).
 #[cfg(feature = "math")]
 #[test]
 fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
@@ -788,27 +831,22 @@ fn rtl_inline_math_in_a_table_cell_is_painted_over_the_rows_background() {
                 && (r.width() - image.width()).abs() < 1.0)
         })
     };
-    // The header is the table's first row, which egui_extras stripes.
+    // Only the header row is filled.
     let (header_at, header) = images[0];
     let base = patch_with(&header, panel_fill, header_at).expect("the header formula's patch");
     let stripe = patch_with(&header, faint_bg, header_at)
-        .expect("the header formula's patch in the stripe's colour");
-    assert!(base < stripe, "the stripe goes over the background patch");
-    let (body_at, body) = images[1];
-    assert!(
-        patch_with(&body, panel_fill, body_at).is_some(),
-        "the body formula's patch"
-    );
-    assert!(
-        patch_with(&body, faint_bg, body_at).is_none(),
-        "the second row is not striped, so its patch is the page background only"
-    );
-    // The third row is striped again.
-    let (third_at, third) = images[2];
-    assert!(
-        patch_with(&third, faint_bg, third_at).is_some(),
-        "the third row's formula needs the stripe over its patch; steps {steps:#?}"
-    );
+        .expect("the header formula's patch in the header's colour");
+    assert!(base < stripe, "the fill goes over the background patch");
+    for &(at, body) in &images[1..] {
+        assert!(
+            patch_with(&body, panel_fill, at).is_some(),
+            "a body formula's patch"
+        );
+        assert!(
+            patch_with(&body, faint_bg, at).is_none(),
+            "a body row has no fill, so its patch is the page background only"
+        );
+    }
 }
 
 /// Serves `test://` images of `IMAGE_SIZE` texels, so tests need no decoder.

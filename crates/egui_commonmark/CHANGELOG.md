@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- Code blocks are highlighted in the languages of the `two-face` crate (those of `bat`) instead of syntect's own 60, and in PowerShell; common names no definition has (`shell`, `jsonc`, `golang`, `jsx` …) and languages followed by something else (`rust,ignore`) are found (md-viewer devlog 285).
 - A new content version of the very text a scrollable viewer laid out (the same parsed stream) keeps its whole layout, unless a link hook changed since (md-viewer devlog 230). It kept the layout only up to its last split point and measured the last block again.
 - A progressively measured scrollable viewer keeps the measured layout of the text a new text leaves unchanged (md-viewer devlog 228). Every split point now records the frontier a measuring run stopped there would return (`ScrollableCache::split_frontiers`), and on a new event stream the layout is kept up to the last split point before the first event that differs, short of any `<details>` region reaching the change, any fold whose closed body differs between the texts, and the first event that mentions a link hook reported changed; measuring resumes there. It used to start again from the top, which a reader deep in a large document paid for in the first pass after every change (1.3–1.4 s in the middle of 3 MB and 2.8 s at its end on a busy machine; 70–140 ms now).
 

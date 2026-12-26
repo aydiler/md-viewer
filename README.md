@@ -6,147 +6,112 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![GitHub stars](https://img.shields.io/github/stars/aydiler/md-viewer)](https://github.com/aydiler/md-viewer/stargazers)
 
-A fast, lightweight markdown viewer for Linux, with Windows and macOS builds too, written in Rust with egui. Designed for distraction-free reading with excellent typography, syntax highlighting, and LaTeX math — from quick notes to scientific papers.
+A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file the way it is meant to be read, with diagrams, formulas and highlighted code, and lets you change it right there on the page. A native program, written in Rust with egui.
 
-![md-viewer rendering a document with LaTeX math, a table and a figure](screenshots/math-rendering.png)
+![md-viewer showing a plan with a diagram and a table, the folder's files on the left and the outline on the right](screenshots/dark-mode.png)
+
+**Install** on Linux or a Mac with Apple Silicon: `curl -fsSL https://raw.githubusercontent.com/aydiler/md-viewer/main/scripts/install.sh | sh`
+
+[Windows, Snap, AUR, Cargo and more](#installation)
 
 ## Features
 
-### Rendering
-- **GitHub Flavored Markdown** - Full GFM support including tables, task lists, footnotes, and recognized emoji shortcodes such as `:pushpin:`
-- **LaTeX Math** - Inline `$…$` and display `$$…$$` equations rendered via typst + mitex — fractions, sub/superscripts, `\boxed`, accents, matrices, and more — sized and baseline-aligned to the surrounding text
-- **Syntax Highlighting** - 200+ languages via syntect with beautiful color schemes
-- **Mermaid Diagrams** - Flowcharts, sequence diagrams, and more rendered natively via [merman](https://github.com/Latias94/merman) (click to enlarge)
-- **Tables that fill the pane** - Columns stretch proportionally to the available width and re-fit whenever the window, the Full Width setting or a sidebar changes size; cell text wraps instead of clipping, and you can drag the dividers to override
-- **HTML Tables** - Rendered as formatted grids with proper cell padding
-- **YAML Frontmatter** - A leading `---` block renders as a key/value table instead of raw text
-- **Images & SVG** - Embedded and remote image support (PNG, JPEG, GIF, SVG, HTTP URLs); remote images can be set to ask first or be blocked (View → Remote Images)
-- **Right-to-Left Text** - Paragraphs, headings, list items and table cells in Arabic, Hebrew and other right-to-left scripts are right-aligned, and lines that mix directions read in the correct order (not in `cargo install` builds; see [Cargo](#cargo-cratesio--slower-builds-from-source))
-- **Unicode Support** - Installed system fonts are picked per script for CJK and other non-Latin text; a monochrome emoji font is bundled and a color one is used when installed
-- **Viewport Rendering** - Only the visible part of a long document is painted each frame
-- **Typography** - 1.5x line height for optimal readability (WCAG 2.1 compliant)
+### Edit on the page
+- **Preview and Edit** - One page for both. In Preview you only read. In Edit (Ctrl+E) a click opens a paragraph, heading, list, quote, table or code block as Markdown where it stands. Esc or a click elsewhere closes it and saves the file
+- **Quick formatting** - Ctrl+B, Ctrl+I and Ctrl+K for bold, italic and links; lists and quotes continue on Enter; `/` at the start of a line opens a menu of headings, lists, tables and more
+- **More than one paragraph** - Select over several paragraphs, lists or tables to delete, cut, copy or replace them; Ctrl+Z undoes
+- **Checkboxes** - A click on a task ticks it in the file
 
-*200+ languages via syntect, and mermaid diagrams rendered natively*
+*A click opens a paragraph for editing where it stands; `/` offers what to insert*
 
-![Syntax highlighting and a mermaid sequence diagram](screenshots/syntax-highlighting.png)
+![A paragraph being edited in the page, with the insert menu](screenshots/edit-in-place.png)
 
-*Tables use the full width of the pane: wide tables wrap their cell text, small ones stretch, and both re-fit as you resize the window or the sidebars*
+### Follow a file while it changes
+- **Live reload** - When another program saves the file, the page updates and the text you are reading stays where it is
+- **Changes marked** - A bar stands beside what changed, dots show it in the outline and on tabs in the background, and F7 goes from change to change
 
-![Tables filling the document pane](screenshots/tables.png)
+*Another program saved the file: green bars mark what changed, green dots the headings above it, and a click on "3 changes" goes from one to the next*
 
-*A leading `---` block renders as a key/value table rather than raw text; nested items and folded scalars keep their source spelling*
+![Three changes marked after a live reload](screenshots/changes.png)
 
-![YAML frontmatter rendered as a key/value table](screenshots/frontmatter.png)
+### Everything Markdown can hold
+- **GitHub Flavored Markdown** - Tables, task lists, alerts, emoji shortcodes such as `:pushpin:`, and the HTML that READMEs use
+- **Footnotes beside the text** - Next to the line that refers to them where the window has room, else at the end
+- **LaTeX math** - Inline `$…$` and display `$$…$$` formulas, set on the line of the text around them
+- **Mermaid diagrams** - Flowcharts, sequence diagrams and more, drawn without a browser in the colours of the theme; a click enlarges them
+- **Syntax highlighting** - More than 150 languages and file types, among them Python, Rust, TypeScript, Go, Java, C++, SQL, TOML and Dockerfile, with code themes of your choice and line numbers if you want them
+- **Tables** - Columns share the width and wrap their text; drag a divider to change them, and a table that needs more room scrolls sideways
+- **Images** - PNG, JPEG, GIF, WebP and SVG, from disk or the web; pictures from the web can be set to ask first or be blocked
+- **Front matter** - A leading `---` block shows as a table
+- **Right-to-left text** - Arabic, Hebrew and other right-to-left scripts are right-aligned, and lines that mix directions read in the correct order
+- **Other scripts** - Your system's fonts are used for Chinese, Japanese, Korean and other non-Latin text; an emoji font is included
+
+*Formulas, highlighted code and tables on one page*
+
+![A page with formulas, a highlighted Python function and a table](screenshots/math-rendering.png)
+
+*Footnotes a document has (`[^1]` in Markdown) stand beside the line they belong to*
+
+![A text with two numbered footnotes beside it](screenshots/footnotes.png)
 
 *Arabic and Hebrew blocks are right-aligned, list markers move to the right, and Latin words inside them keep their place*
 
-![Right-to-left paragraphs, lists and a table](screenshots/rtl.png)
+![Right-to-left headings, paragraphs and lists](screenshots/rtl.png)
 
-### Navigation
-- **Tab System** - Open multiple documents with tab bar (Ctrl+Click links to open in new tab)
-- **In-Document Search (Ctrl+F)** - Find bar with inline highlights, Enter/Shift+Enter to cycle matches
-- **Quick Open (Ctrl+P)** - Go to a file in the open folder by a few letters of its name, or type `#` to go to a heading in any of its files; the matched letters are marked
-- **File Explorer** - Hierarchical sidebar with lazy-loading directories, sorted by name or date; freely resizable, width remembered
-- **Open Folder** - Use File → Open Folder… or `md-viewer <folder>` to choose and persist the file explorer root
-- **Standard Input** - `some-command | md-viewer -` shows Markdown piped in from another program
-- **Outline Sidebar** - Click-to-navigate table of contents from document headers; freely resizable, width remembered
-- **Navigation Buttons** - Back/forward buttons in title bar for quick history navigation
-- **Per-Tab History** - Independent back/forward navigation within each tab (Alt+Left/Right)
-- **Internal Links** - Navigate between markdown files with relative links
-- **Wikilinks** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` link notes as in Obsidian and Foam; the note is looked up next to the document, then anywhere in the folder opened in the Explorer
+### Find your way
+- **Outline** - The headings on the right show which part is on screen; drag the marked band to scroll, click a heading to go there, double-click to fold it
+- **File explorer** - The Markdown files of a folder on the left, sorted by name or date
+- **Tabs** - Several documents in one window, each with its own Back and Forward (Alt+Left / Alt+Right)
+- **Quick Open (Ctrl+P)** - Go to a file by a few letters of its name, or type `#` to go to a heading in any file of the folder
+- **Command search (F1)** - Run anything the menus do by typing a few letters of its name
+- **Search** - In the document (Ctrl+F) or in the whole folder (Ctrl+Shift+F), with match case, whole word and regular expressions
+- **Linked notes** - `[[note]]`, `[[note|label]]` and `[[note#Heading]]` work as in Obsidian and Foam. Point at a link to preview the note; the outline lists the notes that link to this one
+- **Folds and bookmarks** - Fold sections under their heading, and bookmark a line (Ctrl+B while nothing is open for editing)
 
-*Find bar with inline highlights and a match counter; Enter and Shift+Enter cycle*
+*F1 finds a command by its name*
 
-![In-document search](screenshots/search.png)
+![The command search with the two commands that match "export"](screenshots/commands.png)
 
-### View
-- **Dark & Light Themes** - Follow the system theme or toggle with Ctrl+D (View → Theme)
-- **Zoom** - 50% to 300% zoom (Ctrl++/-/0 or Ctrl+Scroll)
-- **Full Width** - On by default; toggle between the full content pane and a reading-width column (Ctrl+Shift+W); prose and tables follow it together
-- **Formula Size** - Scale rendered math from 100% to 150% (View → Formula Size), independent of UI zoom
-- **Tab Bar** - Hide it with View → Show Tab Bar; it comes back while a tab is in Edit mode
-- **Keyboard Scrolling** - Scroll documents with ↑/↓ by line or Page Up/Page Down by page when the find bar is closed
-- **Live Reload** - Auto-refresh on file changes (enabled by default); the text you are reading stays in place, the view follows text appended at the end, and a bar marks what changed; F7 goes to the next change (the count beside LIVE and dots in the outline show where they are), and a dot marks the tabs that changed in the background
-- **Custom Colors** - Customize highlight and link text colors (View → Colors…)
-- **Font Selection** - Browse and apply installed system fonts via View menu (searchable, persistent)
-- **Smooth Text Rendering** - Optional toggle (View → Smooth Text Rendering) that disables glyph pixel-snapping for less jagged-looking text at fractional zoom levels
+### Make it yours
+- **Four looks** - Folio (set in a book face, the one you start with), Slate (bold headings), Paper (serif headings) and Forest (green), each in light and dark; light or dark can follow the system
+- **Page width** - Normal, Wide or Full (Ctrl+Shift+W)
+- **Reading mode (F9)** - Hides everything but the page
+- **Settings (Ctrl+,)** - Fonts, text and formula size, your own colours, code themes and more, in one window
+- **Zoom** - 50% to 300% (Ctrl++ / Ctrl+- or Ctrl+Scroll)
 
-*Full Width (Ctrl+Shift+W), fonts, Formula Size and the colour picker all live in the View menu*
+*The four looks: Folio, Slate, Paper and Forest, here two in dark and two in light; each has both*
 
-![The View menu](screenshots/view-menu.png)
+![The same document in the four looks](screenshots/looks.png)
 
-*The same document on both themes — a mermaid flowchart, highlighted code and both sidebars*
-
-| Dark | Light |
-|---|---|
-| ![Dark mode](screenshots/dark-mode.png) | ![Light mode](screenshots/light-mode.png) |
-
-### Editing
-- **Edit Mode** - Switch the active tab between Preview and Edit (Ctrl+E or the Preview/Edit toggle) and save with Ctrl+S
-
-### Usability
-- **Drag and Drop** - Drop markdown files onto the window to open
-- **Claude Code Links** - Click a Markdown file in a Claude Code reply to open it here ([how to set it up](#use-with-claude-code), Linux)
-- **Native Dialogs** - System file and folder picker integration
-- **Welcome Page & Recent Files** - Open files or folders from the idle screen and reopen recent documents
-- **Session Persistence** - Remembers open tabs, theme, zoom, and sidebar state
-- **Cross-Platform** - Linux (X11 and Wayland), Windows, and macOS on Apple Silicon
+### In and out
+- **Export and print** - As HTML or PDF, or straight to the print dialog (PDF needs a Chromium-based browser on the computer)
+- **From the web** - File → Open URL… opens a README on GitHub, a gist or any Markdown file by its address
+- **From other programs** - `some-command | md-viewer -` shows Markdown piped in; files dropped onto the window open (not in a Wayland session yet)
+- **Claude Code links** - Click a Markdown file in a Claude Code reply to open it here ([how to set it up](#use-with-claude-code), Linux)
+- **Picks up where you left off** - Open tabs, your place in each document, folds and settings are kept
 
 ## Keyboard Shortcuts
 
-### Tab Management
+The ones to know; [all of them are here](docs/KEYBOARD_SHORTCUTS.md).
 
 | Shortcut | Action |
 |----------|--------|
-| Ctrl+T | Open file in new tab |
-| Ctrl+W | Close current tab |
-| Ctrl+Tab | Next tab |
-| Ctrl+Shift+Tab | Previous tab |
-| Ctrl+1-9 | Switch to tab 1-9 |
-
-### Navigation
-
-| Shortcut | Action |
-|----------|--------|
-| Alt+Left | Navigate back in history |
-| Alt+Right | Navigate forward in history |
-| Click link | Navigate in current tab |
-| Ctrl+Click link | Open link in new tab |
-
-### Search
-
-| Shortcut | Action |
-|----------|--------|
-| Ctrl+F | Open find bar (or refocus if already open) |
-| Enter / ↓ | Jump to next match |
-| Shift+Enter / ↑ | Jump to previous match |
-| Esc | Close find bar and clear highlights |
-
-### View
-
-| Shortcut | Action |
-|----------|--------|
-| Ctrl+D | Toggle dark/light mode |
-| Ctrl+Shift+W | Toggle full width / reading column |
-| Ctrl+Shift+E | Toggle file explorer |
-| Ctrl+Shift+O | Toggle outline sidebar |
-| Ctrl++ / Ctrl+= | Zoom in |
-| Ctrl+- | Zoom out |
-| Ctrl+0 | Reset zoom to 100% |
-| ↑ / ↓ (when find bar is closed) | Scroll document up/down by line |
-| Page Up / Page Down | Scroll document up/down by page |
-| Ctrl+Scroll | Zoom with mouse wheel |
-| Shift+Scroll over a wide table | Scroll the table horizontally |
-
-### File Operations
-
-| Shortcut | Action |
-|----------|--------|
-| Ctrl+O | Open file in new tab |
-| Ctrl+E | Toggle Preview / Edit for the active tab |
-| Ctrl+S | Save the active tab (Edit mode) |
-| F5 | Toggle file watching |
-| Ctrl+Q | Quit application |
+| F1 | Find a command by its name |
+| Ctrl+P | Go to a file, or with `#` to a heading |
+| Ctrl+T | New tab: pick a file from the list |
+| Ctrl+O | Open files with the file dialog |
+| Ctrl+Click on a link or file | Open it in a new tab |
+| Ctrl+W / Ctrl+Tab | Close the tab / next tab |
+| Ctrl+E | Switch between Preview and Edit |
+| F2 | Edit the first block in view |
+| Ctrl+F / Ctrl+Shift+F | Search the document / the folder |
+| Alt+Left / Alt+Right | Back / Forward |
+| Ctrl+↑ / Ctrl+↓ | Previous / next heading |
+| F7 | Next change after a live reload |
+| Ctrl+Shift+E / Ctrl+Shift+O | Show or hide the explorer / the outline |
+| F9 | Reading mode |
+| Ctrl+D | Light or dark |
+| Ctrl+, | Settings |
 
 ## Installation
 
@@ -186,15 +151,9 @@ yay -S md-viewer-git    # builds from the latest main commit
 
 `md-viewer-bin` installs the binary from the latest GitHub release. `md-viewer-git` builds the latest `main` commit (rolling). Both update with your normal system update.
 
-### Flatpak / Flathub
+### .deb, .rpm and AppImage
 
-Once published to Flathub:
-
-```bash
-flatpak install flathub io.github.aydiler.md-viewer
-```
-
-(Flathub submission in progress — see `flatpak/` and `PUBLISHING.md`.)
+Releases after 0.3.22 also carry a `.deb` for Debian and Ubuntu, an `.rpm` for Fedora and other RPM systems, and an AppImage that runs without installing. Download them from the [latest release](https://github.com/aydiler/md-viewer/releases/latest).
 
 ### Windows
 
@@ -206,7 +165,7 @@ Download `md-viewer-<version>-windows-x86_64.zip` from the [latest release](http
 cargo install md-viewer
 ```
 
-Compiles locally (~2–3 minutes). Update with `cargo install --force md-viewer`. Requires the system dependencies listed below.
+Compiles on your computer. Update with `cargo install --force md-viewer`. Requires the system dependencies listed below.
 
 This build has no right-to-left layout: right-to-left blocks are still right-aligned, but their text appears in typed order, and clicks on links inside them can miss. The layout fix lives in a patched copy of epaint (from the not-yet-merged emilk/egui#8822), and `cargo install` builds against the stock epaint from crates.io. Every other channel includes it.
 
@@ -244,15 +203,24 @@ md-viewer --foreground README.md
 # Disable live reload
 md-viewer README.md --no-watch
 
+# Open several files; they go to the window that is open already, if any
+md-viewer notes.md plan.md
+
+# Open a window of its own
+md-viewer --new-window notes.md
+
 # Open a folder in the file explorer, with its README if it has one
 md-viewer docs/
+
+# Open a Markdown file from the web
+md-viewer https://github.com/aydiler/md-viewer/blob/main/README.md
 
 # Show Markdown from standard input; links and images resolve against the current directory
 git show HEAD:README.md | md-viewer -
 md-viewer - < notes.md
 ```
 
-Run `md-viewer` with no path to start where the last session left off, or on the welcome page, then choose Open File, Open Folder, or a recent document. Opening a file always creates or focuses its tab; use the `+` button, File → Open File in New Tab…, Ctrl+T, or Ctrl+O. Use File → Open Folder… to choose the file explorer root.
+Run `md-viewer` with no path to start where the last session left off, or on the welcome page, then choose Open File, Open Folder, or a recent document. The `+` button and Ctrl+T list the folder's files, and Ctrl+O opens the file dialog; each file gets a tab of its own. File → Open Folder… chooses the folder the explorer shows.
 
 A folder on the command line becomes the file explorer's root, like File → Open Folder…, and its `README.md` (or `README.markdown`, any letter case) opens as the only tab. `-` reads Markdown until the end of standard input and shows it in a read-only tab named "stdin"; it is not watched, not added to the recent files and not reopened at the next start.
 
@@ -270,7 +238,7 @@ It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a c
 
 ## Technical Details
 
-- **Binary size**: ~50 MB on Linux (~23 MB as the release `.tar.gz`); includes syntax highlighting, the mermaid renderer, math rendering, image support, X11 and Wayland. The snap is a ~90 MB download.
+- **Binary size**: ~53 MB on Linux (~25 MB as the release `.tar.gz`); includes syntax highlighting, the mermaid renderer, math rendering, image support, X11 and Wayland. The snap is a ~90 MB download.
 - **Rendering**: only the visible part of the document is painted each frame
 - **Memory**: Uses mimalloc for improved allocation performance
 - **Platform**: Linux (X11 and Wayland, glow/OpenGL backend), Windows x86_64, macOS arm64
@@ -282,7 +250,7 @@ It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a c
 - [emojis](https://crates.io/crates/emojis) - GitHub/gemoji shortcode lookup data (`(MIT OR Apache-2.0) AND Unicode-3.0`; see `THIRD_PARTY_NOTICES`)
 - [typst](https://github.com/typst/typst) + [mitex](https://github.com/mitex-rs/mitex) - LaTeX math rendering (LaTeX → typst → rasterized inline)
 - [merman](https://github.com/Latias94/merman) - Mermaid diagram rendering
-- [syntect](https://github.com/trishume/syntect) - Syntax highlighting
+- [syntect](https://github.com/trishume/syntect) + [two-face](https://codeberg.org/CosmicHarper/two-face) - Syntax highlighting, with the language definitions of [bat](https://github.com/sharkdp/bat) (see `THIRD_PARTY_NOTICES`)
 - [notify](https://github.com/notify-rs/notify) - File watching
 - [rfd](https://github.com/PolyMeilex/rfd) - Native file dialogs
 

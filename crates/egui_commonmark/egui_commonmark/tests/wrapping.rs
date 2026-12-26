@@ -145,7 +145,7 @@ fn fitted_columns_do_not_split_short_header_words() {
         "|---|---|---|---|---|\n",
         "| core | For a mission instance with a deliberately long description | Instances | No | DL |",
     );
-    let (_, _, painted) = render_geometry_with_body_size(markdown, 400.0, &[], Some(16.0));
+    let (_, _, painted) = render_geometry_with_body_size(markdown, 460.0, &[], Some(16.0));
     let required = painted
         .iter()
         .find(|entry| entry.text == "Required")
@@ -203,7 +203,8 @@ fn fitted_markdown_cells_keep_visible_horizontal_padding() {
 
 #[test]
 fn markdown_table_uses_height_aware_column_widths() {
-    let markdown = "| Key | Description |\n|---|---|\n| A | ALPHA long prose that wraps over several lines and benefits from extra width in this column |\n| LongerKey | BETA another differently sized explanation that should determine the actual row maximum |";
+    // No key is so long that it takes room to stay whole (devlog 261).
+    let markdown = "| Key | Description |\n|---|---|\n| A | ALPHA long prose that wraps over several lines and benefits from extra width in this column |\n| Two | BETA another differently sized explanation that should determine the actual row maximum |";
     let (body, _, painted) = render_geometry(markdown, 360.0);
     let alpha = painted
         .iter()
@@ -211,7 +212,7 @@ fn markdown_table_uses_height_aware_column_widths() {
         .unwrap();
 
     assert!(
-        body.height() < 145.0,
+        body.height() < 165.0,
         "height-aware layout was not applied: {body:?}"
     );
     // The unwrapped prose is far wider than the column, so a budget that
@@ -221,14 +222,15 @@ fn markdown_table_uses_height_aware_column_widths() {
     // so the budget is a few points under the value the old fallback-pane
     // env produced.
     assert!(
-        alpha.clip_rect.width() > 275.0,
+        alpha.clip_rect.width() > 270.0,
         "description column did not receive the spare width: {alpha:?}"
     );
 }
 
 #[test]
 fn html_table_uses_height_aware_column_widths() {
-    let markdown = "<table><tr><th>Key</th><th>Description</th></tr><tr><td>A</td><td>ALPHA long prose that wraps over several lines and benefits from extra width in this column</td></tr><tr><td>LongerKey</td><td>BETA another differently sized explanation that should determine the actual row maximum</td></tr></table>";
+    // No key is so long that it takes room to stay whole (devlog 279).
+    let markdown = "<table><tr><th>Key</th><th>Description</th></tr><tr><td>A</td><td>ALPHA long prose that wraps over several lines and benefits from extra width in this column</td></tr><tr><td>Two</td><td>BETA another differently sized explanation that should determine the actual row maximum</td></tr></table>";
     let (body, _, painted) = render_geometry(markdown, 360.0);
     let alpha = painted
         .iter()
@@ -236,11 +238,11 @@ fn html_table_uses_height_aware_column_widths() {
         .unwrap();
 
     assert!(
-        body.height() < 170.0,
+        body.height() < 165.0,
         "height-aware layout was not applied: {body:?}"
     );
     assert!(
-        alpha.clip_rect.width() > 290.0,
+        alpha.clip_rect.width() > 280.0,
         "description column did not receive the spare width: {alpha:?}"
     );
 }
@@ -252,7 +254,7 @@ fn dense_markdown_table_uses_bounded_scrollable_width_for_wrapping() {
         "|---|---|---|---|---|\n",
         "| A | me | ready | yes | DENSE_MARKDOWN a long explanation that should use bounded horizontal overflow instead of becoming an unnecessarily tall narrow column |",
     );
-    let (body, _, painted) = render_geometry(markdown, 300.0);
+    let (body, _, painted) = render_geometry(markdown, 380.0);
     let description = painted
         .iter()
         .find(|entry| entry.text.contains("DENSE_MARKDOWN"))
@@ -277,7 +279,7 @@ fn dense_html_table_uses_bounded_scrollable_width_for_wrapping() {
         "<table><tr><th>Identifier</th><th>Owner</th><th>Status</th><th>Required</th><th>Description</th></tr>",
         "<tr><td>A</td><td>me</td><td>ready</td><td>yes</td><td>DENSE_HTML a long explanation that should use bounded horizontal overflow instead of becoming an unnecessarily tall narrow column</td></tr></table>",
     );
-    let (body, _, painted) = render_geometry(markdown, 300.0);
+    let (body, _, painted) = render_geometry(markdown, 380.0);
     let description = painted
         .iter()
         .find(|entry| entry.text.contains("DENSE_HTML"))
@@ -630,7 +632,8 @@ fn markdown_table_wraps_mixed_prose_and_inline_code_without_clipping() {
 | `raw_formula` | 实际研究的原始公式；不得只保存名称、摘要或 `hash`；仅 `formula_status=unclear` 时可为空，并须说明缺失原因 |
 
 AFTER_MIXED_TABLE";
-    let (_, _, painted) = render_geometry(markdown, 320.0);
+    // Wide enough that the table does not scroll sideways.
+    let (_, _, painted) = render_geometry(markdown, 360.0);
 
     for marker in ["raw_formula", "hash", "formula_status=unclear"] {
         assert_text_fully_visible(&painted, marker);

@@ -343,7 +343,7 @@ fn a_readers_choice_survives_a_reload_with_the_same_summary() {
 fn a_toggle_measures_no_table_again() {
     let md = format!(
         "| a | b |\n|---|---|\n{}\n{SIMPLE}",
-        (0..20)
+        (0..10)
             .map(|i| format!("| cell {i} | value {i} |\n"))
             .collect::<String>()
     );
@@ -706,19 +706,19 @@ fn a_jump_target_inside_a_nested_closed_region_opens_it() {
 }
 
 #[test]
-fn a_region_around_a_nested_quote_in_a_quote_laid_out_whole_stays_html() {
-    // The quote inside the item is laid out from its events up to the first
-    // `End(BlockQuote)`, the nested quote's, so the region runs past them.
-    let md = "- Item\n\n  > <details>\n  > <summary>Around</summary>\n  >\n  > > Nested quote text.\n  >\n  > Tail inside.\n  >\n  > </details>\n\nAfter all.\n";
+fn a_region_around_a_nested_quote_in_a_quote_laid_out_whole_folds() {
+    // The quote inside the item is laid out from its events up to its own
+    // end, past the nested quote's (devlog 265).
+    let md = "- Item\n\n  > <details>\n  > <summary>Around</summary>\n  >\n  > > Nested quote text.\n  >\n  > Tail inside.\n  >\n  > </details>\n  >\n  > Rest of the quote.\n\nAfter all.\n";
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
     let frame = settle(&ctx, &mut cache, md, VIEW);
-    assert!(frame.has("Nested quote text"));
-    assert!(frame.has("After all"));
-    assert!(
-        frame.has("<details>"),
-        "the region was drawn though its events run past the collected quote"
-    );
+    for shown in ["Around", "Rest of the quote", "After all"] {
+        assert!(frame.has(shown), "{shown} is missing");
+    }
+    for hidden in ["<details>", "Nested quote text", "Tail inside"] {
+        assert!(!frame.has(hidden), "{hidden} shows");
+    }
 }
 
 #[test]

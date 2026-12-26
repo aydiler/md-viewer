@@ -44,6 +44,19 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo build --release
       - run: cargo test
+      # The same check as in `cargo test`, in every window size and look.
+      - name: Check the window (contrast, cut-off text, keyboard)
+        run: scripts/ui-check.sh
+      - name: Keep the marked pictures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-check
+          path: |
+            ~/.cache/md-viewer-ui-check/now/marked
+            ~/.cache/md-viewer-ui-check/now/report.txt
+            ~/.cache/md-viewer-ui-check/now/log.txt
+          if-no-files-found: ignore
 
   renderer:
     runs-on: ubuntu-24.04

@@ -121,19 +121,11 @@ fn a_nested_right_to_left_items_later_paragraph_ends_at_its_own_edge() {
 }
 
 #[test]
-fn a_right_to_left_task_items_later_paragraph_ends_where_its_checkbox_does() {
+fn a_right_to_left_task_items_later_paragraph_ends_where_its_lead_does() {
     let texts = render("- [ ] משימה ראשונה.\n\n  משימה שנייה.\n");
-    let lead = find(&texts, "ראשונה").rect;
-    let later = find(&texts, "שנייה").rect;
-    assert!(later.top() >= lead.bottom() - 0.5);
-    // The lead's text ends left of the checkbox; a later paragraph runs to
-    // the marker's gap, as a left-to-right task item's later paragraph starts
-    // at the marker's gap rather than after the checkbox.
-    let shift = later.right() - lead.right();
-    assert!(
-        (10.0..40.0).contains(&shift),
-        "the later paragraph should end a checkbox's width right of the lead text, not {shift:.1}"
-    );
+    // The checkbox is the item's marker, so both paragraphs end at the
+    // marker's gap, as a left-to-right task item's start at it.
+    assert_below_same_right_edge(&texts, "ראשונה", "שנייה");
 }
 
 #[test]

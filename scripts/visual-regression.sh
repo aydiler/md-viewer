@@ -127,15 +127,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== starting Xvfb on :$DISPLAY_NUM =="
-# Kill only an Xvfb on *our* display, never every Xvfb on the machine:
-# this box runs a systemd user unit `xvfb99.service` (Restart=always),
-# and a blanket `pkill -9 Xvfb` takes it down on every guard run — which
-# is both rude and a source of races when two runs overlap. `pgrep -f`
-# is safe here because this pattern cannot match the script's own
-# command line.
-for pid in $(pgrep -f "Xvfb :$DISPLAY_NUM " 2>/dev/null); do
-    kill -9 "$pid" 2>/dev/null
-done
+# Never take over a display that is in use: other programs run on virtual
+# displays too, and this one kills its server and types into its windows.
+if xdpyinfo -display ":$DISPLAY_NUM" >/dev/null 2>&1; then
+    echo "error: display :$DISPLAY_NUM is in use; choose another with MDV_DISPLAY" >&2
+    exit 2
+fi
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
 # Redirect: a backgrounded process that inherits stdout holds the pipe open,
 # so `scripts/visual-regression.sh | tail` would hang forever waiting for EOF.
@@ -206,17 +203,23 @@ def analyse(path):
     im = Image.open(path).convert("RGB")
     w, h = im.size
     px = im.load()
-    bg = px[w - 300, h - 30]                     # empty area = background
     def differs(x, y):
         return sum(abs(a - b) for a, b in zip(px[x, y], bg)) > 30
     # Document pane only: right of the file explorer, left of the outline.
     left, right = 230, w - 220
+    # Its background: the colour most of it has. A fixed spot can lie on a
+    # letter, as the rows' height depends on the look.
+    bg = max(im.crop((left, 50, right, h - 20)).getcolors(w * h))[1]
     content = sum(1 for y in range(50, h - 20, 4) for x in range(left, right, 4)
                   if differs(x, y))
     edges = [next((x for x in range(left, right) if differs(x, y)), None)
              for y in range(60, 220, 10)]
-    edges = [e for e in edges if e is not None]
-    return content, (min(edges) if edges else None)
+    edges = sorted(e for e in edges if e is not None)
+    # The leftmost of one row alone is a heading's fold arrow, left of the
+    # text (devlog 261); content that shifted does so in many rows.
+    if len(edges) > 1 and edges[1] - edges[0] > 4:
+        edges = edges[1:]
+    return content, (edges[0] if edges else None)
 
 results = [analyse(p) for p in shots]
 baseline_edge = results[0][1]

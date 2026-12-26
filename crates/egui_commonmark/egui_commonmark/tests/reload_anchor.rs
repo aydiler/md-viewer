@@ -570,24 +570,45 @@ fn the_end_anchor_follows_appended_text() {
     );
     let new_deepest = after.out.content_size.y - after.out.inner_rect.height();
     assert!(new_deepest > deepest + 100.0);
-    // The bottom of the last block at the bottom of the pane: only the
-    // trailing padding below it stays out of view.
+    // The view is as deep as it goes, with the padding below the last block.
     let last = cache
         .measured_blocks("doc", 0.0..f32::INFINITY)
         .pop()
         .expect("measured");
-    let expected = last.bottom - after.out.inner_rect.height();
+    let below = after.offset() + after.out.inner_rect.height() - last.bottom;
     assert!(
-        (after.offset() - expected).abs() <= 0.5,
-        "at {:.1}, the last block ends {:.1} below the top",
-        after.offset(),
-        last.bottom
+        (20.0..60.0).contains(&below),
+        "{below:.1} below the last block"
     );
-    assert!(after.offset() <= new_deepest);
-    assert!(
-        after.y_of("Inserted paragraph 7").is_some(),
-        "the appended text shows"
-    );
+    assert!((after.offset() - new_deepest).abs() <= 0.5);
+
+    // It stays there, also while text is appended to a layout that is kept:
+    // no pass that is shown stands higher than the one before.
+    let mut text = new;
+    let mut deepest = after.offset();
+    for version in 3..8 {
+        text.push_str(&inserted_above(2));
+        for _ in 0..3 {
+            let next = render(
+                &ctx,
+                &mut cache,
+                &text,
+                View {
+                    version,
+                    anchor: Some(ScrollAnchor::End),
+                    ..ONE_SHOT
+                },
+            );
+            assert!(next.offset() >= deepest - 0.5, "it bounced");
+            deepest = next.offset();
+        }
+        let now = cache
+            .measured_blocks("doc", 0.0..f32::INFINITY)
+            .pop()
+            .expect("measured");
+        let view = after.out.inner_rect.height();
+        assert!((deepest + view - now.bottom - below).abs() <= 1.0);
+    }
 }
 
 #[test]
@@ -1399,16 +1420,27 @@ fn a_long_list_item_keeps_the_row_being_read() {
 }
 
 /// A tight list of one-row items records nothing: each item is a unit
-/// already.
+/// already. Only a nested one, inside another's block, has its row recorded
+/// (devlog 262).
 #[test]
 fn a_list_of_short_items_keeps_its_units() {
     let ctx = Context::default();
     let mut cache = CommonMarkCache::default();
-    let md = "- One.\n- Two.\n  - Nested.\n- Three.\n";
+    let md = "- One.\n- Two.\n- Three.\n";
     render(&ctx, &mut cache, md, ONE_SHOT);
     let units = cache.measured_units("doc", 0.0..f32::INFINITY);
     let blocks = cache.measured_blocks("doc", 0.0..f32::INFINITY);
     assert_eq!(units, blocks);
+
+    let mut cache = CommonMarkCache::default();
+    let md = "- One.\n- Two.\n  - Nested.\n- Three.\n";
+    render(&ctx, &mut cache, md, ONE_SHOT);
+    let units = cache.measured_units("doc", 0.0..f32::INFINITY);
+    let texts: Vec<_> = units
+        .iter()
+        .map(|unit| md[unit.source.clone()].trim())
+        .collect();
+    assert_eq!(texts, ["- One.", "- Two.", "Nested.", "- Three."]);
 }
 
 /// `measured_unit_top` answers the top of the unit holding a byte: a

@@ -1,6 +1,6 @@
 //! Code block colour themes (devlog 197): syntect's bundled themes and the
 //! `.tmTheme` files in md-viewer's themes folder, chosen per light and dark
-//! mode under View → Code Theme.
+//! mode under Settings → Code.
 //!
 //! The folder is read on a `code-theme-scan` thread, at startup and each time
 //! the menu opens; each file is parsed there once, and a tab's cache gets a
@@ -19,7 +19,7 @@ use egui_commonmark_extended::{
 /// The theme code is drawn in by default, and whenever the chosen one is
 /// not available.
 pub(crate) const DEFAULT_CODE_THEME_DARK: &str = "base16-ocean.dark";
-pub(crate) const DEFAULT_CODE_THEME_LIGHT: &str = "base16-ocean.light";
+pub(crate) const DEFAULT_CODE_THEME_LIGHT: &str = "InspiredGitHub";
 
 /// The file extension syntect's theme files use.
 const THEME_EXTENSION: &str = "tmTheme";

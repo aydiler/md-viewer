@@ -125,9 +125,8 @@ fn plain_text(markdown: &str, skip_heading: Option<usize>) -> String {
     let mut text = String::new();
     // Inside a code block, front matter, an image or the skipped heading.
     let mut hidden = 0usize;
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(markdown, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(markdown, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         // Well past the cap: the rest would be cut anyway.
         if text.len() >= FOOTNOTE_PREVIEW_CHARS * 4 {
             break;

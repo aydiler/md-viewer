@@ -60,7 +60,7 @@ fn bundled_themes_are_listed_and_a_parsed_theme_can_be_added() {
     assert!(!cache.has_syntax_theme("Mine"));
     cache.add_syntax_theme("Mine", theme);
     assert!(cache.has_syntax_theme("Mine"));
-    assert!(cache.has_syntax_theme("base16-ocean.light"));
+    assert!(cache.has_syntax_theme("InspiredGitHub"));
 
     assert!(parse_syntax_theme(b"not a plist").is_err());
 }

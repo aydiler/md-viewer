@@ -6,6 +6,17 @@ Reusable fixes and non-obvious solutions discovered during development. Check he
 
 ## egui_commonmark
 
+### A test that passes here and fails in CI: the fonts, the system, the compiler
+**Context:** Three CI jobs failed at once on a commit whose tests all passed locally (PR #436)
+**Gotcha:** CI's Ubuntu has hardly any fonts, so letters are wider and the last column of a wide table was out of view; the window check asked for a setting Windows does not have; and `dtolnay/rust-toolchain@stable` had moved to Rust 1.101, whose diagnostics have a line more than the macro crate's `.stderr` files.
+**Fix:** Run the tests with CI's fonts: a `fonts.conf` whose only `<dir>` holds DejaVu Sans, its bold and DejaVu Sans Mono, given as `FONTCONFIG_FILE`. Click what is in view at any letter width. Compare the `rustc` version in the last green log before looking for the cause in a change. A test of progressive measurement waits for `measured_source_end` to be `None`, never for a number of frames: a busy runner measures less in each.
+
+### A small panel: what pushes its content out of view
+**Context:** A low panel under the document, tried during the redesign
+**Gotcha:** `with_layout(right_to_left(Align::TOP))` takes all the height left, and a vertical `ScrollArea` is at least 64 points high. Either one pushed the rest of a low panel below its edge, and the window check found nothing, because what is not drawn has no faults.
+**Fix:** Give a button row its size with `allocate_ui_with_layout`, leave the `ScrollArea` out when there is nothing to scroll, and let the check assert that the text is on screen.
+**Files:** `src/ui_check/screens.rs`
+
 ### Link hooks reset automatically
 **Context:** Implementing link navigation
 **Gotcha:** Hooks registered with `cache.add_link_hook()` reset to `false` before each `show()` call automatically. No need to manually reset them.
@@ -61,6 +72,16 @@ cache.add_link_hook("#section");
 - `FileExplorer.tree` is lazy: a folder's files are there only after it was expanded, restored or loaded by Expand All. Anything that searches "the open folder" through it misses collapsed folders; wikilinks walk the folder separately (`FolderNotes`).
 - notify-debouncer-mini reports every change as `DebouncedEventKind::Any`: a create, a write and a remove look the same. To tell whether a file came or went, compare its existence now with what you listed (`FolderNotes::changed_by`). And the Explorer watches only the root and expanded folders, so nothing is reported from inside a collapsed folder. Reports that arrive while a background walk runs have no list to compare with yet: keep them and judge them when the walk lands (`PendingNoteWalk::changed`), or an agent saving the open note marks every walk stale.
 **Files:** `crates/egui_commonmark/egui_commonmark/src/parsers/wikilinks.rs`, `crates/egui_commonmark/egui_commonmark/src/parsers/pulldown.rs`, `src/main.rs`, `docs/devlog/149-wikilinks.md`
+
+### Inline code keeps the body's font size
+**Context:** Monospace faces look larger than prose at the same size, so 0.92 em is tempting.
+**Problem:** The smaller label's baseline sits 1 pt above the words beside it (#46 again); `tests/inline_alignment.rs` fails.
+**Fix:** Keep `.code().size(selected_font_size)`; change the chip around it instead (devlog 237).
+
+### `with_layout` with a centred cross axis takes all the height left
+**Context:** A right-to-left row of buttons in a vertical panel.
+**Problem:** `ui.with_layout(Layout::right_to_left(Align::Center), ..)` centres the row in the rest of the panel and leaves no room below it.
+**Fix:** `ui.allocate_ui_with_layout(vec2(ui.available_width(), row_height), ..)`, or put it inside `ui.horizontal` (devlog 237).
 
 ### Line height not exposed by default
 **Context:** Wanted to set 1.5x line height for readability
@@ -327,6 +348,12 @@ let (response, painter) = ui.allocate_painter(
 painter.rect_filled(rect, rounding, color);
 ```
 **Files:** `src/main.rs`
+
+### Every label is part of a selection, a label of blanks too
+**Context:** Selected text in Preview lost the first letter of its rows (devlog 275)
+**Gotcha:** egui marks each selectable label the selection passes, also one that is only there for room (`ui.label("\n")`): its mark is painted over what was drawn before it in that place. A text painted with `painter().galley(..)` is the opposite: neither marked nor copied.
+**Fix:** `Label::new(..).selectable(false)` for room, `LabelSelectionState::label_text_selection` for text painted by hand.
+**Files:** `egui_commonmark_backend/src/elements.rs` (`blank`), `misc.rs` (`Link::end_before`)
 
 ### Text selection clears when content leaves viewport (BY DESIGN)
 **Context:** Implementing scroll-while-selecting feature
@@ -595,6 +622,12 @@ let target_path = target_path.canonicalize()?;  // Resolves ../
 ---
 
 ## egui MCP / Virtual Display Testing
+
+### Keys sent right after a click can be lost
+**Context:** The typing guard failed on a busy machine with "no save held the typed text" (devlog 243)
+**Gotcha:** Keys that reach the app in the same frame as the click that focuses a text field are dropped, and one frame can take seconds (a 3 MB editor's first one under load). A fixed `sleep` after the click is not enough.
+**Fix:** Type a letter, wait until a save holds it, undo it, then start the test (`editor_ready`).
+**Files:** `scripts/typing-regression.sh`
 
 ### Wayland systems ignore DISPLAY env var
 **Context:** Testing egui apps on virtual X11 display (Xvfb)
@@ -2355,6 +2388,133 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Fix:** apply text sizes with `Context::all_styles_mut`, as for the shared chrome settings. `global_style_mut` changes only the active light or dark style; the other retains its defaults.
 
+---
+
+### A kept `Galley` goes stale when egui rebuilds the font texture
+
+**Problem:** galleys kept across frames outside egui's own cache show wrong letters after a font change, or once the texture passes 80 % full: their glyphs point into the old texture.
+**Fix:** each frame lay out a short probe text through `fonts.layout_no_wrap` and keep its `Arc`. egui empties its galley cache together with the texture, so a probe that is not `Arc::ptr_eq` to the kept one means: lay out again. The kept `Arc` also makes sure the address is not used anew. (`src/edit_text.rs`, devlog 240)
+
+### A text background is as high as the section's line height, hung from the ascent
+
+**Problem:** `TextFormat::background` with a `line_height` larger than the font's own sits low: the text touches its top.
+**Fix:** leave `line_height` at `None` for the section with the background and give it to a neighbour in the same row (here the backticks), which keeps the row's height. (devlog 240)
+
+### `Galley::cursor_from_pos` is the nearest gap, not the character pointed at
+
+**Problem:** hit-testing a link or label by the cursor's index misses on the right half of its last character, and a one-character label misses half of its clicks.
+**Fix:** when `pos_from_cursor(cursor).left()` is right of the pointer, step one character back. (`src/side_notes.rs`, devlog 261)
+
+### Something drawn before a block in the same event ends its being the first
+
+**Problem:** a viewport slice skips the empty row above its first block (`Newline::should_not_start_newline_forced`), and the flag is cleared after that block's event. A line drawn above the block inside the same event leaves the block without its row, in slices only, so the page moves by 15 pt when it scrolls there.
+**Fix:** clear the flag right after the line. (devlog 262)
+
+### Two parses of one document drift apart
+
+**Problem:** the page rewrote `\(…\)` before parsing and the outline, export and word count did not, so they disagreed about what is a formula.
+**Fix:** parse documents only through `egui_commonmark_extended::ReadText`. (devlog 265)
+
+### A tight list's text has no paragraph
+
+**Problem:** code that looks for text inside `Paragraph`, `Heading` or `Table` finds nothing in `- one line` lists: the inline events stand directly in the `Item`. (devlog 265)
+
+### The first `End` of a container may be an inner one's
+
+**Problem:** collecting a quote's or item's events up to the first `End(BlockQuote)` cuts it off after a nested one; what follows is drawn outside.
+**Fix:** count the depth (`whole_quote`). (devlog 265)
+
+### A picture shrunk by the graphics card loses one-pixel lines
+
+**Problem:** a texture drawn at about half its size, with mipmaps too, softens small letters, and a horizontal line of one pixel can vanish altogether.
+**Fix:** draw the vector picture at the pixels it takes and put it on whole pixels (`Diagram::texture_at`, `on_pixels`). (devlog 266)
+
+### A font that has a script's letters may not be able to write it
+
+**Problem:** Noto Sans Math has Arabic letters for formulas but no joining rules. Placed before the script fallbacks it counted as covering Arabic, and words fell apart into single letters.
+**Fix:** install the scripts' own faces first, the signs' face after them, the CJK faces last. (`src/system_fonts.rs`, devlog 270)
+
+### A picture taken with the pointer outside the window shows the last hover
+
+**Problem:** moving the pointer off the window does not tell the app; what it was over stays highlighted.
+**Fix:** move it to an empty corner inside the window (`away` in `scripts/readme-screenshots.sh`). (devlog 270)
+
+### A widget that misses one pass loses the keyboard and that frame's keys
+
+**Context:** Devlog 272 — a block edited in place closed by itself in a long document, and what was typed next was lost.
+**Gotcha:** egui drops the focus of a widget that was not drawn in a pass, and the pass `request_discard` asks for gets no input events: only the first one has them.
+**Fix:** Tell "the reader scrolled it away" (`time_since_last_scroll`, a button down) from "the layout moved". In the second case ask for the focus again and keep the pass's typing for the next one (`InPlace::held`).
+
+### What is painted over text takes its contrast
+
+**Problem:** a translucent selection painted after the page made the letters grey; painted before the page, the ground of code blocks hid it.
+**Fix:** put the marks into the paint list right before the text shape they belong to (`paint_under_text`, `PaintList::mutate_shape`), found by the rows of its galley. (devlog 274)
+
+### A block opened after the page's pass has no gap in it yet
+
+**Problem:** the open block was drawn in the pass that opened it, found no gap, took it for lost and scrolled the page to it.
+**Fix:** skip drawing it in that pass; the discarded pass after it has the gap. (devlog 274)
+
+### What a drag changes has to be known before the layout
+
+**Problem:** a width read from a handle after the page was laid out changed between the two passes of one frame. The second pass, asked for to put the text back in its place, was a new layout again and showed the wrong place.
+**Fix:** read the handle's response (`Context::read_response`) before the layout, and only in the first pass (`current_pass_index() == 0`), as egui's panels do. (devlog 277)
+
+### Pictures ten times a second do not show a jump of one frame
+
+**Problem:** a series of screenshots of a drag looked steady in a build that jumped 40 times.
+**Fix:** record the virtual display (`ffmpeg -f x11grab -framerate 60`) and compare the rows of neighbouring frames; check a handle was really taken by looking for its line under the pointer. (devlog 277)
+
+### A key pressed while the edited block has no keyboard is taken by the page
+
+**Problem:** the block was out of view for one frame, which can last a second on a busy computer. Ctrl+Z in that time was the page's undo, which closes the block, and all later typing was lost.
+**Fix:** ask "is a block open that will get the keyboard back" (`Tab::block_seeks`), not only "does a text field have it". (devlog 278)
+
+### egui runs two passes a frame, and the third `request_discard` is ignored
+
+**Problem:** a change that needs three passes to settle paints the unfinished second one.
+**Fix:** `Options::max_passes`. A test shows it by checking the state after every single frame; setting it to 1 in a test gives the frames of a busy computer. (devlog 278)
+
+### A double click that opens something lands on moved text
+
+**Problem:** the first click opened the block, its signs moved the words, and egui's double click selected whatever was under the pointer by then.
+**Fix:** keep what the first click was on and select that at the second press (`OpeningClick`). (devlog 279)
+
+### `TableBuilder` cannot gain columns under the same id
+
+**Problem:** widths kept from the last frame were used for a table that had more columns now: "Added more `Table` columns than were pre-allocated", an assertion in debug builds.
+**Fix:** drop kept widths of another length (`last_column_widths`). (devlog 279)
+
+### A scroll fade in the wrong colour
+
+**Problem:** egui's fade at a scroll area's edge uses the ui stack's background. A ground painted by hand is not in the stack, and the edge shows a strip in the page's colour.
+**Fix:** give the `Frame` around the scroll area the fill. (devlog 279)
+
+### A panel leaves an unpainted bar beside it
+
+**Problem:** egui clips a panel to its dragged width but moves the parent's cursor past what its contents need. Contents wider than the panel leave a strip nobody paints.
+**Fix:** lay them out in a child ui that does not report its size (`SidebarSizing::inside`). (devlog 280)
+
+### A click on a sidebar's divider reaches the page
+
+**Problem:** the page's widgets lie over half of the divider. egui looks for the drag and the click target apart, so drags work and clicks go to the page.
+**Fix:** a strip that only senses clicks, added after the page (`sidebar_dividers`). (devlog 280)
+
+### Single frames of 20 to 160 ms at random places
+
+**Problem:** on a busy computer the kernel puts a large memory page together while the app waits, because mimalloc asks for them with `madvise(MADV_HUGEPAGE)`. A profile of the app's own code shows nothing.
+**Fix:** mimalloc's `no_thp` feature. To tell such a stall from waiting for a processor, compare the two numbers of `/proc/thread-self/schedstat` around the frame. (devlog 284)
+
+### A list in a popup shrinks but never grows back
+
+**Problem:** an `egui::Area` lays its contents out in the size they had last, and a `ScrollArea` in it takes no more than that. Once short, the `/` menu stayed one row high.
+**Fix:** give the list's height with `ui.set_height`, and ask for a second pass when it changed. (devlog 284)
+
+### Moving a column beside where it belongs lays it out again
+
+**Problem:** a column that glides sideways through its margins has another layout signature in every frame.
+**Fix:** shift it when drawing only (`CommonMarkViewer::column_shift`). (devlog 281)
+
 ### A new stable Rust can fail the renderer job without a code change
 
 **Context:** 2026-12-25 — `renderer` failed on a pull request that touched no Rust. CI had moved from Rust 1.100.1 to 1.101.0, whose E0308 message adds "help: consider using `&mut` instead".
@@ -2362,3 +2522,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 **Root cause:** CI uses the current stable, and the macro crate's trybuild test compares compiler messages with `egui_commonmark_macros/tests/fail/*.stderr` word for word.
 
 **Fix:** copy "ACTUAL OUTPUT" from the CI log into the `.stderr` file (or run the test with `TRYBUILD=overwrite` on the same Rust version), after checking that only the wording changed. An older Rust then fails the test.
+
+### Adding one syntax to a large syntect set stalls for half a second
+
+**Problem:** `SyntaxSet::into_builder` unpacks every definition and `build` links them all anew. two-face has 220.
+**Fix:** a `SyntaxSet` of its own for the addition, and highlight with the set the definition came from: a `SyntaxReference` works only with its own. (devlog 285)
+
+### Showing an editor's text in another way than it is
+
+**Context:** a line break shown as a space, signs that take no room.
+**Fix:** give the layouter a text of the same bytes and characters (one-byte stand-ins, drawn next to nothing wide). Caret, clicks and selection then need no mapping. `galley.text()` is that text, and egui's double and triple clicks go by it. (devlog 285)

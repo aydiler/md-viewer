@@ -20,25 +20,18 @@ use crate::pulldown::ScrollableCache;
 
 #[cfg(feature = "better_syntax_highlighting")]
 use syntect::{
-    easy::HighlightLines,
     highlighting::{Theme, ThemeSet},
     parsing::{SyntaxDefinition, SyntaxSet},
-    util::LinesWithEndings,
 };
 
-#[cfg(any(
-    feature = "better_syntax_highlighting",
-    feature = "mermaid",
-    feature = "math"
-))]
+#[cfg(any(feature = "mermaid", feature = "math"))]
 use std::sync::LazyLock;
 
 #[cfg(feature = "better_syntax_highlighting")]
-static GLOBAL_SYNTAX_SET: LazyLock<Arc<SyntaxSet>> =
-    LazyLock::new(|| Arc::new(SyntaxSet::load_defaults_newlines()));
+use crate::code_languages::{self, BUNDLED};
 
 #[cfg(feature = "better_syntax_highlighting")]
-const DEFAULT_THEME_LIGHT: &str = "base16-ocean.light";
+const DEFAULT_THEME_LIGHT: &str = "InspiredGitHub";
 #[cfg(feature = "better_syntax_highlighting")]
 const DEFAULT_THEME_DARK: &str = "base16-ocean.dark";
 
@@ -69,6 +62,16 @@ pub struct CommonMarkOptions<'f> {
     /// Opt into using the named strong font family. Callers must register
     /// `STRONG_FONT_FAMILY` in egui before enabling this to avoid lookup panics.
     pub use_strong_font_family: bool,
+    /// Draw headings in [`HEADING_FONT_FAMILY`]. Off by default; the app must
+    /// register that family in egui first, as for `use_strong_font_family`.
+    pub use_heading_font_family: bool,
+    /// Draw emphasis in [`EMPHASIS_FONT_FAMILY`] and
+    /// [`STRONG_EMPHASIS_FONT_FAMILY`], real italics, instead of slanting the
+    /// text's own face. Off by default; the app must register both first.
+    pub use_emphasis_font_family: bool,
+    /// Draw tables with a line under each row and nothing else: no frame, no
+    /// fill, no lines between columns. Off by default.
+    pub table_lines_only: bool,
     /// Measure a large document over several frames in `show_scrollable`
     /// instead of all in the first one (devlog 103). Off by default.
     pub progressive_measure: bool,
@@ -116,9 +119,47 @@ pub struct CommonMarkOptions<'f> {
     /// 189). Off by default. The numbers are painted, not text: selecting the
     /// code or its copy button never includes them.
     pub code_line_numbers: bool,
+    /// Colour code blocks on a thread of their own, ahead of the reader
+    /// (devlog 284). Off by default: a block's colours may then come a few
+    /// frames after its text.
+    pub colour_code_ahead: bool,
+    /// Task items' checkboxes take clicks (devlog 239): the app reads the
+    /// clicked one from `CommonMarkCache::take_clicked_task` and changes the
+    /// text. Off by default.
+    pub clickable_tasks: bool,
+    /// Clicks on the document's text are reported (md-viewer devlog 241):
+    /// the app reads the source byte clicked from
+    /// `CommonMarkCache::take_text_click`. Off by default.
+    pub text_clicks: bool,
+    /// Tell where the text on screen lies and which source bytes it shows
+    /// (md-viewer devlog 274): `CommonMarkCache::text_rows`. Off by default.
+    pub text_places: bool,
+    /// Leave a gap where one top-level block would be drawn (md-viewer
+    /// devlog 241), for the app to draw an editor there.
+    pub block_gap: Option<crate::pulldown::BlockGap>,
+    /// Empty space above the document's first block.
+    pub top_padding: f32,
+    /// Points a scrollable viewer keeps free right of the column, beside the
+    /// scrollbar's (md-viewer devlog 256).
+    pub side_room: f32,
+    /// How far a picture, a diagram or a table of the page may reach past the
+    /// text at its left and right where it needs to (md-viewer devlog 261).
+    pub wide: [f32; 2],
+    /// The first level's headings, against their usual size.
+    pub title_scale: f32,
+    /// Whether a scrollable viewer has a bar of its own.
+    pub scroll_bar: bool,
+    /// Where a scrollable viewer draws the column, from where its width puts
+    /// it. No part of the layout (md-viewer devlog 281).
+    pub column_shift: f32,
+    /// Where across the screen a scrollable viewer fades out at its top and
+    /// bottom, `None` for its whole width (md-viewer devlog 259).
+    pub fade_x: Option<egui::Rangef>,
     /// The text colour of inline code (#389). `None` keeps the text's own
     /// colour. Its background is egui's `Visuals::code_bg_color`.
     pub inline_code_color: Option<egui::Color32>,
+    /// Inline code's font size as a share of the text's around it.
+    pub inline_code_scale: f32,
 }
 
 impl std::fmt::Debug for CommonMarkOptions<'_> {
@@ -144,6 +185,9 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("mutable", &self.mutable)
             .field("typography", &self.typography)
             .field("use_strong_font_family", &self.use_strong_font_family)
+            .field("use_heading_font_family", &self.use_heading_font_family)
+            .field("use_emphasis_font_family", &self.use_emphasis_font_family)
+            .field("table_lines_only", &self.table_lines_only)
             .field("progressive_measure", &self.progressive_measure)
             .field(
                 "progressive_measure_blocks",
@@ -157,6 +201,18 @@ impl std::fmt::Debug for CommonMarkOptions<'_> {
             .field("math_scale", &self.math_scale)
             .field("load_remote_images", &self.load_remote_images)
             .field("code_line_numbers", &self.code_line_numbers)
+            .field("colour_code_ahead", &self.colour_code_ahead)
+            .field("clickable_tasks", &self.clickable_tasks)
+            .field("text_clicks", &self.text_clicks)
+            .field("text_places", &self.text_places)
+            .field("block_gap", &self.block_gap)
+            .field("top_padding", &self.top_padding)
+            .field("side_room", &self.side_room)
+            .field("wide", &self.wide)
+            .field("title_scale", &self.title_scale)
+            .field("scroll_bar", &self.scroll_bar)
+            .field("column_shift", &self.column_shift)
+            .field("fade_x", &self.fade_x)
             .field("inline_code_color", &self.inline_code_color)
             .finish()
     }
@@ -182,6 +238,9 @@ impl Default for CommonMarkOptions<'_> {
             html_fn: None,
             typography: TypographyConfig::default(),
             use_strong_font_family: false,
+            use_heading_font_family: false,
+            use_emphasis_font_family: false,
+            table_lines_only: false,
             progressive_measure: false,
             progressive_measure_blocks: None,
             render_frontmatter: false,
@@ -192,7 +251,20 @@ impl Default for CommonMarkOptions<'_> {
             math_scale: 1.0,
             load_remote_images: true,
             code_line_numbers: false,
+            colour_code_ahead: false,
+            clickable_tasks: false,
+            text_clicks: false,
+            text_places: false,
+            block_gap: None,
+            top_padding: 0.0,
+            side_room: 0.0,
+            wide: [0.0; 2],
+            title_scale: 1.0,
+            scroll_bar: true,
+            column_shift: 0.0,
+            fade_x: None,
             inline_code_color: None,
+            inline_code_scale: 1.0,
         }
     }
 }
@@ -226,8 +298,64 @@ impl CommonMarkOptions<'_> {
     }
 }
 
+/// egui's fades at the top and bottom of a scroll area just shown in `ui`, only
+/// `x` wide: for one that reaches past the page its text is on. The scroll
+/// area's own are turned off with `scroll.fade.strength`.
+pub fn paint_page_fades<R>(
+    ui: &Ui,
+    area: &egui::scroll_area::ScrollAreaOutput<R>,
+    fade: &egui::style::ScrollFadeStyle,
+    x: egui::Rangef,
+) {
+    if fade.strength <= 0.0 {
+        return;
+    }
+    let color = ui.stack().bg_color();
+    let above = area.state.unclamped_offset().y;
+    let below = area.content_size.y - area.inner_rect.height() - above;
+    let y = area.inner_rect.y_range();
+    for (hidden, from, to, direction) in [
+        (above, y.min, y.min + fade.size, egui::Direction::TopDown),
+        (below, y.max - fade.size, y.max, egui::Direction::BottomUp),
+    ] {
+        if hidden > 0.0 {
+            let strength = (hidden / fade.size).min(1.0) * fade.strength;
+            ui.painter().add(egui::Shape::gradient_rect(
+                egui::Rect::from_x_y_ranges(x, from..=to),
+                direction,
+                [color.gamma_multiply(strength), egui::Color32::TRANSPARENT],
+            ));
+        }
+    }
+}
+
 /// Font family name used for Markdown strong text when the app registers a bold face.
 pub const STRONG_FONT_FAMILY: &str = "MarkdownStrong";
+
+/// Font family name used for headings when the app registers one.
+pub const HEADING_FONT_FAMILY: &str = "MarkdownHeading";
+
+/// Font family names used for emphasis, and for strong emphasis, when the app
+/// registers italic faces.
+pub const EMPHASIS_FONT_FAMILY: &str = "MarkdownEmphasis";
+pub const STRONG_EMPHASIS_FONT_FAMILY: &str = "MarkdownStrongEmphasis";
+
+/// The named family of prose set like this, `None` for the body font's own.
+pub fn prose_font_family(
+    strong: bool,
+    emphasis: bool,
+    options: &CommonMarkOptions,
+) -> Option<&'static str> {
+    match (
+        strong && options.use_strong_font_family,
+        emphasis && options.use_emphasis_font_family,
+    ) {
+        (true, true) => Some(STRONG_EMPHASIS_FONT_FAMILY),
+        (false, true) => Some(EMPHASIS_FONT_FAMILY),
+        (true, false) => Some(STRONG_FONT_FAMILY),
+        (false, false) => None,
+    }
+}
 
 /// Prefix of [`header_position_key`].
 const HEADER_POSITION_PREFIX: &str = "heading-source:";
@@ -253,6 +381,44 @@ pub fn wikilink_target(destination: &str) -> Option<&str> {
     destination.strip_prefix("[[")?.strip_suffix("]]")
 }
 
+/// Drop the newline that ends the job's text, if any.
+fn trim_final_newline(job: &mut egui::text::LayoutJob) {
+    if !job.text.ends_with('\n') || job.text.len() == 1 {
+        return;
+    }
+    job.text.pop();
+    let end = egui::text::ByteIndex(job.text.len());
+    for section in &mut job.sections {
+        section.byte_range.start = section.byte_range.start.min(end);
+        section.byte_range.end = section.byte_range.end.min(end);
+    }
+    job.sections
+        .retain(|s| s.byte_range.start < s.byte_range.end);
+}
+
+/// The font size of a heading, `level` counted from 0 for H1, against the Body
+/// size. Every step down is at least a seventh, so two levels that follow each
+/// other can be told apart (md-viewer devlog 266).
+fn heading_font_size(ui: &Ui, level: u8) -> f32 {
+    let base = TextStyle::Body.resolve(ui.style()).size;
+    base * match level {
+        0 => 2.0,
+        1 => 1.65,
+        2 => 1.4,
+        3 => 1.2,
+        4 => 1.0,
+        _ => 0.875,
+    }
+}
+
+fn title_scale(level: u8, title: f32) -> f32 {
+    if level == 0 {
+        title
+    } else {
+        1.0
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Style {
     pub heading: Option<u8>,
@@ -261,6 +427,16 @@ pub struct Style {
     pub strikethrough: bool,
     pub quote: bool,
     pub code: bool,
+    pub script: Option<Script>,
+    pub marked: bool,
+    pub underlined: bool,
+}
+
+/// Text above or below the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Super,
+    Sub,
 }
 
 impl Style {
@@ -281,7 +457,32 @@ impl Style {
             text,
             Some(&options.typography),
             options.use_strong_font_family,
+            options.use_emphasis_font_family,
+            options.title_scale,
         );
+        let heading_font_size = |ui: &Ui, level: u8| {
+            heading_font_size(ui, level) * title_scale(level, options.title_scale)
+        };
+        // A heading in the app's heading face, `**strong**` words included;
+        // code in it stays monospace.
+        let rich_text = match self.heading {
+            Some(level) if options.use_heading_font_family && !self.code => {
+                rich_text.font(egui::FontId::new(
+                    heading_font_size(ui, level),
+                    egui::FontFamily::Name(HEADING_FONT_FAMILY.into()),
+                ))
+            }
+            _ => rich_text,
+        };
+        let rich_text = if self.code && options.inline_code_scale != 1.0 {
+            let around = match self.heading {
+                Some(level) => heading_font_size(ui, level),
+                None => TextStyle::Body.resolve(ui.style()).size,
+            };
+            rich_text.size(around * options.inline_code_scale)
+        } else {
+            rich_text
+        };
         self.with_code_color(rich_text, options)
     }
 
@@ -301,7 +502,7 @@ impl Style {
     ) -> RichText {
         // Public low-level helper remains safe by default for library users
         // who did not register md-viewer's named strong font family.
-        self.to_richtext_internal(ui, text, typography, false)
+        self.to_richtext_internal(ui, text, typography, false, false, 1.0)
     }
 
     fn to_richtext_internal(
@@ -310,6 +511,8 @@ impl Style {
         text: &str,
         typography: Option<&TypographyConfig>,
         use_strong_font_family: bool,
+        use_emphasis_font_family: bool,
+        title: f32,
     ) -> RichText {
         let mut rich_text = RichText::new(text);
 
@@ -324,15 +527,11 @@ impl Style {
         if let Some(level) = self.heading {
             // Evidence-based heading scale using Major Third ratio (1.25×)
             // Research: Nielsen Norman Group "layer-cake" scanning pattern requires distinct hierarchy
-            // H1: 2× base (32px), H2: 1.6× (26px), H3: 1.25× (20px), H4: 1.125× (18px)
-            let (size, is_bold) = match level {
-                0 => (base_font_size * 2.0, true),    // H1: 32px (2×)
-                1 => (base_font_size * 1.6, true),    // H2: 26px (1.6×)
-                2 => (base_font_size * 1.25, true),   // H3: 20px (1.25×)
-                3 => (base_font_size * 1.125, true),  // H4: 18px (1.125×)
-                4 => (base_font_size, false),         // H5: 16px (base, no bold)
-                _ => (base_font_size * 0.875, false), // H6: 14px (0.875×, no bold)
-            };
+            // H1: 32px, H2: 26px, H3: 22px, H4: 19px, H5: 16px, H6: 14px at a
+            // 16px body.
+            let size = heading_font_size(ui, level) * title_scale(level, title);
+
+            let is_bold = level <= 3;
 
             rich_text = rich_text.size(size);
             selected_font_size = size;
@@ -341,6 +540,11 @@ impl Style {
             }
             if level == 0 {
                 rich_text = rich_text.heading();
+            }
+            if level == 5 {
+                // Little smaller than the fifth, it is told apart by standing
+                // back, as on GitHub.
+                rich_text = rich_text.weak();
             }
 
             // Apply heading-specific line height (tighter than body per research)
@@ -387,8 +591,19 @@ impl Style {
         }
 
         if self.emphasis {
-            // FIXME: Might want to add some space between the next text
-            rich_text = rich_text.italics();
+            if use_emphasis_font_family && !self.code && self.heading.is_none() {
+                let family = if self.strong && use_strong_font_family {
+                    STRONG_EMPHASIS_FONT_FAMILY
+                } else {
+                    EMPHASIS_FONT_FAMILY
+                };
+                rich_text = rich_text.font(egui::FontId::new(
+                    selected_font_size,
+                    egui::FontFamily::Name(family.into()),
+                ));
+            } else {
+                rich_text = rich_text.italics();
+            }
         }
 
         if self.strikethrough {
@@ -405,6 +620,27 @@ impl Style {
             rich_text = rich_text.code().size(selected_font_size);
         }
 
+        if self.underlined {
+            rich_text = rich_text.underline();
+        }
+
+        if self.marked {
+            rich_text = rich_text.background_color(if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(96, 76, 16)
+            } else {
+                egui::Color32::from_rgb(255, 236, 153)
+            });
+        }
+
+        if let Some(script) = self.script {
+            // Its own, lower line, at the top or the bottom of the row; the
+            // caller aligns a subscript.
+            rich_text = rich_text.size(selected_font_size * 0.75).line_height(None);
+            if script == Script::Super {
+                rich_text = rich_text.raised();
+            }
+        }
+
         rich_text
     }
 }
@@ -412,6 +648,16 @@ impl Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_heading_level_is_clearly_smaller_than_the_one_above() {
+        egui::__run_test_ui(|ui| {
+            let sizes: Vec<f32> = (0..6).map(|level| heading_font_size(ui, level)).collect();
+            for pair in sizes.windows(2) {
+                assert!(pair[0] / pair[1] >= 1.14, "{sizes:?}");
+            }
+        });
+    }
 
     #[test]
     fn the_footnote_index_keeps_definitions_and_references() {
@@ -433,6 +679,30 @@ mod tests {
             .collect();
         assert_eq!(index.references["a"], refs);
         assert_eq!(index.references["b"], [doc.find("[^b]").unwrap()]);
+    }
+
+    #[test]
+    fn only_footnotes_a_text_ends_with_stand_apart() {
+        let apart = |doc: &str| {
+            let options = pulldown_cmark::Options::ENABLE_FOOTNOTES;
+            let events: Vec<_> = pulldown_cmark::Parser::new_ext(doc, options)
+                .into_offset_iter()
+                .collect();
+            footnotes_apart(&events).map(|at| doc[at..].chars().take(5).collect::<String>())
+        };
+        let found = |text: &str| Some(text.to_owned());
+        assert_eq!(apart("A[^a]\n\n[^a]: One.\n\n[^b]: Two.\n"), found("[^a]:"));
+        assert_eq!(
+            apart("A\n\n[^a]: One.\n\nMore.\n\n[^b]: Two.\n"),
+            found("[^b]:")
+        );
+        assert_eq!(apart("A\n\n[^a]: One.\n\nMore.\n"), None);
+        assert_eq!(apart("A\n\n---\n\n[^a]: One.\n"), None);
+        assert_eq!(apart("[^a]: One.\n"), None);
+        assert_eq!(
+            apart("A\n\n[^a]: One.\n\n    ---\n\n    Two.\n"),
+            found("[^a]:")
+        );
     }
 
     #[test]
@@ -1372,6 +1642,40 @@ mod tests {
         }
     }
 
+    /// The sizes of a formula's text runs, largest first (devlog 255).
+    #[cfg(feature = "math")]
+    #[test]
+    fn inline_fractions_are_set_larger_than_tex_does() {
+        fn collect(frame: &typst::layout::Frame, sizes: &mut Vec<i64>) {
+            for (_, item) in frame.items() {
+                match item {
+                    typst::layout::FrameItem::Text(text) => {
+                        sizes.push((text.size.to_pt() * 10.0).round() as i64);
+                    }
+                    typst::layout::FrameItem::Group(group) => collect(&group.frame, sizes),
+                    _ => {}
+                }
+            }
+        }
+        let sizes = |latex: &str, is_inline: bool| {
+            let mut sizes = Vec::new();
+            collect(
+                &math_page(latex, is_inline, 10.0).unwrap().frame,
+                &mut sizes,
+            );
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            sizes.dedup();
+            sizes
+        };
+        assert_eq!(sizes(r"\frac{a}{b}", true), [84]);
+        assert_eq!(sizes(r"x^{\frac{a}{b}}", true), [100, 60]);
+        // One inside another is never larger than the one around it.
+        assert_eq!(sizes(r"\frac{a}{\frac{b}{\frac{c}{d}}}", true), [84, 60]);
+        // Full-size ones, and those in a formula of its own, stay as they are.
+        assert_eq!(sizes(r"\dfrac{a}{b}", true), [100]);
+        assert_eq!(sizes(r"\frac{a}{b}", false), [100]);
+    }
+
     #[cfg(feature = "math")]
     #[test]
     fn inline_fraction_raster_keeps_vertical_ink_margin() {
@@ -1445,14 +1749,24 @@ pub struct Link {
 
 impl Link {
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache) {
+        self.end_before(ui, cache, Some(""), None);
+    }
+
+    /// [`Self::end`], keeping its last word on a row with `glue`, the text
+    /// that follows without a space (md-viewer devlog 243). `None` in a table
+    /// cell, see [`crate::glue::layout_label`].
+    #[doc(hidden)]
+    pub fn end_before(
+        self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        glue: Option<&str>,
+        body: Option<crate::glue::BodyRow>,
+    ) {
         let Self { destination, text } = self;
 
-        // Top-aligned. A link has no extra line height (removed below), and
-        // body text puts its extra height below the baseline, so in a row as
-        // tall as the text both baselines are the font's ascent below the
-        // row's top only when the link is top-aligned. This used to read
-        // `Align::LEFT`, the same value. After a tall inline image the text is
-        // top-aligned too, so a link stays on its line there (devlog 150).
+        // Top-aligned, then lowered onto the line of the text around it
+        // (`body`): a link has no extra line height (removed below).
         let mut layout_job = LayoutJob::default();
         for t in text {
             t.append_to(
@@ -1472,12 +1786,58 @@ impl Link {
             section.format.line_height = None;
         }
 
+        let own_line = body
+            .as_ref()
+            .and_then(|body| body.limit_rows(ui, &mut layout_job));
+
         // Use clickable label to preserve our custom underline styling
-        let response = ui.add(
-            egui::Label::new(layout_job)
-                .selectable(false)
-                .sense(egui::Sense::click()),
+        let selectable = ui.style().interaction.selectable_labels;
+        let (pos, galley, response) = crate::glue::layout_label(
+            ui,
+            layout_job,
+            Some(egui::Sense::click()),
+            selectable,
+            glue,
+            body,
         );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
+        });
+        let shown = std::sync::Arc::clone(&galley);
+        if ui.is_rect_visible(response.rect) {
+            let color = ui.style().interact(&response).text_color();
+            let underline = if response.has_focus() || response.highlighted() {
+                egui::Stroke::new(1.0_f32, color)
+            } else {
+                egui::Stroke::NONE
+            };
+            if let Some(below) = own_line {
+                let line = if underline.is_empty() {
+                    egui::Stroke::new(1.0_f32, link_color)
+                } else {
+                    underline
+                };
+                crate::glue::underline_rows(ui, pos, &galley, below, line);
+            }
+            let underline = if own_line.is_some() {
+                egui::Stroke::NONE
+            } else {
+                underline
+            };
+            if selectable {
+                // Marked and copied with the text around it (devlog 275).
+                egui::text_selection::LabelSelectionState::label_text_selection(
+                    ui, &response, pos, galley, color, underline,
+                );
+            } else {
+                ui.painter().add(
+                    egui::epaint::TextShape::new(pos, galley, color).with_underline(underline),
+                );
+            }
+        }
+
+        crate::elements::paint_focus_ring(ui, &response);
+        crate::text_places::note_label(ui, &response, pos, &shown, None);
 
         let is_hook = cache.link_hooks().contains_key(&destination);
 
@@ -1584,6 +1944,24 @@ fn blocked_image_label(alt_text: &[RichText], uri: &str) -> String {
         .to_owned()
 }
 
+/// Names a picture that could not be loaded, by its alt text and its file.
+fn missing_image_label(alt_text: &[RichText], uri: &str) -> String {
+    let alt: String = alt_text.iter().map(|text| text.text()).collect();
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let file = match path.rsplit(['/', '\\']).next() {
+        Some(file) if !uri.starts_with("data:") => file.replace("%20", " "),
+        _ => String::new(),
+    };
+    let name = match (alt.trim(), file.as_str()) {
+        ("", "") => return "⚠ Could not load an image".to_owned(),
+        (alt, "") => alt.to_owned(),
+        ("", file) => file.to_owned(),
+        (alt, file) if alt == file => file.to_owned(),
+        (alt, file) => format!("{alt} ({file})"),
+    };
+    format!("⚠ Could not load image: {name}")
+}
+
 /// The URI an image destination is loaded from: as written when it has a
 /// scheme (or explicit schemes are on), `file://` before an absolute path,
 /// else the configured base before a relative one.
@@ -1640,6 +2018,9 @@ pub struct FootnoteDefinition {
     /// Its text without markup, blocks joined by a space, at most
     /// [`FOOTNOTE_PREVIEW_CHARS`] characters (then cut with "…").
     pub preview: String,
+    /// The links in `preview`: their bytes there and where they lead.
+    /// Web addresses that are no Markdown links are among them.
+    pub links: Vec<(std::ops::Range<usize>, String)>,
 }
 
 /// The footnotes of a document: each label's definition and the source
@@ -1648,31 +2029,55 @@ pub struct FootnoteDefinition {
 pub struct FootnoteIndex {
     pub definitions: HashMap<String, FootnoteDefinition>,
     pub references: HashMap<String, Vec<usize>>,
+    /// See [`footnotes_apart`].
+    pub apart: Option<usize>,
+}
+
+/// The source start of the first of the footnotes a document ends with, if
+/// text stands before them: they need a line above them to be told from it,
+/// unless the text has a line of its own there (md-viewer devlog 262).
+pub fn footnotes_apart(
+    events: &[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)],
+) -> Option<usize> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let (mut first, mut inside) = (None, false);
+    for (event, range) in events.iter().rev() {
+        match event {
+            Event::End(TagEnd::FootnoteDefinition) => inside = true,
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                (first, inside) = (Some(range.start), false);
+            }
+            Event::Rule if !inside => return None,
+            _ if !inside => return first,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Collect the footnotes of `events`: the first definition of each label
 /// and every reference.
-pub fn footnote_index<'e>(
-    events: impl IntoIterator<Item = &'e (pulldown_cmark::Event<'e>, std::ops::Range<usize>)>,
+pub fn footnote_index(
+    events: &[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)],
 ) -> FootnoteIndex {
     use pulldown_cmark::{Event, Tag, TagEnd};
-    let mut index = FootnoteIndex::default();
+    let mut index = FootnoteIndex {
+        apart: footnotes_apart(events),
+        ..Default::default()
+    };
     // The definition being read: its label, start and text so far.
-    let mut open: Option<(String, usize, String)> = None;
+    let mut open: Option<(String, usize, NoteText)> = None;
     for (event, range) in events {
         match event {
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                open = Some((label.to_string(), range.start, String::new()));
+                open = Some((label.to_string(), range.start, NoteText::default()));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
                 if let Some((label, start, text)) = open.take() {
                     index
                         .definitions
                         .entry(label)
-                        .or_insert_with(|| FootnoteDefinition {
-                            start,
-                            preview: footnote_preview(&text),
-                        });
+                        .or_insert_with(|| text.finish(start));
                 }
             }
             Event::FootnoteReference(label) => {
@@ -1686,25 +2091,98 @@ pub fn footnote_index<'e>(
             | Event::Code(text)
             | Event::InlineMath(text)
             | Event::DisplayMath(text) => {
-                if let Some((_, _, preview)) = open.as_mut() {
-                    // Stop collecting well past the cap: a long definition
-                    // costs nothing more.
-                    if preview.len() < FOOTNOTE_PREVIEW_CHARS * 4 {
-                        preview.push_str(text);
-                    }
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.push(text);
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.link = Some((note.text.len(), dest_url.to_string()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.end_link();
                 }
             }
             Event::SoftBreak | Event::HardBreak | Event::End(_) => {
-                if let Some((_, _, preview)) = open.as_mut() {
-                    if !preview.is_empty() && !preview.ends_with(' ') {
-                        preview.push(' ');
-                    }
+                if let Some((_, _, note)) = open.as_mut() {
+                    note.push(" ");
                 }
             }
             _ => {}
         }
     }
     index
+}
+
+/// The text of a footnote as it is read, with single spaces.
+#[derive(Default)]
+struct NoteText {
+    text: String,
+    links: Vec<(std::ops::Range<usize>, String)>,
+    /// The link being read: where its text starts and where it leads.
+    link: Option<(usize, String)>,
+}
+
+impl NoteText {
+    fn push(&mut self, text: &str) {
+        // Stop collecting well past the cap: a long definition costs nothing
+        // more.
+        if self.text.len() >= FOOTNOTE_PREVIEW_CHARS * 4 {
+            return;
+        }
+        let from = self.text.len();
+        for c in text.chars() {
+            if !c.is_whitespace() {
+                self.text.push(c);
+            } else if !self.text.is_empty() && !self.text.ends_with(' ') {
+                self.text.push(' ');
+            }
+        }
+        if self.link.is_some() {
+            return;
+        }
+        let mut at = from;
+        for word in self.text[from..].split_inclusive(' ') {
+            let start = word.find("https://").or_else(|| word.find("http://"));
+            if let Some(start) = start {
+                let address = word[start..]
+                    .trim_end()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+                if address.len() > "https://".len() {
+                    let range = at + start..at + start + address.len();
+                    self.links.push((range, address.to_owned()));
+                }
+            }
+            at += word.len();
+        }
+    }
+
+    fn end_link(&mut self) {
+        if let Some((start, to)) = self.link.take() {
+            let end = self.text.trim_end().len();
+            if start < end {
+                self.links.push((start..end, to));
+            }
+        }
+    }
+
+    fn finish(self, start: usize) -> FootnoteDefinition {
+        let preview = footnote_preview(&self.text);
+        let shown = preview.trim_end_matches('…').len();
+        let links = self
+            .links
+            .into_iter()
+            .map(|(range, to)| (range.start..range.end.min(shown), to))
+            .filter(|(range, _)| range.start < range.end)
+            .collect();
+        FootnoteDefinition {
+            start,
+            preview,
+            links,
+        }
+    }
 }
 
 /// `text` with runs of whitespace as one space, trimmed, cut to
@@ -1756,6 +2234,18 @@ impl Image {
     }
 
     pub fn end(self, ui: &mut Ui, cache: &mut CommonMarkCache, options: &CommonMarkOptions) {
+        self.end_wide(ui, cache, options, 0.0);
+    }
+
+    /// [`Self::end`], for a picture that starts a row of the page: one wider
+    /// than the text reaches up to `wide` past it.
+    pub fn end_wide(
+        self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        wide: f32,
+    ) {
         let size_key = self.size_key();
         if !options.load_remote_images && is_remote_image_uri(&self.uri) {
             // No `egui::Image`: creating one is what starts the fetch.
@@ -1776,13 +2266,40 @@ impl Image {
             return;
         }
         let image = egui::Image::from_uri(&self.uri).sense(egui::Sense::click());
-        let response = ui.add(match self.sized(ui, options) {
-            Some(size) => image.fit_to_exact_size(size),
-            None => image
-                .fit_to_original_size(1.0)
-                .max_width(options.max_width(ui)),
-        });
-        cache.observe_image_size(&size_key, response.rect.size());
+        let response = if let Some(size) = self.wider(ui, options, wide) {
+            let place = allocate_wide(ui, options, size);
+            cache.note_wide_block(ui, place);
+            let response = ui
+                .new_child(egui::UiBuilder::new().max_rect(place))
+                .add(image.fit_to_exact_size(size));
+            // A table that holds the same picture draws it smaller.
+            cache.observe_image_size(&format!("{size_key}\u{0}wide"), size);
+            response
+        } else {
+            let image = match self.sized(ui, options) {
+                Some(size) => image.fit_to_exact_size(size),
+                None => image
+                    .fit_to_original_size(1.0)
+                    .max_width(options.max_width(ui)),
+            };
+            // As the widget will load it. For a picture that is not there it
+            // shows a sign and no more (md-viewer devlog 265).
+            if let Err(error) = image.load_for_size(ui.ctx(), ui.available_size()) {
+                self.name_missing(ui, cache, &size_key, &error.to_string());
+                return;
+            }
+            let response = ui.add(image);
+            cache.observe_image_size(&size_key, response.rect.size());
+            response
+        };
+        crate::elements::paint_focus_ring(ui, &response);
+        // egui names a picture only once it is loaded, by its address.
+        let name = if self.alt_text.is_empty() {
+            "Image".to_owned()
+        } else {
+            self.alt_text.iter().map(|text| text.text()).collect()
+        };
+        let response = response.accessible_name(name);
 
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1811,6 +2328,39 @@ impl Image {
                 }
             });
         }
+    }
+
+    /// In place of a picture that could not be loaded: which one it is.
+    fn name_missing(&self, ui: &mut Ui, cache: &mut CommonMarkCache, size_key: &str, error: &str) {
+        let text = RichText::new(missing_image_label(&self.alt_text, &self.uri)).weak();
+        let sense = match self.link {
+            Some(_) => egui::Sense::click(),
+            None => egui::Sense::hover(),
+        };
+        let response = ui
+            .add(egui::Label::new(text).sense(sense))
+            .on_hover_text(format!("{}\n{error}", self.uri));
+        cache.observe_image_size(size_key, response.rect.size());
+        if let Some(link) = &self.link {
+            if response.clicked() || response.middle_clicked() {
+                follow_link(ui, cache, link);
+            }
+        }
+    }
+
+    /// The size of a picture without a size of its own that is wider than the
+    /// text, once it is loaded.
+    fn wider(&self, ui: &Ui, options: &CommonMarkOptions, wide: f32) -> Option<egui::Vec2> {
+        if wide <= 0.0 || self.width.is_some() || self.height.is_some() {
+            return None;
+        }
+        let hint = egui::load::SizeHint::default();
+        let poll = ui
+            .ctx()
+            .try_load_texture(&self.uri, egui::TextureOptions::default(), hint);
+        let size = poll.ok()?.size()?;
+        let column = options.max_width(ui);
+        (size.x > column + 1.0).then(|| size * ((column + wide) / size.x).min(1.0))
     }
 
     /// The size the `width` and `height` attributes ask for, within the
@@ -1852,6 +2402,17 @@ impl Image {
     }
 }
 
+/// Take a row of the text's width for something `size` large that is wider
+/// than the text; returns where it goes, past both sides of the text in the
+/// proportion of the room there.
+fn allocate_wide(ui: &mut Ui, options: &CommonMarkOptions, size: egui::Vec2) -> egui::Rect {
+    let column = options.max_width(ui);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(column, size.y), egui::Sense::hover());
+    let [left, right] = options.wide;
+    let past = (size.x - column) * left / (left + right).max(1.0);
+    egui::Rect::from_min_size(row.left_top() - egui::vec2(past, 0.0), size)
+}
+
 pub struct CodeBlock {
     pub lang: Option<String>,
     pub content: String,
@@ -1867,7 +2428,7 @@ impl CodeBlock {
         options: &CommonMarkOptions,
         max_width: f32,
         id: egui::Id,
-    ) -> Option<egui::Rect> {
+    ) -> Option<egui::Response> {
         #[cfg(feature = "mermaid")]
         if self.lang.as_deref() == Some("mermaid") {
             self.render_mermaid(ui, cache, options, max_width);
@@ -1885,17 +2446,26 @@ impl CodeBlock {
             // the rendered output: content text, language tag, theme, font
             // size, and the resolved line height (which depends on
             // typography config + mono_font_size).
-            let cache_key = {
+            let style_key = {
                 let mut h = DefaultHasher::new();
-                self.content.hash(&mut h);
-                self.lang.hash(&mut h);
                 ui.style().visuals.dark_mode.hash(&mut h);
+                ui.visuals().extreme_bg_color.hash(&mut h);
                 #[cfg(feature = "better_syntax_highlighting")]
                 options.curr_theme(ui).hash(&mut h);
                 mono_font_size.to_bits().hash(&mut h);
                 code_line_height.map(f32::to_bits).hash(&mut h);
                 h.finish()
             };
+            let cache_key = {
+                let mut h = DefaultHasher::new();
+                self.content.hash(&mut h);
+                self.lang.hash(&mut h);
+                style_key.hash(&mut h);
+                h.finish()
+            };
+            // Colours another thread worked out: there now, or asked for.
+            let by_thread =
+                self.colours_by_thread(cache, options, ui, cache_key, style_key, code_line_height);
 
             // A block that cannot be on screen gets a plain job and is
             // highlighted the first time it is painted where it shows. The
@@ -1913,7 +2483,7 @@ impl CodeBlock {
             // visible code blocks ever pay the syntect cost.
             let mut job = if let Some(cached) = cache.syntax_layouts.get(&cache_key).cloned() {
                 cached
-            } else if offscreen {
+            } else if offscreen || by_thread {
                 // Not cached: the highlighted job is built once it is visible.
                 plain_highlighting(ui, &self.content, code_line_height)
             } else {
@@ -1932,6 +2502,10 @@ impl CodeBlock {
                 cache.syntax_layouts.insert(cache_key, job.clone());
                 job
             };
+
+            // The last line's ending is not a line of its own: without this
+            // every block ended in a blank one.
+            trim_final_newline(&mut job);
 
             // Don't wrap code block text - use horizontal scroll instead
             job.wrap.max_width = f32::INFINITY;
@@ -1954,11 +2528,8 @@ impl CodeBlock {
 enum MermaidState {
     /// Background thread is rendering this diagram
     Rendering,
-    /// Rendered and ready to display (texture is 2x for crisp lightbox zoom)
-    Ready {
-        texture: egui::TextureHandle,
-        size: egui::Vec2,
-    },
+    /// Rendered and ready to display
+    Ready(crate::diagram::Diagram),
     /// Rendering failed
     Error(String),
 }
@@ -1971,8 +2542,9 @@ struct MermaidRenderResult {
 
 #[cfg(feature = "mermaid")]
 struct MermaidRendered {
+    tree: resvg::usvg::Tree,
+    colours: crate::diagram::Colours,
     image: egui::ColorImage,
-    size: egui::Vec2,
 }
 
 #[cfg(feature = "mermaid")]
@@ -2011,10 +2583,10 @@ pub fn parse_syntax_theme(bytes: &[u8]) -> Result<SyntaxTheme, String> {
 /// know, or when highlighting fails.
 #[cfg(feature = "better_syntax_highlighting")]
 pub fn highlight_code_html(code: &str, lang: &str) -> Option<String> {
-    let syntax = GLOBAL_SYNTAX_SET.find_syntax_by_token(lang)?;
+    let (syntax, syntaxes) = code_languages::find(&BUNDLED, lang)?;
     let mut html = syntect::html::ClassedHTMLGenerator::new_with_class_style(
         syntax,
-        &GLOBAL_SYNTAX_SET,
+        syntaxes,
         EXPORT_CLASS_STYLE,
     );
     for line in syntect::util::LinesWithEndings::from(code) {
@@ -2041,11 +2613,14 @@ pub fn highlight_css() -> String {
 /// `light`, and `dark` under `prefers-color-scheme: dark`.
 #[cfg(feature = "better_syntax_highlighting")]
 pub fn highlight_css_for(light: &SyntaxTheme, dark: &SyntaxTheme) -> String {
+    // Each theme alone: a rule only the light one has would show in dark mode
+    // too, light mode's dark words on a dark ground.
     let css = |theme: &SyntaxTheme| {
         syntect::html::css_for_theme_with_class_style(theme, EXPORT_CLASS_STYLE).unwrap_or_default()
     };
     format!(
-        "{}\n@media (prefers-color-scheme: dark) {{\n{}\n}}\n",
+        "@media print, (prefers-color-scheme: light) {{\n{}\n}}\n\
+         @media (prefers-color-scheme: dark) {{\n{}\n}}\n",
         css(light),
         css(dark)
     )
@@ -2079,11 +2654,17 @@ fn mermaid_renderer() -> merman::render::HeadlessRenderer {
 #[cfg(feature = "mermaid")]
 pub fn mermaid_svg(source: &str) -> Option<String> {
     let svg = mermaid_renderer().render_svg_sync(source).ok()??;
-    Some(fix_double_escaped_xml_entities(&svg))
+    let svg = fix_double_escaped_xml_entities(&svg);
+    let theme = crate::mermaid_theme::DiagramTheme {
+        accent: egui::Color32::from_rgb(0x1F, 0x62, 0xC7),
+        background: [255; 3],
+        dark: false,
+    };
+    Some(theme.apply(&svg, source))
 }
 
 #[cfg(feature = "mermaid")]
-fn fix_double_escaped_xml_entities(svg: &str) -> String {
+pub(crate) fn fix_double_escaped_xml_entities(svg: &str) -> String {
     // merman's escape_xml_text double-escapes text that mermaid has already
     // entity-escaped for HTML foreignObject content.
     // e.g. "a > b" → mermaid "a &gt; b" → escape_xml_text "a &amp;gt; b"
@@ -2120,60 +2701,26 @@ pub fn mermaid_dark_pixel(rgb: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     out
 }
 
+/// The vector picture of a diagram and its first drawing, for a page with
+/// these colours.
 #[cfg(feature = "mermaid")]
-fn rasterize_mermaid_svg(
+fn draw_mermaid_svg(
     svg_bytes: &[u8],
-    dark_background: Option<[u8; 3]>,
-) -> Option<(egui::ColorImage, egui::Vec2)> {
+    colours: crate::diagram::Colours,
+    max_side: usize,
+) -> Option<MermaidRendered> {
     let opts = resvg::usvg::Options {
         fontdb: Arc::clone(&MERMAID_FONTDB),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
-    let svg_size = tree.size();
-
-    // Rasterize at 2x for crisp lightbox zoom (matches LightboxState::new)
-    let scale = 2.0_f32;
-    let w = (svg_size.width() * scale) as u32;
-    let h = (svg_size.height() * scale) as u32;
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-
-    // Convert premultiplied RGBA → straight RGBA for egui
-    let pixels = pixmap.data();
-    let mut rgba = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks_exact(4) {
-        let a = chunk[3] as f32 / 255.0;
-        if a > 0.0 {
-            let rgb = [
-                (chunk[0] as f32 / a).min(255.0) as u8,
-                (chunk[1] as f32 / a).min(255.0) as u8,
-                (chunk[2] as f32 / a).min(255.0) as u8,
-            ];
-            let rgb = match dark_background {
-                Some(background) => mermaid_dark_pixel(rgb, background),
-                None => rgb,
-            };
-            rgba.extend_from_slice(&rgb);
-        } else {
-            rgba.push(0);
-            rgba.push(0);
-            rgba.push(0);
-        }
-        rgba.push(chunk[3]);
-    }
-
-    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-    let size = egui::vec2(svg_size.width(), svg_size.height());
-    Some((image, size))
+    let tree = crate::diagram::parse(svg_bytes, &opts)?;
+    let width = crate::diagram::base_width(&tree, max_side);
+    let image = crate::diagram::draw(&tree, width, colours)?;
+    Some(MermaidRendered {
+        tree,
+        colours,
+        image,
+    })
 }
 
 #[cfg(feature = "mermaid")]
@@ -2188,13 +2735,15 @@ impl CodeBlock {
         // In dark mode the rendering is recoloured onto the code-block
         // background (`mermaid_dark_pixel`), so the theme and that colour are
         // part of the diagram's identity: toggling the theme renders it again.
-        let dark_background = ui.visuals().dark_mode.then(|| {
+        let frame = {
             let c = ui.visuals().extreme_bg_color;
-            [c.r(), c.g(), c.b()]
-        });
+            ([c.r(), c.g(), c.b()], ui.visuals().dark_mode)
+        };
         let mut hasher = DefaultHasher::new();
         self.content.hash(&mut hasher);
-        dark_background.hash(&mut hasher);
+        frame.hash(&mut hasher);
+        let accent = ui.visuals().hyperlink_color;
+        accent.hash(&mut hasher);
         let hash = hasher.finish();
 
         // Poll for completed background renders
@@ -2207,18 +2756,16 @@ impl CodeBlock {
             }
             match result.result {
                 Ok(rendered) => {
-                    let texture = ui.ctx().load_texture(
+                    let diagram = crate::diagram::Diagram::new(
+                        ui.ctx(),
                         format!("mermaid_{}", result.hash),
+                        rendered.tree,
+                        rendered.colours,
                         rendered.image,
-                        egui::TextureOptions::LINEAR,
                     );
-                    cache.mermaid_states.insert(
-                        result.hash,
-                        MermaidState::Ready {
-                            texture,
-                            size: rendered.size,
-                        },
-                    );
+                    cache
+                        .mermaid_states
+                        .insert(result.hash, MermaidState::Ready(diagram));
                 }
                 Err(err) => {
                     cache
@@ -2232,12 +2779,13 @@ impl CodeBlock {
             ui.ctx().request_repaint();
         }
 
+        let max_side = ui.input(|i| i.max_texture_side);
         // First encounter: insert as Rendering placeholder, spawn only if slot is free
         if !cache.mermaid_states.contains_key(&hash) {
             cache.mermaid_states.insert(hash, MermaidState::Rendering);
 
             if cache.mermaid_rendering.is_none() {
-                Self::spawn_mermaid_render(hash, &self.content, dark_background, cache);
+                Self::spawn_mermaid_render(hash, &self.content, frame, accent, max_side, cache);
             }
         }
 
@@ -2249,12 +2797,13 @@ impl CodeBlock {
             Some(MermaidState::Rendering)
         ) && cache.mermaid_rendering.is_none()
         {
-            Self::spawn_mermaid_render(hash, &self.content, dark_background, cache);
+            Self::spawn_mermaid_render(hash, &self.content, frame, accent, max_side, cache);
         }
 
         // Display based on current state
-        let mut clicked: Option<(egui::TextureHandle, egui::Vec2)> = None;
+        let mut clicked: Option<crate::diagram::Diagram> = None;
 
+        let mut reached = None;
         match cache.mermaid_states.get(&hash) {
             Some(MermaidState::Rendering) => {
                 // Placeholder with loading text
@@ -2268,25 +2817,72 @@ impl CodeBlock {
                         egui::Align2::CENTER_CENTER,
                         "Rendering diagram\u{2026}",
                         egui::FontId::proportional(14.0),
-                        ui.visuals().text_color().gamma_multiply(0.5),
+                        ui.visuals().weak_text_color(),
                     );
                 }
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
-            Some(MermaidState::Ready { texture, size }) => {
-                let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
-                let response = ui.add(
-                    egui::Image::new(egui::ImageSource::Texture(sized_texture))
-                        .fit_to_original_size(1.0)
-                        .max_width(options.max_width(ui).min(max_width))
-                        .sense(egui::Sense::click()),
-                );
+            Some(MermaidState::Ready(diagram)) => {
+                let size = diagram.size();
+                // In a frame like a code block's, as wide as the column.
+                let margin = egui::Margin::symmetric(14, 10);
+                let text = options
+                    .max_width(ui)
+                    .min(max_width)
+                    .min(ui.available_width());
+                // More than the text's width is given where it may reach past
+                // the text (md-viewer devlog 261).
+                let outer = (size.x + margin.sum().x).min(max_width).max(text);
+                let column = outer - margin.sum().x;
+                let mut wide = (outer > text + 1.0).then(|| {
+                    let height = size.y * (column / size.x).min(1.0) + margin.sum().y;
+                    let rect = allocate_wide(ui, options, egui::vec2(outer, height));
+                    reached = Some(rect);
+                    ui.new_child(egui::UiBuilder::new().max_rect(rect))
+                });
+                let ui = wide.as_mut().unwrap_or(ui);
+                let response = egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .corner_radius(ui.style().noninteractive().corner_radius)
+                    .inner_margin(margin)
+                    .show(ui, |ui| {
+                        let column = column.max(1.0);
+                        let shown = size * (column / size.x).min(1.0);
+                        let height = shown.y;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column, height),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(column);
+                                let (rect, response) =
+                                    ui.allocate_exact_size(shown, egui::Sense::click());
+                                if ui.is_rect_visible(rect) {
+                                    let texture = diagram.texture_at(ui.ctx(), shown.x);
+                                    ui.painter().image(
+                                        texture,
+                                        crate::diagram::on_pixels(ui.ctx(), rect),
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                                response.widget_info(|| egui::WidgetInfo::new(egui::Role::Image));
+                                response
+                            },
+                        )
+                        .inner
+                    })
+                    .inner
+                    .accessible_name("Diagram");
+                crate::elements::paint_focus_ring(ui, &response);
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if response.clicked() {
-                    clicked = Some((texture.clone(), *size));
+                    clicked = Some(diagram.clone());
                 }
             }
             Some(MermaidState::Error(err_msg)) => {
@@ -2298,6 +2894,9 @@ impl CodeBlock {
             None => unreachable!(),
         }
 
+        if let Some(rect) = reached {
+            cache.note_wide_block(ui, rect);
+        }
         if let Some(data) = clicked {
             cache.clicked_mermaid = Some(data);
         }
@@ -2307,7 +2906,9 @@ impl CodeBlock {
     fn spawn_mermaid_render(
         hash: u64,
         content: &str,
-        dark_background: Option<[u8; 3]>,
+        (background, dark): ([u8; 3], bool),
+        accent: egui::Color32,
+        max_side: usize,
         cache: &mut CommonMarkCache,
     ) {
         cache.mermaid_rendering = Some(hash);
@@ -2322,12 +2923,17 @@ impl CodeBlock {
                     let svg_string = CodeBlock::sanitize_svg_font_family(&svg_string);
                     let svg_string = CodeBlock::strip_stroke_text(&svg_string);
                     let svg_string = CodeBlock::wrap_fallback_text(&svg_string);
+                    let svg_string = crate::mermaid_theme::DiagramTheme {
+                        accent,
+                        background,
+                        dark,
+                    }
+                    .apply(&svg_string, &content);
                     let svg_bytes = svg_string.into_bytes();
 
-                    match rasterize_mermaid_svg(&svg_bytes, dark_background) {
-                        Some((image, size)) => Ok(MermaidRendered { image, size }),
-                        None => Err("Failed to rasterize SVG".to_string()),
-                    }
+                    let colours = crate::diagram::Colours { background, dark };
+                    draw_mermaid_svg(&svg_bytes, colours, max_side)
+                        .ok_or_else(|| "Failed to rasterize SVG".to_string())
                 }
                 Ok(None) => Err("Unknown diagram type".to_string()),
                 Err(e) => Err(e.to_string()),
@@ -3131,6 +3737,12 @@ fn math_baseline_ratio(page: &typst::layout::Page) -> f32 {
         for (pos, item) in frame.items() {
             let y = y_off + pos.y.to_pt();
             match item {
+                // A root's sign or a sum's is set by its middle, not on the
+                // line (md-viewer devlog 265).
+                typst::layout::FrameItem::Text(t)
+                    if t.text.chars().all(|c| {
+                        matches!(c, '\u{220F}'..='\u{2211}' | '\u{221A}'..='\u{221C}' | '\u{222B}'..='\u{2233}')
+                    }) => {}
                 typst::layout::FrameItem::Text(t) => runs.push((t.size.to_pt(), y)),
                 typst::layout::FrameItem::Group(g) => {
                     collect(&g.frame, y + g.transform.ty.to_pt(), runs);
@@ -3152,6 +3764,10 @@ fn math_baseline_ratio(page: &typst::layout::Page) -> f32 {
     }
     (base.iter().sum::<f64>() / base.len() as f64 / h).clamp(0.0, 1.0) as f32
 }
+
+/// How much larger than TeX sets them the parts of an inline fraction are.
+#[cfg(feature = "math")]
+const INLINE_FRACTION_SCALE: f32 = 1.2;
 
 /// Compile a LaTeX formula to a typst page: MiTeX converts it, typst lays it
 /// out with the embedded fonts, and the page is padded so ink outside the
@@ -3192,8 +3808,22 @@ fn math_page(latex: &str, is_inline: bool, size_pt: f32) -> Result<typst::layout
         format!("$ {typst_math} $")
     };
 
+    // A fraction in running text sets its parts at 70 % and the parts of one
+    // inside it, or in an exponent, at 50 %. MiTeX calls `frac` by name, so this
+    // takes its place; the bar stays on the formula's axis. The size is absolute,
+    // or fractions inside each other would grow with every level (devlog 255).
+    let inline_frac = if is_inline {
+        format!(
+            "#let frac(num, denom) = math.frac(text(size: {0}pt, num), text(size: {0}pt, denom))",
+            size_pt * INLINE_FRACTION_SCALE
+        )
+    } else {
+        String::new()
+    };
+
     let source = format!(
         r#"{preamble}
+{inline_frac}
 #set page(width: auto, height: auto, margin: 0pt, fill: none)
 #set text(size: {size_pt}pt, fill: black)
 {equation}"#,
@@ -3222,7 +3852,7 @@ fn math_page(latex: &str, is_inline: bool, size_pt: f32) -> Result<typst::layout
             typst::layout::Abs::zero(),
             typst::layout::Abs::pt(6.0),
             typst::layout::Abs::zero(),
-            typst::layout::Abs::pt(9.0),
+            typst::layout::Abs::pt(f64::from(INLINE_MATH_ROOM_BELOW)),
         )
     } else {
         (
@@ -3405,18 +4035,7 @@ pub fn render_math(
     is_inline: bool,
     options: &CommonMarkOptions,
 ) {
-    render_math_with_layout(ui, cache, latex, is_inline, true, options);
-}
-
-/// Render inline math in a vertically centered fixed-height table cell.
-#[cfg(feature = "math")]
-pub fn render_math_in_table(
-    ui: &mut egui::Ui,
-    cache: &mut CommonMarkCache,
-    latex: &str,
-    options: &CommonMarkOptions,
-) {
-    render_math_with_layout(ui, cache, latex, true, false, options);
+    render_math_with_layout(ui, cache, latex, is_inline, options);
 }
 
 /// What a right-to-left paragraph needs to place an inline formula inside its
@@ -3457,8 +4076,9 @@ pub fn inline_math_piece(
             size,
             baseline_ratio,
         }) => {
+            let line_height = text_line_height(ui, options);
             let (draw_size, lift) =
-                inline_math_geometry(ui, *size, *baseline_ratio, max_width.max(1.0));
+                inline_math_geometry(ui, *size, *baseline_ratio, line_height, max_width.max(1.0));
             InlineMathPiece::Ready {
                 texture: texture.id(),
                 draw_size,
@@ -3474,6 +4094,20 @@ pub fn inline_math_piece(
     }
 }
 
+/// The room for ink kept below an inline formula's own box in its picture.
+#[cfg(feature = "math")]
+const INLINE_MATH_ROOM_BELOW: f32 = 9.0;
+
+/// The height of a line of prose, on the pixel grid as epaint puts it.
+#[cfg(feature = "math")]
+fn text_line_height(ui: &egui::Ui, options: &CommonMarkOptions) -> f32 {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let natural = ui.text_style_height(&egui::TextStyle::Body);
+    let line = options.typography.resolve_line_height(size);
+    let pixels = ui.ctx().pixels_per_point();
+    (line.map_or(natural, |line| line.max(natural)) * pixels).round() / pixels
+}
+
 /// The size an inline formula is painted at and how far its box reaches below
 /// it so that its baseline meets the text's (see the comment in
 /// `render_math_with_layout`).
@@ -3482,22 +4116,37 @@ fn inline_math_geometry(
     ui: &egui::Ui,
     size: egui::Vec2,
     baseline_ratio: f32,
+    line_height: f32,
     avail_w: f32,
 ) -> (egui::Vec2, f32) {
-    let body_font = egui::TextStyle::Body.resolve(ui.style());
-    let font_size = body_font.size;
-    let line_height = font_size * 1.5;
-    let ref_galley = ui
+    // Where a line of the text around it has its baseline: laid out like that
+    // text, whose letters stand in the middle of its line, not at its top
+    // (md-viewer devlog 265).
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let format = egui::TextFormat {
+        line_height: Some(line_height),
+        valign: ui.text_valign(),
+        ..egui::TextFormat::simple(font_id, egui::Color32::WHITE)
+    };
+    let line = ui
         .painter()
-        .layout_no_wrap("x".to_owned(), body_font, egui::Color32::WHITE);
-    let font_ascent = ref_galley
+        .layout_job(egui::text::LayoutJob::single_section(
+            "x".to_owned(),
+            format,
+        ));
+    let baseline = line
         .rows
         .first()
-        .and_then(|r| r.row.glyphs.first())
-        .map_or(font_size * 0.8, |g| g.font_ascent);
-    let text_descent = line_height - font_ascent;
+        .and_then(|row| row.row.glyphs.first())
+        .map_or(line_height * 0.7, |glyph| glyph.pos.y);
     let image_descent = (1.0 - baseline_ratio) * size.y;
-    let lift = (text_descent - image_descent).max(0.0);
+    let mut lift = line_height - baseline - image_descent;
+    // The text after a taller formula stands in the middle of the taller row.
+    if size.y + lift > line_height {
+        lift = size.y + line_height - 2.0 * (baseline + image_descent);
+    }
+    // Below zero, the empty room under the formula hangs below the line.
+    let lift = lift.max(-INLINE_MATH_ROOM_BELOW);
     let fit_scale = (avail_w / size.x).min(1.0);
     (egui::vec2(size.x * fit_scale, size.y * fit_scale), lift)
 }
@@ -3582,7 +4231,6 @@ fn render_math_with_layout(
     cache: &mut CommonMarkCache,
     latex: &str,
     is_inline: bool,
-    align_to_text_baseline: bool,
     options: &CommonMarkOptions,
 ) {
     let hash = prepare_math(ui, cache, latex, is_inline, options);
@@ -3590,7 +4238,7 @@ fn render_math_with_layout(
     // Display based on current state
     match cache.math_states.get(&hash) {
         Some(MathState::Rendering) => {
-            if is_inline && align_to_text_baseline {
+            if is_inline {
                 // Inline: small placeholder
                 ui.spinner();
             } else {
@@ -3618,7 +4266,7 @@ fn render_math_with_layout(
             baseline_ratio,
         }) => {
             let sized_texture = egui::load::SizedTexture::new(texture.id(), *size);
-            if is_inline && align_to_text_baseline {
+            if is_inline {
                 // Align the formula's own baseline to the text baseline. Inline
                 // content lays out bottom-aligned, so by default the image bottom
                 // sits at the line bottom and the formula's baseline (at a
@@ -3633,18 +4281,6 @@ fn render_math_with_layout(
                 // line bottom and lifts the formula's baseline by exactly `lift`,
                 // while the image stays fully inside its box.
                 //
-                // lift = text_descent − image_descent. `image_descent` is exact
-                // per formula; `text_descent` is the body-font descent below the
-                // line box, a shape-independent fraction of line height.
-                // Compute the text descent EXACTLY from egui's own metrics
-                // instead of a tuned constant. epaint places a glyph's baseline
-                // at `font_ascent` below the row top and adds the line-height
-                // leading *below* the baseline, so the descent from the baseline
-                // to the line-box bottom is `line_height − font_ascent`. The
-                // body line height is `font_size × 1.5` (TypographyConfig default
-                // `line_height: Multiplier(1.5)`); `text_style_height` returns the
-                // font's *natural* height (≈1.2× size), which is why using it
-                // left formulas ~1px low.
                 // `inline_math_geometry` computes this.
                 //
                 // Wide formulas must not lay out past the reading column: an
@@ -3659,16 +4295,18 @@ fn render_math_with_layout(
                 // the slice's tail drifts from the measured extent and the
                 // scroll bottom flickers.
                 let avail_w = options.max_width(ui).max(1.0);
-                let (draw_size, lift) = inline_math_geometry(ui, *size, *baseline_ratio, avail_w);
+                let line_height = text_line_height(ui, options);
+                let (draw_size, lift) =
+                    inline_math_geometry(ui, *size, *baseline_ratio, line_height, avail_w);
                 let sized_texture = egui::load::SizedTexture::new(texture.id(), draw_size);
                 let img = egui::Image::new(egui::ImageSource::Texture(sized_texture));
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(draw_size.x, draw_size.y + lift),
-                    egui::Sense::hover(),
-                );
-                img.paint_at(ui, egui::Rect::from_min_size(rect.min, draw_size));
-            } else if is_inline {
-                ui.add(egui::Image::new(egui::ImageSource::Texture(sized_texture)));
+                // At least a line high, so that a table cell, which centres
+                // what is lower than its row, puts it on the line too.
+                let height = (draw_size.y + lift).max(line_height);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(draw_size.x, height), egui::Sense::hover());
+                let top = egui::pos2(rect.left(), rect.bottom() - lift - draw_size.y);
+                img.paint_at(ui, egui::Rect::from_min_size(top, draw_size));
             } else {
                 // No `add_space` around this (#236). The enclosing ui is a
                 // horizontal wrapping layout, so the 8 px gaps that used to
@@ -3786,6 +4424,18 @@ impl CodeBlock {
         ui.style_mut().visuals.extreme_bg_color = ui.visuals().extreme_bg_color;
     }
 
+    fn colours_by_thread(
+        &self,
+        _cache: &mut CommonMarkCache,
+        _options: &CommonMarkOptions,
+        _ui: &Ui,
+        _key: u64,
+        _style: u64,
+        _code_line_height: Option<f32>,
+    ) -> bool {
+        false
+    }
+
     fn syntax_highlighting(
         &self,
         _cache: &mut CommonMarkCache,
@@ -3806,18 +4456,64 @@ impl CodeBlock {
         options: &CommonMarkOptions,
         ui: &mut Ui,
     ) {
+        // The default themes sit on the app's own colour; a theme the reader
+        // chose brings its background.
+        let own_background =
+            [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
         let curr_theme = cache.curr_theme(ui, options);
         let style = ui.style_mut();
 
-        style.visuals.extreme_bg_color = curr_theme
-            .settings
-            .background
-            .map(syntect_color_to_egui)
-            .unwrap_or(style.visuals.extreme_bg_color);
+        if let Some(background) = curr_theme.settings.background.filter(|_| !own_background) {
+            style.visuals.extreme_bg_color = syntect_color_to_egui(background);
+        }
 
         if let Some(color) = curr_theme.settings.selection_foreground {
             style.visuals.selection.bg_fill = syntect_color_to_egui(color);
         }
+    }
+
+    /// With `colour_code_ahead`: put the colours that are ready into the
+    /// cache and ask for this block's, if it has none yet. Returns whether
+    /// its colours are a thread's to work out.
+    fn colours_by_thread(
+        &self,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        ui: &Ui,
+        key: u64,
+        style: u64,
+        code_line_height: Option<f32>,
+    ) -> bool {
+        if !options.colour_code_ahead || cfg!(target_arch = "wasm32") {
+            return false;
+        }
+        while let Some((key, job)) = cache.code_colours.take() {
+            cache.syntax_layouts.insert(key, job);
+        }
+        let Some(lang) = &self.lang else { return false };
+        if cache.syntax_layouts.contains_key(&key)
+            || code_languages::find(&cache.ps, lang).is_none()
+        {
+            return false;
+        }
+        let paint = cache.code_colours.paint(style, || {
+            code_paint(&cache.ps, &cache.ts, options, ui, code_line_height)
+        });
+        let offscreen = code_block_is_offscreen(ui, &self.content, code_line_height);
+        if offscreen {
+            cache
+                .code_colours
+                .ahead(ui.ctx(), key, &self.content, lang, &paint);
+            return true;
+        }
+        let offset = cache.current_scroll_offset;
+        let Some(came) =
+            (cache.code_colours).shown(ui.ctx(), key, &self.content, lang, &paint, offset)
+        else {
+            return false;
+        };
+        cache.syntax_layouts.extend(came);
+        true
     }
 
     fn syntax_highlighting(
@@ -3829,34 +4525,67 @@ impl CodeBlock {
         text: &str,
         code_line_height: Option<f32>,
     ) -> egui::text::LayoutJob {
-        // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
-        // export's `highlight_code_html` does: an extension-only lookup left
-        // ```rust and ```python to egui's plain highlighter (devlog 197).
-        if let Some(syntax) = cache.ps.find_syntax_by_token(extension) {
-            let mut job = egui::text::LayoutJob::default();
-            let mut h = HighlightLines::new(syntax, cache.curr_theme(ui, options));
-
-            for line in LinesWithEndings::from(text) {
-                let ranges = h.highlight_line(line, &cache.ps).unwrap();
-                for v in ranges {
-                    let front = v.0.foreground;
-                    let mut format = egui::TextFormat::simple(
-                        TextStyle::Monospace.resolve(ui.style()),
-                        syntect_color_to_egui(front),
-                    );
-                    // Apply code line height if configured
-                    if let Some(line_height) = code_line_height {
-                        format.line_height = Some(line_height);
-                    }
-                    job.append(v.1, 0.0, format);
-                }
-            }
-
-            job
-        } else {
-            simple_highlighting(ui, text, extension, code_line_height)
-        }
+        highlighted_job(cache, options, extension, ui, text, code_line_height)
     }
+}
+
+#[cfg(not(feature = "better_syntax_highlighting"))]
+fn highlighted_job(
+    _cache: &CommonMarkCache,
+    _options: &CommonMarkOptions,
+    extension: &str,
+    ui: &Ui,
+    text: &str,
+    code_line_height: Option<f32>,
+) -> egui::text::LayoutJob {
+    simple_highlighting(ui, text, extension, code_line_height)
+}
+
+#[cfg(feature = "better_syntax_highlighting")]
+fn highlighted_job(
+    cache: &CommonMarkCache,
+    options: &CommonMarkOptions,
+    extension: &str,
+    ui: &Ui,
+    text: &str,
+    code_line_height: Option<f32>,
+) -> egui::text::LayoutJob {
+    // By extension (`rs`) or by name (`rust`, `Python`), as the HTML
+    // export's `highlight_code_html` does: an extension-only lookup left
+    // ```rust and ```python to egui's plain highlighter (devlog 197).
+    let paint = code_paint(&cache.ps, &cache.ts, options, ui, code_line_height);
+    crate::code_colours::coloured(text, extension, &paint)
+        .unwrap_or_else(|| simple_highlighting(ui, text, extension, code_line_height))
+}
+
+/// What the colours of a code block drawn in `ui` depend on.
+#[cfg(feature = "better_syntax_highlighting")]
+fn code_paint(
+    syntaxes: &Arc<SyntaxSet>,
+    themes: &ThemeSet,
+    options: &CommonMarkOptions,
+    ui: &Ui,
+    line_height: Option<f32>,
+) -> crate::code_colours::Paint {
+    // The default themes' comments are too pale to read. A theme the reader
+    // chose stays as its author made it.
+    let own = [DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(&options.curr_theme(ui));
+    crate::code_colours::Paint {
+        syntaxes: Arc::clone(syntaxes),
+        theme: Arc::new(theme_in_use(themes, ui, options).clone()),
+        font: TextStyle::Monospace.resolve(ui.style()),
+        line_height,
+        readable_on: own.then(|| ui.visuals().extreme_bg_color),
+    }
+}
+
+#[cfg(feature = "better_syntax_highlighting")]
+fn theme_in_use<'a>(themes: &'a ThemeSet, ui: &Ui, options: &CommonMarkOptions) -> &'a Theme {
+    themes
+        .themes
+        .get(options.curr_theme(ui))
+        // Since we have called load_defaults, the default theme *should* always be available..
+        .unwrap_or_else(|| &themes.themes[default_theme(ui)])
 }
 
 fn simple_highlighting(
@@ -3960,12 +4689,34 @@ pub struct CommonMarkCache {
     /// The footnotes of the cached events (devlog 177). Set together with
     /// `cached_events`.
     footnotes: std::sync::Arc<FootnoteIndex>,
+    /// What follows each piece of inline text without a space (devlog 243).
+    /// Set together with `cached_events`.
+    glue: HashMap<usize, Box<str>>,
     /// The reference last used to reach each footnote's definition, by
     /// label, so the definition's number leads back to it.
     footnote_refs_used: HashMap<String, usize>,
+    /// See [`Self::set_footnotes_beside`].
+    footnotes_beside: Vec<usize>,
+    lit_footnote: Option<usize>,
+    /// Where the blocks wider than the text are on screen.
+    wide_blocks: Vec<egui::Rect>,
+    last_wide_block: Option<egui::Rect>,
+    lit_footnote_rect: Option<egui::Rect>,
+    hovered_footnote: Option<usize>,
     /// Set when a footnote reference or a definition's number is clicked:
     /// the source byte to bring into view. Taken by the caller.
     footnote_jump: Option<usize>,
+    /// The source start of the task marker (`[ ]`) clicked, until the app
+    /// takes it.
+    clicked_task: Option<usize>,
+    /// The source byte of the text clicked in the last pass (devlog 241).
+    text_click: Option<usize>,
+    /// The rows of text of the last pass, with `text_places`.
+    text_rows: Vec<crate::text_places::TextRow>,
+    /// A button was down on the text in the last pass.
+    text_pressed: bool,
+    /// Where the last pass left the gap of `block_gap`, on screen.
+    block_gap_rect: Option<egui::Rect>,
     /// The hooked link the pointer was on, recorded while it is drawn and
     /// taken by the caller ([`CommonMarkCache::take_hovered_link`]).
     hovered_link: Option<String>,
@@ -3996,6 +4747,9 @@ pub struct CommonMarkCache {
     /// Theme/zoom changes naturally key in new entries; old ones become dead
     /// weight until the cache is reset on file load.
     syntax_layouts: HashMap<u64, LayoutJob>,
+    /// The colours other threads work out (`colour_code_ahead`).
+    #[cfg(feature = "better_syntax_highlighting")]
+    code_colours: crate::code_colours::CodeColours,
     pub(self) has_installed_loaders: bool,
 
     /// Stores the y-position of each header (by normalized title) for scroll navigation.
@@ -4037,9 +4791,9 @@ pub struct CommonMarkCache {
     #[cfg(feature = "mermaid")]
     mermaid_renderer: merman::render::HeadlessRenderer,
 
-    /// Set when a mermaid diagram is clicked (texture + logical size for lightbox)
+    /// Set when a mermaid diagram is clicked, for the enlarged view
     #[cfg(feature = "mermaid")]
-    clicked_mermaid: Option<(egui::TextureHandle, egui::Vec2)>,
+    clicked_mermaid: Option<crate::diagram::Diagram>,
 
     /// Set when a regular image is clicked (texture id + intrinsic size for lightbox).
     /// Texture lifetime is owned by egui's loader, so we only carry the id.
@@ -4113,7 +4867,7 @@ impl Default for CommonMarkCache {
 
         Self {
             #[cfg(feature = "better_syntax_highlighting")]
-            ps: Arc::clone(&GLOBAL_SYNTAX_SET),
+            ps: Arc::clone(&BUNDLED),
             #[cfg(feature = "better_syntax_highlighting")]
             ts: ThemeSet::load_defaults(),
             link_hooks: HashMap::new(),
@@ -4156,8 +4910,20 @@ impl Default for CommonMarkCache {
             alert_quote_starts: Default::default(),
             details: Default::default(),
             footnotes: Default::default(),
+            glue: Default::default(),
             footnote_refs_used: HashMap::new(),
+            footnotes_beside: Vec::new(),
+            lit_footnote: None,
+            wide_blocks: Vec::new(),
+            last_wide_block: None,
+            lit_footnote_rect: None,
+            hovered_footnote: None,
             footnote_jump: None,
+            clicked_task: None,
+            text_click: None,
+            text_rows: Vec::new(),
+            text_pressed: false,
+            block_gap_rect: None,
             hovered_link: None,
             link_preview: None,
             details_toggles: Vec::new(),
@@ -4167,6 +4933,8 @@ impl Default for CommonMarkCache {
             fold_states_digest: None,
             parsed_tables: HashMap::new(),
             syntax_layouts: HashMap::new(),
+            #[cfg(feature = "better_syntax_highlighting")]
+            code_colours: Default::default(),
         }
     }
 }
@@ -4228,10 +4996,9 @@ impl CommonMarkCache {
         self.ts.themes.contains_key(name)
     }
 
-    /// Take the clicked mermaid texture and size (if any). Returns `Some` once per click.
-    /// The texture is pre-rasterized at 2x resolution for crisp lightbox zoom.
+    /// Take the clicked mermaid diagram (if any). Returns `Some` once per click.
     #[cfg(feature = "mermaid")]
-    pub fn take_clicked_mermaid(&mut self) -> Option<(egui::TextureHandle, egui::Vec2)> {
+    pub fn take_clicked_mermaid(&mut self) -> Option<crate::diagram::Diagram> {
         self.clicked_mermaid.take()
     }
 
@@ -4581,13 +5348,49 @@ impl CommonMarkCache {
         }
     }
 
+    /// `code` coloured as the viewer draws a code block of `lang` in the code
+    /// theme `theme`: for an app that shows the code for editing.
+    pub fn code_job(
+        &self,
+        ui: &Ui,
+        theme: &str,
+        lang: &str,
+        code: &str,
+        line_height: f32,
+    ) -> egui::text::LayoutJob {
+        if lang.is_empty() {
+            return plain_highlighting(ui, code, Some(line_height));
+        }
+        let options = CommonMarkOptions {
+            #[cfg(feature = "better_syntax_highlighting")]
+            theme_light: theme.to_owned(),
+            #[cfg(feature = "better_syntax_highlighting")]
+            theme_dark: theme.to_owned(),
+            ..Default::default()
+        };
+        #[cfg(not(feature = "better_syntax_highlighting"))]
+        let _ = theme;
+        highlighted_job(self, &options, lang, ui, code, Some(line_height))
+    }
+
+    /// The background a code block has in the code theme `theme`; `None` for
+    /// the default themes, which sit on the app's own.
+    pub fn code_background(&self, theme: &str) -> Option<egui::Color32> {
+        #[cfg(feature = "better_syntax_highlighting")]
+        return Some(theme)
+            .filter(|theme| ![DEFAULT_THEME_LIGHT, DEFAULT_THEME_DARK].contains(theme))
+            .and_then(|theme| self.ts.themes.get(theme)?.settings.background)
+            .map(syntect_color_to_egui);
+        #[cfg(not(feature = "better_syntax_highlighting"))]
+        {
+            let _ = theme;
+            None
+        }
+    }
+
     #[cfg(feature = "better_syntax_highlighting")]
     fn curr_theme(&self, ui: &Ui, options: &CommonMarkOptions) -> &Theme {
-        self.ts
-            .themes
-            .get(options.curr_theme(ui))
-            // Since we have called load_defaults, the default theme *should* always be available..
-            .unwrap_or_else(|| &self.ts.themes[default_theme(ui)])
+        theme_in_use(&self.ts, ui, options)
     }
 
     /// Set the current scroll offset before rendering.
@@ -4943,9 +5746,95 @@ impl CommonMarkCache {
         self.footnote_refs_used.clear();
     }
 
+    /// Record what follows each piece of inline text without a space, from
+    /// [`crate::glue::glue_index`].
+    pub fn set_glue(&mut self, glue: HashMap<usize, Box<str>>) {
+        self.glue = glue;
+    }
+
+    /// The text that must stay on a row with the end of the piece of inline
+    /// text at `source_start`; empty for most.
+    pub fn glue_after(&self, source_start: usize) -> &str {
+        self.glue.get(&source_start).map_or("", |glue| glue)
+    }
+
     /// The footnotes of the cached events.
     pub fn footnotes(&self) -> std::sync::Arc<FootnoteIndex> {
         std::sync::Arc::clone(&self.footnotes)
+    }
+
+    /// The references (source starts, in order) whose notes the app shows
+    /// beside the text: they show no tooltip, and the one at `lit` is marked,
+    /// as its note is pointed at (md-viewer devlog 261).
+    pub fn set_footnotes_beside(&mut self, references: Vec<usize>, lit: Option<usize>) {
+        self.footnotes_beside = references;
+        self.lit_footnote = lit;
+    }
+
+    /// Whether the note of the reference at `source` is beside the text, and
+    /// whether that is pointed at.
+    #[doc(hidden)]
+    pub fn footnote_beside(&self, source: usize) -> Option<bool> {
+        self.footnotes_beside
+            .binary_search(&source)
+            .ok()
+            .map(|_| self.lit_footnote == Some(source))
+    }
+
+    /// A block that reaches past the text is drawn at `rect`: the bars beside
+    /// it have to stand clear of it.
+    #[doc(hidden)]
+    pub fn note_wide_block(&mut self, ui: &Ui, rect: egui::Rect) {
+        if ui.is_visible() {
+            self.wide_blocks.push(rect);
+        }
+        self.last_wide_block = Some(rect);
+    }
+
+    /// The one drawn since this was last asked.
+    #[doc(hidden)]
+    pub fn take_last_wide_block(&mut self) -> Option<egui::Rect> {
+        self.last_wide_block.take()
+    }
+
+    /// Where the layout in view has blocks wider than the text: the content
+    /// y of each and how far it reaches past the text at the right.
+    pub fn wide_block_places(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+    ) -> Vec<crate::pulldown::WidePlace> {
+        self.scroll
+            .get(&egui::Id::unique(source_id))
+            .map(|sc| sc.view_layout().wide_blocks.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Where the reference is on screen that was marked in the last pass.
+    pub fn take_lit_footnote_rect(&mut self) -> Option<egui::Rect> {
+        self.lit_footnote_rect.take()
+    }
+
+    #[doc(hidden)]
+    pub fn note_lit_footnote(&mut self, ui: &Ui, rect: egui::Rect) {
+        if ui.is_visible() {
+            self.lit_footnote_rect = Some(rect);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn take_wide_blocks(&mut self) -> Vec<egui::Rect> {
+        std::mem::take(&mut self.wide_blocks)
+    }
+
+    #[doc(hidden)]
+    pub fn hover_footnote(&mut self, source: usize) {
+        self.hovered_footnote = Some(source);
+    }
+
+    /// The reference pointed at in the last pass whose note is beside the
+    /// text.
+    pub fn take_hovered_footnote(&mut self) -> Option<usize> {
+        self.hovered_footnote.take()
     }
 
     /// A click on the footnote reference at `reference` (a source start)
@@ -4977,6 +5866,90 @@ impl CommonMarkCache {
     /// `Some` once per click.
     pub fn take_footnote_jump(&mut self) -> Option<usize> {
         self.footnote_jump.take()
+    }
+
+    /// The task marker (`[ ]` or `[x]`) that starts at `source` was clicked.
+    #[doc(hidden)]
+    pub fn click_task(&mut self, source: usize) {
+        self.clicked_task = Some(source);
+    }
+
+    /// The source byte where the marker of the task item clicked starts,
+    /// with `clickable_tasks`. Returns `Some` once per click.
+    pub fn take_clicked_task(&mut self) -> Option<usize> {
+        self.clicked_task.take()
+    }
+
+    /// The text at source byte `source` was clicked.
+    #[doc(hidden)]
+    pub fn click_text(&mut self, source: usize) {
+        self.text_click = Some(source);
+    }
+
+    /// The source byte of the text clicked in a scrollable viewer, with
+    /// `text_clicks` (md-viewer devlog 241): the character under the
+    /// pointer, or for a click beside or between blocks the end of the text
+    /// on that row. Links, images, checkboxes and buttons keep their clicks.
+    /// Returns `Some` once per click.
+    pub fn take_text_click(&mut self) -> Option<usize> {
+        self.text_click.take()
+    }
+
+    #[doc(hidden)]
+    pub fn set_text_rows(&mut self, rows: Vec<crate::text_places::TextRow>, pressed: bool) {
+        self.text_rows = rows;
+        self.text_pressed = pressed;
+    }
+
+    /// The rows of text on screen in the last pass with `text_places`
+    /// (md-viewer devlog 274), in the order of the source. Pictures,
+    /// formulas and HTML have none.
+    pub fn text_rows(&self) -> &[crate::text_places::TextRow] {
+        &self.text_rows
+    }
+
+    /// Whether a button was down on the text, or on the empty page around
+    /// it, in the last pass with `text_places`.
+    pub fn text_pressed(&self) -> bool {
+        self.text_pressed
+    }
+
+    /// Give `run` the parsed events of the top-level blocks that `range`
+    /// touches, with their source bytes.
+    pub fn with_events<R>(
+        &self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        range: &std::ops::Range<usize>,
+        run: impl FnOnce(&[(pulldown_cmark::Event<'_>, std::ops::Range<usize>)]) -> R,
+    ) -> Option<R> {
+        let sc = self.scroll.get(&egui::Id::unique(source_id))?;
+        Some(run(sc.events_of(range)))
+    }
+
+    #[doc(hidden)]
+    pub fn set_block_gap_rect(&mut self, rect: Option<egui::Rect>) {
+        self.block_gap_rect = rect;
+    }
+
+    /// Where the last pass left the gap of `block_gap`, in screen
+    /// coordinates; `None` when it is out of view.
+    pub fn block_gap_rect(&self) -> Option<egui::Rect> {
+        self.block_gap_rect
+    }
+
+    /// The source bytes of a top-level block of the text a scrollable viewer
+    /// last laid out, chosen from `source` (md-viewer devlog 241). Blocks
+    /// that open or close a `<details>` region, and those a closed one or a
+    /// folded section hides, are passed over.
+    pub fn top_level_block(
+        &mut self,
+        source_id: impl std::hash::Hash + std::fmt::Debug,
+        source: usize,
+        pick: crate::pulldown::BlockPick,
+    ) -> Option<std::ops::Range<usize>> {
+        self.scroll
+            .get_mut(&egui::Id::unique(source_id))?
+            .top_level_block(source, pick)
     }
 
     /// Record that the pointer is on the hooked link `destination`.
@@ -5101,6 +6074,8 @@ pub fn layout_cache<'a>(
 
 /// Should be called before any rendering
 pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
+    #[cfg(feature = "better_syntax_highlighting")]
+    (cache.code_colours).begin(ctx.cumulative_frame_nr(), cache.current_scroll_offset);
     if !cache.has_installed_loaders {
         // Even though the install function can be called multiple times, its not the cheapest
         // so we ensure that we only call it once.
@@ -5120,7 +6095,8 @@ pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
 
 #[cfg(all(test, feature = "mermaid"))]
 mod mermaid_dark_tests {
-    use super::{mermaid_dark_pixel, rasterize_mermaid_svg};
+    use super::{draw_mermaid_svg, mermaid_dark_pixel};
+    use crate::diagram::Colours;
 
     const BG: [u8; 3] = [10, 10, 10];
 
@@ -5170,10 +6146,34 @@ mod mermaid_dark_tests {
     #[test]
     fn rasterizing_recolours_only_in_dark_mode() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#ffffff"/></svg>"##;
-        let (light, _) = rasterize_mermaid_svg(svg, None).expect("light raster");
-        let (dark, _) = rasterize_mermaid_svg(svg, Some(BG)).expect("dark raster");
+        let draw = |background, dark| {
+            draw_mermaid_svg(svg, Colours { background, dark }, 2048)
+                .expect("drawn")
+                .image
+        };
+        let (light, dark) = (draw([255; 3], false), draw(BG, true));
         let px = |img: &egui::ColorImage| img.pixels[5].to_array();
         assert_eq!(px(&light), [255, 255, 255, 255]);
         assert_eq!(px(&dark), [BG[0], BG[1], BG[2], 255]);
+    }
+}
+
+#[cfg(all(test, feature = "math"))]
+mod inline_math_baseline_tests {
+    use super::*;
+
+    /// How far below the top of its picture a formula's line is.
+    fn line(latex: &str) -> f32 {
+        let page = math_page(latex, true, 18.0).unwrap();
+        math_baseline_ratio(&page) * page.frame.height().to_pt() as f32
+            - (page.frame.height().to_pt() as f32 - INLINE_MATH_ROOM_BELOW)
+    }
+
+    #[test]
+    fn signs_set_by_their_middle_do_not_move_the_line() {
+        // Without a descender the line is where the formula's box ends.
+        for latex in ["x", "2", r"\sqrt{2}", r"\sqrt{x}"] {
+            assert!(line(latex).abs() < 1.5, "{latex}: {}", line(latex));
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Target Metrics
 
-- Binary size: ~50 MB Linux release build, ~23 MB as the release `.tar.gz` (includes full syntax highlighting via syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (measured at v0.3.6).
+- Binary size: ~53 MB Linux release build, ~25 MB as the release `.tar.gz` (includes full syntax highlighting via syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (measured at v0.3.6).
 - Startup time: < 200ms
 - Render: 60 FPS with viewport-based lazy rendering
 - Platform: Linux X11 and Wayland; release builds also for Windows x86_64 and macOS arm64
@@ -20,3 +20,5 @@ Tracked in issue #4, in this order; all three are done:
 3. ~~**Resizable table columns**~~ — shipped in v0.1.5: markdown and HTML tables render through `egui_extras::TableBuilder` instead of `egui::Grid`, and the divider between two columns can be dragged (devlog 021). Since #201 and #211 columns also re-fit when the pane width changes, and a dragged column keeps its width.
 
 Issue #4 is closed: all three of its asks are done.
+
+The editing steps 1 to 4 of `docs/EDITING_PLAN.md` are done (devlogs 238 to 241); it also lists what could follow.

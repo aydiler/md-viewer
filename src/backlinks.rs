@@ -19,10 +19,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use pulldown_cmark::{Event, LinkType, Tag};
+use regex::Regex;
 
 use crate::folder_search::{excerpt_with, shown_path};
 use crate::{
@@ -98,9 +99,8 @@ fn links_in(content: &str) -> Vec<(String, Range<usize>)> {
         HashSet::new()
     };
     let mut links = Vec::new();
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         match event {
             Event::Start(Tag::Link {
                 link_type: LinkType::WikiLink { .. },
@@ -198,9 +198,8 @@ const MENTION_LINKS_MAX: usize = 100;
 fn mentions_in(content: &str, pattern: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut hidden = 0usize;
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         match event {
             Event::Start(
                 Tag::Link { .. }
@@ -655,10 +654,10 @@ impl BacklinksState {
             .is_some_and(|results| !results.links.is_empty() || !results.mentions.is_empty())
     }
 
-    /// Whether the section is shown: a folder is open and the document is a
-    /// file.
+    /// Whether the section is shown: with nothing to list it would only take
+    /// room from the headings (devlog 252).
     pub(crate) fn visible(&self) -> bool {
-        self.current.is_some()
+        self.has_rows()
     }
 
     /// The height to give the section's panel: what it took last frame.
@@ -688,20 +687,15 @@ impl BacklinksState {
             None => "Linked from".to_owned(),
         };
         let mut clicked = None;
-        egui::CollapsingHeader::new(header_text(ui, title))
-            .id_salt("backlinks")
-            .default_open(true)
-            .show(ui, |ui| {
-                let Some(results) = results else {
-                    ui.weak("Searching…");
-                    return;
-                };
-                if results.links.is_empty() {
-                    ui.weak("No notes link here");
-                    return;
-                }
-                clicked = rows_list(ui, "backlinks_list", &results.links, false);
-            });
+        if let Some(results) = results.filter(|results| !results.links.is_empty()) {
+            egui::CollapsingHeader::new(header_text(ui, title))
+                .id_salt("backlinks")
+                .icon(crate::icons::disclosure)
+                .default_open(true)
+                .show(ui, |ui| {
+                    clicked = rows_list(ui, "backlinks_list", &results.links, false);
+                });
+        }
         // Notes that name the document without a link (devlog 197), closed
         // at first: they are leads, not links.
         if let Some(results) = results.filter(|results| !results.mentions.is_empty()) {
@@ -709,6 +703,7 @@ impl BacklinksState {
                 ui,
                 format!("Unlinked mentions ({})", results.mentions.len()),
             ))
+            .icon(crate::icons::disclosure)
             .id_salt("unlinked_mentions")
             .default_open(false)
             .show(ui, |ui| {
@@ -759,18 +754,18 @@ fn rows_list(
                 // "All N" beside "Link" when the note has more mentions.
                 let all_label = (link.link.is_some() && !link.others.is_empty())
                     .then(|| format!("All {}", link.others.len() + 1));
-                let all_width = all_label.as_ref().map_or(0.0, |label| {
-                    ui.fonts_mut(|fonts| {
-                        fonts
-                            .layout_no_wrap(
-                                label.clone(),
-                                egui::TextStyle::Button.resolve(ui.style()),
-                                egui::Color32::PLACEHOLDER,
-                            )
-                            .size()
-                            .x
-                    }) + 2.0 * ui.spacing().button_padding.x
-                });
+                let button_width = |label: &str| {
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let color = egui::Color32::PLACEHOLDER;
+                    let text = ui.fonts_mut(|fonts| {
+                        let galley = fonts.layout_no_wrap(label.to_owned(), font, color);
+                        galley.size().x
+                    });
+                    // Rounded up: a hair too little breaks the label.
+                    (text + 2.0 * ui.spacing().button_padding.x).ceil() + 1.0
+                };
+                let all_width = all_label.as_deref().map_or(0.0, button_width);
+                let link_width = button_width("Link").max(ui.spacing().interact_size.x);
                 // Only the buttons the row has room for, "All N" given up
                 // first (devlog 205); a row without them still opens the note.
                 // The row's first line also holds the button's padding and
@@ -779,7 +774,7 @@ fn rows_list(
                     fonts
                         .layout_no_wrap(
                             format!("  {}", link.line_number),
-                            egui::TextStyle::Body.resolve(ui.style()),
+                            egui::TextStyle::Button.resolve(ui.style()),
                             egui::Color32::PLACEHOLDER,
                         )
                         .size()
@@ -787,7 +782,7 @@ fn rows_list(
                 });
                 let (show_link, show_all) = row_buttons(
                     ui.available_width() - 2.0 * ui.spacing().button_padding.x - line_width,
-                    ui.spacing().interact_size.x,
+                    link_width,
                     all_label.as_ref().map(|_| all_width),
                 );
                 let show_link = show_link && link.link.is_some();
@@ -795,7 +790,7 @@ fn rows_list(
                 // The room the buttons take at the end of the row's first
                 // line, which the note's name stops short of (devlog 204).
                 let reserved = if show_link {
-                    ui.spacing().interact_size.x
+                    link_width
                         + LINK_BUTTON_INSET
                         + BUTTON_GAP
                         + all_label.as_ref().map_or(0.0, |_| all_width + BUTTON_GAP)
@@ -805,7 +800,8 @@ fn rows_list(
                 let response = ui
                     .add(
                         egui::Button::selectable(false, row_job(ui, link, reserved))
-                            .wrap_mode(egui::TextWrapMode::Wrap),
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .min_size(egui::vec2(ui.available_width(), 0.0)),
                     )
                     .on_hover_text(format!("{}:{}", link.shown, link.line_number));
                 if response.clicked() {
@@ -816,17 +812,14 @@ fn rows_list(
                     }));
                 }
                 if let Some(mention) = link.link.as_ref().filter(|_| show_link) {
-                    // At the list's right edge on the row's first line, put
-                    // after the row so it takes the click there.
+                    // At the row's right end on its first line, put after
+                    // the row so it takes the click there.
                     let button = egui::Button::new("Link").small();
-                    let size = egui::vec2(
-                        ui.spacing().interact_size.x,
-                        ui.text_style_height(&egui::TextStyle::Button) + 2.0,
-                    );
+                    let size = egui::vec2(link_width, BUTTON_HEIGHT);
                     let rect = egui::Rect::from_min_size(
                         egui::pos2(
-                            ui.max_rect().right() - size.x - LINK_BUTTON_INSET,
-                            response.rect.top(),
+                            response.rect.right() - size.x - LINK_BUTTON_INSET,
+                            response.rect.top() + ui.spacing().button_padding.y,
                         ),
                         size,
                     );
@@ -869,8 +862,10 @@ fn rows_list(
     clicked
 }
 
-/// How far "Link" sits from the list's right edge.
+/// How far "Link" sits from the row's right edge.
 const LINK_BUTTON_INSET: f32 = 6.0;
+/// The height of the row's buttons, and of its first line beside them.
+const BUTTON_HEIGHT: f32 = 24.0;
 /// The space between the row's buttons, and before the first of them.
 const BUTTON_GAP: f32 = 4.0;
 
@@ -910,13 +905,38 @@ fn fit_name<'a>(name: &'a str, max_width: f32, width_of: impl Fn(&str) -> f32) -
     Cow::Owned(format!("{kept}…"))
 }
 
+/// A piece of a line as it reads in the document: links as their words, and
+/// no signs for bold, italic, code or a heading (devlog 248).
+fn without_markup(text: &str) -> String {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"!?\[\[(?:[^\]|]*\|)?([^\]]*)\]\]|!?\[([^\]]*)\]\([^)]*\)").unwrap()
+    });
+    static START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:#{1,6}|>|[-*+](?: \[[ xX]\])?) ").unwrap());
+    let text = START.replace(text, "");
+    let text = LINK.replace_all(&text, "$1$2");
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    let mut before = ' ';
+    while let Some(c) = rest.next() {
+        let after = rest.peek().copied().unwrap_or(' ');
+        // Not the star of `3 * 4`.
+        let sign = c == '`' || c == '*' && !(before == ' ' && after == ' ');
+        if !sign {
+            plain.push(c);
+        }
+        before = c;
+    }
+    plain
+}
+
 /// A row's text: the note's name and the line, then the excerpt, smaller and
 /// weak, the link in the normal text colour. With `reserved` room for
 /// buttons at the end of the first line, the name is cut to stop before it.
 fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJob {
     let style = ui.style();
     let visuals = ui.visuals();
-    let body = egui::TextStyle::Body.resolve(style);
+    let body = egui::TextStyle::Button.resolve(style);
     let small = egui::TextStyle::Small.resolve(style);
     let format = |font_id: &egui::FontId, color| egui::TextFormat {
         font_id: font_id.clone(),
@@ -940,25 +960,27 @@ fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJ
         Cow::Borrowed(link.name.as_str())
     };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&name, 0.0, format(&body, visuals.text_color()));
-    job.append(
-        &format!("{line}\n"),
-        0.0,
-        format(&body, visuals.weak_text_color()),
-    );
+    // As high as the buttons beside it.
+    let first = |color| egui::TextFormat {
+        line_height: (reserved > 0.0).then_some(BUTTON_HEIGHT),
+        valign: egui::Align::Center,
+        ..format(&body, color)
+    };
+    job.append(&name, 0.0, first(visuals.text_color()));
+    job.append(&format!("{line}\n"), 0.0, first(visuals.weak_text_color()));
     let mark = link.mark.clone();
     job.append(
-        &link.excerpt[..mark.start],
+        &without_markup(&link.excerpt[..mark.start]),
         0.0,
         format(&small, visuals.weak_text_color()),
     );
     job.append(
-        &link.excerpt[mark.clone()],
+        &without_markup(&link.excerpt[mark.clone()]),
         0.0,
         format(&small, visuals.text_color()),
     );
     job.append(
-        &link.excerpt[mark.end..],
+        &without_markup(&link.excerpt[mark.end..]),
         0.0,
         format(&small, visuals.weak_text_color()),
     );
@@ -968,6 +990,15 @@ fn row_job(ui: &egui::Ui, link: &Backlink, reserved: f32) -> egui::text::LayoutJ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_excerpt_reads_like_the_document() {
+        let plain = without_markup("- [x] The **new** [list](a.md), `x` and [[Note|it]] 3 * 4");
+        assert_eq!(plain, "The new list, x and it 3 * 4");
+        assert_eq!(without_markup("## [[Note]]"), "Note");
+        // Cut in the middle.
+        assert_eq!(without_markup("*still…"), "still…");
+    }
 
     fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Vec<PathBuf>) {
         let root =

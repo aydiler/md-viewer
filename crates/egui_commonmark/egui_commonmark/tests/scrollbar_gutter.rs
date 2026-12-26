@@ -125,14 +125,14 @@ fn full_width_content_stays_clear_of_the_floating_scrollbar() {
         "content reaches {right}, under the floating bar that starts at {line} (pane {inner:?})"
     );
     // Both the code block and the markdown table (the two block frames of
-    // this fixture taller than 40 px that fill the column) end at the
+    // this fixture taller than 30 px that fill the column) end at the
     // gutter line, not short of it: a gutter reserved twice would leave the
     // table 14 px further in.
     let mut heights_at_line: Vec<i32> = painted
         .iter()
         .filter(|(rect, _)| {
             rect.left() >= inner.left() - 1.0
-                && rect.height() > 40.0
+                && rect.height() > 30.0
                 && rect.height() < 300.0
                 && (rect.right() - line).abs() < 1.0
         })
@@ -212,8 +212,8 @@ fn the_copy_button_sits_in_the_block_corner_once_the_gutter_clears_the_bar() {
         .find(|rect| {
             rect.left() >= inner.left() - 1.0
                 && (rect.right() - line).abs() < 1.0
-                && rect.height() > 40.0
-                && rect.height() < 80.0
+                && rect.height() > 30.0
+                && rect.height() < 60.0
                 && rect.top() > inner.top()
         })
         .expect("code block background at the gutter line");

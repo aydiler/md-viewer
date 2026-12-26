@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with th
 | CLI | clap |
 | Allocator | mimalloc |
 
-**Binary:** ~50 MB Linux release build, ~23 MB as the release `.tar.gz` (includes syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (v0.3.6).
+**Binary:** ~53 MB Linux release build, ~25 MB as the release `.tar.gz` (includes syntect, mermaid renderer, math rendering, image support, Wayland+X11). The snap is a ~90 MB download (v0.3.6).
 
 ## Before You Code
 
@@ -72,6 +72,8 @@ This is a **bare repository** setup. The git database lives in `.bare/` and all 
 - @docs/ARCHITECTURE.md - Core components, libraries, rendering flow
 - @docs/KEYBOARD_SHORTCUTS.md - All keyboard shortcuts
 - @docs/TARGET_METRICS.md - Performance targets and planned features
+
+**Read when working on the editor:** `docs/EDITING_PLAN.md` - libraries looked at, proposed order
 
 **Searched, not imported** (too large to auto-load; an `@` import is truncated past 150k chars):
 - `docs/LESSONS.md` - **Check before debugging** - reusable fixes and gotchas: `grep -i "keyword" docs/LESSONS.md`

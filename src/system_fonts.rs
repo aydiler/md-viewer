@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
+use crate::theme::Look;
 use egui::{FontData, FontDefinitions, FontFamily};
-use egui_commonmark_extended::STRONG_FONT_FAMILY;
+use egui_commonmark_extended::{
+    EMPHASIS_FONT_FAMILY, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
+};
 use fontique::{
     Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily,
     Script, SourceCache, SourceKind,
@@ -284,6 +287,8 @@ const SCRIPT_FALLBACKS: &[ScriptFallback] = &[
         name_hint: "Thai",
     },
 ];
+
+const SIGNS_FAMILY: &str = "Noto Sans Math";
 
 const GENERIC_FALLBACKS: &[(GenericFamily, &str, &str)] = &[
     (GenericFamily::Math, "SystemMathFallback", "→"),
@@ -683,23 +688,67 @@ fn install_regular_fonts(
         return installed;
     }
 
-    for spec in SCRIPT_FALLBACKS {
-        if installed_fonts_cover(&installed, spec.required_glyphs) {
-            continue;
+    // A script's own face comes before the signs' face, which has Arabic
+    // letters too, but only for formulas: they never join (devlog 270). The
+    // CJK faces come after it: they have arrows as wide as an ideograph and
+    // above the line (devlog 248). Other maths fonts stay behind.
+    let install_scripts = |collection: &mut Collection,
+                           source_cache: &mut SourceCache,
+                           definitions: &mut FontDefinitions,
+                           installed: &mut Vec<InstalledFont>,
+                           loaded_faces: &mut HashSet<(u64, u32)>,
+                           cjk: bool| {
+        for spec in SCRIPT_FALLBACKS {
+            if (spec.name_hint == "CJK") != cjk
+                || installed_fonts_cover(installed, spec.required_glyphs)
+            {
+                continue;
+            }
+            let selected = select_script_fallback(collection, source_cache, spec, locale);
+            if let Some(selected) = selected {
+                install_regular_font(
+                    definitions,
+                    installed,
+                    loaded_faces,
+                    spec.key,
+                    selected,
+                    spec.required_glyphs,
+                    false,
+                );
+            }
         }
-        let Some(selected) = select_script_fallback(collection, source_cache, spec, locale) else {
-            continue;
-        };
+    };
+    install_scripts(
+        collection,
+        source_cache,
+        definitions,
+        &mut installed,
+        &mut loaded_faces,
+        false,
+    );
+    let signs = collection.family_id(SIGNS_FAMILY).and_then(|family| {
+        let weight = FontWeight::NORMAL;
+        select_from_families(collection, source_cache, &[family], weight, "→", false)
+    });
+    if let Some(selected) = signs.filter(|_| !installed_fonts_cover(&installed, "→")) {
         install_regular_font(
             definitions,
             &mut installed,
             &mut loaded_faces,
-            spec.key,
+            "SystemSigns",
             selected,
-            spec.required_glyphs,
+            "→",
             false,
         );
     }
+    install_scripts(
+        collection,
+        source_cache,
+        definitions,
+        &mut installed,
+        &mut loaded_faces,
+        true,
+    );
 
     for &(generic, key, glyphs) in GENERIC_FALLBACKS {
         if installed_fonts_cover(&installed, glyphs) {
@@ -984,6 +1033,139 @@ fn install_emoji_fonts(definitions: &mut FontDefinitions, include_color: bool) {
 /// (ttf-dejavu 2.37). License in `THIRD_PARTY_NOTICES`.
 const UI_SYMBOL_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-UiSymbols.ttf");
 
+/// Source Serif 4 at weight 440 and optical size 32, for headings: Latin,
+/// Greek and Cyrillic with common punctuation. Made from Google Fonts'
+/// variable font with:
+///
+/// ```text
+/// fonttools varLib.instancer SourceSerif4[opsz,wght].ttf wght=440 opsz=32 -o inst.ttf
+/// pyftsubset inst.ttf --no-hinting --layout-features=kern,mark,mkmk,ccmp,locl \
+///   --output-file=assets/fonts/SourceSerif4-Headings.ttf \
+///   --unicodes=U+0020-007E,U+00A0-024F,U+0300-036F,U+0370-03FF,U+0400-052F,\
+///   U+1E00-1EFF,U+2010-2027,U+2030-203A,U+20AC,U+2122,U+2212,U+2248,U+2260,U+2264,U+2265
+/// ```
+///
+/// License in `THIRD_PARTY_NOTICES`.
+const HEADING_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Headings.ttf");
+
+/// Literata for Folio's documents, with the characters of
+/// `SourceSerif4-Headings.ttf` and made the same way (and `liga`), from Google
+/// Fonts' `Literata[opsz,wght].ttf`: text at wght=400 opsz=18, strong text at
+/// wght=680 opsz=18, headings at wght=600 opsz=36. The italics are from
+/// `Literata-Italic[opsz,wght].ttf`, like text and strong text.
+///
+/// License in `THIRD_PARTY_NOTICES`.
+const LITERATA: [(&str, &[u8]); 5] = [
+    (
+        "LiterataText",
+        include_bytes!("../assets/fonts/Literata-Text.ttf"),
+    ),
+    (
+        "LiterataStrong",
+        include_bytes!("../assets/fonts/Literata-Strong.ttf"),
+    ),
+    (
+        "LiterataHeadings",
+        include_bytes!("../assets/fonts/Literata-Headings.ttf"),
+    ),
+    (
+        LITERATA_ITALIC,
+        include_bytes!("../assets/fonts/Literata-Italic.ttf"),
+    ),
+    (
+        "LiterataStrongItalic",
+        include_bytes!("../assets/fonts/Literata-StrongItalic.ttf"),
+    ),
+];
+
+const LITERATA_ITALIC: &str = "LiterataItalic";
+
+/// Whether the fonts in use have real italics; without, emphasis is slanted.
+pub(crate) fn has_italics(ctx: &egui::Context) -> bool {
+    let emphasis = FontFamily::Name(EMPHASIS_FONT_FAMILY.into());
+    ctx.fonts(|fonts| {
+        let chain = fonts.definitions().families.get(&emphasis);
+        chain.is_some_and(|chain| chain.first().is_some_and(|name| name == LITERATA_ITALIC))
+    })
+}
+
+/// The family of a document's text. In every look but Folio it is the
+/// interface's own chain.
+pub(crate) const READING_FONT_FAMILY: &str = "DocumentText";
+
+/// The interface's own bold, whatever face the document has.
+pub(crate) const INTERFACE_STRONG_FONT_FAMILY: &str = "InterfaceStrong";
+
+/// Register the document text's family, and in Folio the book face for it and
+/// for strong text. A family or preset the user picked wins, as for headings.
+fn install_reading_font_family(definitions: &mut FontDefinitions, look: Look, serif: bool) {
+    let mut chain = definitions
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
+    let mut emphasis = chain.clone();
+    let mut strong_emphasis = definitions
+        .families
+        .get(&strong)
+        .cloned()
+        .unwrap_or_default();
+    definitions.families.insert(
+        FontFamily::Name(INTERFACE_STRONG_FONT_FAMILY.into()),
+        strong_emphasis.clone(),
+    );
+    if look == Look::Folio && serif {
+        for (name, bytes) in LITERATA {
+            let data = FontData::from_static(bytes);
+            definitions.font_data.insert(name.to_owned(), data.into());
+        }
+        chain.insert(0, "LiterataText".to_owned());
+        let strong = definitions.families.entry(strong).or_default();
+        strong.insert(0, "LiterataStrong".to_owned());
+        emphasis.insert(0, LITERATA_ITALIC.to_owned());
+        strong_emphasis.insert(0, "LiterataStrongItalic".to_owned());
+    }
+    // Registered always, as egui panics on an unknown family.
+    for (name, chain) in [
+        (EMPHASIS_FONT_FAMILY, emphasis),
+        (STRONG_EMPHASIS_FONT_FAMILY, strong_emphasis),
+    ] {
+        definitions
+            .families
+            .insert(FontFamily::Name(name.into()), chain);
+    }
+    definitions
+        .families
+        .insert(FontFamily::Name(READING_FONT_FAMILY.into()), chain);
+}
+
+/// Register the headings' family: the bundled serif ahead of the document's
+/// own chain, or that chain alone when the user picked a family or a preset
+/// that emulates another viewer (devlog 237). Registered always, since egui
+/// panics on an unknown family.
+fn install_heading_font_family(definitions: &mut FontDefinitions, look: Look, serif: bool) {
+    // Slate's headings are bold, in whatever family the document has.
+    let base = match look {
+        Look::Slate | Look::Folio => FontFamily::Name(STRONG_FONT_FAMILY.into()),
+        Look::Paper | Look::Forest => FontFamily::Proportional,
+    };
+    let mut chain = definitions.families.get(&base).cloned().unwrap_or_default();
+    if look == Look::Paper && serif {
+        definitions.font_data.insert(
+            "HeadingSerif".to_owned(),
+            FontData::from_static(HEADING_FONT_BYTES).into(),
+        );
+        chain.insert(0, "HeadingSerif".to_owned());
+    }
+    if look == Look::Folio && serif {
+        chain.insert(0, "LiterataHeadings".to_owned());
+    }
+    definitions
+        .families
+        .insert(FontFamily::Name(HEADING_FONT_FAMILY.into()), chain);
+}
+
 /// Install the faces md-viewer bundles as last-resort fallbacks: the emoji
 /// faces, then the UI symbol face. Appended last, so any installed font and
 /// the bundled emoji face still draw a character they have.
@@ -1041,6 +1223,7 @@ impl FontLoader {
         &mut self,
         preferred_family: Option<&str>,
         preset: FontPreset,
+        look: Look,
         scope: FontScope,
     ) -> FontDefinitions {
         let started = std::time::Instant::now();
@@ -1079,6 +1262,9 @@ impl FontLoader {
             )
         };
         install_bundled_fallbacks(&mut definitions, full);
+        let serif = preferred_family.is_none() && preset == FontPreset::Current;
+        install_reading_font_family(&mut definitions, look, serif);
+        install_heading_font_family(&mut definitions, look, serif);
         if installed.is_empty() {
             log::warn!("No suitable system font fallbacks found; using egui defaults.");
         } else {
@@ -1110,8 +1296,10 @@ pub(crate) fn setup_fonts(
     preferred_family: Option<&str>,
     preset: FontPreset,
     size: TextSizeClass,
+    look: Look,
 ) {
-    let definitions = FontLoader::new().definitions(preferred_family, preset, FontScope::Full);
+    let definitions =
+        FontLoader::new().definitions(preferred_family, preset, look, FontScope::Full);
     install_fonts(ctx, definitions, size);
 }
 
@@ -1313,6 +1501,8 @@ mod tests {
             install_preset_mono_font(&mut collection, &mut source_cache, &mut definitions, mono);
         }
         install_bundled_fallbacks(&mut definitions, true);
+        install_reading_font_family(&mut definitions, Look::Paper, false);
+        install_heading_font_family(&mut definitions, Look::Paper, preset == FontPreset::Current);
         definitions
     }
 
@@ -1323,15 +1513,51 @@ mod tests {
     }
 
     #[test]
+    fn each_look_has_its_heading_face() {
+        let headings = FontFamily::Name(HEADING_FONT_FAMILY.into());
+        let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
+        let fonts =
+            |look, preset| FontLoader::new().definitions(None, preset, look, FontScope::Base);
+
+        let slate = fonts(Look::Slate, FontPreset::Current);
+        assert_eq!(slate.families[&headings], slate.families[&strong]);
+        let paper = fonts(Look::Paper, FontPreset::Current);
+        assert_eq!(paper.families[&headings][0], "HeadingSerif");
+        // A preset names the document's faces, headings included.
+        let github = fonts(Look::Paper, FontPreset::Github);
+        assert!(!github.font_data.contains_key("HeadingSerif"));
+        let folio = fonts(Look::Folio, FontPreset::Current);
+        let reading = FontFamily::Name(READING_FONT_FAMILY.into());
+        assert_eq!(folio.families[&headings][0], "LiterataHeadings");
+        assert_eq!(folio.families[&strong][0], "LiterataStrong");
+        assert_eq!(folio.families[&reading][0], "LiterataText");
+        let emphasis = FontFamily::Name(EMPHASIS_FONT_FAMILY.into());
+        assert_eq!(folio.families[&emphasis][0], LITERATA_ITALIC);
+        let strong_emphasis = FontFamily::Name(STRONG_EMPHASIS_FONT_FAMILY.into());
+        assert_eq!(folio.families[&strong_emphasis][0], "LiterataStrongItalic");
+        assert_eq!(slate.families[&strong_emphasis], slate.families[&strong]);
+        // The interface keeps its own face.
+        assert_ne!(folio.families[&FontFamily::Proportional][0], "LiterataText");
+        let folio_github = fonts(Look::Folio, FontPreset::Github);
+        assert!(!folio_github.font_data.contains_key("LiterataText"));
+        let forest = fonts(Look::Forest, FontPreset::Current);
+        assert_eq!(
+            forest.families[&headings],
+            forest.families[&FontFamily::Proportional]
+        );
+    }
+
+    #[test]
     fn full_scope_matches_the_set_installed_before_the_split() {
         for preset in [FontPreset::default(), FontPreset::Github] {
             let reference = reference_full_definitions(preset);
-            let full = FontLoader::new().definitions(None, preset, FontScope::Full);
+            let full = FontLoader::new().definitions(None, preset, Look::Paper, FontScope::Full);
             assert_eq!(sorted_keys(&full), sorted_keys(&reference), "{preset:?}");
             for family in [
                 FontFamily::Proportional,
                 FontFamily::Monospace,
                 FontFamily::Name(STRONG_FONT_FAMILY.into()),
+                FontFamily::Name(HEADING_FONT_FAMILY.into()),
             ] {
                 assert_eq!(
                     full.families.get(&family),
@@ -1344,7 +1570,12 @@ mod tests {
 
     #[test]
     fn base_scope_leaves_out_script_symbol_and_color_emoji_faces() {
-        let base = FontLoader::new().definitions(None, FontPreset::default(), FontScope::Base);
+        let base = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Paper,
+            FontScope::Base,
+        );
         if !base.font_data.contains_key("SystemSans") {
             return; // no system fonts available in this environment
         }
@@ -1362,7 +1593,12 @@ mod tests {
 
     #[test]
     fn base_covers_latin_text_and_not_other_scripts() {
-        let base = FontLoader::new().definitions(None, FontPreset::default(), FontScope::Base);
+        let base = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Paper,
+            FontScope::Base,
+        );
         if !base.font_data.contains_key("SystemSans") {
             return; // no system fonts available in this environment
         }
@@ -1427,7 +1663,12 @@ mod tests {
         // tooltips) that the base set covers. On a base-set startup they must not wait
         // for the background fallbacks. Any base face counts here, emoji
         // faces included: chrome does not depend on which face wins.
-        let base = FontLoader::new().definitions(None, FontPreset::default(), FontScope::Base);
+        let base = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Paper,
+            FontScope::Base,
+        );
         let faces: Vec<ttf_parser::Face<'_>> = base
             .font_data
             .values()
@@ -1450,7 +1691,12 @@ mod tests {
         // launch, so it stays deferred: the menu opened before the full set
         // lands (~150 ms after the first frame) shows them as boxes for that
         // moment (devlog 100). This pins that the full set covers them.
-        let full = FontLoader::new().definitions(None, FontPreset::default(), FontScope::Full);
+        let full = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Paper,
+            FontScope::Full,
+        );
         // Only where a symbol fallback was installed: without one (Windows
         // CI) nothing draws these, before or after the split.
         if !full.font_data.contains_key("SystemSymbolFallback") {
@@ -1467,6 +1713,32 @@ mod tests {
                 "no face in the full set draws {c} (U+{:04X})",
                 c as u32
             );
+        }
+    }
+
+    /// Maths fonts have Arabic letters that stand alone; the face that draws
+    /// Arabic text has to have the script's joined forms (devlog 270).
+    #[test]
+    fn arabic_is_drawn_by_a_face_that_joins_its_letters() {
+        let full = FontLoader::new().definitions(
+            None,
+            FontPreset::default(),
+            Look::Slate,
+            FontScope::Full,
+        );
+        for (family, keys) in &full.families {
+            let drawing = keys.iter().find_map(|key| {
+                let data = full.font_data.get(key)?;
+                let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
+                face.glyph_index('ب').map(|_| (key, face))
+            });
+            let Some((key, face)) = drawing else { continue };
+            let joins = face.tables().gsub.is_some_and(|gsub| {
+                gsub.scripts
+                    .into_iter()
+                    .any(|script| script.tag == ttf_parser::Tag::from_bytes(b"arab"))
+            });
+            assert!(joins, "{key} draws Arabic letters unjoined in {family:?}");
         }
     }
 
@@ -1702,6 +1974,7 @@ mod tests {
             None,
             FontPreset::default(),
             TextSizeClass::default(),
+            Look::Paper,
         );
         context.begin_pass(Default::default());
         let regular = egui::FontId::proportional(16.0);
@@ -1933,7 +2206,7 @@ mod tests {
         symbols.sort_unstable();
         symbols.dedup();
         assert!(
-            symbols.contains(&'\u{229E}'),
+            symbols.contains(&'\u{2713}'),
             "scan found no UI symbols: {symbols:?}"
         );
 
@@ -2387,8 +2660,12 @@ mod tests {
         const CHILD: &str = "MDV_NO_FONTS_CHILD";
         const MARKER: &str = "no-fonts child: fonts built";
         if std::env::var_os(CHILD).is_some() {
-            let definitions =
-                FontLoader::new().definitions(None, FontPreset::Current, FontScope::Full);
+            let definitions = FontLoader::new().definitions(
+                None,
+                FontPreset::Current,
+                Look::Paper,
+                FontScope::Full,
+            );
             let chain = &definitions.families[&FontFamily::Proportional];
             assert!(!chain.is_empty(), "no proportional faces at all");
             for key in ["NotoEmoji", "UiSymbols"] {

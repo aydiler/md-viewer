@@ -83,7 +83,7 @@
 
 use egui::{self, Id};
 use egui_commonmark_backend_extended::elements::{
-    paint_list_marker, reserve_list_marker, ListMarkerKind, ListMarkerSlot,
+    paint_list_marker, reserve_list_marker, task_box_clicked, ListMarkerKind, ListMarkerSlot,
 };
 
 #[cfg(feature = "svg")]
@@ -94,19 +94,28 @@ pub use egui_commonmark_backend_extended::alerts::{Alert, AlertBundle};
 /// `<details>` regions of a parse (devlog 152), for consumers that need
 /// to know which source bytes the renderer hides.
 pub use egui_commonmark_backend_extended::details;
-pub use egui_commonmark_backend_extended::elements::{COPIED_ICON, COPY_ICON};
+#[cfg(feature = "mermaid")]
+pub use egui_commonmark_backend_extended::diagram::{on_pixels, Diagram};
+pub use egui_commonmark_backend_extended::elements::{
+    list_insets, set_task_fill, COPIED_ICON, COPY_ICON,
+};
 pub use egui_commonmark_backend_extended::html;
+pub use egui_commonmark_backend_extended::html_table;
+pub use egui_commonmark_backend_extended::misc::paint_page_fades;
 #[cfg(feature = "better_syntax_highlighting")]
 pub use egui_commonmark_backend_extended::misc::{
     bundled_syntax_themes, parse_syntax_theme, SyntaxTheme,
 };
 pub use egui_commonmark_backend_extended::misc::{
-    footnote_preview, header_position_key, wikilink_destination, wikilink_target, CommonMarkCache,
-    ImageGallery, LinkPreview, FOOTNOTE_PREVIEW_CHARS, STRONG_FONT_FAMILY,
+    follow_link, footnote_preview, header_position_key, wikilink_destination, wikilink_target,
+    CommonMarkCache, FootnoteIndex, ImageGallery, LinkPreview, EMPHASIS_FONT_FAMILY,
+    FOOTNOTE_PREVIEW_CHARS, HEADING_FONT_FAMILY, STRONG_EMPHASIS_FONT_FAMILY, STRONG_FONT_FAMILY,
 };
 pub use egui_commonmark_backend_extended::pulldown::{
-    front_matter_end, parse_with_front_matter, MeasuredBlock, ScrollAnchor, ScrollAnchorStatus,
+    front_matter_end, parse_with_front_matter, BlockGap, BlockPick, MeasuredBlock, ScrollAnchor,
+    ScrollAnchorStatus,
 };
+pub use egui_commonmark_backend_extended::text_places::{source_at, TextRow};
 pub use egui_commonmark_backend_extended::typography::{Measurement, TypographyConfig};
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::warm_math_fonts;
@@ -127,9 +136,10 @@ pub use egui_commonmark_backend_extended::RenderHtmlFn;
 pub use egui_commonmark_backend_extended::RenderMathFn;
 #[cfg(feature = "math")]
 pub use egui_commonmark_backend_extended::{
-    cached_inline_math_height, cached_inline_math_size, render_math, render_math_in_table,
-    seed_inline_math_size_for_test,
+    cached_inline_math_height, cached_inline_math_size, render_math, seed_inline_math_size_for_test,
 };
+pub use parsers::latex_delimiters::ReadText;
+pub use parsers::pulldown::shown_text;
 pub use parsers::wikilinks::wikilink_destinations;
 
 #[doc(hidden)]
@@ -332,6 +342,27 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Draw emphasis in the italic faces registered as `EMPHASIS_FONT_FAMILY`
+    /// and `STRONG_EMPHASIS_FONT_FAMILY` instead of slanting the text.
+    pub fn use_emphasis_font_family(mut self, enable: bool) -> Self {
+        self.options.use_emphasis_font_family = enable;
+        self
+    }
+
+    /// Draw tables with a line under each row and nothing else.
+    pub fn table_lines_only(mut self, enable: bool) -> Self {
+        self.options.table_lines_only = enable;
+        self
+    }
+
+    /// Draw headings in the font family registered as `HEADING_FONT_FAMILY`.
+    ///
+    /// Callers must register that family with egui before enabling this.
+    pub fn use_heading_font_family(mut self, enable: bool) -> Self {
+        self.options.use_heading_font_family = enable;
+        self
+    }
+
     /// Measure a large document over several frames in
     /// [`show_scrollable`](Self::show_scrollable).
     ///
@@ -367,11 +398,112 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// Empty space above the document's first block, which scrolls away with
+    /// it. None by default.
+    pub fn top_padding(mut self, points: f32) -> Self {
+        self.options.top_padding = points;
+        self
+    }
+
+    /// Keep `points` free right of the text, for what the app draws beside
+    /// it. The column stays centred in the pane while there is room for both,
+    /// else it moves left and then gets narrower. Only for `show_scrollable`.
+    pub fn side_room(mut self, points: f32) -> Self {
+        self.options.side_room = points;
+        self
+    }
+
+    /// Let a picture, a diagram or a table of the page that is wider than the
+    /// text reach up to `left` and `right` points past it (a picture only with
+    /// room at the left too). The caller sees to
+    /// it that there is room.
+    pub fn wide(mut self, left: f32, right: f32) -> Self {
+        self.options.wide = [left, right];
+        self
+    }
+
+    /// Draw first-level headings this much larger than usual.
+    pub fn title_scale(mut self, scale: f32) -> Self {
+        self.options.title_scale = scale;
+        self
+    }
+
+    /// Whether the document has a scroll bar of the viewer's; without, the app
+    /// draws one. Those of its tables and code stay. Only for
+    /// `show_scrollable`.
+    pub fn scroll_bar(mut self, shown: bool) -> Self {
+        self.options.scroll_bar = shown;
+        self
+    }
+
+    /// Draw the column `points` further right than its width puts it, or left
+    /// where negative. No part of the layout. Only for `show_scrollable` with
+    /// progressive measuring.
+    pub fn column_shift(mut self, points: f32) -> Self {
+        self.options.column_shift = points;
+        self
+    }
+
+    /// Fade out at the top and bottom only in this range across the screen,
+    /// for a page narrower than the viewer. Only for `show_scrollable`.
+    pub fn fade_x(mut self, x: Option<egui::Rangef>) -> Self {
+        self.options.fade_x = x;
+        self
+    }
+
+    /// Let the checkboxes of task items take clicks. Off by default. The
+    /// viewer does not change the text: read the clicked marker's place from
+    /// [`CommonMarkCache::take_clicked_task`] after the pass, and change it.
+    pub fn clickable_tasks(mut self, enabled: bool) -> Self {
+        self.options.clickable_tasks = enabled;
+        self
+    }
+
+    /// Report clicks on the document's text, which
+    /// [`CommonMarkCache::take_text_click`] gives as source bytes after the
+    /// pass. Off by default, and only with
+    /// [`show_scrollable`](Self::show_scrollable).
+    pub fn text_clicks(mut self, enabled: bool) -> Self {
+        self.options.text_clicks = enabled;
+        self
+    }
+
+    /// Tell where the text on screen lies and which source bytes it shows:
+    /// [`CommonMarkCache::text_rows`] after the pass. Off by default, and
+    /// only with [`show_scrollable`](Self::show_scrollable).
+    pub fn text_places(mut self, enabled: bool) -> Self {
+        self.options.text_places = enabled;
+        self
+    }
+
+    /// Leave a gap instead of drawing one top-level block, to draw an editor
+    /// for it there: [`CommonMarkCache::block_gap_rect`] gives its place
+    /// after the pass. Only with [`show_scrollable`](Self::show_scrollable).
+    pub fn block_gap(mut self, gap: Option<BlockGap>) -> Self {
+        self.options.block_gap = gap;
+        self
+    }
+
     /// Number the lines of code blocks in a gutter on their left. Off by
     /// default. The numbers are painted, not text, so selecting the code or
     /// its copy button never includes them.
     pub fn code_line_numbers(mut self, enabled: bool) -> Self {
         self.options.code_line_numbers = enabled;
+        self
+    }
+
+    /// Colour code blocks on a thread of their own, ahead of the reader, so
+    /// that the first block of a language does not hold up the frame it comes
+    /// into view in. Off by default: a block's colours may then come a few
+    /// frames after its text.
+    pub fn colour_code_ahead(mut self, enabled: bool) -> Self {
+        self.options.colour_code_ahead = enabled;
+        self
+    }
+
+    /// See [`CommonMarkOptions::inline_code_scale`].
+    pub fn inline_code_scale(mut self, scale: f32) -> Self {
+        self.options.inline_code_scale = scale;
         self
     }
 
@@ -798,6 +930,9 @@ pub(crate) struct List {
     /// Marker slots reserved by `start_item` but not painted yet, waiting for
     /// the item's first line to be laid out.
     pending_markers: Vec<(ListMarkerSlot, ListMarkerKind)>,
+    /// The source start of the pending checkbox, when it takes clicks.
+    pending_task: Option<usize>,
+    clicked_task: Option<usize>,
 }
 
 std::thread_local! {
@@ -821,6 +956,8 @@ impl List {
             items: vec![ListLevel { current_number }],
             has_list_begun: false,
             pending_markers: Vec::new(),
+            pending_task: None,
+            clicked_task: None,
         }
     }
 
@@ -839,6 +976,8 @@ impl List {
             ],
             has_list_begun: false,
             pending_markers: Vec::new(),
+            pending_task: None,
+            clicked_task: None,
         }
     }
 
@@ -918,7 +1057,13 @@ impl List {
             });
         }
         if let Some(item) = self.items.last_mut() {
-            ui.label(" ".repeat((len - 1) * options.indentation_spaces));
+            // A nested list starts at its parent's text already.
+            let indent = if len > 1 {
+                options.indentation_spaces
+            } else {
+                0
+            };
+            ui.label(" ".repeat(indent));
 
             // The marker's box must match the item text's line box, and the
             // text's line height is resolved against the font size. Resolving
@@ -951,13 +1096,27 @@ impl List {
             unreachable!();
         }
 
-        ui.add_space(4.0);
+        ui.add_space(LIST_MARKER_GAP);
         None
     }
 
     /// Nesting depth of the current item: 1 for a top-level list.
     pub fn depth(&self) -> usize {
         self.items.len()
+    }
+
+    /// Turn the item's bullet into a checkbox. `false` for a numbered item, or
+    /// when no marker is outstanding: the box is then drawn beside it.
+    /// `source`, where the task's marker starts, makes the box take clicks.
+    pub fn mark_task(&mut self, checked: bool, source: Option<usize>) -> bool {
+        match self.pending_markers.last_mut() {
+            Some((_, kind @ (ListMarkerKind::Bullet | ListMarkerKind::BulletHollow))) => {
+                *kind = ListMarkerKind::Task(checked);
+                self.pending_task = source;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Paint every reserved list marker that is still outstanding.
@@ -971,8 +1130,20 @@ impl List {
             return;
         }
         for (slot, kind) in self.pending_markers.drain(..) {
-            paint_list_marker(ui, &slot, &kind, format.as_ref());
+            let task = paint_list_marker(ui, &slot, &kind, format.as_ref());
+            if let (Some(rect), ListMarkerKind::Task(checked)) = (task, kind) {
+                if let Some(source) = self.pending_task.take() {
+                    if task_box_clicked(ui, rect, source, checked) {
+                        self.clicked_task = Some(source);
+                    }
+                }
+            }
         }
+    }
+
+    /// The marker of the task whose box was clicked, once.
+    pub fn take_clicked_task(&mut self) -> Option<usize> {
+        self.clicked_task.take()
     }
 
     pub fn end_level(&mut self, ui: &mut egui::Ui, insert_newline: bool) {

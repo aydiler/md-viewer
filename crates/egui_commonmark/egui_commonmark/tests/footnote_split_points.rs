@@ -407,7 +407,8 @@ fn a_footnotes_later_blocks_start_on_their_own_rows() {
 
 /// Measured on this branch and checked on screen (devlog 138): 30 pt between
 /// the note's paragraphs, as between top-level paragraphs.
-const PINNED_MULTI: [f32; 5] = [30.0, 60.0, 105.0, 135.0, 180.0];
+/// The quote takes 10 pt less since devlog 250.
+const PINNED_MULTI: [f32; 5] = [30.0, 60.0, 100.0, 130.0, 170.0];
 
 /// Footnotes of one paragraph are laid out as before (content y measured on
 /// `main`).

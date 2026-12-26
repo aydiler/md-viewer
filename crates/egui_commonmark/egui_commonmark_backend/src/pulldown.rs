@@ -154,6 +154,9 @@ pub struct ScrollableCache {
     /// 168). Reset wherever
     /// `split_points` are.
     pub block_rows: std::collections::BTreeMap<usize, BlockRows>,
+    /// The blocks wider than the text, by a source start in each; kept as
+    /// `block_rows` are (md-viewer devlog 261).
+    pub wide_blocks: std::collections::BTreeMap<usize, WidePlace>,
     /// The scroll anchor the caller passes and how far it got (md-viewer
     /// devlog 157). Unlike the layout above it survives a content change:
     /// a reload is what it is for.
@@ -199,6 +202,33 @@ pub struct ScrollableCache {
     /// on the same input, so an offset the caller gives again in a later
     /// pass is in the coordinates it saw before those moves.
     pub place_shift: Option<(u64, f32)>,
+    /// The gap this layout was measured with (md-viewer devlog 241).
+    pub block_gap: Option<BlockGap>,
+}
+
+/// Room left in a scrollable viewer where a top-level block would be drawn
+/// (md-viewer devlog 241).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockGap {
+    /// The source byte the block starts at, as
+    /// `CommonMarkCache::top_level_block` gives it.
+    pub source: usize,
+    /// The gap's height, without the spacing around the block. It is as wide
+    /// as the content column.
+    pub height: f32,
+    /// How much of the gap's foot stays empty: the bar of a change ends above.
+    pub empty: f32,
+}
+
+/// Which block `CommonMarkCache::top_level_block` looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockPick {
+    /// The last one that starts at or before the byte, else the first.
+    At,
+    /// The last one that ends at or before the byte.
+    Before,
+    /// The first one that starts at or after the byte.
+    After,
 }
 
 /// The reader's place, laid out from a top-level block start at an estimated
@@ -298,6 +328,15 @@ impl PlaceLayout {
 pub struct ParkedLayout {
     pub layout: ScrollableCache,
     pub header_positions: std::collections::HashMap<String, f32>,
+}
+
+/// Where a block wider than the text is: its content y, and how far it reaches
+/// past the text at the right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidePlace {
+    pub top: f32,
+    pub bottom: f32,
+    pub right: f32,
 }
 
 /// The rows of a table, the lines of a code block, or the wrapped rows of a
@@ -446,6 +485,10 @@ impl ScrollableCache {
             rows.tops.iter_mut().for_each(|top| *top += by);
             rows.bottom += by;
         }
+        for place in self.wide_blocks.values_mut() {
+            place.top += by;
+            place.bottom += by;
+        }
         if let Some(page_size) = self.page_size.as_mut() {
             page_size.y += by;
         }
@@ -481,6 +524,92 @@ impl ScrollableCache {
         starts
     }
 
+    /// The events of the top-level blocks that `range` touches.
+    pub fn events_of(
+        &self,
+        range: &Range<usize>,
+    ) -> &[(pulldown_cmark::Event<'_>, Range<usize>)] {
+        let events = self.events.events();
+        // Made by `top_level_starts`, which every caller of a block had.
+        let Some(starts) = &self.top_level_starts else {
+            return events;
+        };
+        let first = starts.partition_point(|(_, start)| *start <= range.start);
+        let first = starts
+            .get(first.saturating_sub(1))
+            .map_or(0, |(index, _)| *index);
+        let last = starts.partition_point(|(_, start)| *start < range.end);
+        let last = starts.get(last).map_or(events.len(), |(index, _)| *index);
+        &events[first..last.max(first)]
+    }
+
+    /// See `CommonMarkCache::top_level_block`.
+    pub fn top_level_block(&mut self, source: usize, pick: BlockPick) -> Option<Range<usize>> {
+        let starts = self.top_level_starts();
+        let events = self.events.events();
+        let block = |&(index, _): &(usize, usize)| {
+            let (event, span) = events.get(index)?;
+            let html = matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+            );
+            let details = html && self.details_map.unit(span.start).is_some();
+            let hidden = self
+                .details_closed
+                .iter()
+                .any(|body| body.contains(&span.start));
+            (!details && !hidden).then(|| span.clone())
+        };
+        let after = starts.partition_point(|(_, start)| *start <= source);
+        match pick {
+            BlockPick::At => starts[..after]
+                .iter()
+                .rev()
+                .find_map(block)
+                .or_else(|| starts[after..].iter().find_map(block)),
+            BlockPick::Before => starts[..after]
+                .iter()
+                .rev()
+                .filter_map(block)
+                .find(|span| span.end <= source),
+            BlockPick::After => {
+                let from = starts.partition_point(|(_, start)| *start < source);
+                starts[from..].iter().find_map(block)
+            }
+        }
+    }
+
+    /// Take the gap a pass wants (md-viewer devlog 241). When it differs
+    /// from the one laid out, the layout from the first block it touches is
+    /// forgotten; returns whether any was, with the frontier the rest is
+    /// measured on from (`None`: from the top).
+    pub fn take_block_gap(&mut self, gap: Option<BlockGap>) -> Option<Option<MeasureFrontier>> {
+        if self.block_gap == gap {
+            return None;
+        }
+        let from = [self.block_gap, gap]
+            .into_iter()
+            .flatten()
+            .map(|gap| gap.source)
+            .min();
+        self.block_gap = gap;
+        self.page_size?;
+        let starts = self.top_level_starts();
+        let block = starts.partition_point(|(_, start)| Some(*start) < from);
+        let first = starts.get(block).map_or(usize::MAX, |(index, _)| *index);
+        let cut = self
+            .split_points
+            .iter()
+            .rev()
+            .map(|(index, _, _)| *index)
+            .find(|index| (1..=first).contains(index));
+        let kept = cut.and_then(|cut| self.keep_layout_before(cut));
+        if kept.is_none() {
+            self.forget_layout();
+        }
+        Some(kept)
+    }
+
     /// Forget every measured position, so the next frame measures the
     /// document again from the top: the extent, its floor, the split points
     /// with everything keyed by them, the frontier and the reader's place. For when y positions
@@ -494,6 +623,7 @@ impl ScrollableCache {
         self.nested_item_resumes.clear();
         self.quote_boundaries.clear();
         self.block_rows.clear();
+        self.wide_blocks.clear();
         self.split_frontiers.clear();
         self.changed_hooks.clear();
         self.measure_frontier = None;
@@ -514,6 +644,8 @@ impl ScrollableCache {
         self.nested_item_resumes.retain(|index, _| *index <= cut);
         self.quote_boundaries.retain(|index| *index <= cut);
         self.block_rows.retain(|start, _| *start < frontier.src_end);
+        self.wide_blocks
+            .retain(|start, _| *start < frontier.src_end);
         self.measure_frontier = Some(frontier);
         self.observed_extent_bottom = 0.0;
         self.place = None;

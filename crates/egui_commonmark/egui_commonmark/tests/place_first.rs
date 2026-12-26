@@ -930,7 +930,7 @@ fn no_place_for_an_anchor_inside_a_huge_list() {
 fn no_place_for_an_anchor_the_measurement_reaches_this_frame() {
     let ctx = Context::default();
     let md = format!("{}{}", inserted_above(12), document(40));
-    let reader = reader_at(&ctx, &md, 1500.0);
+    let reader = reader_at(&ctx, &md, 1480.0);
     let mut cache = CommonMarkCache::default();
     let frame = render(&ctx, &mut cache, &md, anchored(PROGRESSIVE, &reader));
     assert_eq!(

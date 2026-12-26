@@ -1,3 +1,4 @@
+use egui_commonmark_backend_extended::glue::{leading_run, BodyRow, CODE_PAD};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -10,14 +11,15 @@ use egui::{self, Id, Pos2, TextStyle, Ui};
 
 use crate::List;
 use egui_commonmark_backend_extended::elements::{
-    blockquote, blockquote_frame, footnote_number, footnote_reference, heading_end_spacing,
-    heading_start_spacing, newline, paint_blockquote_bar, paragraph_end_spacing, rule,
-    ImmutableCheckbox, BLOCKQUOTE_BAR_INSET,
+    at_quote_edge, blockquote, blockquote_frame, footnote_number, footnote_reference,
+    footnote_rule, heading_end_spacing, heading_start_spacing, newline, paint_blockquote_bar,
+    paragraph_end_spacing, rule, task_box_clicked, ImmutableCheckbox, QuoteEdge,
 };
 use egui_commonmark_backend_extended::html::{HtmlFragment, HtmlImage, HtmlPiece};
 use egui_commonmark_backend_extended::html_table::HtmlCell;
 use egui_commonmark_backend_extended::misc::*;
 use egui_commonmark_backend_extended::pulldown::*;
+use egui_commonmark_backend_extended::text_places;
 use pulldown_cmark::{CowStr, HeadingLevel};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -35,12 +37,12 @@ impl HighlightKind {
         match self {
             HighlightKind::None => None,
             HighlightKind::Match => Some(if dark {
-                egui::Color32::from_rgb(102, 92, 46)
+                egui::Color32::from_rgb(76, 70, 38)
             } else {
                 egui::Color32::from_rgb(255, 229, 127)
             }),
             HighlightKind::Active => Some(if dark {
-                egui::Color32::from_rgb(156, 107, 26)
+                egui::Color32::from_rgb(128, 84, 16)
             } else {
                 egui::Color32::from_rgb(255, 167, 38)
             }),
@@ -131,6 +133,18 @@ fn visit_emoji_text_segments<'a>(
             replaced: false,
         });
     }
+}
+
+/// The pieces that the text of an event shows, with the source bytes of each:
+/// `:rocket:` shows as an emoji (md-viewer devlog 276).
+pub fn shown_text<'a>(
+    text: &'a str,
+    span: &Range<usize>,
+    mut visit: impl FnMut(&'a str, Range<usize>),
+) {
+    visit_emoji_text_segments(text, span, |piece| {
+        visit(piece.rendered, piece.source_range);
+    });
 }
 
 /// Only ordinary visible text may expand; image alt text and code blocks stay literal.
@@ -469,6 +483,8 @@ struct StreamIndexes {
     alerts: std::collections::HashSet<usize>,
     details: egui_commonmark_backend_extended::details::DetailsMap,
     footnotes: egui_commonmark_backend_extended::misc::FootnoteIndex,
+    /// The text each piece of prose must share a row with (devlog 243).
+    glue: std::collections::HashMap<usize, Box<str>>,
 }
 
 /// A stream with at least this many events walks its indexes on scoped
@@ -509,12 +525,15 @@ fn walk_in_a_row(
     details: bool,
     headings: bool,
 ) -> StreamIndexes {
-    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    use egui_commonmark_backend_extended::{
+        details::folding_map, glue::glue_index, misc::footnote_index,
+    };
     StreamIndexes {
         rtl: rtl_block_starts(events),
         alerts: alert_quote_starts(events),
         details: folding_map(events, text, details, headings),
         footnotes: footnote_index(events),
+        glue: glue_index(events),
     }
 }
 
@@ -527,7 +546,9 @@ fn walk_on_threads(
     details: bool,
     headings: bool,
 ) -> StreamIndexes {
-    use egui_commonmark_backend_extended::{details::folding_map, misc::footnote_index};
+    use egui_commonmark_backend_extended::{
+        details::folding_map, glue::glue_index, misc::footnote_index,
+    };
     // A walk that panicked panics here, as it would have in a row.
     fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
         handle
@@ -544,14 +565,17 @@ fn walk_on_threads(
             .spawn_scoped(scope, || alert_quote_starts(events))
             .ok();
         let footnotes = spawn("markdown-index-footnotes")
-            .spawn_scoped(scope, || footnote_index(events))
+            .spawn_scoped(scope, || (footnote_index(events), glue_index(events)))
             .ok();
         let details = folding_map(events, text, details, headings);
+        let (footnotes, glue) =
+            footnotes.map_or_else(|| (footnote_index(events), glue_index(events)), joined);
         StreamIndexes {
             rtl: rtl.map_or_else(|| rtl_block_starts(events), joined),
             alerts: alerts.map_or_else(|| alert_quote_starts(events), joined),
             details,
-            footnotes: footnotes.map_or_else(|| footnote_index(events), joined),
+            footnotes,
+            glue,
         }
     })
 }
@@ -587,8 +611,6 @@ fn block_is_rtl(
             _ if image_depth > 0 => {}
             Event::Start(Tag::Link { .. }) => links += 1,
             Event::End(TagEnd::Link) => links = links.saturating_sub(1),
-            // `$5` and the like render as text.
-            Event::InlineMath(tex) if is_likely_currency(tex) => {}
             // A formula is painted over the box its placeholder reserves; a
             // `math_fn` callback draws widgets, which a galley cannot hold. In
             // a link, the placeholder lies inside the link's click range
@@ -667,6 +689,9 @@ struct RtlBlock {
     /// The stripe egui_extras paints under a table cell's row, if any: a
     /// formula's patch repeats it over the page background (devlog 140).
     stripe: Option<egui::Color32>,
+    /// Where the rows go, if not to the right edge as right-to-left text
+    /// does: a wrapped table cell's own alignment (devlog 253).
+    align: Option<egui::Align>,
 }
 
 impl RtlBlock {
@@ -1030,8 +1055,11 @@ fn render_rtl_block(
         links,
         math,
         stripe,
+        align,
         ..
     } = block;
+    let aligned = align.is_some();
+    let align = align.unwrap_or(egui::Align::RIGHT);
     if texts.is_empty() && links.is_empty() && math.is_empty() {
         return None;
     }
@@ -1178,7 +1206,20 @@ fn render_rtl_block(
     }
 
     job.wrap.max_width = width;
-    job.halign = egui::Align::RIGHT;
+    job.halign = align;
+    // Code in an aligned cell gets the chip it has in the other cells.
+    let mut chips: Vec<Range<usize>> = Vec::new();
+    if aligned {
+        let code = ui.visuals().code_bg_color;
+        for section in &mut job.sections {
+            let mono = section.format.font_id.family == egui::FontFamily::Monospace;
+            if mono && section.format.background == code {
+                section.format.background = egui::Color32::TRANSPARENT;
+                chips.push(section.byte_range.start.into()..section.byte_range.end.into());
+            }
+        }
+    }
+    let under = (!chips.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
 
     let rect =
@@ -1187,7 +1228,7 @@ fn render_rtl_block(
         .scope_builder(
             egui::UiBuilder::new()
                 .max_rect(rect)
-                .layout(egui::Layout::top_down(egui::Align::Max)),
+                .layout(egui::Layout::top_down(align)),
             |ui| {
                 ui.set_min_width(width);
                 ui.add(egui::Label::new(galley.clone()))
@@ -1195,17 +1236,111 @@ fn render_rtl_block(
         )
         .inner;
 
-    // The label placed the galley's origin at its right edge (Align::RIGHT).
-    let galley_pos = response.rect.right_top();
+    // The label placed the galley's origin at the edge or middle it is
+    // aligned to.
+    let galley_pos = aligned_origin(&galley, response.rect);
+    if let Some(under) = under {
+        let color = ui.visuals().code_bg_color;
+        let shapes = chips
+            .iter()
+            .flat_map(|bytes| letter_rects(&galley, bytes))
+            .map(|(row, x)| {
+                let row = &galley.rows[row];
+                let (top, bottom) = row
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| x.contains(row.pos.x + glyph.pos.x + 0.5))
+                    .map(|glyph| (glyph.pos.y - glyph.font_ascent, glyph.font_height))
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), at| {
+                        (top.min(at.0), bottom.max(at.0 + at.1))
+                    });
+                let rect = egui::Rect::from_x_y_ranges(
+                    x.expand(2.0),
+                    row.pos.y + top..=row.pos.y + bottom,
+                );
+                let rect = rect.translate(galley_pos.to_vec2());
+                egui::Shape::rect_filled(rect, CODE_CHIP_RADIUS, color)
+            })
+            .collect();
+        ui.painter().set(under, egui::Shape::Vec(shapes));
+    }
     if !slots.is_empty() {
         paint_rtl_math(ui, cache, options, &galley, galley_pos, slots, stripe);
     }
 
+    let click_source = |pieces: &[RtlPiece]| {
+        let pointer = response.interact_pointer_pos()?;
+        let index: usize = galley.cursor_from_pos(pointer - galley_pos).index.into();
+        let byte = galley.text().char_indices().nth(index).map(|(at, _)| at);
+        let known = pieces.iter().any(|(_, source)| source.is_some());
+        known.then(|| rtl_source_of(pieces, byte.unwrap_or(galley.text().len())))
+    };
+    if response.clicked() {
+        match click_source(&pieces) {
+            // The byte itself: no text to look for.
+            Some(at) => {
+                let click = TextClick {
+                    text: String::new(),
+                    at: 0,
+                    source: Some(at..at),
+                    y: response.interact_pointer_pos().map_or(0.0, |pos| pos.y),
+                };
+                ui.data_mut(|d| d.insert_temp(text_click_id(), click));
+            }
+            None => note_text_click(ui, &response, galley_pos, &galley, None),
+        }
+    }
+    text_places::note(ui, &response, galley_pos, &galley, pieces.clone());
     let placed = Some((galley.clone(), response.rect, pieces));
     if link_spans.is_empty() {
         return placed;
     }
     record_rtl_link_spans(&galley.job.text, &link_spans);
+    // One galley is one widget: each link gets a stop for the keyboard and
+    // for screen readers. The mouse stays with the text (md-viewer devlog 258).
+    for (index, (span, destination)) in link_spans.iter().enumerate() {
+        let byte = |at: usize| {
+            let text = galley.text();
+            text.char_indices()
+                .nth(at)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        let bytes = byte(span.start)..byte(span.end);
+        let rows: Vec<egui::Rect> = letter_rects(&galley, &bytes)
+            .into_iter()
+            .map(|(row, x)| {
+                let y = galley.rows[row].rect().y_range();
+                egui::Rect::from_x_y_ranges(x, y).translate(galley_pos.to_vec2())
+            })
+            .collect();
+        let Some(whole) = rows.iter().copied().reduce(|a, b| a.union(b)) else {
+            continue;
+        };
+        let stop = ui.interact(
+            whole,
+            response.id.with(("link", index)),
+            egui::Sense::focusable_noninteractive(),
+        );
+        let name = &galley.text()[bytes];
+        stop.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
+        let asked = |i: &egui::InputState| {
+            i.has_accesskit_action_request(stop.id, egui::accesskit::Action::Click)
+        };
+        let keys = |i: &egui::InputState| {
+            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+        };
+        if stop.has_focus() {
+            for row in rows {
+                let ring = ui.visuals().selection.stroke;
+                let ring = egui::Stroke::new(1.5, ring.color);
+                ui.painter()
+                    .rect_stroke(row.expand(1.0), 3.0, ring, egui::StrokeKind::Outside);
+            }
+        }
+        if ui.input(asked) || stop.has_focus() && ui.input(keys) {
+            egui_commonmark_backend_extended::misc::follow_link(ui, cache, destination);
+        }
+    }
     let hovered_link = response.hover_pos().and_then(|pointer| {
         let local = pointer - galley_pos;
         // Only a pointer over a row's glyphs can be on a link.
@@ -1225,6 +1360,7 @@ fn render_rtl_block(
     if let Some(destination) = hovered_link {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if response.clicked() || response.middle_clicked() {
+            ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
             egui_commonmark_backend_extended::misc::follow_link(ui, cache, &destination);
         }
         if cache.link_hooks().contains_key(&destination) {
@@ -1277,8 +1413,20 @@ fn render_rtl_item(
     max_width: f32,
     options: &CommonMarkOptions,
 ) -> (Option<bool>, Option<RtlPlaced>) {
-    use egui_commonmark_backend_extended::elements::paint_rtl_list_marker;
+    use egui_commonmark_backend_extended::elements::{
+        paint_rtl_list_marker, task_box_clicked, ListMarkerKind,
+    };
     let mut block = block;
+    // A bullet's place is the checkbox's, as left to right.
+    let mut task_marker = None;
+    let mut task_source = None;
+    if !options.mutable && matches!(kind, ListMarkerKind::Bullet | ListMarkerKind::BulletHollow) {
+        task_marker = block.task.take().map(|(done, span)| {
+            task_source = Some((span.start, done));
+            ListMarkerKind::Task(done)
+        });
+    }
+    let kind = task_marker.as_ref().unwrap_or(kind);
     let mut text_right = rtl_item_text_right(ui, options, column_right, depth);
     let slot_left = text_right + RTL_MARKER_GAP;
     let mut toggled = None;
@@ -1291,7 +1439,11 @@ fn render_rtl_item(
         // the marker's gap and the pad falls between square and text. A child
         // ui leaves the parent's cursor alone, so the text still starts the row.
         let icon = ui.spacing().icon_width;
-        let pad = ui.spacing().interact_size.y.max(icon) - icon;
+        let pad = if options.mutable {
+            ui.spacing().interact_size.y.max(icon) - icon
+        } else {
+            egui_commonmark_backend_extended::elements::IMMUTABLE_CHECKBOX_GAP
+        };
         let row_top = ui.cursor().top();
         let area = egui::Rect::from_min_max(
             egui::pos2(ui.max_rect().left(), row_top),
@@ -1336,7 +1488,14 @@ fn render_rtl_item(
         .first()
         .and_then(|row| row.glyphs.first())
         .map_or(0.0, |glyph| glyph.uv_rect.size.y);
-    paint_rtl_list_marker(ui, slot_left, kind, baseline_y, x_height, font);
+    let task_box = paint_rtl_list_marker(ui, slot_left, kind, baseline_y, x_height, font);
+    if let (true, Some(rect), Some((source, done))) =
+        (options.clickable_tasks, task_box, task_source)
+    {
+        if task_box_clicked(ui, rect, source, done) {
+            cache.click_task(source);
+        }
+    }
     (toggled, Some(placed))
 }
 
@@ -1355,6 +1514,30 @@ fn is_inline_tag(tag: &pulldown_cmark::Tag) -> bool {
     )
 }
 
+/// The room between a cell's label and the one `before` it (each: whether it
+/// is inline code): where code meets text, so that its chip does not cover the
+/// space there (md-viewer devlog 265).
+fn code_gap(before: &mut Option<bool>, is_code: bool) -> f32 {
+    let meets = before.replace(is_code).is_some_and(|was| was != is_code);
+    if meets {
+        CODE_PAD
+    } else {
+        0.0
+    }
+}
+
+/// All of a cell's [`code_gap`]s.
+fn code_gaps(cell: &[(pulldown_cmark::Event, Range<usize>)]) -> f32 {
+    let mut before = None;
+    cell.iter()
+        .map(|(event, _)| match event {
+            pulldown_cmark::Event::Text(_) => code_gap(&mut before, false),
+            pulldown_cmark::Event::Code(_) => code_gap(&mut before, true),
+            _ => 0.0,
+        })
+        .sum()
+}
+
 /// Measure a table cell's visible labels in their rendering order. The cell
 /// uses a wrapping horizontal layout: every label continues the current row,
 /// then uses the full column width for subsequent rows. Long code chunks call
@@ -1363,8 +1546,9 @@ fn cell_visual_lines(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     ui: &Ui,
     column_width: f32,
+    options: &CommonMarkOptions,
 ) -> usize {
-    cell_visual_lines_with(cell, ui, column_width, true)
+    cell_visual_lines_with(cell, ui, column_width, options, true)
 }
 
 /// `cell_visual_lines`, with the row replay switchable so a test can compare
@@ -1373,14 +1557,18 @@ fn cell_visual_lines_with(
     cell: &[(pulldown_cmark::Event, Range<usize>)],
     ui: &Ui,
     column_width: f32,
+    options: &CommonMarkOptions,
     allow_replay: bool,
 ) -> usize {
     // `RichText::code().size(selected_font_size)` renders code with the body
     // size and monospace family, not with the (usually smaller) Monospace text
     // style. Keep measurement on that exact font-size path.
     let body_font = egui::TextStyle::Body.resolve(ui.style());
-    let code_font = egui::FontId::new(body_font.size, egui::FontFamily::Monospace);
-    let wrap_width = (column_width - 8.0).max(1.0);
+    let code_size = body_font.size * options.inline_code_scale;
+    let code_font = egui::FontId::new(code_size, egui::FontFamily::Monospace);
+    // Strong and emphasized pieces in the faces they are drawn in.
+    let (mut strong, mut emphasis) = (false, false);
+    let wrap_width = (column_width - TABLE_CELL_INSET).max(1.0);
     let item_spacing = ui.spacing().item_spacing.x;
     let mut remaining_width = wrap_width;
     let mut completed_lines = 0usize;
@@ -1421,13 +1609,33 @@ fn cell_visual_lines_with(
         *remaining_width = (wrap_width - last_row_width - item_spacing).max(0.0);
     };
 
+    let mut before = None;
     for (event, _) in cell {
+        let gap = match event {
+            pulldown_cmark::Event::Text(_) => code_gap(&mut before, false),
+            pulldown_cmark::Event::Code(_) => code_gap(&mut before, true),
+            _ => 0.0,
+        };
+        if remaining_width < wrap_width {
+            remaining_width = (remaining_width - gap).max(0.0);
+        }
         match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong) => strong = true,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Strong) => strong = false,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Emphasis) => emphasis = true,
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Emphasis) => emphasis = false,
             pulldown_cmark::Event::Text(text)
             | pulldown_cmark::Event::InlineHtml(text)
             | pulldown_cmark::Event::Html(text)
             | pulldown_cmark::Event::FootnoteReference(text) => {
-                add_label(text, &body_font, &mut remaining_width, &mut completed_lines);
+                let named = egui_commonmark_backend_extended::misc::prose_font_family(
+                    strong, emphasis, options,
+                );
+                let family = named.map_or(body_font.family.clone(), |name| {
+                    egui::FontFamily::Name(name.into())
+                });
+                let font = egui::FontId::new(body_font.size, family);
+                add_label(text, &font, &mut remaining_width, &mut completed_lines);
             }
             pulldown_cmark::Event::Code(code) => {
                 let segments = inline_code_wrap_segments(code);
@@ -1535,6 +1743,143 @@ pub fn tables_parsed_for_test() -> usize {
     TABLES_PARSED.with(std::cell::Cell::get)
 }
 
+/// The cell's events, with its text strong.
+fn strong_cell<'e>(
+    mut cell: Vec<(pulldown_cmark::Event<'e>, Range<usize>)>,
+) -> Vec<(pulldown_cmark::Event<'e>, Range<usize>)> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    // The first cell also holds the head's own start, the last one's its end.
+    let from = cell
+        .iter()
+        .position(|(event, _)| matches!(event, Event::Start(Tag::TableCell)))
+        .map_or(0, |at| at + 1);
+    // Strong words in it are part of that.
+    cell.retain(|(event, _)| {
+        !matches!(
+            event,
+            Event::Start(Tag::Strong) | Event::End(TagEnd::Strong)
+        )
+    });
+    let to = cell
+        .iter()
+        .position(|(event, _)| matches!(event, Event::End(TagEnd::TableCell)))
+        .unwrap_or(cell.len());
+    let from = from.min(to);
+    let source = |at: usize| cell.get(at).map_or(0..0, |(_, span)| span.clone());
+    let (first, last) = (source(from), source(to.saturating_sub(1)));
+    cell.insert(to, (Event::End(TagEnd::Strong), last));
+    cell.insert(from, (Event::Start(Tag::Strong), first));
+    cell
+}
+
+/// How much wider strong text can be than the body text it is measured as.
+const STRONG_WIDTH: f32 = 1.12;
+
+fn strong_factor(
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    options: &CommonMarkOptions,
+) -> f32 {
+    let strong = options.use_strong_font_family
+        && cell.iter().any(|(event, _)| {
+            matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Strong)
+            )
+        });
+    if strong {
+        STRONG_WIDTH
+    } else {
+        1.0
+    }
+}
+
+/// How a cell's text follows its column's alignment.
+#[derive(Debug, PartialEq)]
+enum CellPlace {
+    /// From the left, after this much room.
+    After(f32),
+    /// It wraps: each row is aligned by itself.
+    Rows(egui::Align),
+}
+
+/// Where a cell's text goes for its column's alignment. A cell that wraps and
+/// holds a formula or a picture stays at the left.
+fn cell_place(
+    ui: &Ui,
+    cell: &[(pulldown_cmark::Event, Range<usize>)],
+    alignment: Option<&pulldown_cmark::Alignment>,
+    column_width: f32,
+    options: &CommonMarkOptions,
+) -> CellPlace {
+    use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+    let start = CellPlace::After(0.0);
+    let share = match alignment {
+        Some(Alignment::Center) => 0.5,
+        Some(Alignment::Right) => 1.0,
+        _ => return start,
+    };
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let code_size = body.size * options.inline_code_scale;
+    let (mut strong, mut emphasis) = (false, false);
+    let mut width = 0.0;
+    for (event, _) in cell {
+        let (text, family) = match event {
+            Event::Start(Tag::Strong) => {
+                strong = true;
+                continue;
+            }
+            Event::End(TagEnd::Strong) => {
+                strong = false;
+                continue;
+            }
+            Event::Start(Tag::Emphasis) => {
+                emphasis = true;
+                continue;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                emphasis = false;
+                continue;
+            }
+            Event::Start(Tag::Image { .. }) => return start,
+            Event::Start(_) | Event::End(_) => continue,
+            Event::InlineHtml(tag) if is_hidden_tag(tag) && !is_html_img(event) => continue,
+            Event::Text(text) => {
+                let named = egui_commonmark_backend_extended::misc::prose_font_family(
+                    strong, emphasis, options,
+                );
+                let family = named.map_or(body.family.clone(), |name| {
+                    egui::FontFamily::Name(name.into())
+                });
+                (text, family)
+            }
+            Event::Code(text) if text.chars().count() <= INLINE_CODE_SEGMENT_CHARS => {
+                (text, egui::FontFamily::Monospace)
+            }
+            _ => return start,
+        };
+        let size = if family == egui::FontFamily::Monospace {
+            code_size
+        } else {
+            body.size
+        };
+        let font = egui::FontId::new(size, family);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+        width += galley.size().x + ui.spacing().item_spacing.x;
+    }
+    // A little for the rounding of positions.
+    let room = column_width - width - code_gaps(cell) - 0.25;
+    if room >= 0.0 {
+        return CellPlace::After(room * share);
+    }
+    CellPlace::Rows(if share < 1.0 {
+        egui::Align::Center
+    } else {
+        egui::Align::RIGHT
+    })
+}
+
 /// The table whose events come next in `events` (its `Start(Table)` already
 /// consumed), with those events consumed.
 ///
@@ -1593,7 +1938,10 @@ fn parsed_table<'e>(
             })
             .collect::<TableRow>()
     };
+    // The header's words are strong, for drawing and measuring alike.
+    let header: Vec<_> = header.into_iter().map(strong_cell).collect();
     let has_header = !header.is_empty();
+
     let mut table_rows = Vec::with_capacity(rows.len() + usize::from(has_header));
     if has_header {
         table_rows.push(to_static(header));
@@ -1667,7 +2015,7 @@ fn one_line_cell(
     column_width: f32,
     bounds: &mut TableWidthBounds,
 ) -> bool {
-    let wrap_width = (column_width - 8.0).max(1.0);
+    let wrap_width = (column_width - TABLE_CELL_INSET).max(1.0);
     let item_spacing = ui.spacing().item_spacing.x;
     let mut as_text = 0.0;
     let mut as_labels = 0.0;
@@ -1697,6 +2045,7 @@ fn one_line_cell(
         as_labels += label;
         labels += 1;
     }
+    as_labels += code_gaps(cell);
     as_text <= wrap_width
         && as_labels + item_spacing * labels.saturating_sub(1) as f32 <= wrap_width
 }
@@ -1715,6 +2064,9 @@ struct ParagraphRows {
     rows: Vec<(f32, usize)>,
     /// The lowest row bottom so far, on screen.
     bottom: f32,
+    /// It stands inside a block of the page (a nested item, an item's later
+    /// paragraph): even one row says where (devlog 262).
+    nested: bool,
 }
 
 impl ParagraphRows {
@@ -1783,6 +2135,125 @@ fn piece_span(text: &str, piece: &str, span: &Range<usize>) -> Option<Range<usiz
         .then(|| span.start + offset..span.start + offset + piece.len())
 }
 
+const CODE_CHIP_RADIUS: f32 = 4.0;
+
+/// What a heading keeps clear above itself besides the empty row, so that it
+/// belongs to the text below it (md-viewer devlog 250).
+const HEADING_LEAD: f32 = 10.0;
+
+/// [`HEADING_LEAD`] for the heading at `source_start`, but not at the top of
+/// the document. By its source, so that a pass that starts at it agrees.
+fn heading_lead(source_start: usize) -> f32 {
+    if source_start == 0 {
+        0.0
+    } else {
+        HEADING_LEAD
+    }
+}
+
+/// Whether `job` is one piece of inline code, as `emit_text` makes them; its
+/// background is then taken off, so the label does not fill its whole line
+/// box, and [`code_chip_rects`] get a rounded chip as tall as the letters
+/// instead (md-viewer devlog 237). A search highlight has its own background
+/// and stays.
+fn take_code_chip(ui: &Ui, job: &mut egui::text::LayoutJob) -> bool {
+    let [section] = job.sections.as_mut_slice() else {
+        return false;
+    };
+    let code = section.format.background == ui.visuals().code_bg_color
+        && section.format.font_id.family == egui::FontFamily::Monospace;
+    if code {
+        section.format.background = egui::Color32::TRANSPARENT;
+    }
+    code
+}
+
+/// The chip of each of the galley's rows, relative to the galley.
+fn code_chip_rects(galley: &egui::Galley, pad: f32) -> impl Iterator<Item = egui::Rect> + '_ {
+    galley.rows.iter().filter_map(move |row| {
+        row.glyphs
+            .iter()
+            .map(|glyph| {
+                egui::Rect::from_min_size(
+                    egui::pos2(glyph.pos.x, glyph.pos.y - glyph.font_ascent),
+                    egui::vec2(glyph.advance_width, glyph.font_height),
+                )
+            })
+            .reduce(egui::Rect::union)
+            .map(|rect| {
+                rect.expand2(egui::vec2(pad, 0.0))
+                    .translate(row.pos.to_vec2())
+            })
+    })
+}
+
+/// Where a galley with this alignment, laid out in `rect`, has its origin.
+fn aligned_origin(galley: &egui::Galley, rect: egui::Rect) -> Pos2 {
+    match galley.job.halign {
+        egui::Align::Min => rect.left_top(),
+        egui::Align::Center => rect.center_top(),
+        egui::Align::Max => rect.right_top(),
+    }
+}
+
+/// Where the letters at `bytes` of the galley's text are: a row and the
+/// stretch of it, relative to the galley.
+fn letter_rects(galley: &egui::Galley, bytes: &Range<usize>) -> Vec<(usize, egui::Rangef)> {
+    let text = galley.text();
+    let letters = |at: usize| {
+        let before = text.char_indices().take_while(|(byte, _)| *byte < at);
+        before.count()
+    };
+    let (from, to) = (letters(bytes.start), letters(bytes.end));
+    let mut index = 0;
+    let mut found = Vec::new();
+    for (number, row) in galley.rows.iter().enumerate() {
+        let length: usize = row.char_count_excluding_newline().into();
+        let (first, last) = (from.max(index), to.min(index + length));
+        if first < last {
+            let x = |at: usize| row.pos.x + row.x_offset((at - index).into());
+            let (left, right) = (x(first), x(last));
+            found.push((number, egui::Rangef::new(left.min(right), left.max(right))));
+        }
+        index += usize::from(row.char_count_including_newline());
+    }
+    found
+}
+
+/// The colour of added and changed text.
+fn change_color(ui: &Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(70, 160, 90)
+    } else {
+        egui::Color32::from_rgb(60, 170, 90)
+    }
+}
+
+/// A piece of a heading, which is drawn when the heading ends.
+enum HeadingPiece {
+    Text(egui::RichText),
+    Link(crate::Link),
+}
+
+impl HeadingPiece {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text.text(),
+            Self::Link(link) => link.text.first().map_or("", |text| text.text()),
+        }
+    }
+}
+
+/// The glue of `piece`, a slice of `text` (devlog 243): what follows it there,
+/// or `after`, what follows `text`, for the last piece.
+fn glue_after_piece<'a>(text: &'a str, piece: &str, after: &'a str) -> &'a str {
+    let end = (piece.as_ptr() as usize + piece.len()).wrapping_sub(text.as_ptr() as usize);
+    match text.get(end..) {
+        Some("") | None => after,
+        Some(rest) => leading_run(rest),
+    }
+}
+
 /// What `ui.add(egui::Label::new(job))` does (egui 0.37's `Label::ui`),
 /// returning the galley and where it was painted, so a paragraph can record
 /// its wrapped rows (md-viewer devlog 167). Prose labels are never elided,
@@ -1790,8 +2261,48 @@ fn piece_span(text: &str, piece: &str, span: &Range<usize>) -> Option<Range<usiz
 fn add_prose_label(
     ui: &mut Ui,
     job: egui::text::LayoutJob,
+    glue: Option<&str>,
+    body: BodyRow,
 ) -> (egui::Response, Pos2, std::sync::Arc<egui::Galley>) {
-    let (galley_pos, galley, response) = egui::Label::new(job).layout_in_ui(ui);
+    let mut job = job;
+    let under = take_code_chip(ui, &mut job).then(|| ui.painter().add(egui::Shape::Noop));
+    // Room for the chip, so it does not cover the spaces around it. A table
+    // cell was measured without.
+    let pad = if glue.is_some() && under.is_some() {
+        CODE_PAD
+    } else {
+        0.0
+    };
+    if pad > 0.0 {
+        ui.add_space(pad);
+    }
+    let selectable = ui.style().interaction.selectable_labels;
+    let (galley_pos, galley, response) = egui_commonmark_backend_extended::glue::layout_label(
+        ui,
+        job,
+        None,
+        selectable,
+        glue,
+        under.is_some().then_some(body),
+    );
+    if pad > 0.0 {
+        ui.add_space(pad);
+    }
+    if let Some(under) = under {
+        if ui.is_rect_visible(response.rect) {
+            let color = ui.visuals().code_bg_color;
+            let shapes = code_chip_rects(&galley, pad.max(2.0))
+                .map(|rect| {
+                    egui::Shape::rect_filled(
+                        rect.translate(galley_pos.to_vec2()),
+                        CODE_CHIP_RADIUS,
+                        color,
+                    )
+                })
+                .collect();
+            ui.painter().set(under, egui::Shape::Vec(shapes));
+        }
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
     });
@@ -1819,6 +2330,122 @@ fn add_prose_label(
         }
     }
     (response, galley_pos, galley)
+}
+
+/// A click on a piece of the document's text (md-viewer devlog 241), as the
+/// label that took it knows it.
+#[derive(Clone, Debug, Default)]
+struct TextClick {
+    /// The label's text, and the byte of the character clicked in it.
+    text: String,
+    at: usize,
+    /// The label's source bytes, where the renderer has them.
+    source: Option<Range<usize>>,
+    /// The pointer's screen y.
+    y: f32,
+}
+
+fn text_click_id() -> Id {
+    Id::unique("egui_commonmark_text_click")
+}
+
+/// Leave a click on a label showing `galley` for `show_scrollable`, which
+/// finds its source byte once the pass is over.
+fn note_text_click(
+    ui: &Ui,
+    response: &egui::Response,
+    galley_pos: Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    source: Option<Range<usize>>,
+) {
+    text_places::note_label(ui, response, galley_pos, galley, source.clone());
+    if !response.clicked() {
+        return;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return;
+    };
+    let index: usize = galley.cursor_from_pos(pointer - galley_pos).index.into();
+    let text = galley.text();
+    let at = text
+        .char_indices()
+        .nth(index)
+        .map_or(text.len(), |(at, _)| at);
+    let click = TextClick {
+        text: text.to_owned(),
+        at,
+        source,
+        y: pointer.y,
+    };
+    ui.data_mut(|d| d.insert_temp(text_click_id(), click));
+}
+
+/// The source byte of `click` in `text`: where the label's text is found
+/// word for word in its source, or else in its block, the one nearest the
+/// row clicked. `row` holds the source bytes of that row, `block` of its
+/// block.
+fn text_click_source(
+    text: &str,
+    click: &TextClick,
+    row: Option<Range<usize>>,
+    block: Option<Range<usize>>,
+) -> Option<usize> {
+    let find = |range: Range<usize>, near: usize| {
+        let found = text
+            .get(range.clone())?
+            .match_indices(click.text.as_str())
+            .map(|(at, _)| range.start + at)
+            .min_by_key(|at| at.abs_diff(near))?;
+        Some(found + click.at)
+    };
+    if let Some(source) = click.source.clone() {
+        let near = source.start;
+        return find(source.clone(), near).or_else(|| {
+            let at = source.start + click.at * source.len() / click.text.len().max(1);
+            Some(at.min(source.end))
+        });
+    }
+    let row = row?;
+    (!click.text.is_empty())
+        .then(|| block.and_then(|block| find(block, row.start)))
+        .flatten()
+        .or_else(|| Some(row_end(text, &row)))
+}
+
+/// The end of a row's text, before the space or line break that ends it.
+fn row_end(text: &str, row: &Range<usize>) -> usize {
+    text.get(row.clone())
+        .map_or(row.end, |bytes| row.start + bytes.trim_end().len())
+}
+
+/// Leave a click on a code block's text for `show_scrollable`: its lines do
+/// not wrap and its letters are equally wide.
+fn note_code_click(ui: &Ui, response: &egui::Response, code: &str, lines: &CodeLines) {
+    let count = lines.lines.len();
+    if !response.clicked() || count == 0 || response.rect.height() <= 0.0 {
+        return;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return;
+    };
+    let local = pointer - response.rect.min;
+    let row = (local.y / (response.rect.height() / count as f32)).max(0.0) as usize;
+    let row = row.min(count - 1);
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let letter = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'm')).max(1.0);
+    let column = (local.x / letter).round().max(0.0) as usize;
+    let line = code.split('\n').nth(row).unwrap_or_default();
+    let at = line
+        .char_indices()
+        .nth(column)
+        .map_or(line.len(), |(at, _)| at);
+    let click = TextClick {
+        text: line.to_owned(),
+        at,
+        source: Some(lines.lines[row].clone()),
+        y: pointer.y,
+    };
+    ui.data_mut(|d| d.insert_temp(text_click_id(), click));
 }
 
 /// A code block's lines as its text events arrive (devlog 162).
@@ -1917,7 +2544,9 @@ fn bounded_table_cell_height(
     bounds: &mut TableWidthBounds,
 ) -> f32 {
     TABLE_CELLS_MEASURED.with(|count| count.set(count.get() + 1));
-    if one_line_cell(cell, ui, column_width, bounds) {
+    // The bounds are those of body text, and strong text is wider.
+    let narrowed = column_width / strong_factor(cell, options);
+    if one_line_cell(cell, ui, narrowed, bounds) {
         // What `wrapped_text_height` (one row) and `cell_visual_lines` (one
         // row, plus the item spacing) give such a cell; it has no formula
         // or image to add.
@@ -1926,7 +2555,7 @@ fn bounded_table_cell_height(
     count_table_text_shaped();
     let text = markdown_cell_text(cell);
     let mut height = wrapped_text_height(ui, &text, column_width, line_height).max(
-        line_height * cell_visual_lines(cell, ui, column_width) as f32
+        line_height * cell_visual_lines(cell, ui, column_width, options) as f32
             + ui.spacing().item_spacing.y,
     );
     let has_visible_text = cell.iter().any(|(event, _)| {
@@ -2070,9 +2699,10 @@ fn single_row_math_cell_height(
     };
     let pieces = math_sizes.len() + usize::from(!text.is_empty());
     let spacing = ui.spacing().item_spacing.x * pieces.saturating_sub(1) as f32;
-    let row_width = text_width + math_sizes.iter().map(|size| size.x).sum::<f32>() + spacing;
-    // `wrapped_text_height` leaves the same 8 px of cell inset.
-    if row_width > (column_width - 8.0).max(1.0) {
+    let row_width =
+        text_width + code_gaps(cell) + math_sizes.iter().map(|size| size.x).sum::<f32>() + spacing;
+    // `wrapped_text_height` leaves the same cell inset.
+    if row_width > (column_width - TABLE_CELL_INSET).max(1.0) {
         return None;
     }
     let tallest_formula = math_sizes.iter().map(|size| size.y).fold(0.0, f32::max);
@@ -2140,10 +2770,11 @@ fn is_html_img(event: &pulldown_cmark::Event) -> bool {
 
 /// Whether `inline_html` acts on the tag instead of showing it.
 fn is_hidden_tag(tag: &str) -> bool {
+    // As `settle_inline_html` leaves a pair.
     let lower = tag.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "<sub>" | "</sub>" | "<sup>" | "</sup>" | "</a>"
+        "<mark>" | "</mark>" | "<u>" | "</u>" | "</a>"
     ) || egui_commonmark_backend_extended::html::parse_img(tag).is_some()
         || egui_commonmark_backend_extended::html::is_link_tag(tag)
 }
@@ -2231,7 +2862,7 @@ fn natural_text_width(ui: &Ui, text: &str) -> f32 {
                 .x
         })
         .fold(0.0, f32::max)
-        + 16.0
+        + TABLE_WIDTH_MARGIN
 }
 
 thread_local! {
@@ -2352,6 +2983,12 @@ impl WidthBound {
         if !self.enabled {
             return None;
         }
+        self.sum(ui, text)
+            .map(|sum| sum * (1.0 + WIDTH_BOUND_SLACK) + WIDTH_BOUND_MARGIN)
+    }
+
+    /// The characters' advances together, or `None` as for [`Self::bound`].
+    fn sum(&mut self, ui: &Ui, text: &str) -> Option<f32> {
         let mut sum = 0.0;
         for c in text.chars() {
             if !shapes_one_glyph_per_char(c) {
@@ -2359,7 +2996,7 @@ impl WidthBound {
             }
             sum += self.advance(ui, c)?;
         }
-        Some(sum * (1.0 + WIDTH_BOUND_SLACK) + WIDTH_BOUND_MARGIN)
+        Some(sum)
     }
 }
 
@@ -2417,6 +3054,71 @@ fn unbreakable_text_width(ui: &Ui, text: &str) -> f32 {
         .fold(40.0, f32::max)
 }
 
+/// Words at most this many characters long are kept whole where the table has
+/// the room; a longer one is an address or the like.
+const WHOLE_WORD_CHARS: usize = 20;
+
+/// Width a column needs so that no word of `text` with at most `longest`
+/// characters is cut in two (`Sad` / `dle`), from the characters' advances:
+/// nothing is shaped. `None` when those cannot tell.
+fn word_floor(
+    ui: &Ui,
+    bounds: &mut TableWidthBounds,
+    text: &str,
+    longest: usize,
+    factor: f32,
+) -> Option<f32> {
+    // With the space after it: without room for that, the next row would start
+    // with it.
+    let space = bounds.body.sum(ui, " ")?;
+    let mut floor = 0.0_f32;
+    let mut keep = |ui: &Ui, word: &str| {
+        let width = bounds.body.sum(ui, word)?;
+        floor = floor.max((width + space + WIDTH_BOUND_MARGIN) * factor + TABLE_CELL_INSET);
+        Some(())
+    };
+    // Rows break after a hyphen too, which stays with its word.
+    for word in text
+        .split_whitespace()
+        .flat_map(|word| word.split_inclusive('-'))
+    {
+        if word.chars().count() <= longest {
+            keep(ui, word)?;
+            continue;
+        }
+        // A longer one breaks at its punctuation: not `CONFIGURATIO` / `N_`.
+        for part in word.split_inclusive(|c: char| c.is_ascii_punctuation()) {
+            if part.chars().count() <= longest {
+                keep(ui, part)?;
+            }
+        }
+    }
+    Some(floor)
+}
+
+/// `minimums` raised to `floors`, which keep the words whole. Where not all
+/// have the room, the table scrolls: a word cut in two reads worse than a
+/// column to the side (md-viewer devlog 279). Where all fit only without the
+/// minimums' spare room, that goes.
+fn with_whole_words(minimums: &[f32], floors: &[f32], desired: &[f32], budget: f32) -> Vec<f32> {
+    // Never more than the column wants.
+    let floors: Vec<f32> = floors
+        .iter()
+        .zip(desired)
+        .map(|(floor, desired)| floor.min(*desired))
+        .collect();
+    let both: Vec<f32> = floors
+        .iter()
+        .zip(minimums)
+        .map(|(floor, minimum)| floor.max(*minimum))
+        .collect();
+    if both.iter().sum::<f32>() > budget && floors.iter().sum::<f32>() <= budget {
+        floors
+    } else {
+        both
+    }
+}
+
 /// Inline code at most this many characters long sets a minimum column width.
 /// Longer code still wraps: a path-length floor would force horizontal
 /// scrolling on ordinary tables, and `inline_code_wrap_segments` already
@@ -2454,19 +3156,24 @@ fn inline_code_width(ui: &Ui, code: &str) -> f32 {
         .layout_no_wrap(code.to_owned(), code_font, egui::Color32::WHITE)
         .size()
         .x
-        + 16.0
+        + TABLE_WIDTH_MARGIN
 }
 
 fn wrapped_text_height(ui: &Ui, text: &str, column_width: f32, line_height: f32) -> f32 {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
-    if let Some(wrapped) = replay_wrap(ui, text, &font_id, (column_width - 8.0).max(1.0)) {
+    if let Some(wrapped) = replay_wrap(
+        ui,
+        text,
+        &font_id,
+        (column_width - TABLE_CELL_INSET).max(1.0),
+    ) {
         return line_height * wrapped.rows as f32;
     }
     let galley = ui.painter().layout(
         text.to_owned(),
         font_id,
         egui::Color32::WHITE,
-        (column_width - 8.0).max(1.0),
+        (column_width - TABLE_CELL_INSET).max(1.0),
     );
     line_height * galley.rows.len().max(1) as f32
 }
@@ -2777,6 +3484,8 @@ struct TableMeasurements {
     digest: Option<u64>,
     /// Minimum and desired column widths.
     column_widths: Option<(Vec<f32>, Vec<f32>)>,
+    /// Per column, the width its words need (`word_floor`).
+    word_floors: Option<Vec<f32>>,
     /// Heights the table reserves its outer height from.
     reserved_heights: Option<MeasuredRowHeights>,
     /// Heights the body lays its rows out with (the widths egui_extras
@@ -3115,6 +3824,16 @@ fn optimize_fitted_widths_with_cache(
     best_widths
 }
 
+/// Room between a table cell's text and its column's lines, left and right.
+const TABLE_CELL_PAD_X: i8 = 10;
+/// Room above and below a table cell's text.
+const TABLE_CELL_PAD_Y: i8 = 5;
+/// The width a cell's padding takes from its column.
+const TABLE_CELL_INSET: f32 = 2.0 * TABLE_CELL_PAD_X as f32;
+/// The height a cell's padding adds to its row.
+const TABLE_ROW_INSET: f32 = 2.0 * TABLE_CELL_PAD_Y as f32;
+/// What a column gets beyond its widest text: the padding and some slack.
+const TABLE_WIDTH_MARGIN: f32 = TABLE_CELL_INSET + 8.0;
 const TABLE_OVERFLOW_STEP: f32 = 32.0;
 const TABLE_OVERFLOW_MAX: f32 = 160.0;
 const TABLE_OVERFLOW_FRACTION: f32 = 0.30;
@@ -3238,24 +3957,20 @@ fn paint_change_marks(
     blocks: &[MeasuredBlock],
     at_end: bool,
     content_left: f32,
+    wide: &[egui::Rect],
+    gap: Option<BlockGap>,
     origin: f32,
 ) {
     let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
         return;
     };
     let dark = ui.visuals().dark_mode;
-    let bar = if dark {
-        egui::Color32::from_rgb(70, 160, 90)
-    } else {
-        egui::Color32::from_rgb(60, 170, 90)
-    };
+    let bar = change_color(ui);
     let removed = if dark {
         egui::Color32::from_rgb(200, 90, 90)
     } else {
         egui::Color32::from_rgb(210, 70, 70)
     };
-    let right = content_left - CHANGE_BAR_GAP;
-    let left = right - CHANGE_BAR_WIDTH;
     // A block runs to where the next one starts, past the empty row its end
     // newline leaves; half a body line short of that the bar ends at its
     // text, and two changed blocks in a row keep a gap between their bars.
@@ -3269,9 +3984,14 @@ fn paint_change_marks(
             .take_while(|mark| mark.start < source.end)
             .any(|mark| !mark.is_empty() || mark.start > source.start);
         if touched {
-            let bottom = (block.bottom - half_row).max(block.top + half_row);
-            let rect =
-                egui::Rect::from_x_y_ranges(left..=right, origin + block.top..=origin + bottom);
+            let empty = gap
+                .filter(|gap| source.contains(&gap.source))
+                .map_or(0.0, |gap| gap.empty);
+            let bottom = (block.bottom - half_row - empty).max(block.top + half_row);
+            let rows = egui::Rangef::new(origin + block.top, origin + bottom);
+            let right = bar_right(content_left, wide, rows);
+            let left = right - CHANGE_BAR_WIDTH;
+            let rect = egui::Rect::from_x_y_ranges(left..=right, rows);
             painter.rect_filled(rect, 1.0, bar);
         }
     }
@@ -3294,6 +4014,8 @@ fn paint_change_marks(
             continue;
         }
         let y = origin + blocks.get(next).map_or(last.bottom, |block| block.top);
+        let right = bar_right(content_left, wide, egui::Rangef::new(y, y + 8.0));
+        let left = right - CHANGE_BAR_WIDTH;
         painter.add(egui::Shape::convex_polygon(
             vec![
                 egui::pos2(left - 2.0, y - 4.0),
@@ -3304,6 +4026,19 @@ fn paint_change_marks(
             egui::Stroke::NONE,
         ));
     }
+}
+
+/// Where a bar beside the block in `rows` ends: left of the text, or of a
+/// block there that reaches past it.
+fn bar_right(content_left: f32, wide: &[egui::Rect], rows: egui::Rangef) -> f32 {
+    let beside = wide.iter().filter(|block| {
+        let shared = block.y_range().intersection(rows);
+        shared.span() > 0.5 * block.height().min(rows.span())
+    });
+    beside
+        .map(|block| block.left())
+        .fold(content_left, f32::min)
+        - CHANGE_BAR_GAP
 }
 
 /// Cap for measuring toward a scroll anchor on a bootstrap pass. The
@@ -3410,6 +4145,8 @@ fn region_starts(
 ///   in one text's `closed` list and not the other's: a fold that changed,
 ///   or one whose body moved.
 ///
+/// - the footnotes a text ends with, when only one of the two does.
+///
 /// It also lies at or before the first event that mentions a link hook in
 /// `changed_hooks`, which the caller registered or removed since the layout
 /// was measured.
@@ -3450,6 +4187,12 @@ fn reusable_prefix(
             .unwrap_or(first_change - 1)
     };
     let mut limit = usize::MAX;
+    // The line above the last footnotes comes and goes with the text after
+    // them (devlog 262).
+    let apart = [old, new].map(egui_commonmark_backend_extended::misc::footnotes_apart);
+    if apart[0] != apart[1] {
+        limit = apart.into_iter().flatten().min().unwrap_or(limit);
+    }
     let old_details = sc.details_map.as_ref();
     for map in [old_details, new_details] {
         for (region, start) in map.regions.iter().zip(region_starts(map)) {
@@ -3565,14 +4308,28 @@ fn anchor_target_in(sc: &ScrollableCache, anchor: ScrollAnchor, view_height: f32
         ScrollAnchor::Source { source, delta } => sc
             .measured_unit_span(source)
             .map(|(top, bottom)| top + delta.min(bottom - top)),
-        // Not the extent floor: it is reset with every layout, and the view
-        // would bounce by the trailing padding.
+        // The extent floor has the trailing padding: `leave_room_at_end`.
         ScrollAnchor::End => sc.measure_frontier.is_none().then(|| {
-            sc.page_size
-                .map_or(0.0, |size| (size.y - view_height).max(0.0))
+            sc.page_size.map_or(0.0, |size| {
+                deepest_offset(size.y, sc.observed_extent_bottom, view_height)
+            })
         }),
         _ => None,
     }
+}
+
+/// Give a layout measured to its end the padding below the last block, for a
+/// view that follows the end. The extent floor is reset with every layout and
+/// otherwise learned from a pass that shows the end: the view would stop short
+/// of the padding, or bounce by it (md-viewer devlog 264).
+fn leave_room_at_end(sc: &mut ScrollableCache, padding: f32) {
+    if let (None, Some(size)) = (sc.measure_frontier.as_ref(), sc.page_size) {
+        sc.observed_extent_bottom = sc.observed_extent_bottom.max(size.y + padding);
+    }
+}
+
+fn trailing_padding(ui: &Ui) -> f32 {
+    TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body)
 }
 
 /// Decide the next move of the place `sc` shows (md-viewer devlog 231), for
@@ -3996,18 +4753,132 @@ fn cached_height_aware_widths(
 /// The group frame contributes padding and a stroke on both sides. Those are
 /// part of the table's visible width, so only the remaining space belongs to
 /// columns and their separators.
+/// The outline around a table. Its margins are half the item spacing, so the
+/// lines between rows and columns, drawn in the middle of that spacing, meet
+/// it.
+fn table_frame_style(ui: &Ui, lines_only: bool) -> egui::Frame {
+    let spacing = ui.spacing().item_spacing;
+    let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(
+        (spacing.x * 0.5).round() as i8,
+        (spacing.y * 0.5).round() as i8,
+    ));
+    if lines_only {
+        return frame;
+    }
+    frame
+        .corner_radius(TABLE_CORNER_RADIUS)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+}
+
+/// Hide the lines between a table's columns, which egui_extras draws in the
+/// ui's own line style; one still shows under the pointer, to drag it.
+/// Returns the style for the lines between rows.
+fn table_line_style(ui: &mut Ui, lines_only: bool) -> egui::Stroke {
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    if lines_only {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+    }
+    line
+}
+
+const TABLE_CORNER_RADIUS: u8 = 6;
+
+/// Fill the header rows and draw a line under every row but the last, in the
+/// `under` placeholder below the table's text. `body` is the framed table's
+/// content rect; the columns' lines are egui_extras' own. Only the rows in
+/// view add shapes.
+fn paint_table_grid(
+    ui: &Ui,
+    under: egui::layers::ShapeIdx,
+    body: egui::Rect,
+    heights: &[f32],
+    header_rows: usize,
+    line: egui::Stroke,
+    lines_only: bool,
+) {
+    if !ui.is_visible() {
+        return;
+    }
+    let spacing = ui.spacing().item_spacing;
+    let visuals = ui.visuals();
+    let outer = body.expand2(egui::vec2(
+        (spacing.x * 0.5).round(),
+        (spacing.y * 0.5).round(),
+    ));
+    let clip = ui.clip_rect();
+    let tops = table_row_tops(body.top(), heights, spacing.y);
+    let row_bottom = |row: usize| tops[row] + heights[row] + spacing.y * 0.5;
+    let mut shapes = Vec::new();
+    let last_header = header_rows.min(heights.len()).checked_sub(1);
+    if let Some(last) = last_header.filter(|_| !lines_only) {
+        let bottom = if last + 1 == heights.len() {
+            outer.bottom()
+        } else {
+            row_bottom(last)
+        };
+        let fill = egui::Rect::from_min_max(outer.min, egui::pos2(outer.right(), bottom));
+        if fill.intersects(clip) {
+            shapes.push(egui::Shape::rect_filled(
+                fill,
+                egui::CornerRadius {
+                    nw: TABLE_CORNER_RADIUS,
+                    ne: TABLE_CORNER_RADIUS,
+                    sw: 0,
+                    se: 0,
+                },
+                visuals.faint_bg_color,
+            ));
+        }
+    }
+    let lines = heights.len() - usize::from(!lines_only && !heights.is_empty());
+    for row in 0..lines {
+        let y = row_bottom(row);
+        if y > clip.bottom() {
+            break;
+        }
+        if y >= clip.top() {
+            // Alone, without a frame, the lines need to be a little stronger,
+            // and the head's, which has no fill, the strongest.
+            let color = match lines_only {
+                true if Some(row) == last_header => visuals.weak_text_color(),
+                true => line.color.lerp_to_gamma(visuals.text_color(), 0.12),
+                false => line.color,
+            };
+            let line = egui::Stroke::new(line.width, color);
+            shapes.push(egui::Shape::hline(outer.x_range(), y, line));
+        }
+    }
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+}
+
 fn framed_table_widths(
     ui: &Ui,
     desired: &[f32],
     minimums: &[f32],
     table_bound: f32,
+    lines_only: bool,
 ) -> (egui::Frame, Vec<f32>, f32) {
-    let frame = egui::Frame::group(ui.style());
+    let frame = table_frame_style(ui, lines_only);
     let column_space = ui.spacing().item_spacing.x * desired.len().saturating_sub(1) as f32;
     let frame_width = frame.total_margin().sum().x;
     let column_budget = (table_bound - frame_width - column_space).max(0.0);
     let widths = fit_column_widths(desired, column_budget, minimums);
     (frame, widths, column_budget)
+}
+
+/// A table wider than its room has its scroll bar in sight, not only under the
+/// pointer: a column that lies wholly outside gives no other sign.
+fn show_table_scroll_bar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.dormant_handle_opacity = 0.6;
+    scroll.dormant_background_opacity = 0.2;
+}
+
+/// The column widths a table was last drawn with, unless it has another number
+/// of columns now.
+fn last_column_widths(ui: &Ui, table_id: Id, columns: usize) -> Option<Vec<f32>> {
+    ui.data(|data| data.get_temp::<Vec<f32>>(table_id.with("_column_widths")))
+        .filter(|widths| widths.len() == columns)
 }
 
 /// Shadow the column widths `TableBuilder` resolved this frame so
@@ -4177,7 +5048,8 @@ struct OpenQuote {
     /// Placeholder for the bar, painted behind the content once the frame
     /// closes and its height is known.
     bar: egui::layers::ShapeIdx,
-    top_inset: f32,
+    /// Nothing of the quote was laid out yet.
+    at_start: bool,
     /// Tags open inside the quote: 0 between two of its top-level blocks.
     depth: usize,
 }
@@ -4241,6 +5113,10 @@ struct DefinitionList {
 pub struct CommonMarkViewerInternal {
     /// The open link holds a formula of a right-to-left block (devlog 144).
     link_has_math: bool,
+    /// What follows the piece of text being drawn without a space, to stay on
+    /// a row with its last word (devlog 243). Set per text or code event, and
+    /// read again when a link that ends with that text is drawn.
+    glue: String,
     curr_table: usize,
     curr_code_block: usize,
     source_id: Option<Id>,
@@ -4266,6 +5142,12 @@ pub struct CommonMarkViewerInternal {
     is_list_item: bool,
     def_list: DefinitionList,
     is_table: bool,
+    /// A `$$…$$` formula was the last thing drawn.
+    after_display_math: bool,
+    /// The open heading's [`heading_lead`].
+    current_heading_lead: f32,
+    /// Of the table being drawn, by column.
+    table_alignments: Vec<pulldown_cmark::Alignment>,
     is_blockquote: bool,
     /// Inside a footnote definition, which turns the newline rules off for
     /// its body: no split point there (devlog 138).
@@ -4324,6 +5206,8 @@ pub struct CommonMarkViewerInternal {
     current_heading_math: Vec<RtlMath>,
     /// `Some` while inside a right-to-left paragraph.
     rtl_paragraph: Option<RtlBlock>,
+    /// Whether the table cell's last label is inline code ([`code_gap`]).
+    cell_code: Option<bool>,
     /// The ui and row top of a row that an inline image made taller than a
     /// line of text. Text added to that row is top-aligned, where the text
     /// before the image sits (`inline_text_valign`, devlog 150).
@@ -4390,6 +5274,9 @@ impl CommonMarkViewerInternal {
             html_block: String::new(),
             html_link: false,
             is_table: false,
+            after_display_math: false,
+            current_heading_lead: 0.0,
+            table_alignments: Vec::new(),
             is_blockquote: false,
             in_footnote: false,
             footnote_back: None,
@@ -4411,8 +5298,10 @@ impl CommonMarkViewerInternal {
             current_heading_links: Vec::new(),
             current_heading_rtl: false,
             link_has_math: false,
+            glue: String::new(),
             current_heading_math: Vec::new(),
             rtl_paragraph: None,
+            cell_code: None,
             tall_image_row: None,
             rtl_item: None,
             next_item_rtl: false,
@@ -4526,18 +5415,19 @@ impl CommonMarkViewerInternal {
     /// blocks: reopen its frame, whose bar runs on from the pass's top
     /// without an inset (devlog 136).
     fn resume_quote(&mut self, ui: &mut Ui) {
-        self.open_quote_frame(ui, 0.0);
+        self.open_quote_frame(ui, false);
     }
 
-    fn open_quote_frame(&mut self, ui: &mut Ui, top_inset: f32) {
+    /// `from_start`: at the quote's first block, not further in.
+    fn open_quote_frame(&mut self, ui: &mut Ui, from_start: bool) {
         let bar = ui.painter().add(egui::Shape::Noop);
-        let prepared = blockquote_frame().begin(ui);
+        let prepared = blockquote_frame(from_start).begin(ui);
         self.is_blockquote = true;
         self.text_style.quote = true;
         self.open_quote = Some(OpenQuote {
             prepared,
             bar,
-            top_inset,
+            at_start: from_start,
             depth: 0,
         });
     }
@@ -4551,8 +5441,7 @@ impl CommonMarkViewerInternal {
         };
         let accent = ui.visuals().weak_text_color();
         let rect = quote.prepared.end(ui).rect;
-        let bottom_inset = if ended { BLOCKQUOTE_BAR_INSET } else { 0.0 };
-        paint_blockquote_bar(ui, quote.bar, rect, accent, quote.top_inset, bottom_inset);
+        paint_blockquote_bar(ui, quote.bar, rect, accent);
         self.text_style.quote = false;
         if !ended {
             self.is_blockquote = false;
@@ -4599,8 +5488,11 @@ impl CommonMarkViewerInternal {
             }
         }
         count_quote_event();
-        // `blockquote()` collects up to the first `End(BlockQuote)`, a nested
-        // quote's included, and so does this.
+        let is_inner_quote = matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+        );
+        // Its own: `whole_quote` takes those of the quotes inside.
         let ends_quote = matches!(
             event,
             pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_))
@@ -4615,14 +5507,17 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
         )
         .then_some(src_span.start);
-        self.event(
-            &mut quote.prepared.content_ui,
-            event,
-            src_span,
-            cache,
-            options,
-            max_width,
-        );
+        let edge = quote_edge(std::mem::take(&mut quote.at_start), events.peek());
+        at_quote_edge(edge, || {
+            self.event(
+                &mut quote.prepared.content_ui,
+                event,
+                src_span,
+                cache,
+                options,
+                max_width,
+            )
+        });
         // A table is `table()`'s, as in `process_event`: it takes the
         // table's events, its `End(Table)` included, draws it and leaves
         // table mode. Without it the cells were drawn as one run of text and
@@ -4636,6 +5531,19 @@ impl CommonMarkViewerInternal {
                 max_width,
                 table_source_start,
             );
+            quote.depth = quote.depth.saturating_sub(1);
+        }
+        // A quote in the quote is laid out whole, its end included (devlog
+        // 265).
+        if is_inner_quote {
+            self.whole_quote(
+                events,
+                max_width,
+                cache,
+                options,
+                &mut quote.prepared.content_ui,
+            );
+            self.is_blockquote = true;
             quote.depth = quote.depth.saturating_sub(1);
         }
         // A list item or definition inside the quote sets the flag that asks
@@ -4656,6 +5564,25 @@ impl CommonMarkViewerInternal {
             self.is_blockquote = false;
         }
     }
+}
+
+/// The edge of its quote an event is at: its first one, or the one before
+/// `next`, the quote's end.
+fn quote_edge(first: bool, next: Option<&EventIteratorItem<'_>>) -> Option<QuoteEdge> {
+    if first {
+        return Some(QuoteEdge::Top);
+    }
+    matches!(
+        next,
+        Some((
+            _,
+            (
+                pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_)),
+                _
+            )
+        ))
+    )
+    .then_some(QuoteEdge::Bottom)
 }
 
 /// How far a floating scrollbar reaches into a scroll area's content: the
@@ -4700,6 +5627,9 @@ fn compute_layout_signature(ui: &egui::Ui, options: &CommonMarkOptions) -> u64 {
     // Formula size changes rendered formula extents, so split_points measured
     // at the old scale are stale. Quantized like the heights above.
     ((options.math_scale * 100.0).round() as i32).hash(&mut h);
+    (options.side_room.round() as i32).hash(&mut h);
+    options.wide.map(|room| room.round() as i32).hash(&mut h);
+    ((options.title_scale * 100.0).round() as i32).hash(&mut h);
     h.finish()
 }
 
@@ -4731,88 +5661,6 @@ fn is_block_end_tag(tag: &pulldown_cmark::TagEnd) -> bool {
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
     )
-}
-
-/// Detect if text parsed as inline math (`$...$`) is actually NOT a real LaTeX
-/// formula. Returns true for currency amounts and other false positives like:
-/// - `$17.57` → parsed as InlineMath("17.57")
-/// - `$3,000–$4,000` → parsed as InlineMath("3,000–")
-/// - `$/t is worse because...total_usd...` → long English sentence with `_` in identifiers
-///
-/// The approach: real LaTeX math contains structural syntax (backslash
-/// commands, braces, sub/superscripts) OR math operators/grouping (`= < >`,
-/// parens, brackets) OR is a signed number / short variable. Anything with
-/// none of those markers is almost certainly a misparse. Additionally, very
-/// long "math" containing multiple English words is almost certainly a false
-/// positive from `$` being used as currency.
-fn is_likely_currency(tex: &str) -> bool {
-    let trimmed = tex.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // Real LaTeX commands (\frac, \sum, etc.) are the strongest signal
-    let has_backslash_cmd = trimmed.contains('\\');
-    if has_backslash_cmd {
-        return false;
-    }
-
-    // Braces are strong LaTeX indicators (grouping: {x+1}, subscript: _{n})
-    let has_braces = trimmed.contains('{') || trimmed.contains('}');
-    if has_braces {
-        return false;
-    }
-
-    // Relational / grouping operators that a closed `$...$` currency amount
-    // never contains: `w(z)`, `f(R)`, `D>0`, `p=P`, `[-1.1,-1.0]`, `=0`.
-    // Their presence means real math, not a `$5`-style misparse.
-    if trimmed.contains(|c: char| matches!(c, '=' | '<' | '>' | '(' | ')' | '[' | ']')) {
-        return false;
-    }
-
-    // A signed number is math (`-1.38`, `+2.6`); closed currency is unsigned
-    // (`$5`, never `$-5$`). Leading `+`/`-` followed by a digit.
-    let mut leading = trimmed.chars();
-    if matches!(leading.next(), Some('+' | '-'))
-        && leading.next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-
-    // A short all-letters token is a variable name (`G`, `w`, `D`).
-    if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-        return false;
-    }
-
-    // A clean numeric literal with no internal whitespace is an intentional
-    // `$number$` (e.g. a χ² value `$8.5$`), not currency. Currency only reaches
-    // InlineMath by spanning two `$` across prose, so its mis-parsed content
-    // carries spaces or dashes (`"8.5 to "`, `"3,000–"`) — which fail this test
-    // and fall through to the currency branch below.
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
-        && trimmed.chars().any(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-
-    // For ^ and _, only trust them as math if the content is short and
-    // doesn't look like English prose. Long text with underscores from
-    // identifiers (total_usd, miss_cost) is a false positive.
-    let has_sub_super = trimmed.contains('^') || trimmed.contains('_');
-    if has_sub_super {
-        // Count whitespace-separated words — real inline math rarely has >5 words
-        let word_count = trimmed.split_whitespace().count();
-        if word_count > 5 {
-            return true; // Too many words — this is prose, not math
-        }
-        // Short content with ^ or _ is likely real math (e.g., x_i, a^2)
-        return false;
-    }
-
-    // No math syntax found — this is almost certainly a currency/misparse
-    true
 }
 
 /// Find source-visible references that the host registered as local links.
@@ -5030,6 +5878,16 @@ fn registered_exact_auto_link(
     .then(|| text.to_owned())
 }
 
+/// The empty row a layout from the document's top starts with
+/// (`CommonMarkOptions::top_padding`).
+fn top_padding(ui: &mut Ui, options: &CommonMarkOptions) {
+    if options.top_padding > 0.0 {
+        ui.set_row_height(options.top_padding);
+        ui.end_row();
+        ui.set_row_height(body_row_height(ui, options));
+    }
+}
+
 /// The height a row of the reading column starts at: the body font's own
 /// height, but never more than the body line height the text is laid out
 /// with (issue #369). egui's `Label` gives a label's first row at least the
@@ -5086,6 +5944,7 @@ impl CommonMarkViewerInternal {
         cache.set_alert_quote_starts(indexes.alerts);
         cache.set_details(indexes.details);
         cache.set_footnotes(indexes.footnotes);
+        cache.set_glue(indexes.glue);
         let events = std::sync::Arc::new(stream);
         cache.set_cached_events_shared(content_hash, std::sync::Arc::clone(&events));
         events
@@ -5156,6 +6015,11 @@ impl CommonMarkViewerInternal {
             // event, from `events`. The outer loop therefore never sees
             // TagEnd::Table and must record that block boundary from its
             // Start event after processing finishes.
+            let is_inner_quote = self.open_quote.is_some()
+                && matches!(
+                    &e,
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+                );
             let is_atomic_table = matches!(
                 &e,
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
@@ -5257,7 +6121,8 @@ impl CommonMarkViewerInternal {
             // is open. A pass that starts here reopens it
             // (`quote_boundaries`, devlog 136). A table in the quote is
             // atomic here too: `table()` took its end (devlog 229).
-            let quote_boundary = (is_block_end || is_atomic_table)
+            // A quote in it is laid out whole, its end taken (devlog 265).
+            let quote_boundary = (is_block_end || is_atomic_table || is_inner_quote)
                 && self
                     .open_quote
                     .as_ref()
@@ -5304,7 +6169,11 @@ impl CommonMarkViewerInternal {
                         } else {
                             ui.next_widget_position()
                         };
-                    let split_index = if is_atomic_table || item_row_boundary || is_details_unit {
+                    let split_index = if is_atomic_table
+                        || is_inner_quote
+                        || item_row_boundary
+                        || is_details_unit
+                    {
                         events
                             .peek()
                             .map(|(next_index, _)| *next_index)
@@ -5494,8 +6363,14 @@ impl CommonMarkViewerInternal {
         let column_margin = ((ui.available_width() - max_width) / 2.0)
             .min(ui.available_width() - self.scrollbar_gutter - max_width)
             .max(0.0);
+        // On whole pixels: each label is rounded to them by itself, so on
+        // parts of one the letters shift against each other while the pane is
+        // resized (md-viewer devlog 277).
+        let pixels = ui.pixels_per_point();
+        let column_left = ((ui.cursor().left() + column_margin) * pixels).floor() / pixels;
+        let column_left = column_left.max(ui.cursor().left());
         let column_rect = egui::Rect::from_min_size(
-            egui::pos2(ui.cursor().left() + column_margin, ui.cursor().top()),
+            egui::pos2(column_left, ui.cursor().top()),
             egui::vec2(max_width, 0.0),
         );
         self.column_right = column_rect.right();
@@ -5507,6 +6382,7 @@ impl CommonMarkViewerInternal {
                 let content_origin_y = ui.next_widget_position().y;
                 let content_origin_x = ui.max_rect().left();
                 self.render_origin_y = content_origin_y;
+                top_padding(ui, options);
 
                 // Iterate the cached events by reference and clone them one at a
                 // time; the whole stream used to be copied here with `to_vec`.
@@ -6126,6 +7002,11 @@ impl CommonMarkViewerInternal {
                     layout.block_rows.insert(start, rows);
                 }
             }
+            for (start, place) in above.wide_blocks {
+                if start < start_src {
+                    layout.wide_blocks.insert(start, place);
+                }
+            }
             for (index, resume) in above.item_resumes {
                 if index < start_index {
                     layout.item_resumes.insert(index, resume);
@@ -6221,7 +7102,7 @@ impl CommonMarkViewerInternal {
         scroll_source: Option<egui::scroll_area::ScrollSource>,
     ) -> egui::scroll_area::ScrollAreaOutput<()> {
         self.source_id = Some(source_id);
-        self.scrollbar_gutter = floating_scrollbar_reach(&ui.spacing().scroll);
+        self.scrollbar_gutter = floating_scrollbar_reach(&ui.spacing().scroll) + options.side_room;
         let available_size = ui.available_size();
         let scroll_id = source_id.with("_scroll_area");
         let layout_sig = compute_layout_signature(ui, options);
@@ -6366,6 +7247,11 @@ impl CommonMarkViewerInternal {
                 sc.forget_layout();
                 kept_prefix = None;
             }
+            // The block being edited in place, or its height, changed.
+            if let Some(kept) = sc.take_block_gap(options.block_gap) {
+                layout_invalidated = true;
+                kept_prefix = kept;
+            }
             // The kept part's extent, extrapolated over the new text as while
             // a document is measured progressively.
             if let (Some(frontier), Some(page_size)) = (kept_prefix, sc.page_size.as_mut()) {
@@ -6442,7 +7328,9 @@ impl CommonMarkViewerInternal {
         // the column width, which flips the layout signature and re-measures
         // the document — two nearby extents alternating is visible as flicker
         // at the bottom.
-        let bar_visibility = if ui.spacing().scroll.allocated_width() <= 0.0 {
+        let bar_visibility = if !options.scroll_bar {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else if ui.spacing().scroll.allocated_width() <= 0.0 {
             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
         } else {
             egui::scroll_area::ScrollBarVisibility::AlwaysVisible
@@ -6685,7 +7573,12 @@ impl CommonMarkViewerInternal {
         let requested_offset = pending_scroll_offset;
         let mut anchor_target = None;
 
+        let fade = ui.spacing().scroll.fade;
+        if options.fade_x.is_some() {
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+        }
         let out = make_scroll_area(pending_scroll_offset).show_viewport(ui, |ui, viewport| {
+            ui.spacing_mut().scroll.fade = fade;
             // The cursor inside show_viewport is viewport-relative; adding
             // this offset recovers content-relative heading/search positions.
             cache.set_scroll_offset(viewport.min.y);
@@ -6712,6 +7605,7 @@ impl CommonMarkViewerInternal {
                 .unwrap_or_else(|| options.max_width(ui));
             let content_left =
                 ui.max_rect().left() + recorded_geometry.map_or(0.0, |g| g.left_offset);
+            let content_left = content_left + options.column_shift;
             self.pane_x = Some((
                 ui.max_rect().left(),
                 ui.max_rect().right() - self.scrollbar_gutter,
@@ -6965,6 +7859,20 @@ impl CommonMarkViewerInternal {
             // A slice of the place records its rows there, and no heading or
             // match positions: those stay the measured layout's.
             self.place_pass = in_place;
+            let background = options.text_clicks.then(|| {
+                ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
+                // Below the document's own widgets, which come after it. Not
+                // focusable: Tab must not stop at it.
+                ui.interact(
+                    ui.clip_rect(),
+                    source_id.with("text_clicks"),
+                    egui::Sense::CLICK,
+                )
+            });
+            cache.set_block_gap_rect(None);
+            if options.text_places {
+                text_places::begin(ui);
+            }
             let slice_re = ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(slice_rect)
@@ -6997,6 +7905,9 @@ impl CommonMarkViewerInternal {
                     } else {
                         body_row_height(ui, options)
                     });
+                    if events_range.1.start == 0 {
+                        top_padding(ui, options);
+                    }
                     // After the spacing: the quote's frame takes its style.
                     if resumes_quote {
                         self.resume_quote(ui);
@@ -7045,7 +7956,60 @@ impl CommonMarkViewerInternal {
                 },
             );
             self.place_pass = false;
+            if options.text_places {
+                // The blocks laid out here, found by their y.
+                let sc = scroll_cache(cache, &source_id);
+                let top = viewport.min.y.min(slice_top - content_top);
+                let blocks = sc.view_layout().measured_blocks(top..viewport.max.y + 1.0);
+                let range = blocks.first().map_or(0, |block| block.source.start)
+                    ..blocks.last().map_or(text.len(), |block| block.source.end);
+                // Makes the list `events_of` looks in.
+                sc.top_level_block(range.start, BlockPick::At);
+                let (rows, pressed) = text_places::end(ui, text, sc.events_of(&range));
+                let pressed = pressed
+                    || background
+                        .as_ref()
+                        .is_some_and(egui::Response::is_pointer_button_down_on);
+                cache.set_text_rows(rows, pressed);
+            } else {
+                cache.set_text_rows(Vec::new(), false);
+            }
+            if let Some(background) = background {
+                let row_at = |cache: &mut CommonMarkCache, y: f32| {
+                    let y = y - content_top;
+                    scroll_cache(cache, &source_id)
+                        .view_layout()
+                        .measured_units(viewport.min.y.min(y)..y + 1.0)
+                        .pop()
+                        .map(|unit| unit.source)
+                };
+                let click = ui.data_mut(|d| d.remove_temp::<TextClick>(text_click_id()));
+                let at = if let Some(click) = click {
+                    let row = row_at(cache, click.y);
+                    let block = row.as_ref().and_then(|row| {
+                        scroll_cache(cache, &source_id).top_level_block(row.start, BlockPick::At)
+                    });
+                    text_click_source(text, &click, row, block)
+                } else if let Some(pos) = background
+                    .interact_pointer_pos()
+                    .filter(|_| background.clicked())
+                {
+                    row_at(cache, pos.y).map(|row| {
+                        if pos.x < content_left {
+                            row.start
+                        } else {
+                            row_end(text, &row)
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(at) = at {
+                    cache.click_text(at);
+                }
+            }
 
+            let wide = cache.take_wide_blocks();
             // What the last reload changed (devlog 157): bars left of the
             // column beside the blocks on screen that a change touches.
             if !cache.change_marks().is_empty() {
@@ -7067,6 +8031,8 @@ impl CommonMarkViewerInternal {
                     &blocks,
                     at_end,
                     content_left,
+                    &wide,
+                    options.block_gap,
                     ui.max_rect().top(),
                 );
             }
@@ -7143,6 +8109,10 @@ impl CommonMarkViewerInternal {
                 .anchor
                 .filter(|state| state.active())
             {
+                if matches!(state.anchor, ScrollAnchor::End) {
+                    let padding = trailing_padding(ui);
+                    leave_room_at_end(layout_cache(cache, &source_id, in_place), padding);
+                }
                 anchor_target = anchor_target_in(
                     layout_cache(cache, &source_id, in_place),
                     state.anchor,
@@ -7187,8 +8157,8 @@ impl CommonMarkViewerInternal {
             // can paint the tail deeper than measured; the reported extent must
             // follow the painted reality or the last lines are unreachable. The
             // floor only learns from NON-OVERSHOOT bottom slices, and the
-            // overshoot test is against the bootstrap's `page_size` alone —
-            // never against the mutable floor: the floor grows to bless
+            // overshoot test is against the bootstrap's `page_size` and the
+            // padding alone — never against the mutable floor: the floor grows to bless
             // whatever offset an over-eager scroll reached, and the guard would
             // then accept the next over-scroll too (a ratchet). With the
             // page_size anchor, an over-scroll can raise the extent at most
@@ -7207,8 +8177,10 @@ impl CommonMarkViewerInternal {
                 let sc = layout_cache(cache, &source_id, in_place);
                 page_size_y.max(sc.observed_extent_bottom)
             };
-            if slice_reached_end && !entering && viewport.max.y <= page_size_y + OVERSHOOT_EPSILON {
-                let padding = TRAILING_PADDING_BODY_LINES * ui.text_style_height(&TextStyle::Body);
+            // A view that follows the end shows the padding too.
+            let padding = trailing_padding(ui);
+            let deepest = page_size_y + padding + OVERSHOOT_EPSILON;
+            if slice_reached_end && !entering && viewport.max.y <= deepest {
                 let content_bottom = slice_re.response.rect.bottom() - child_origin;
                 let floor = content_bottom + padding;
                 if floor > reported_extent {
@@ -7241,6 +8213,10 @@ impl CommonMarkViewerInternal {
                 ui.set_height((target_abs - cursor_top).max(0.0));
             }
         });
+        if let Some(x) = options.fade_x {
+            ui.spacing_mut().scroll.fade = fade;
+            egui_commonmark_backend_extended::misc::paint_page_fades(ui, &out, &fade, x);
+        }
         // The absolutely positioned slice preserves the bootstrap content extent.
 
         // Scroll-overshoot clamp. The bound must be the extent the frame actually
@@ -7276,13 +8252,17 @@ impl CommonMarkViewerInternal {
         let end = out.state.unclamped_offset().y;
         let begin = requested_offset.or(stored_offset).unwrap_or(0.0);
         let sc = scroll_cache(cache, &source_id);
+        // Only a move takes the view into a place laid out in this pass, also
+        // one to the offset it has already: this pass has nothing to show
+        // there (md-viewer devlog 277).
+        let to_enter = sc.place.as_ref().is_some_and(|place| !place.entered);
         if let Some(state) = sc.anchor.as_mut().filter(|state| state.active()) {
             if (end - begin.clamp(0.0, real_max_scroll)).abs() > 0.5 {
                 state.status = ScrollAnchorStatus::Released;
             } else if let Some(target) = anchor_target {
                 state.status = ScrollAnchorStatus::Placed;
                 let target = target.clamp(0.0, real_max_scroll);
-                if (target - end).abs() > 0.5 {
+                if (target - end).abs() > 0.5 || to_enter {
                     state.pending_move = Some(target);
                     state.moves_in_a_row += 1;
                     if state.moves_in_a_row <= MAX_ANCHOR_DISCARDS {
@@ -7320,6 +8300,14 @@ impl CommonMarkViewerInternal {
         if self.open_quote.is_some() {
             self.quote_event(ui, events, event, src_span, cache, options, max_width);
             return;
+        }
+        if let Some(gap) = options
+            .block_gap
+            .filter(|gap| gap.source == src_span.start && self.nested_flows == 0)
+        {
+            if self.leave_gap(ui, events, &event, &src_span, gap, cache, options) {
+                return;
+            }
         }
         if options.details
             && matches!(
@@ -7388,6 +8376,101 @@ impl CommonMarkViewerInternal {
         self.item_list_wrapping(events, max_width, cache, options, ui);
         self.table(events, cache, options, ui, max_width, table_source_start);
         self.blockquote(events, max_width, cache, options, ui, quote_source_start);
+    }
+
+    /// Leave room for an editor instead of drawing the top-level block that
+    /// `event` starts (md-viewer devlog 241), with the spacing the block has.
+    /// Its events are consumed, a folded section's too. Returns whether it
+    /// was one.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_gap<'e>(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        event: &pulldown_cmark::Event,
+        src_span: &Range<usize>,
+        gap: BlockGap,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) -> bool {
+        let Some(source_id) = self.source_id else {
+            return false;
+        };
+        let sc = scroll_cache(cache, &source_id);
+        let starts = sc.top_level_starts();
+        let Ok(block) = starts.binary_search_by_key(&src_span.start, |(_, start)| *start) else {
+            return false;
+        };
+        let next = starts
+            .get(block + 1)
+            .map_or(sc.events.len(), |(index, _)| *index);
+        let mut rest = next.saturating_sub(starts[block].0 + 1);
+        let mut end = src_span.end;
+        let heading = matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. })
+        );
+        if heading && options.heading_folding {
+            let details = cache.details();
+            if let Some(index) = details.heading_region(src_span.start) {
+                let region = &details.regions[index];
+                if !self.details_open(ui, options, region) {
+                    rest += region.body_events;
+                    end = end.max(region.body.end);
+                }
+            }
+        }
+        if rest > 0 {
+            events.nth(rest - 1);
+        }
+        if events.peek().is_none() {
+            self.line.should_end_newline_forced = false;
+        }
+        if heading {
+            ui.end_row();
+            if !self.place_pass {
+                let key =
+                    egui_commonmark_backend_extended::misc::header_position_key(src_span.start);
+                let y =
+                    content_relative_y(ui.cursor().top(), self.render_origin_y, self.slice_start_y);
+                cache.record_header_content_y(&key, y);
+            }
+            heading_start_spacing(ui, &options.typography);
+        } else {
+            self.line.try_insert_start(ui);
+        }
+        let left = ui.cursor().left();
+        let width = (self.column_right - left).max(0.0);
+        let size = egui::vec2(width, gap.height);
+        let rect = if heading {
+            // In a child of its own, as `end_tag` draws a heading: egui
+            // centres such a child's row on the cursor's, which moves it up.
+            let mut place = ui.available_rect_before_wrap();
+            place.min.y += heading_lead(src_span.start);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+                let at = ui.cursor().min;
+                ui.allocate_rect(egui::Rect::from_min_size(at, size), egui::Sense::hover())
+                    .rect
+            })
+            .inner
+        } else {
+            ui.allocate_exact_size(size, egui::Sense::hover()).0
+        };
+        if ui.is_visible() {
+            cache.set_block_gap_rect(Some(rect));
+        }
+        if heading {
+            heading_end_spacing(ui, &options.typography);
+        }
+        self.line.try_insert_end(ui);
+        if matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Paragraph)
+        ) {
+            paragraph_end_spacing(ui, &options.typography);
+        }
+        self.details_unit_end = Some(end);
+        true
     }
 
     fn def_list_def_wrapping<'e>(
@@ -7567,37 +8650,64 @@ impl CommonMarkViewerInternal {
             {
                 self.line.try_insert_start(ui);
                 self.line.should_not_start_newline_forced = false;
-                self.open_quote_frame(ui, BLOCKQUOTE_BAR_INSET);
+                self.open_quote_frame(ui, true);
                 return;
             }
-            let mut collected_events = delayed_events(events, |tag| {
-                matches!(tag, pulldown_cmark::TagEnd::BlockQuote(_))
-            });
-            self.line.try_insert_start(ui);
-
-            // Currently the blockquotes are made in such a way that they need a newline at the end
-            // and the start so when this is the first element in the markdown the newline must be
-            // manually enabled
-            self.line.should_not_start_newline_forced = false;
-            if let Some(alert) = parse_alerts(&options.alerts, &mut collected_events) {
-                egui_commonmark_backend_extended::alert_ui(alert, ui, |ui| {
-                    self.quote_events(ui, collected_events, cache, options, max_width, false);
-                })
-            } else {
-                blockquote(ui, ui.visuals().weak_text_color(), |ui| {
-                    self.text_style.quote = true;
-                    self.quote_events(ui, collected_events, cache, options, max_width, true);
-                    self.text_style.quote = false;
-                });
-            }
-
-            if events.peek().is_none() {
-                self.line.should_end_newline_forced = false;
-            }
-
-            self.line.try_insert_end(ui);
-            self.is_blockquote = false;
+            self.whole_quote(events, max_width, cache, options, ui);
         }
+    }
+
+    /// Lay out the quote whose start was just taken up to its own end, quotes
+    /// inside it included.
+    fn whole_quote<'e>(
+        &mut self,
+        events: &mut Peekable<impl Iterator<Item = EventIteratorItem<'e>>>,
+        max_width: f32,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+        ui: &mut Ui,
+    ) {
+        let outer_text = self.text_style.quote;
+        let mut depth = 1usize;
+        let mut collected_events = Vec::new();
+        while depth > 0 {
+            let Some((_, event)) = events.next() else {
+                break;
+            };
+            match &event.0 {
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_)) => depth += 1,
+                pulldown_cmark::Event::End(pulldown_cmark::TagEnd::BlockQuote(_)) => depth -= 1,
+                _ => {}
+            }
+            collected_events.push(event);
+        }
+        self.line.try_insert_start(ui);
+
+        // Currently the blockquotes are made in such a way that they need a newline at the end
+        // and the start so when this is the first element in the markdown the newline must be
+        // manually enabled
+        self.line.should_not_start_newline_forced = false;
+        if let Some(alert) = parse_alerts(&options.alerts, &mut collected_events) {
+            egui_commonmark_backend_extended::alert_ui(alert, ui, |ui| {
+                self.quote_events(ui, collected_events, cache, options, max_width, false);
+            })
+        } else {
+            blockquote(ui, ui.visuals().weak_text_color(), |ui| {
+                self.text_style.quote = true;
+                self.quote_events(ui, collected_events, cache, options, max_width, true);
+                self.text_style.quote = outer_text;
+            });
+        }
+
+        if events.peek().is_none() {
+            self.line.should_end_newline_forced = false;
+        }
+
+        // As the last block of an outer quote it is at that one's edge.
+        at_quote_edge(quote_edge(false, events.peek()), || {
+            self.line.try_insert_end(ui);
+        });
+        self.is_blockquote = false;
     }
 
     fn table<'e>(
@@ -7701,14 +8811,22 @@ impl CommonMarkViewerInternal {
                         .map(|column| {
                             let header_floor = header
                                 .get(column)
-                                .map(|cell| unbreakable_text_width(ui, &markdown_cell_text(cell)))
+                                .map(|cell| {
+                                    unbreakable_text_width(ui, &markdown_cell_text(cell))
+                                        * strong_factor(cell, options)
+                                })
                                 .unwrap_or(40.0);
                             // Short inline code anywhere in the column is a floor too,
                             // or a narrow column cuts identifiers mid-word.
                             max_by_bounds(
                                 column_cells(column).flat_map(|cell| short_inline_code(cell)),
                                 header_floor,
-                                |code| width_bounds.code.bound(ui, code).map(|width| width + 16.0),
+                                |code| {
+                                    width_bounds
+                                        .code
+                                        .bound(ui, code)
+                                        .map(|width| width + TABLE_WIDTH_MARGIN)
+                                },
                                 |code| {
                                     count_table_text_shaped();
                                     inline_code_width(ui, code)
@@ -7727,20 +8845,29 @@ impl CommonMarkViewerInternal {
                                 return column_cells(column)
                                     .map(|cell| {
                                         let text = markdown_cell_text(cell);
-                                        width_bounds.body.bound(ui, &text).map_or_else(
+                                        let width = width_bounds.body.bound(ui, &text).map_or_else(
                                             || natural_text_width(ui, &text),
-                                            |width| width + 16.0,
-                                        )
+                                            |width| width + TABLE_WIDTH_MARGIN,
+                                        );
+                                        width * strong_factor(cell, options) + code_gaps(cell)
                                     })
                                     .fold(40.0, f32::max);
                             }
                             max_by_bounds(
-                                column_cells(column).map(|cell| markdown_cell_text(cell)),
+                                column_cells(column).map(|cell| {
+                                    let factor = strong_factor(cell, options);
+                                    (markdown_cell_text(cell), factor, code_gaps(cell))
+                                }),
                                 40.0,
-                                |text| width_bounds.body.bound(ui, text).map(|width| width + 16.0),
-                                |text| {
+                                |(text, factor, gaps)| {
+                                    width_bounds
+                                        .body
+                                        .bound(ui, text)
+                                        .map(|width| (width + TABLE_WIDTH_MARGIN) * factor + gaps)
+                                },
+                                |(text, factor, gaps)| {
                                     count_table_text_shaped();
-                                    natural_text_width(ui, text)
+                                    natural_text_width(ui, text) * factor + gaps
                                 },
                             )
                         })
@@ -7758,8 +8885,91 @@ impl CommonMarkViewerInternal {
                     .get_or_insert_with(|| markdown_table_digest(table_rows)),
                 None => markdown_table_digest(table_rows),
             };
-            let (table_frame, baseline_widths, visible_column_budget) =
-                framed_table_widths(ui, &desired_widths, &minimum_widths, table_bound);
+            // One that needs more than the text's width takes all the room
+            // past it, so it ends where wide pictures and diagrams do
+            // (md-viewer devlogs 261, 262).
+            let column = table_bound;
+            let table_bound = match self.wide_here(ui, options, max_width) {
+                wide if wide > 0.0 => {
+                    let spare = framed_table_widths(
+                        ui,
+                        &desired_widths,
+                        &minimum_widths,
+                        column,
+                        options.table_lines_only,
+                    )
+                    .2;
+                    let needed = column - spare + desired_widths.iter().sum::<f32>();
+                    if needed > column + 0.5 {
+                        column + wide
+                    } else {
+                        column
+                    }
+                }
+                _ => column,
+            };
+            let past = {
+                let [left, right] = options.wide;
+                (table_bound - column) * left / (left + right).max(1.0)
+            };
+            // Words stay whole, and the table scrolls where that needs more
+            // than the room there is.
+            let word_floors = measurements
+                .as_ref()
+                .and_then(|measured| measured.word_floors.clone())
+                .unwrap_or_else(|| {
+                    let floors: Vec<f32> = (0..num_cols)
+                        .map(|column| {
+                            let mut floor = 40.0_f32;
+                            let header = header.get(column);
+                            let cells = header.into_iter().map(|cell| (cell, usize::MAX));
+                            let body = rows.iter().filter_map(|row| row.get(column));
+                            for (cell, longest) in
+                                cells.chain(body.map(|cell| (cell, WHOLE_WORD_CHARS)))
+                            {
+                                let text = markdown_cell_text(cell);
+                                let factor = strong_factor(cell, options);
+                                let words =
+                                    word_floor(ui, &mut width_bounds, &text, longest, factor);
+                                // Code, or words only shaping can measure.
+                                floor = match words {
+                                    Some(words) if short_inline_code(cell).next().is_none() => {
+                                        floor.max(words)
+                                    }
+                                    _ => {
+                                        floor.max(words.unwrap_or(0.0)).max(minimum_widths[column])
+                                    }
+                                };
+                            }
+                            floor
+                        })
+                        .collect();
+                    if let Some(measured) = measurements.as_mut() {
+                        measured.word_floors = Some(floors.clone());
+                    }
+                    floors
+                });
+            let column_budget = framed_table_widths(
+                ui,
+                &desired_widths,
+                &minimum_widths,
+                table_bound,
+                options.table_lines_only,
+            )
+            .2;
+            let minimum_widths = with_whole_words(
+                &minimum_widths,
+                &word_floors,
+                &desired_widths,
+                column_budget,
+            );
+            let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
+                ui,
+                &desired_widths,
+                &minimum_widths,
+                table_bound,
+                options.table_lines_only,
+            );
             let layout_key = table_layout_key(
                 ui,
                 &desired_widths,
@@ -7807,13 +9017,29 @@ impl CommonMarkViewerInternal {
             // the full pane while prose keeps the reading width. Anchor at
             // the current cursor, not max_rect, or the table would repaint on
             // top of everything above it.
-            let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
+            // Widths fitted for another font are as wrong as for another pane:
+            // capped at the new one's needs, they came out short of the bound
+            // (devlog 262).
+            let look = {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut look = DefaultHasher::new();
+                egui::TextStyle::Body.resolve(ui.style()).hash(&mut look);
+                options.table_lines_only.hash(&mut look);
+                look.finish()
+            };
+            let look_id = id.with("_last_table_look");
+            let last_look = ui.data(|data| data.get_temp::<u64>(look_id));
+            let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0)
+                || last_look.is_some_and(|last| last != look);
             store_table_bound(ui, id, table_bound);
+            if ui.is_visible() {
+                ui.data_mut(|data| data.insert_temp(look_id, look));
+            }
 
             // Column widths persist across stable panes, but reflow and scale
             // when the display or pane width changes (window resize, full width toggle,
             // or sidebar adjustments).
-            let last_widths = ui.data(|data| data.get_temp::<Vec<f32>>(id.with("_column_widths")));
+            let last_widths = last_column_widths(ui, id, num_cols);
             let initial_widths = if bound_changed {
                 baseline_widths.clone()
             } else {
@@ -7844,6 +9070,7 @@ impl CommonMarkViewerInternal {
                     .collect::<Vec<f32>>()
             });
             let mut table_scope_rect = ui.cursor();
+            table_scope_rect.min.x -= past;
             // Carve out a viewport wider than the prose column (#64), but
             // never wider than what is visible. The bound must be
             // `max_rect`, not `clip_rect`: the inherited clip is window-wide
@@ -7854,7 +9081,7 @@ impl CommonMarkViewerInternal {
             // ScrollArea still pans the columns within whatever width
             // remains.
             table_scope_rect.max.x = (table_scope_rect.min.x + table_bound)
-                .min(ui.max_rect().right())
+                .min(ui.max_rect().right() + (table_bound - column - past))
                 .max(table_scope_rect.min.x);
             // Reserve the table's own height rather than "everything below the
             // cursor".
@@ -7890,11 +9117,12 @@ impl CommonMarkViewerInternal {
                                     )
                                 })
                                 .fold(cell_h, f32::max)
+                                + TABLE_ROW_INSET
                         })
                         .collect()
                 },
             );
-            let group_frame = egui::Frame::group(ui.style());
+            let group_frame = table_frame_style(ui, options.table_lines_only);
             let reserved_height = reserved_row_heights.iter().sum::<f32>()
                 + ui.spacing().item_spacing.y * reserved_row_heights.len().saturating_sub(1) as f32
                 + f32::from(group_frame.inner_margin.top)
@@ -7911,6 +9139,7 @@ impl CommonMarkViewerInternal {
             let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_scope_rect));
             {
                 let ui = &mut table_ui;
+                show_table_scroll_bar(ui);
                 egui::ScrollArea::horizontal()
                         .id_salt(id.with("_scroll"))
                         .max_width(table_bound)
@@ -7918,10 +9147,15 @@ impl CommonMarkViewerInternal {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 table_frame.show(ui, |ui| {
+ let lines_only = options.table_lines_only;
+ let line = table_line_style(ui, lines_only);
+                                    let under = ui.painter().add(egui::Shape::Noop);
+ let body_min = ui.cursor().min;
+                                    let mut row_heights = Vec::new();
                                     let reset_column_widths = height_layout_changed || bound_changed;
                                     let mut builder = egui_extras::TableBuilder::new(ui)
                                         .id_salt(id.with("_wrapped"))
-                                        .striped(true)
+                                        .striped(false)
                                         .resizable(true)
                                         .vscroll(false)
                                         // Shrink horizontally to the columns' content so a
@@ -7984,12 +9218,14 @@ impl CommonMarkViewerInternal {
                                                                     )
                                                                 })
                                                                 .fold(cell_h, f32::max)
+ + TABLE_ROW_INSET
                                                         })
                                                         .collect()
                                                 },
                                             )
                                         };
                                         store_table_column_widths(body.ui_mut(), id, &widths);
+                                        row_heights = heights.to_vec();
                                         // Where each row lies, for a scroll
                                         // anchor in the table (devlog 157):
                                         // once per layout, like split points.
@@ -8019,7 +9255,7 @@ impl CommonMarkViewerInternal {
                                         }
                                         // A find-bar match in a row egui_extras
                                         // skips still needs a position: record
-                                        // its row's top. A row that is laid out
+                                        // its text's top. A row that is laid out
                                         // overwrites it with its text's own.
                                         if let Some(row) = cache
                                             .active_search_range()
@@ -8031,7 +9267,7 @@ impl CommonMarkViewerInternal {
                                                 &heights,
                                                 body_ui.spacing().item_spacing.y,
                                                 row,
-                                            );
+                                            ) + TABLE_ROW_INSET * 0.5;
                                             if !self.place_pass {
                                                 record_active_search_content_y(
                                                     cache,
@@ -8046,16 +9282,17 @@ impl CommonMarkViewerInternal {
                                                 last_row_laid_out.set(true);
                                             }
                                             let row = &table_rows[row_ui.index()];
-                                            // egui_extras stripes every other row,
-                                            // starting with the first (`striped(true)`).
-                                            let striped_row = row_ui.index() % 2 == 0;
-                                                for col in row {
+                                            // Only the header row is filled
+                                            // (`paint_table_grid`).
+                                            let striped_row = row_ui.index() == 0 && !lines_only;
+                                                                                                for (column, col) in row.iter().enumerate() {
+
                                                     row_ui.col(|ui| {
                                                         ui.style_mut().wrap_mode =
                                                             Some(egui::TextWrapMode::Wrap);
                                                         ui.set_width(ui.max_rect().width());
                                                         egui::Frame::NONE
-                                                            .inner_margin(egui::Margin::symmetric(4, 0))
+                                                            .inner_margin(egui::Margin::symmetric(TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y))
                                                             .show(ui, |ui| {
                                                                 let col_w = ui.available_width();
                                                                 ui.set_width(col_w);
@@ -8086,7 +9323,27 @@ impl CommonMarkViewerInternal {
                                                                         ..RtlBlock::default()
                                                                     });
                                                                 }
+                                                                                                                                self.cell_code = None;
+let place = if rtl {
+    CellPlace::After(0.0)
+} else {
+    let alignment = self.table_alignments.get(column);
+    cell_place(ui, col, alignment, col_w, options)
+};
+let indent = match place {
+    CellPlace::After(room) => room,
+    CellPlace::Rows(align) => {
+        self.rtl_paragraph = Some(RtlBlock {
+            align: Some(align),
+            ..RtlBlock::default()
+        });
+        0.0
+    }
+};
                                                                 ui.horizontal_wrapped(|ui| {
+                                                                    if indent > 0.0 {
+                                                                        ui.add_space(indent);
+                                                                    }
                                                                     for (e, src_span) in col {
                                                                         let tmp_start =
                                                                             std::mem::replace(
@@ -8134,6 +9391,8 @@ impl CommonMarkViewerInternal {
                                                 }
                                         });
                                     });
+                                    let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
+                                    paint_table_grid(ui, under, body, &row_heights, 1, line, lines_only);
                                 });
                             });
                         });
@@ -8147,7 +9406,16 @@ impl CommonMarkViewerInternal {
             if !last_row_laid_out.get() && !table_rows.is_empty() {
                 table_rect.max.y -= ui.spacing().item_spacing.y;
             }
+            if table_bound > column {
+                cache.note_wide_block(ui, table_rect);
+                let x = ui.cursor().left();
+                table_rect.min.x = x;
+                table_rect.max.x = x + column;
+            }
             ui.advance_cursor_after_rect(table_rect);
+            if let Some((key, _)) = row_record.borrow().as_ref() {
+                self.record_wide_block(cache, *key);
+            }
             if let (Some(source_id), Some((key, mut rows))) =
                 (self.source_id, row_record.into_inner())
             {
@@ -8182,6 +9450,16 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if std::mem::take(&mut self.after_display_math) {
+            match event {
+                pulldown_cmark::Event::SoftBreak => {
+                    self.after_display_math = true;
+                    return;
+                }
+                pulldown_cmark::Event::End(_) => {}
+                _ => ui.end_row(),
+            }
+        }
         match event {
             pulldown_cmark::Event::Start(tag) => {
                 let rtl = matches!(
@@ -8222,7 +9500,15 @@ impl CommonMarkViewerInternal {
                 self.footnote_back = back_label.as_ref().map(|_| false);
                 // A Markdown link would replace one an inline `<a>` left open.
                 if matches!(tag, pulldown_cmark::Tag::Link { .. }) {
-                    self.close_html_link(ui, cache);
+                    self.close_html_link(ui, cache, options);
+                }
+                if matches!(tag, pulldown_cmark::Tag::FootnoteDefinition(_)) {
+                    if cache.footnotes().apart == Some(src_span.start) {
+                        self.line.try_insert_start(ui);
+                        footnote_rule(ui, self.line.can_insert_end());
+                        // Nor does a slice begin with the footnote now.
+                        self.line.should_not_start_newline_forced = false;
+                    }
                 }
                 self.start_tag(ui, tag, src_span.clone(), options);
                 if let (Some(label), Some(true)) = (back_label, self.footnote_back.take()) {
@@ -8244,6 +9530,7 @@ impl CommonMarkViewerInternal {
                             end: src_span.end,
                             rows: Vec::new(),
                             bottom: f32::NEG_INFINITY,
+                            nested: self.list.depth() > usize::from(item),
                         });
                     }
                 }
@@ -8255,17 +9542,24 @@ impl CommonMarkViewerInternal {
                     }
                 }
             }
-            pulldown_cmark::Event::End(tag) => self.end_tag(ui, tag, cache, options, max_width),
+            pulldown_cmark::Event::End(tag) => {
+                self.end_tag(ui, tag, cache, options, max_width);
+                self.record_wide_block(cache, src_span.start);
+            }
             pulldown_cmark::Event::Text(text) => {
                 // Inside a frontmatter block the text is metadata, not prose:
                 // collect it and paint the whole block at TagEnd instead.
                 if let Some(buffer) = self.frontmatter.as_mut() {
                     buffer.push_str(&text);
                 } else {
+                    self.glue.clear();
+                    self.glue.push_str(cache.glue_after(src_span.start));
                     self.event_text_with_highlights(text, &src_span, cache, ui, options);
                 }
             }
             pulldown_cmark::Event::Code(text) => {
+                self.glue.clear();
+                self.glue.push_str(cache.glue_after(src_span.start));
                 // A bare local Markdown filename is often written as inline code.
                 // Preserve the code styling, but give an exact registered path the
                 // same click behavior as its plain-text counterpart.
@@ -8282,7 +9576,8 @@ impl CommonMarkViewerInternal {
                 // code text. Wrapped (>56 char) code skips highlighting in v1.
                 let interior_span = if !wrap && src_span.len() >= text.len() {
                     let delim_total = src_span.len() - text.len();
-                    if delim_total > 0 && delim_total % 2 == 0 {
+                    // None around `<kbd>`'s words.
+                    if delim_total % 2 == 0 {
                         let bt = delim_total / 2;
                         Some((src_span.start + bt)..(src_span.end - bt))
                     } else {
@@ -8313,9 +9608,9 @@ impl CommonMarkViewerInternal {
                     if auto_link.is_some() {
                         if let Some(link) = self.link.take() {
                             if self.rtl_paragraph.is_some() {
-                                self.finish_link(link, ui, cache);
+                                self.finish_link(link, ui, cache, options);
                             } else {
-                                link.end(ui, cache);
+                                self.finish_link(link, ui, cache, options);
                             }
                         }
                     }
@@ -8339,11 +9634,37 @@ impl CommonMarkViewerInternal {
                 let footnotes = cache.footnotes();
                 let definition = footnotes.definitions.get(footnote.as_ref());
                 let response = footnote_reference(ui, &footnote, definition.is_some());
+                if text_places::wanted(ui) {
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let color = ui.visuals().text_color();
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(footnote.to_string(), font, color);
+                    let piece = (0..footnote.len(), Some(src_span.clone()));
+                    text_places::note(ui, &response, response.rect.min, &galley, vec![piece]);
+                }
+                egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
                 if let Some(definition) = definition {
-                    let response = response.on_hover_ui(|ui| {
-                        ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
-                        ui.label(&definition.preview);
-                    });
+                    let beside = cache.footnote_beside(src_span.start);
+                    if beside.is_some() && response.hovered() {
+                        cache.hover_footnote(src_span.start);
+                    }
+                    if beside == Some(true) || beside.is_some() && response.hovered() {
+                        cache.note_lit_footnote(ui, response.rect);
+                        ui.painter().rect_filled(
+                            response.rect.expand2(egui::vec2(1.0, 0.0)),
+                            3.0,
+                            ui.visuals().hyperlink_color.gamma_multiply(0.3),
+                        );
+                    }
+                    let response = if beside.is_some() {
+                        response
+                    } else {
+                        response.on_hover_ui(|ui| {
+                            ui.set_max_width(FOOTNOTE_PREVIEW_WIDTH);
+                            ui.label(&definition.preview);
+                        })
+                    };
                     if response.clicked() {
                         cache.follow_footnote_reference(&footnote, src_span.start);
                     }
@@ -8385,6 +9706,12 @@ impl CommonMarkViewerInternal {
                     });
                 if let Some(block) = rtl_lead {
                     block.task = Some((checkbox, src_span));
+                } else if !options.mutable
+                    && self
+                        .list
+                        .mark_task(checkbox, options.clickable_tasks.then_some(src_span.start))
+                {
+                    // Drawn in the bullet's place with the item's first text.
                 } else if options.mutable {
                     if ui
                         .add(egui::Checkbox::without_text(&mut checkbox))
@@ -8396,15 +9723,22 @@ impl CommonMarkViewerInternal {
                         });
                     }
                 } else {
-                    ui.add(ImmutableCheckbox::without_text(&mut checkbox));
+                    let response = ui.add(ImmutableCheckbox::without_text(&mut checkbox));
+                    let mut rect = response.rect;
+                    rect.set_width(ui.spacing().icon_width);
+                    let rect = egui::Rect::from_center_size(
+                        rect.center(),
+                        egui::Vec2::splat(rect.width()),
+                    );
+                    if options.clickable_tasks
+                        && task_box_clicked(ui, rect, src_span.start, checkbox)
+                    {
+                        cache.click_task(src_span.start);
+                    }
                 }
             }
             pulldown_cmark::Event::InlineMath(tex) => {
-                if is_likely_currency(&tex) {
-                    // Render as plain text with $ prefix instead of math
-                    let text: CowStr = format!("${tex}").into();
-                    self.event_text(text, ui, options);
-                } else if self.text_style.heading.is_some() && self.current_heading_rtl {
+                if self.text_style.heading.is_some() && self.current_heading_rtl {
                     // Placed inside the heading's galley at its end.
                     let in_link = self.link.as_ref().map(|link| link.text.len());
                     self.link_has_math |= in_link.is_some();
@@ -8430,11 +9764,7 @@ impl CommonMarkViewerInternal {
                 } else {
                     #[cfg(feature = "math")]
                     {
-                        if self.is_table {
-                            crate::render_math_in_table(ui, cache, &tex, options);
-                        } else {
-                            crate::render_math(ui, cache, &tex, true, options);
-                        }
+                        crate::render_math(ui, cache, &tex, true, options);
                     }
                     #[cfg(not(feature = "math"))]
                     if let Some(math_fn) = options.math_fn {
@@ -8448,7 +9778,9 @@ impl CommonMarkViewerInternal {
                 // preceding text (`obeys\n$$…$$`). Without the breaks it flows to
                 // the right of that text and, being taller than a line, gets
                 // pushed down by the row's bottom-alignment.
-                newline(ui);
+                if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                    ui.end_row();
+                }
                 #[cfg(feature = "math")]
                 {
                     crate::render_math(ui, cache, &tex, false, options);
@@ -8457,13 +9789,15 @@ impl CommonMarkViewerInternal {
                 if let Some(math_fn) = options.math_fn {
                     math_fn(ui, &tex, false);
                 }
-                newline(ui);
+                // What follows in the paragraph starts a row of its own; the
+                // paragraph's end does already.
+                self.after_display_math = true;
             }
         }
     }
 
     fn event_text(&mut self, text: CowStr, ui: &mut Ui, options: &CommonMarkOptions) {
-        self.emit_text(text, None, None, HighlightKind::None, ui, options);
+        self.emit_text(text, None, None, HighlightKind::None, "", ui, options);
     }
 
     /// How a text label about to be added to `ui`'s current row is aligned
@@ -8481,6 +9815,25 @@ impl CommonMarkViewerInternal {
         }
     }
 
+    /// Where body text on `ui`'s current row stands.
+    fn body_row(&self, ui: &Ui, options: &CommonMarkOptions) -> BodyRow {
+        BodyRow {
+            font: egui::TextStyle::Body.resolve(ui.style()),
+            line_height: Some(body_line_height(ui, options)),
+            valign: self.inline_text_valign(ui),
+        }
+    }
+
+    /// The alignment of a label about to be added: a subscript stands at the
+    /// row's bottom.
+    fn piece_valign(&self, ui: &Ui) -> egui::Align {
+        if self.text_style.script == Some(Script::Sub) {
+            egui::Align::BOTTOM
+        } else {
+            self.inline_text_valign(ui)
+        }
+    }
+
     /// Render text while optionally retaining a different raw spelling for heading identity.
     fn emit_text(
         &mut self,
@@ -8488,6 +9841,7 @@ impl CommonMarkViewerInternal {
         raw_heading_text: Option<&str>,
         source: Option<Range<usize>>,
         hl: HighlightKind,
+        glue: &str,
         ui: &mut Ui,
         options: &CommonMarkOptions,
     ) {
@@ -8542,9 +9896,22 @@ impl CommonMarkViewerInternal {
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
-                self.inline_text_valign(ui),
+                self.piece_valign(ui),
             );
-            ui.add(egui::Label::new(job).wrap());
+            let gap = code_gap(&mut self.cell_code, self.text_style.code);
+            // At a row's end there is nothing to keep apart; a space that does
+            // not fit would start the next row.
+            if gap > 0.0
+                && ui.cursor().left() > ui.max_rect().left() + 0.5
+                && ui.available_size_before_wrap().x > gap
+            {
+                ui.add_space(gap);
+            }
+            // Wraps: the cell's ui sets that wrap mode.
+            // Its row height was measured without glue.
+            let (response, pos, galley) =
+                add_prose_label(ui, job, None, self.body_row(ui, options));
+            note_text_click(ui, &response, pos, &galley, source);
         } else {
             // The item's first text decides where its deferred marker paints:
             // mirror exactly the job `ui.label` is about to build (same format,
@@ -8555,15 +9922,18 @@ impl CommonMarkViewerInternal {
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
-                self.inline_text_valign(ui),
+                self.piece_valign(ui),
             );
             let format = job.sections.first().map(|section| section.format.clone());
+            // A click on its checkbox is passed on at the item's end.
             self.list.flush_pending_markers(ui, format);
             // Pin the wrap width to the reading column explicitly instead of
             // trusting the ambient ui width: prose may never overflow the
             // column, whatever ui state the bootstrap/slice passes hand down.
             job.wrap.max_width = options.max_width(ui).min(ui.available_width());
-            let (_, galley_pos, galley) = add_prose_label(ui, job);
+            let (response, galley_pos, galley) =
+                add_prose_label(ui, job, Some(glue), self.body_row(ui, options));
+            note_text_click(ui, &response, galley_pos, &galley, source.clone());
             if let (Some(rows), Some(source)) = (self.paragraph_rows.as_mut(), source) {
                 rows.add_label(galley_pos, &galley, &source);
             }
@@ -8581,6 +9951,7 @@ impl CommonMarkViewerInternal {
     ) {
         // Emit borrowed slices directly; record captured active Y after cache borrows end.
         let mut active_y = None;
+        let glue = std::mem::take(&mut self.glue);
         visit_highlight_segments(
             &text,
             span,
@@ -8591,9 +9962,11 @@ impl CommonMarkViewerInternal {
                     active_y = Some(ui.cursor().top());
                 }
                 let source = piece_span(&text, segment_text, span);
-                self.emit_text(segment_text.into(), None, source, hl, ui, options);
+                let glue = glue_after_piece(&text, segment_text, &glue);
+                self.emit_text(segment_text.into(), None, source, hl, glue, ui, options);
             },
         );
+        self.glue = glue;
         if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
@@ -8632,14 +10005,21 @@ impl CommonMarkViewerInternal {
         }
     }
 
-    fn finish_link(&mut self, link: crate::Link, ui: &mut Ui, cache: &mut CommonMarkCache) {
+    fn finish_link(
+        &mut self,
+        link: crate::Link,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) {
         if self.text_style.heading.is_some() {
             self.current_heading_links
                 .push((self.current_heading_rich_texts.len(), link));
         } else if let Some(block) = self.rtl_paragraph.as_mut() {
             block.links.push((block.texts.len(), link));
         } else {
-            link.end(ui, cache);
+            let glue = (!self.is_table).then_some(self.glue.as_str());
+            link.end_before(ui, cache, glue, Some(self.body_row(ui, options)));
         }
     }
 
@@ -8670,6 +10050,7 @@ impl CommonMarkViewerInternal {
             let links = dedupe_link_ranges(links);
             if !links.is_empty() {
                 let mut cursor = 0;
+                let glue = std::mem::take(&mut self.glue);
                 for (range, destination) in links {
                     if cursor < range.start {
                         self.event_text_segment_with_highlights(
@@ -8681,6 +10062,12 @@ impl CommonMarkViewerInternal {
                         );
                     }
 
+                    let rest = &text[range.end..];
+                    self.glue = if rest.is_empty() {
+                        glue.clone()
+                    } else {
+                        leading_run(rest).to_owned()
+                    };
                     self.link = Some(crate::Link {
                         destination,
                         text: Vec::new(),
@@ -8693,10 +10080,12 @@ impl CommonMarkViewerInternal {
                         options,
                     );
                     if let Some(link) = self.link.take() {
-                        self.finish_link(link, ui, cache);
+                        self.finish_link(link, ui, cache, options);
                     }
                     cursor = range.end;
+                    self.glue.clear();
                 }
+                self.glue = glue;
                 if cursor < text.len() {
                     self.event_text_segment_with_highlights(
                         (&text[cursor..]).into(),
@@ -8730,7 +10119,13 @@ impl CommonMarkViewerInternal {
 
         // Emit borrowed source slices and static emoji strings directly.
         let mut active_y = None;
+        let glue = std::mem::take(&mut self.glue);
         visit_emoji_text_segments(&text, span, |segment| {
+            let glue = if segment.source_range.end == span.end {
+                glue.as_str()
+            } else {
+                ""
+            };
             if segment.replaced {
                 // Replacement glyphs are indivisible, but overlap uses raw source range.
                 let hl = highlight_for_source_span(
@@ -8746,6 +10141,7 @@ impl CommonMarkViewerInternal {
                     Some(segment.raw),
                     Some(segment.source_range.clone()),
                     hl,
+                    glue,
                     ui,
                     options,
                 );
@@ -8763,10 +10159,12 @@ impl CommonMarkViewerInternal {
                         active_y = Some(ui.cursor().top());
                     }
                     let source = piece_span(segment.rendered, segment_text, &segment.source_range);
-                    self.emit_text(segment_text.into(), None, source, hl, ui, options);
+                    let glue = glue_after_piece(segment.rendered, segment_text, glue);
+                    self.emit_text(segment_text.into(), None, source, hl, glue, ui, options);
                 },
             );
         });
+        self.glue = glue;
         if let (Some(y), false) = (active_y, self.place_pass) {
             record_active_search_content_y(cache, y, self.render_origin_y, self.slice_start_y);
         }
@@ -8821,6 +10219,7 @@ impl CommonMarkViewerInternal {
                 self.line.try_insert_start(ui);
             }
             pulldown_cmark::Tag::Heading { level, .. } => {
+                self.current_heading_lead = heading_lead(source_start);
                 // End current row to ensure heading starts at left edge
                 ui.end_row();
                 // Record position BEFORE spacing for scroll navigation
@@ -8842,6 +10241,10 @@ impl CommonMarkViewerInternal {
             // deliberately not using the built in alerts from pulldown-cmark as
             // the markdown itself cannot be localized :( e.g: [!TIP]
             pulldown_cmark::Tag::BlockQuote(_) => {
+                // As for a code block, below: under the item's text.
+                if self.list.is_inside_a_list() {
+                    ui.end_row();
+                }
                 self.is_blockquote = true;
             }
             pulldown_cmark::Tag::CodeBlock(c) => {
@@ -8909,8 +10312,9 @@ impl CommonMarkViewerInternal {
                     self.footnote_back = Some(true);
                 }
             }
-            pulldown_cmark::Tag::Table(_) => {
+            pulldown_cmark::Tag::Table(alignments) => {
                 self.is_table = true;
+                self.table_alignments = alignments;
             }
             pulldown_cmark::Tag::TableHead => {}
             pulldown_cmark::Tag::TableRow => {}
@@ -8968,7 +10372,12 @@ impl CommonMarkViewerInternal {
                 self.def_list.is_def_list_def = true;
             }
             // Not yet supported
-            pulldown_cmark::Tag::Superscript | pulldown_cmark::Tag::Subscript => {}
+            pulldown_cmark::Tag::Superscript => {
+                self.text_style.script = Some(Script::Super);
+            }
+            pulldown_cmark::Tag::Subscript => {
+                self.text_style.script = Some(Script::Sub);
+            }
         }
     }
 
@@ -8990,7 +10399,7 @@ impl CommonMarkViewerInternal {
                 | pulldown_cmark::TagEnd::Link
                 | pulldown_cmark::TagEnd::Image
         ) {
-            self.close_html_link(ui, cache);
+            self.close_html_link(ui, cache, options);
         }
         match tag {
             pulldown_cmark::TagEnd::Paragraph => {
@@ -9018,10 +10427,11 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::Heading { .. } => {
                 // The fold toggle's row (devlog 195): the heading font's
                 // height, at the top of the heading's first row.
+                let lead = std::mem::take(&mut self.current_heading_lead);
                 let fold_row = self.fold_heading.is_some().then(|| {
                     let probe = self.text_style.to_richtext_with_options(ui, "x", options);
                     let height = ui.fonts_mut(|fonts| probe.font_height(fonts, ui.style()));
-                    (ui.available_rect_before_wrap().top(), height)
+                    (ui.available_rect_before_wrap().top() + lead, height)
                 });
                 let mut fold_spot: Option<FoldSpot> = None;
                 // Render all accumulated heading fragments at once, positioned at left edge
@@ -9054,22 +10464,56 @@ impl CommonMarkViewerInternal {
                     let available = ui.available_rect_before_wrap();
                     let left_edge = ui.min_rect().left();
                     let heading_rect = egui::Rect::from_min_size(
-                        egui::pos2(left_edge, available.top()),
+                        egui::pos2(left_edge, available.top() + lead),
                         egui::vec2(
                             available.width() + (available.left() - left_edge),
-                            available.height(),
+                            available.height() - lead,
                         ),
                     );
                     let rich_texts = std::mem::take(&mut self.current_heading_rich_texts);
-                    let mut links = std::mem::take(&mut self.current_heading_links)
-                        .into_iter()
-                        .peekable();
+                    let links = std::mem::take(&mut self.current_heading_links);
+                    // The heading's pieces in order, and the text of each, to
+                    // keep a word with what follows it (devlog 243).
+                    let mut pieces = Vec::with_capacity(rich_texts.len() + links.len());
+                    let mut links = links.into_iter().peekable();
+                    for (index, text) in rich_texts.into_iter().enumerate() {
+                        while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
+                            pieces.push(HeadingPiece::Link(link));
+                        }
+                        pieces.push(HeadingPiece::Text(text));
+                    }
+                    pieces.extend(links.map(|(_, link)| HeadingPiece::Link(link)));
+                    let glue: Vec<String> = pieces
+                        .iter()
+                        .skip(1)
+                        .map(|piece| leading_run(piece.text()).to_owned())
+                        .chain([String::new()])
+                        .collect();
+                    let style = self.text_style.clone();
                     let end =
                         ui.scope_builder(egui::UiBuilder::new().max_rect(heading_rect), |ui| {
-                            for (index, rt) in rich_texts.into_iter().enumerate() {
-                                while let Some((_, link)) = links.next_if(|(at, _)| *at <= index) {
-                                    link.end(ui, cache);
-                                }
+                            // The line its links and code stand on.
+                            let mut probe = egui::text::LayoutJob::default();
+                            style.to_richtext_with_options(ui, "x", options).append_to(
+                                &mut probe,
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                ui.text_valign(),
+                            );
+                            let format = &probe.sections[0].format;
+                            let row = BodyRow {
+                                font: format.font_id.clone(),
+                                line_height: format.line_height,
+                                valign: ui.text_valign(),
+                            };
+                            for (piece, glue) in pieces.into_iter().zip(&glue) {
+                                let rt = match piece {
+                                    HeadingPiece::Text(text) => text,
+                                    HeadingPiece::Link(link) => {
+                                        link.end_before(ui, cache, Some(glue), Some(row.clone()));
+                                        continue;
+                                    }
+                                };
                                 // Headings wrap at the reading column too, not
                                 // the pane width (same pin as prose).
                                 let mut job = egui::text::LayoutJob::default();
@@ -9080,10 +10524,9 @@ impl CommonMarkViewerInternal {
                                     ui.text_valign(),
                                 );
                                 job.wrap.max_width = max_width.min(ui.available_width());
-                                ui.add(egui::Label::new(job));
-                            }
-                            for (_, link) in links {
-                                link.end(ui, cache);
+                                let (response, pos, galley) =
+                                    add_prose_label(ui, job, Some(glue), row.clone());
+                                note_text_click(ui, &response, pos, &galley, None);
                             }
                             // The end of the heading's last row.
                             (ui.cursor().left(), ui.cursor().top())
@@ -9189,6 +10632,9 @@ impl CommonMarkViewerInternal {
                 // deferred marker with whatever line the content produced
                 // rather than leaving the reserved slot empty.
                 self.list.flush_pending_markers(ui, None);
+                if let Some(source) = self.list.take_clicked_task() {
+                    cache.click_task(source);
+                }
             }
             pulldown_cmark::TagEnd::FootnoteDefinition => {
                 self.in_footnote = false;
@@ -9235,7 +10681,7 @@ impl CommonMarkViewerInternal {
                     // of nothing but a formula in a right-to-left block still
                     // holds the formula (devlog 144).
                     if !link.text.is_empty() || has_math {
-                        self.finish_link(link, ui, cache);
+                        self.finish_link(link, ui, cache, options);
                     }
                 }
             }
@@ -9266,7 +10712,14 @@ impl CommonMarkViewerInternal {
                             in_link,
                         });
                     } else {
-                        image.end(ui, cache, options);
+                        // With room at the right only, there are notes: they
+                        // stay by their lines, and a click enlarges it.
+                        let wide = if options.wide[0] > 0.0 {
+                            self.wide_here(ui, options, max_width)
+                        } else {
+                            0.0
+                        };
+                        image.end_wide(ui, cache, options, wide);
                         // egui grows a row only downward: the words before
                         // a taller image keep the row's top, and the words
                         // after it go there too (devlog 150).
@@ -9294,7 +10747,9 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::DefinitionList => self.line.try_insert_end(ui),
             pulldown_cmark::TagEnd::DefinitionListTitle
             | pulldown_cmark::TagEnd::DefinitionListDefinition => {}
-            pulldown_cmark::TagEnd::Superscript | pulldown_cmark::TagEnd::Subscript => {}
+            pulldown_cmark::TagEnd::Superscript | pulldown_cmark::TagEnd::Subscript => {
+                self.text_style.script = None;
+            }
         }
     }
 
@@ -9334,7 +10789,7 @@ impl CommonMarkViewerInternal {
             rows.end = rows.end.min(end);
             rows.rows.retain(|&(_, at)| at < end);
         }
-        if rows.rows.len() < 2 {
+        if rows.rows.len() < if rows.nested { 1 } else { 2 } {
             return;
         }
         let (origin, slice_start) = (self.render_origin_y, self.slice_start_y);
@@ -9358,6 +10813,38 @@ impl CommonMarkViewerInternal {
             });
     }
 
+    /// Remember where the block just drawn is in the layout if it reached past
+    /// the text. Once per layout, like split points.
+    fn record_wide_block(&self, cache: &mut CommonMarkCache, start: usize) {
+        let Some(rect) = cache.take_last_wide_block() else {
+            return;
+        };
+        let Some(source_id) = self.source_id else {
+            return;
+        };
+        let content_y = |y| content_relative_y(y, self.render_origin_y, self.slice_start_y);
+        let place = WidePlace {
+            top: content_y(rect.top()),
+            bottom: content_y(rect.bottom()),
+            right: rect.right() - self.column_right,
+        };
+        layout_cache(cache, &source_id, self.place_pass)
+            .wide_blocks
+            .entry(start)
+            .or_insert(place);
+    }
+
+    /// How much wider than the text what comes next may be: only
+    /// what starts a row of the page itself, not of a list or quote.
+    fn wide_here(&self, ui: &Ui, options: &CommonMarkOptions, max_width: f32) -> f32 {
+        let left = self.column_right - max_width;
+        if (ui.cursor().left() - left).abs() < 1.0 {
+            options.wide.iter().sum()
+        } else {
+            0.0
+        }
+    }
+
     fn end_code_block(
         &mut self,
         ui: &mut Ui,
@@ -9378,7 +10865,23 @@ impl CommonMarkViewerInternal {
                     self.scrollbar_gutter > 0.0,
                 )
             });
-            let text_rect = block.end(ui, cache, options, max_width, id);
+            // In a list no empty row keeps the block clear of the text above
+            // and below it.
+            let gap = if self.list.is_inside_a_list() { 6 } else { 0 };
+            let width = if block.lang.as_deref() == Some("mermaid") {
+                max_width + self.wide_here(ui, options, max_width)
+            } else {
+                max_width
+            };
+            let code = egui::Frame::new()
+                .outer_margin(egui::Margin::symmetric(0, gap))
+                .show(ui, |ui| block.end(ui, cache, options, width, id))
+                .inner;
+            if let (Some(code), Some(lines)) = (&code, &self.code_lines) {
+                note_code_click(ui, code, &block.content, lines);
+                text_places::note_code_lines(ui, &lines.lines);
+            }
+            let text_rect = code.map(|code| code.rect);
             // Where each line lies, for a scroll anchor in the block (devlog
             // 162): code does not wrap, so its lines split the text's rect
             // evenly. Once per layout, like split points.
@@ -9522,10 +11025,8 @@ impl CommonMarkViewerInternal {
 
     /// The `<details>` unit an HTML block starting at `source_start` opens,
     /// when it and, closed, its body and bare closer lie within the next
-    /// `remaining` events (devlog 164). A quote laid out whole collects its
-    /// events only up to the first `End(BlockQuote)`, a nested quote's
-    /// included, so a region around a nested quote may run past them: such
-    /// a block stays plain HTML.
+    /// `remaining` events (devlog 164), those collected of a quote that is
+    /// laid out whole; one that ran past them stays plain HTML.
     fn details_unit_within(
         cache: &CommonMarkCache,
         source_start: usize,
@@ -9583,7 +11084,15 @@ impl CommonMarkViewerInternal {
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
             )
             .then_some(src_span.start);
-            self.event(ui, event, src_span, cache, options, max_width);
+            let is_inner_quote = matches!(
+                &event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+            );
+            // An alert's title comes before its first block.
+            let edge = quote_edge(count && index == 0, events.peek());
+            at_quote_edge(edge, || {
+                self.event(ui, event, src_span, cache, options, max_width)
+            });
             // As in `quote_event` (devlog 229). The collected events end
             // with the quote's own `End(BlockQuote)`, so `table()` never sees
             // them run out and leaves the document's newline rules alone.
@@ -9596,6 +11105,10 @@ impl CommonMarkViewerInternal {
                     max_width,
                     table_source_start,
                 );
+            }
+            if is_inner_quote {
+                self.whole_quote(&mut events, max_width, cache, options, ui);
+                self.is_blockquote = true;
             }
         }
     }
@@ -9793,6 +11306,7 @@ impl CommonMarkViewerInternal {
         });
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_expanded(open));
+        egui_commonmark_backend_extended::elements::paint_focus_ring(ui, &response);
         let hovered = response.hovered();
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -9801,40 +11315,41 @@ impl CommonMarkViewerInternal {
             cache.queue_details_toggle(id, !open);
             ui.ctx().request_repaint();
         }
+        // An open section's toggle is muted until the pointer is on the
+        // heading's row; a folded one always shows in full.
+        let near = !open
+            || response.has_focus()
+            || ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| icon.y_range().contains(pos.y) && ui.clip_rect().contains(pos));
         if ui.is_rect_visible(icon) {
+            let visuals = ui.visuals();
             let color = if hovered {
-                ui.visuals().strong_text_color()
-            } else if open {
-                ui.visuals().weak_text_color()
+                visuals.strong_text_color()
+            } else if !near {
+                visuals
+                    .weak_text_color()
+                    .lerp_to_gamma(visuals.panel_fill, 0.25)
             } else {
-                ui.visuals().text_color()
+                visuals.text_color()
             };
             let center = icon.center();
-            let half = width * 0.35;
+            let half = width * 0.4;
             let points = if open {
-                vec![
-                    center + egui::vec2(-half, -half * 0.6),
-                    center + egui::vec2(half, -half * 0.6),
-                    center + egui::vec2(0.0, half * 0.8),
-                ]
+                [(-1.0, -0.5), (0.0, 0.5), (1.0, -0.5)]
             } else if spot.rtl {
-                vec![
-                    center + egui::vec2(half * 0.6, -half),
-                    center + egui::vec2(-half * 0.8, 0.0),
-                    center + egui::vec2(half * 0.6, half),
-                ]
+                [(0.5, -1.0), (-0.5, 0.0), (0.5, 1.0)]
             } else {
-                vec![
-                    center + egui::vec2(-half * 0.6, -half),
-                    center + egui::vec2(half * 0.8, 0.0),
-                    center + egui::vec2(-half * 0.6, half),
-                ]
+                [(-0.5, -1.0), (0.5, 0.0), (-0.5, 1.0)]
             };
-            ui.painter().add(egui::Shape::convex_polygon(
-                points,
-                color,
-                egui::Stroke::NONE,
-            ));
+            ui.painter().line(
+                points
+                    .iter()
+                    .map(|&(x, y)| center + egui::vec2(x, y) * half)
+                    .collect(),
+                egui::Stroke::new(1.5_f32, color),
+            );
         }
     }
 
@@ -9997,9 +11512,17 @@ impl CommonMarkViewerInternal {
                 return;
             }
             let lower = tag.to_ascii_lowercase();
-            // Like Markdown's own sub- and superscript: the text, unstyled.
-            if matches!(lower.as_str(), "<sub>" | "</sub>" | "<sup>" | "</sup>") {
-                return;
+            // Pairs only (`settle_inline_html`).
+            match lower.as_str() {
+                "<mark>" | "</mark>" => {
+                    self.text_style.marked = lower == "<mark>";
+                    return;
+                }
+                "<u>" | "</u>" => {
+                    self.text_style.underlined = lower == "<u>";
+                    return;
+                }
+                _ => {}
             }
             if let Some(destination) = egui_commonmark_backend_extended::html::hrefs(&tag).pop() {
                 // The words up to `</a>` collect in it, as a Markdown link's.
@@ -10012,7 +11535,7 @@ impl CommonMarkViewerInternal {
                     return;
                 }
             } else if lower == "</a>" {
-                self.close_html_link(ui, cache);
+                self.close_html_link(ui, cache, options);
                 return;
             } else if egui_commonmark_backend_extended::html::is_link_tag(&tag) {
                 // `<a name>` or `<a id>`: a link target, nothing to show. Its
@@ -10025,13 +11548,18 @@ impl CommonMarkViewerInternal {
 
     /// Draw the link an inline `<a href>` opened. One around a picture alone
     /// holds no text and draws nothing more.
-    fn close_html_link(&mut self, ui: &mut Ui, cache: &mut CommonMarkCache) {
+    fn close_html_link(
+        &mut self,
+        ui: &mut Ui,
+        cache: &mut CommonMarkCache,
+        options: &CommonMarkOptions,
+    ) {
         if !std::mem::take(&mut self.html_link) {
             return;
         }
         if let Some(link) = self.link.take() {
             if !link.text.is_empty() {
-                self.finish_link(link, ui, cache);
+                self.finish_link(link, ui, cache, options);
             }
         }
     }
@@ -10098,7 +11626,9 @@ impl CommonMarkViewerInternal {
                         let key = html_image(image, options).size_key();
                         used + cache.observed_image_size(&key)?.x + HTML_IMAGE_GAP + spacing
                     }
-                    HtmlPiece::Text { text, .. } => used + natural_text_width(ui, text) - 16.0,
+                    HtmlPiece::Text { text, .. } => {
+                        used + natural_text_width(ui, text) - TABLE_WIDTH_MARGIN
+                    }
                     HtmlPiece::Break => used,
                 })
             });
@@ -10203,27 +11733,57 @@ impl CommonMarkViewerInternal {
             .map(|row| (true, row.as_slice()))
             .chain(table.rows.iter().map(|row| (false, row.as_slice())))
             .collect();
+        // Heads are measured as body text and drawn strong.
+        let strong = if options.use_strong_font_family {
+            STRONG_WIDTH
+        } else {
+            1.0
+        };
+        let head = |is_header: bool| if is_header { strong } else { 1.0 };
         let minimum_widths: Vec<f32> = (0..num_cols)
             .map(|column| {
                 table
                     .header
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| unbreakable_text_width(ui, &cell.text))
+                    .map(|cell| unbreakable_text_width(ui, &cell.text) * strong)
                     .fold(40.0, f32::max)
+            })
+            .collect();
+        // Words of the body stay whole too, as in a Markdown table.
+        let mut width_bounds = TableWidthBounds::new(ui);
+        let word_floors: Vec<f32> = (0..num_cols)
+            .map(|column| {
+                let cells = table.rows.iter().filter_map(|row| row.get(column));
+                cells
+                    .filter_map(|cell| {
+                        word_floor(ui, &mut width_bounds, &cell.text, WHOLE_WORD_CHARS, 1.0)
+                    })
+                    .fold(minimum_widths[column], f32::max)
             })
             .collect();
         let desired_widths: Vec<f32> = (0..num_cols)
             .map(|column| {
                 table_rows
                     .iter()
-                    .filter_map(|(_, row)| row.get(column))
-                    .map(|cell| natural_text_width(ui, &cell.text))
+                    .filter_map(|(header, row)| Some((header, row.get(column)?)))
+                    .map(|(header, cell)| natural_text_width(ui, &cell.text) * head(*header))
                     .fold(40.0, f32::max)
             })
             .collect();
-        let (table_frame, baseline_widths, visible_column_budget) =
-            framed_table_widths(ui, &desired_widths, &minimum_widths, table_bound);
+        let minimum_widths = with_whole_words(
+            &minimum_widths,
+            &word_floors,
+            &desired_widths,
+            f32::INFINITY,
+        );
+        let (table_frame, baseline_widths, visible_column_budget) = framed_table_widths(
+            ui,
+            &desired_widths,
+            &minimum_widths,
+            table_bound,
+            options.table_lines_only,
+        );
         let layout_key = table_layout_key(
             ui,
             &desired_widths,
@@ -10248,13 +11808,19 @@ impl CommonMarkViewerInternal {
             |column, width| {
                 table_rows
                     .iter()
-                    .map(|(_, row)| {
+                    .map(|(header, row)| {
                         row.get(column).map_or(0.0, |cell| match &cell.rich {
-                            Some(rich) => {
-                                html_cell_height(ui, cache, options, rich, width - 16.0, line_h)
-                                    + 8.0
+                            Some(rich) => html_cell_height(
+                                ui,
+                                cache,
+                                options,
+                                rich,
+                                width - TABLE_CELL_INSET,
+                                line_h,
+                            ),
+                            None => {
+                                wrapped_text_height(ui, &cell.text, width / head(*header), line_h)
                             }
-                            None => wrapped_text_height(ui, &cell.text, width - 16.0, line_h) + 8.0,
                         })
                     })
                     .collect()
@@ -10265,7 +11831,7 @@ impl CommonMarkViewerInternal {
         let bound_changed = last_bound.map_or(false, |last| (last - table_bound).abs() > 1.0);
         store_table_bound(ui, id, table_bound);
 
-        let last_widths = ui.data(|data| data.get_temp::<Vec<f32>>(id.with("_column_widths")));
+        let last_widths = last_column_widths(ui, id, num_cols);
         let initial_widths = if bound_changed {
             baseline_widths.clone()
         } else {
@@ -10299,6 +11865,7 @@ impl CommonMarkViewerInternal {
         table_scope_rect.max.y = ui.max_rect().bottom();
         let _ = ui
             .scope_builder(egui::UiBuilder::new().max_rect(table_scope_rect), |ui| {
+                show_table_scroll_bar(ui);
                 let scroll_out = egui::ScrollArea::horizontal()
                     .id_salt(id.with("_scroll"))
                     .max_width(table_bound)
@@ -10306,10 +11873,15 @@ impl CommonMarkViewerInternal {
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             table_frame.show(ui, |ui| {
+                                let lines_only = options.table_lines_only;
+                                let line = table_line_style(ui, lines_only);
+                                let under = ui.painter().add(egui::Shape::Noop);
+                                let body_min = ui.cursor().min;
+                                let mut row_heights = Vec::new();
                                 let reset_column_widths = height_layout_changed || bound_changed;
                                 let mut builder = egui_extras::TableBuilder::new(ui)
                                     .id_salt(id.with("_wrapped"))
-                                    .striped(true)
+                                    .striped(false)
                                     .resizable(true)
                                     .vscroll(false)
                                     // Hug columns when narrower than the panel (#47); the
@@ -10334,11 +11906,21 @@ impl CommonMarkViewerInternal {
                                     builder.reset();
                                 }
 
+                                let strong_style = Style {
+                                    strong: true,
+                                    ..self.text_style.clone()
+                                };
                                 let render_cell_strong = |ui: &mut Ui, cell: &str| {
                                     egui::Frame::NONE
-                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .inner_margin(egui::Margin::symmetric(
+                                            TABLE_CELL_PAD_X,
+                                            TABLE_CELL_PAD_Y,
+                                        ))
                                         .show(ui, |ui| {
-                                            ui.strong(cell);
+                                            let style = strong_style.clone();
+                                            ui.label(
+                                                style.to_richtext_with_options(ui, cell, options),
+                                            );
                                         });
                                 };
 
@@ -10348,35 +11930,38 @@ impl CommonMarkViewerInternal {
                                         let measure_ui = body.ui_mut();
                                         table_rows
                                             .iter()
-                                            .map(|(_, row)| {
+                                            .map(|(header, row)| {
                                                 row.iter()
                                                     .enumerate()
                                                     .map(|(column, cell)| {
                                                         let width = widths
                                                             .get(column)
                                                             .copied()
-                                                            .unwrap_or(40.0)
-                                                            - 16.0;
+                                                            .unwrap_or(40.0);
                                                         match &cell.rich {
-                                                            Some(rich) => {
-                                                                html_cell_height(
-                                                                    measure_ui, cache, options,
-                                                                    rich, width, line_h,
-                                                                ) + 8.0
-                                                            }
-                                                            None => {
-                                                                wrapped_text_height(
-                                                                    measure_ui, &cell.text, width,
-                                                                    line_h,
-                                                                ) + 8.0
-                                                            }
+                                                            Some(rich) => html_cell_height(
+                                                                measure_ui,
+                                                                cache,
+                                                                options,
+                                                                rich,
+                                                                width - TABLE_CELL_INSET,
+                                                                line_h,
+                                                            ),
+                                                            None => wrapped_text_height(
+                                                                measure_ui,
+                                                                &cell.text,
+                                                                width / head(*header),
+                                                                line_h,
+                                                            ),
                                                         }
                                                     })
                                                     .fold(cell_h, f32::max)
+                                                    + TABLE_ROW_INSET
                                             })
                                             .collect()
                                     };
                                     store_table_column_widths(body.ui_mut(), id, &widths);
+                                    row_heights = heights.to_vec();
                                     body.heterogeneous_rows(heights.into_iter(), |mut row_ui| {
                                         let (is_header, row) = table_rows[row_ui.index()];
                                         for cell in row {
@@ -10385,7 +11970,10 @@ impl CommonMarkViewerInternal {
                                                     Some(egui::TextWrapMode::Wrap);
                                                 if let Some(rich) = &cell.rich {
                                                     egui::Frame::NONE
-                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            TABLE_CELL_PAD_X,
+                                                            TABLE_CELL_PAD_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             ui.vertical(|ui| {
                                                                 let was_strong =
@@ -10406,7 +11994,10 @@ impl CommonMarkViewerInternal {
                                                     render_cell_strong(ui, &cell.text);
                                                 } else {
                                                     egui::Frame::NONE
-                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            TABLE_CELL_PAD_X,
+                                                            TABLE_CELL_PAD_Y,
+                                                        ))
                                                         .show(ui, |ui| {
                                                             let rich_text = self
                                                                 .text_style
@@ -10420,6 +12011,16 @@ impl CommonMarkViewerInternal {
                                         }
                                     });
                                 });
+                                let body = egui::Rect::from_min_max(body_min, ui.min_rect().max);
+                                paint_table_grid(
+                                    ui,
+                                    under,
+                                    body,
+                                    &row_heights,
+                                    table.header.len(),
+                                    line,
+                                    lines_only,
+                                );
                             });
                         });
                     });
@@ -10897,9 +12498,9 @@ pub(crate) mod tests {
 
     /// Paragraph and heading texts that `rtl_block_starts` marks, in order.
     fn rtl_blocks(markdown: &str) -> Vec<String> {
-        let events: Vec<_> = Parser::new_ext(markdown, Options::all())
-            .into_offset_iter()
-            .collect();
+        // As the viewer reads it: prices are no formulas.
+        let read = crate::ReadText::new(markdown, Options::all());
+        let events: Vec<_> = read.events().collect();
         let starts = rtl_block_starts(&events);
         let mut found: Vec<_> = events
             .iter()
@@ -11240,7 +12841,10 @@ pub(crate) mod tests {
                 (Event::Code(second.into()), 69..129),
             ];
 
-            assert_eq!(cell_visual_lines(&cell, ui, 2_000.0), 4);
+            assert_eq!(
+                cell_visual_lines(&cell, ui, 2_000.0, &CommonMarkOptions::default()),
+                4
+            );
         });
     }
 
@@ -11285,7 +12889,7 @@ pub(crate) mod tests {
             // real mixed-font line does not.
             let body_total = plain_width + code_as_body_width;
             let mixed_total = plain_width + code_width;
-            let column_width = (body_total + mixed_total) * 0.5 + 8.0;
+            let column_width = (body_total + mixed_total) * 0.5 + TABLE_CELL_INSET;
             let cell = vec![
                 (Event::Text(plain.into()), 0..plain.len()),
                 (
@@ -11294,7 +12898,10 @@ pub(crate) mod tests {
                 ),
             ];
 
-            assert_eq!(cell_visual_lines(&cell, ui, column_width), 2);
+            assert_eq!(
+                cell_visual_lines(&cell, ui, column_width, &CommonMarkOptions::default()),
+                2
+            );
         });
         let _ = ctx.end_frame();
     }
@@ -11439,13 +13046,56 @@ pub(crate) mod tests {
         });
     }
 
+    /// One strong word made the whole cell count as strong, and its row was
+    /// up to two lines too high (md-viewer devlog 253).
+    #[test]
+    fn a_strong_word_does_not_make_its_whole_cell_wider() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let body = fonts.families[&egui::FontFamily::Proportional].clone();
+        // The body's own face: strong text is then exactly as wide.
+        let family = egui_commonmark_backend_extended::misc::STRONG_FONT_FAMILY;
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(family.into()), body);
+        ctx.set_fonts(fonts);
+        let options = CommonMarkOptions {
+            use_strong_font_family: true,
+            ..Default::default()
+        };
+        let cell = |text: &'static str| {
+            let events = pulldown_cmark::Parser::new(text).into_offset_iter();
+            events.collect::<Vec<_>>()
+        };
+        let words = "words in a cell that wraps over quite a few rows of its column ".repeat(6);
+        let words: &'static str = words.leak();
+        let plain = cell(words);
+        let mixed = cell(format!("**one** {words}").leak());
+        let mixed_plain = cell(format!("one {words}").leak());
+        let mut compared = 0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let cache = CommonMarkCache::default();
+            let height = |cell: &[(pulldown_cmark::Event, Range<usize>)], width: f32| {
+                table_cell_height(cell, 20.0, &cache, ui, width, &options)
+            };
+            for width in [120.0, 160.0, 200.0, 240.0] {
+                assert!(height(&plain, width) > 60.0);
+                let more = height(&mixed, width) - height(&mixed_plain, width);
+                assert!(more.abs() <= 20.0, "{more} too high at {width}");
+                compared += 1;
+            }
+        });
+        output.textures_delta.clear();
+        assert!(compared >= 4);
+    }
+
     #[test]
     fn fitted_columns_leave_room_for_the_visible_table_frame() {
         egui::__run_test_ui(|ui| {
             let table_bound = 360.0;
             let desired = [400.0, 500.0, 600.0];
             let (frame, widths, column_budget) =
-                framed_table_widths(ui, &desired, &[40.0; 3], table_bound);
+                framed_table_widths(ui, &desired, &[40.0; 3], table_bound, false);
             let column_space = ui.spacing().item_spacing.x * desired.len().saturating_sub(1) as f32;
             let visible_width =
                 widths.iter().sum::<f32>() + column_space + frame.total_margin().sum().x;
@@ -11819,6 +13469,30 @@ pub(crate) mod tests {
         assert!(widths[1] > widths[0]);
     }
 
+    /// A table scrolls rather than cutting a word in two (md-viewer devlog
+    /// 279). A long name breaks at its signs.
+    #[test]
+    fn table_columns_hold_their_longest_word() {
+        let floors = [120.0, 90.0, 300.0];
+        let desired = [400.0, 90.0, 250.0];
+        let narrow = with_whole_words(&[60.0, 100.0, 40.0], &floors, &desired, 200.0);
+        assert_eq!(narrow, [120.0, 100.0, 250.0]);
+        // All fit without the spare room of the second.
+        let tight = with_whole_words(&[60.0, 100.0, 40.0], &floors, &desired, 465.0);
+        assert_eq!(tight, [120.0, 90.0, 250.0]);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut bounds = TableWidthBounds::new(ui);
+            let mut floor = |text| word_floor(ui, &mut bounds, text, WHOLE_WORD_CHARS, 1.0);
+            let name = floor("a APPLICATION_CONFIGURATION_DIRECTORY b").unwrap();
+            assert_eq!(name, floor("CONFIGURATION_").unwrap());
+            assert!(name > floor("APPLICATION_").unwrap());
+            assert_eq!(floor(&"x".repeat(40)), Some(0.0));
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn fitted_table_columns_weight_space_by_unmet_width() {
         let widths = fit_column_widths(&[200.0, 400.0, 300.0], 600.0, &[40.0; 3]);
@@ -11939,7 +13613,7 @@ pub(crate) mod tests {
                         }
                         if *font_id == body {
                             assert_eq!(
-                                wrapped_text_height(ui, text, wrap_width + 8.0, 20.0),
+                                wrapped_text_height(ui, text, wrap_width + TABLE_CELL_INSET, 20.0),
                                 20.0 * full.rows.max(1) as f32,
                                 "{text:?} at wrap width {wrap_width}"
                             );
@@ -11993,8 +13667,20 @@ pub(crate) mod tests {
                 let mut width = 20.0;
                 while width <= 420.0 {
                     assert_eq!(
-                        cell_visual_lines_with(cell, ui, width, true),
-                        cell_visual_lines_with(cell, ui, width, false),
+                        cell_visual_lines_with(
+                            cell,
+                            ui,
+                            width,
+                            &CommonMarkOptions::default(),
+                            true
+                        ),
+                        cell_visual_lines_with(
+                            cell,
+                            ui,
+                            width,
+                            &CommonMarkOptions::default(),
+                            false
+                        ),
                         "cell {cell:?} at column width {width}"
                     );
                     compared += 1;

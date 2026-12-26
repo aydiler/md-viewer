@@ -5,17 +5,30 @@
 #[doc(hidden)]
 pub mod alerts;
 #[doc(hidden)]
+mod box_lines;
+#[cfg(feature = "better_syntax_highlighting")]
+mod code_colours;
+#[cfg(feature = "better_syntax_highlighting")]
+mod code_languages;
 pub mod details;
 #[doc(hidden)]
+#[cfg(feature = "mermaid")]
+pub mod diagram;
+#[doc(hidden)]
 pub mod elements;
+#[doc(hidden)]
+pub mod glue;
 #[doc(hidden)]
 pub mod html;
 #[doc(hidden)]
 pub mod html_table;
-#[doc(hidden)]
+#[cfg(feature = "mermaid")]
+mod mermaid_theme;
 pub mod misc;
 #[doc(hidden)]
 pub mod pulldown;
+#[doc(hidden)]
+pub mod text_places;
 pub mod typography;
 
 #[cfg(feature = "embedded_image")]
@@ -36,8 +49,7 @@ pub use misc::CommonMarkCache;
 
 #[cfg(feature = "math")]
 pub use misc::{
-    cached_inline_math_height, cached_inline_math_size, render_math, render_math_in_table,
-    seed_inline_math_size_for_test,
+    cached_inline_math_height, cached_inline_math_size, render_math, seed_inline_math_size_for_test,
 };
 
 #[cfg(feature = "math")]

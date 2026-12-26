@@ -1,5 +1,5 @@
 use crate::typography::TypographyConfig;
-use egui::{self, epaint, NumExt, RichText, Sense, TextStyle, Ui, Vec2};
+use egui::{self, epaint, RichText, Sense, TextStyle, Ui, Vec2};
 
 /// Add extra vertical spacing based on typography configuration.
 /// Returns the amount of space added.
@@ -49,6 +49,17 @@ pub fn rule(ui: &mut Ui, end_line: bool) {
     }
 }
 
+/// A short line above the footnotes at the end of a text, in a row of its own.
+pub fn footnote_rule(ui: &mut Ui, end_line: bool) {
+    let width = ui.available_width().min(120.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), Sense::hover());
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    if end_line {
+        newline(ui);
+    }
+}
+
 #[inline]
 pub fn soft_break(ui: &mut Ui) {
     ui.label(" ");
@@ -56,7 +67,46 @@ pub fn soft_break(ui: &mut Ui) {
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    match EDGE.with(std::cell::Cell::take) {
+        Some(QuoteEdge::Top) => {}
+        Some(QuoteEdge::Bottom) => {
+            let row = RichText::new("\n").size(1.0);
+            blank(ui, row.line_height(Some(f32::from(QUOTE_PAD))));
+        }
+
+        None => blank(ui, "\n"),
+    }
+}
+
+/// Room without text. Not selectable: egui painted a selection's mark over
+/// the first letter of the row below it (md-viewer devlog 275).
+fn blank(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    ui.add(egui::Label::new(text).selectable(false));
+}
+
+/// The room between a quote's edge and its text, in place of the empty row
+/// other blocks have there: inside the bar it looked like a gap (md-viewer
+/// devlog 250).
+const QUOTE_PAD: i8 = 10;
+
+#[derive(Clone, Copy, Debug)]
+pub enum QuoteEdge {
+    /// `blockquote_frame` has the room.
+    Top,
+    Bottom,
+}
+
+thread_local! {
+    /// The edge the next [`newline`] is at.
+    static EDGE: std::cell::Cell<Option<QuoteEdge>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `add_contents`, whose first [`newline`] is at `edge`.
+pub fn at_quote_edge<R>(edge: Option<QuoteEdge>, add_contents: impl FnOnce() -> R) -> R {
+    EDGE.with(|cell| cell.set(edge));
+    let result = add_contents();
+    EDGE.with(|cell| cell.set(None));
+    result
 }
 
 /// One reserved list-marker slot. `List::start_item` reserves these before any
@@ -81,6 +131,8 @@ pub enum ListMarkerKind {
     Bullet,
     BulletHollow,
     Number(String),
+    /// A task item's checkbox, in the bullet's place.
+    Task(bool),
 }
 
 /// Reserve the horizontal slot for a list marker without painting anything.
@@ -90,10 +142,8 @@ pub enum ListMarkerKind {
 pub fn reserve_list_marker(ui: &mut Ui, row_height: f32) -> ListMarkerSlot {
     let raw = height_body(ui);
     let height = row_height.max(raw);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height),
-        Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(list_marker_width(ui), height), Sense::hover());
     ListMarkerSlot {
         centre_x: rect.center().x,
         right_x: rect.right(),
@@ -120,7 +170,7 @@ pub fn paint_list_marker(
     slot: &ListMarkerSlot,
     kind: &ListMarkerKind,
     format: Option<&egui::TextFormat>,
-) {
+) -> Option<egui::Rect> {
     let (baseline_y, x_height) = first_line_baseline(ui, slot, format);
     let optical_centre_y = baseline_y - x_height / 2.0;
     let color = ui.visuals().strong_text_color();
@@ -140,6 +190,13 @@ pub fn paint_list_marker(
                 egui::Stroke::new(0.6_f32, color),
             );
         }
+        ListMarkerKind::Task(checked) => {
+            let size = task_box_size(slot.raw);
+            let center = egui::pos2(slot.right_x - size * 0.5, optical_centre_y);
+            let rect = egui::Rect::from_center_size(center, Vec2::splat(size));
+            paint_task_box(ui, rect, *checked);
+            return Some(rect);
+        }
         ListMarkerKind::Number(number) => {
             // Ordered markers are glyphs, so they read as aligned when their
             // baseline matches the item text's baseline; anchoring their box
@@ -149,23 +206,171 @@ pub fn paint_list_marker(
                 .map(|f| f.font_id.clone())
                 .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
             let galley = ui.painter().layout_no_wrap(numbered, font, color);
-            let Some(row) = galley.rows.first() else {
-                return;
-            };
-            let Some(glyph) = row.glyphs.first() else {
-                return;
-            };
+            let row = galley.rows.first()?;
+            let glyph = row.glyphs.first()?;
             let baseline_offset = row.pos.y + glyph.pos.y;
             let pos = egui::pos2(slot.right_x - galley.size().x, baseline_y - baseline_offset);
             ui.painter().add(epaint::TextShape::new(pos, galley, color));
         }
     }
+    None
+}
+
+/// Let the checkbox painted at `rect` take clicks: `source` is where its
+/// marker starts in the text. Returns whether it was clicked.
+pub fn task_box_clicked(ui: &Ui, rect: egui::Rect, source: usize, checked: bool) -> bool {
+    // Measuring passes are invisible but still hit-tested.
+    if !ui.is_visible() {
+        return false;
+    }
+    let id = ui.scope_id().with(("task", source));
+    let response = ui.interact(rect.expand(4.0), id, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, "Task")
+    });
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.hovered() || response.has_focus() {
+        // On its own edge: the text is too near for a ring around it.
+        ui.painter().rect_stroke(
+            rect,
+            rect.width() * 0.25,
+            egui::Stroke::new(2.0_f32, ui.visuals().hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.clicked()
+}
+
+/// A rounded checkbox: an outline, or filled in the text's colour with the
+/// check in the page's.
+fn task_fill_id() -> egui::Id {
+    egui::Id::unique("egui_commonmark_task_fill")
+}
+
+/// The colour of a ticked box from now on; `None` is the text's.
+pub fn set_task_fill(ctx: &egui::Context, color: Option<egui::Color32>) {
+    ctx.data_mut(|data| match color {
+        Some(color) => {
+            data.insert_temp(task_fill_id(), color);
+        }
+        None => {
+            data.remove_temp::<egui::Color32>(task_fill_id());
+        }
+    });
+}
+
+pub fn paint_task_box(ui: &Ui, rect: egui::Rect, checked: bool) {
+    let radius = rect.width() * 0.25;
+    let painter = ui.painter();
+    if !checked {
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.3_f32, ui.visuals().weak_text_color()),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+    let fill = ui.data(|data| data.get_temp::<egui::Color32>(task_fill_id()));
+    painter.rect_filled(rect, radius, fill.unwrap_or(ui.visuals().text_color()));
+    let at = |x: f32, y: f32| rect.min + rect.size() * egui::vec2(x, y);
+    painter.add(egui::Shape::line(
+        vec![at(0.25, 0.53), at(0.43, 0.70), at(0.76, 0.32)],
+        egui::Stroke::new(rect.width() * 0.11, ui.visuals().panel_fill),
+    ));
+}
+
+/// The ring around something in the document that has the keyboard.
+pub fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            4.0,
+            egui::Stroke::new(1.5_f32, ui.visuals().hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// How far before the copy button a line of code running under it fades.
+const COPY_ICON_FADE: f32 = 24.0;
+
+/// Two sheets, or a check mark once copied.
+fn paint_copy_icon(ui: &Ui, button: &egui::Response, copied: bool) {
+    if !ui.is_rect_visible(button.rect) {
+        return;
+    }
+    let color = if button.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(14.0));
+    // A long line of code runs under the button: its own ground, the block's.
+    // The line fades into it instead of ending within a letter.
+    let ground = rect.expand(5.0);
+    let fill = ui.visuals().extreme_bg_color;
+    ui.painter().rect_filled(ground, 0.0, fill);
+    let mut fade = egui::Mesh::default();
+    for (x, color) in [
+        (ground.left() - COPY_ICON_FADE, fill.gamma_multiply(0.0)),
+        (ground.left(), fill),
+    ] {
+        fade.colored_vertex(egui::pos2(x, ground.top()), color);
+        fade.colored_vertex(egui::pos2(x, ground.bottom()), color);
+    }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(1, 2, 3);
+    ui.painter().add(fade);
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    let painter = ui.painter();
+    if copied {
+        painter.line(vec![at(2.0, 7.5), at(5.5, 11.0), at(12.0, 3.5)], stroke);
+        return;
+    }
+    painter.rect_stroke(
+        egui::Rect::from_min_max(at(5.0, 5.0), at(13.0, 13.0)),
+        2.0,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line(
+        vec![
+            at(3.5, 9.0),
+            at(1.5, 9.0),
+            at(1.5, 1.5),
+            at(9.0, 1.5),
+            at(9.0, 3.5),
+        ],
+        stroke,
+    );
 }
 
 /// Width of a list marker's slot: four body spaces, as `reserve_list_marker`
 /// allocates.
 pub fn list_marker_width(ui: &Ui) -> f32 {
-    width_body_space(ui) * 4.0
+    (width_body_space(ui) * 4.0).max(task_box_size(height_body(ui)))
+}
+
+/// How far in a list item's text is from its marker's place, and how much
+/// further in the marker of an item one level deeper is, with
+/// `indentation_spaces` set to `spaces`: for an app that edits a list where it
+/// is drawn.
+pub fn list_insets(ui: &Ui, spaces: usize) -> [f32; 2] {
+    let marker = list_marker_width(ui) + LIST_MARKER_GAP;
+    [marker, marker + body_spaces_width(ui, spaces)]
+}
+
+/// The room after a list marker's slot.
+pub const LIST_MARKER_GAP: f32 = 4.0;
+
+/// The side of a task's checkbox beside text `raw` points high. A face with
+/// narrow spaces, as md-viewer's book face, has less than that in four.
+fn task_box_size(raw: f32) -> f32 {
+    (raw * 0.75).round()
 }
 
 /// Width of `count` body spaces, the unit of list indentation.
@@ -189,7 +394,7 @@ pub fn paint_rtl_list_marker(
     baseline_y: f32,
     x_height: f32,
     font: egui::FontId,
-) {
+) -> Option<egui::Rect> {
     let raw = height_body(ui);
     let color = ui.visuals().strong_text_color();
     let centre_x = slot_left + list_marker_width(ui) / 2.0;
@@ -207,21 +412,25 @@ pub fn paint_rtl_list_marker(
                 egui::Stroke::new(0.6_f32, color),
             );
         }
+        ListMarkerKind::Task(checked) => {
+            let size = task_box_size(raw);
+            let centre = egui::pos2(slot_left + size * 0.5, optical_centre_y);
+            let rect = egui::Rect::from_center_size(centre, Vec2::splat(size));
+            paint_task_box(ui, rect, *checked);
+            return Some(rect);
+        }
         ListMarkerKind::Number(number) => {
             let galley = ui
                 .painter()
                 .layout_no_wrap(format!(".{number}"), font, color);
-            let Some(row) = galley.rows.first() else {
-                return;
-            };
-            let Some(glyph) = row.glyphs.first() else {
-                return;
-            };
+            let row = galley.rows.first()?;
+            let glyph = row.glyphs.first()?;
             let baseline_offset = row.pos.y + glyph.pos.y;
             let pos = egui::pos2(slot_left, baseline_y - baseline_offset);
             ui.painter().add(epaint::TextShape::new(pos, galley, color));
         }
     }
+    None
 }
 
 /// Where the item text's first line will paint its baseline, and how tall a
@@ -329,7 +538,8 @@ pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response 
         .layout_no_wrap(format!("{text}."), font, egui::Color32::PLACEHOLDER);
     // Four spaces, or wider for a long label, which would otherwise be
     // drawn left of the column.
-    let width = (width_body_space(ui) * 4.0).max(galley.size().x);
+    let gap = width_body_space(ui) * 1.5;
+    let width = (width_body_space(ui) * 4.0).max(galley.size().x + gap);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width, height_body(ui)),
         if linked {
@@ -343,7 +553,17 @@ pub fn footnote_number(ui: &mut Ui, text: &str, linked: bool) -> egui::Response 
     } else {
         ui.visuals().strong_text_color()
     };
-    let at = rect.right_top() - egui::vec2(galley.size().x, 0.0);
+    // On the baseline of the text, with a space before it.
+    let baseline = |galley: &egui::Galley| {
+        let glyph = galley.rows.first().and_then(|row| row.glyphs.first());
+        glyph.map_or(0.0, |glyph| glyph.pos.y)
+    };
+    let body = TextStyle::Body.resolve(ui.style());
+    let body = ui
+        .painter()
+        .layout_no_wrap("1".to_owned(), body, egui::Color32::PLACEHOLDER);
+    let at =
+        rect.right_top() + egui::vec2(-galley.size().x - gap, baseline(&body) - baseline(&galley));
     ui.painter().galley(at, galley, color);
     if linked {
         response
@@ -393,7 +613,7 @@ pub fn code_block(
     max_width: f32,
     id: egui::Id,
 ) -> egui::Rect {
-    code_block_with_line_numbers(ui, text, layout_job, max_width, id, false)
+    code_block_with_line_numbers(ui, text, layout_job, max_width, id, false).rect
 }
 
 /// The text of a code block's line-number gutter: `1` to `lines`, one per
@@ -435,30 +655,33 @@ fn line_number_gutter(ui: &mut Ui, lines: usize, format: &egui::TextFormat) {
 }
 
 /// [`code_block`], with a gutter of line numbers on the left when
-/// `line_numbers` is set (devlog 189). The returned rect is the code text's
+/// `line_numbers` is set (devlog 189). The returned response is the code text's
 /// own, as without numbers: its rows are what the scroll anchor measures.
 pub fn code_block_with_line_numbers(
     ui: &mut Ui,
     text: &str,
-    layout_job: egui::text::LayoutJob,
+    mut layout_job: egui::text::LayoutJob,
     _max_width: f32,
     id: egui::Id,
     line_numbers: bool,
-) -> egui::Rect {
+) -> egui::Response {
     let gutter_format = line_numbers
         .then(|| layout_job.sections.first().map(|s| s.format.clone()))
         .flatten();
     let line_count = code_block_line_count(text);
     let text = text.strip_suffix('\n').unwrap_or(text);
 
-    // Reserve space for background drawing
-    let where_to_put_background = ui.painter().add(egui::Shape::Noop);
+    let box_lines = crate::box_lines::take(&mut layout_job);
 
     // Use a Frame with horizontal scroll for wide code blocks.
     // All code blocks use the same width with horizontal scrolling
     // for content that exceeds it.
+    // The frame has the block's colour: a scroll area fades its edges to the
+    // ground its frame says it is on (md-viewer devlog 279).
     let frame_response = egui::Frame::new()
-        .inner_margin(egui::Margin::same(8))
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(ui.style().noninteractive().corner_radius)
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             // Force all code blocks to fill the available width, but never
             // wider than what is visible: the CentralPanel's clip spans the
@@ -470,11 +693,23 @@ pub fn code_block_with_line_numbers(
                 egui::ScrollArea::horizontal()
                     .id_salt(id)
                     .show(ui, |ui| {
-                        ui.add(
+                        let noted = crate::text_places::wanted(ui).then(|| {
+                            let mut job = layout_job.clone();
+                            job.wrap.max_width = f32::INFINITY;
+                            job
+                        });
+                        let label = ui.add(
                             egui::Label::new(layout_job)
                                 .selectable(true)
                                 .wrap_mode(egui::TextWrapMode::Extend),
-                        )
+                        );
+                        if let Some(lines) = box_lines {
+                            lines.paint(ui, label.rect.min);
+                        }
+                        if let Some(job) = noted {
+                            crate::text_places::note_code(ui, &label, job);
+                        }
+                        label
                     })
                     .inner
             };
@@ -493,18 +728,6 @@ pub fn code_block_with_line_numbers(
         });
 
     let frame_rect = frame_response.response.rect;
-
-    // Draw background color + frame
-    ui.painter().set(
-        where_to_put_background,
-        epaint::RectShape::new(
-            frame_rect,
-            ui.style().noninteractive().corner_radius,
-            ui.visuals().extreme_bg_color,
-            ui.visuals().widgets.noninteractive.bg_stroke,
-            egui::StrokeKind::Outside,
-        ),
-    );
 
     // Copy icon, in a slot at the block's top-right corner (#256).
     //
@@ -552,10 +775,15 @@ pub fn code_block_with_line_numbers(
                 .layout(egui::Layout::right_to_left(egui::Align::TOP)),
             |ui| {
                 ui.add(
-                    egui::Button::new(if copied_icon { COPIED_ICON } else { COPY_ICON })
-                        .small()
-                        .frame(false)
-                        .fill(egui::Color32::TRANSPARENT),
+                    // The text sizes and names the button; the icon drawn
+                    // over it does not depend on the fonts installed.
+                    egui::Button::new(
+                        egui::RichText::new(if copied_icon { COPIED_ICON } else { COPY_ICON })
+                            .color(egui::Color32::TRANSPARENT),
+                    )
+                    .small()
+                    .frame(false)
+                    .fill(egui::Color32::TRANSPARENT),
                 )
             },
         )
@@ -565,6 +793,8 @@ pub fn code_block_with_line_numbers(
                 .interact_cursor
                 .unwrap_or(egui::CursorIcon::Default),
         );
+    let copy_button = copy_button.accessible_name(if copied_icon { "Copied" } else { "Copy code" });
+    paint_copy_icon(ui, &copy_button, copied_icon);
     // Update icon state in persistent memory
     if copied_icon && !copy_button.hovered() {
         ui.memory_mut(|m| *m.data.get_temp_mut_or_default(persistent_id) = false);
@@ -577,8 +807,11 @@ pub fn code_block_with_line_numbers(
     if copy_button.clicked() {
         ui.ctx().copy_text(text.to_owned());
     }
-    frame_response.inner.rect
+    frame_response.inner
 }
+
+/// The space after an [`ImmutableCheckbox`]'s box.
+pub const IMMUTABLE_CHECKBOX_GAP: f32 = 4.0;
 
 // Stripped down version of egui's Checkbox. The only difference is that this
 // creates a noninteractive checkbox. ui.add_enabled could have been used instead,
@@ -600,33 +833,20 @@ impl egui::Widget for ImmutableCheckbox<'_> {
         let spacing = &ui.spacing();
         let icon_width = spacing.icon_width;
 
-        let mut desired_size = egui::vec2(icon_width, 0.0);
-        desired_size = desired_size.at_least(Vec2::splat(spacing.interact_size.y));
-        desired_size.y = desired_size.y.max(icon_width);
+        // As wide as the box and its gap, not as egui's touch target: the
+        // text follows it.
+        let desired_size = egui::vec2(
+            icon_width + IMMUTABLE_CHECKBOX_GAP,
+            spacing.interact_size.y.max(icon_width),
+        );
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
 
         if ui.is_rect_visible(rect) {
-            let visuals = ui.style().visuals.noninteractive();
-            let (small_icon_rect, big_icon_rect) = ui.spacing().icon_rectangles(rect);
-            ui.painter().add(epaint::RectShape::new(
-                big_icon_rect.expand(visuals.expansion),
-                visuals.corner_radius,
-                visuals.bg_fill,
-                visuals.bg_stroke,
-                egui::StrokeKind::Inside,
-            ));
-
-            if *checked {
-                // Check mark:
-                ui.painter().add(egui::Shape::line(
-                    vec![
-                        egui::pos2(small_icon_rect.left(), small_icon_rect.center().y),
-                        egui::pos2(small_icon_rect.center().x, small_icon_rect.bottom()),
-                        egui::pos2(small_icon_rect.right(), small_icon_rect.top()),
-                    ],
-                    visuals.fg_stroke,
-                ));
-            }
+            let box_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.center().y - icon_width * 0.5),
+                Vec2::splat(icon_width),
+            );
+            paint_task_box(ui, box_rect, *checked);
         }
 
         response
@@ -635,50 +855,42 @@ impl egui::Widget for ImmutableCheckbox<'_> {
 
 pub fn blockquote(ui: &mut Ui, accent: egui::Color32, add_contents: impl FnOnce(&mut Ui)) {
     let start = ui.painter().add(egui::Shape::Noop);
-    let response = blockquote_frame().show(ui, add_contents).response;
-    paint_blockquote_bar(
-        ui,
-        start,
-        response.rect,
-        accent,
-        BLOCKQUOTE_BAR_INSET,
-        BLOCKQUOTE_BAR_INSET,
-    );
+    let response = blockquote_frame(true).show(ui, add_contents).response;
+    paint_blockquote_bar(ui, start, response.rect, accent);
 }
 
-/// How far the bar stays inside the quote's top and bottom edges.
-pub const BLOCKQUOTE_BAR_INSET: f32 = 5.0;
-
-/// The frame a blockquote's content is laid out in.
-pub fn blockquote_frame() -> egui::Frame {
+/// The frame a blockquote's content is laid out in. A pass that starts
+/// further in the quote (devlog 136) is not `from_start` and has no room above.
+pub fn blockquote_frame(from_start: bool) -> egui::Frame {
     egui::Frame::new()
+        .inner_margin(egui::Margin {
+            top: if from_start { QUOTE_PAD } else { 0 },
+            ..Default::default()
+        })
         // offset the frame so that we can use the space for the horizontal line and other stuff
         // By not using a separator we have better control
         .outer_margin(egui::Margin {
             left: 10,
+
             ..Default::default()
         })
 }
 
 /// Paint a blockquote's bar into the `start` placeholder, along the left edge
-/// of the frame's `rect`. A pass that lays out only part of a quote (devlog
-/// 136) passes an inset of 0 where it begins or stops inside the quote, so its
-/// part of the bar joins the next one's.
+/// of the frame's `rect`.
 pub fn paint_blockquote_bar(
     ui: &Ui,
     start: egui::layers::ShapeIdx,
     rect: egui::Rect,
     accent: egui::Color32,
-    top_inset: f32,
-    bottom_inset: f32,
 ) {
     // FIXME: Add some rounding
     ui.painter().set(
         start,
         egui::epaint::Shape::line_segment(
             [
-                egui::pos2(rect.left_top().x, rect.left_top().y + top_inset),
-                egui::pos2(rect.left_bottom().x, rect.left_bottom().y - bottom_inset),
+                egui::pos2(rect.left_top().x, rect.left_top().y),
+                egui::pos2(rect.left_bottom().x, rect.left_bottom().y),
             ],
             egui::Stroke::new(3.0_f32, accent),
         ),

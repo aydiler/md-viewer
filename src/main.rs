@@ -11,15 +11,16 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui;
 use egui_commonmark_extended::{
-    header_position_key, wikilink_destinations, wikilink_target, CommonMarkCache, CommonMarkViewer,
-    ScrollAnchor, ScrollAnchorStatus,
+    header_position_key, set_task_fill, wikilink_destinations, wikilink_target, CommonMarkCache,
+    CommonMarkViewer, ScrollAnchor, ScrollAnchorStatus,
 };
+use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
 use regex::Regex;
@@ -27,26 +28,59 @@ use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
 
 mod backlinks;
+mod block_edit;
 mod bookmarks;
 mod code_theme;
+mod commands;
 mod desktop_launch;
+mod edit_text;
 mod export_html;
 mod fold_memory;
 mod folder_search;
 mod heading_slug;
+mod icons;
 mod link_preview;
+mod md_edit;
+mod one_window;
+mod page_line;
+mod page_scroll;
+mod page_select;
+mod page_text;
 mod print_pdf;
 mod reload_diff;
+mod settings;
+mod side_notes;
+mod soft_breaks;
 mod system_fonts;
 mod system_theme;
+mod text_place;
+mod theme;
+#[cfg(test)]
+mod ui_check;
 mod url_fetch;
+#[cfg(target_os = "linux")]
+mod wayland_raise;
+#[cfg(not(target_os = "linux"))]
+mod wayland_raise {
+    pub(crate) struct Raise;
+
+    impl Raise {
+        pub(crate) fn new<W>(_: &W) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn with_token(&self, _: &str) -> Result<(), std::fmt::Error> {
+            Ok(())
+        }
+    }
+}
 use system_fonts::{
     base_covers, install_fonts, scan_pickable_font_families, setup_fonts, FontLoader, FontPreset,
     FontScope, TextSizeClass,
 };
 
 #[cfg(feature = "mcp")]
-use egui_mcp_bridge::{McpBridge, McpUiExt};
+use egui_mcp_bridge::McpBridge;
 
 const APP_KEY: &str = "md-viewer-state";
 
@@ -63,17 +97,26 @@ fn next_watcher_retry(current: u32) -> Option<u32> {
 }
 
 // Optimal widths for initial window sizing (based on typography research)
-// Content: 600px optimal for 55-75 CPL readability
+// Content: 672px, about 80 characters a line at the 16px body size
 // Explorer: 200px default with 16px inner margins
 // Outline: 200px default with 8px inner margins
 // Plus ~16px for panel separators
-const CONTENT_OPTIMAL_WIDTH: f32 = 600.0;
-const EXPLORER_DEFAULT_WIDTH: f32 = 216.0; // 200 + 16 margins
+const CONTENT_OPTIMAL_WIDTH: f32 = 672.0;
+const EXPLORER_DEFAULT_WIDTH: f32 = 208.0;
 const OUTLINE_DEFAULT_WIDTH: f32 = 208.0; // 200 + 8 margins
 const PANEL_SEPARATORS: f32 = 16.0;
 const OPTIMAL_WINDOW_HEIGHT: f32 = 750.0;
-const SIDEBAR_MIN_WIDTH: f32 = 70.0;
-const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 3.0;
+/// Room for a sidebar's title and buttons in one row, and for names that can
+/// still be told apart. Dragged to less than half of it, a sidebar closes.
+const SIDEBAR_MIN_WIDTH: f32 = 160.0;
+/// A narrower window draws one sidebar at a time: two leave the text
+/// too little room (devlogs 243, 258).
+const BOTH_SIDEBARS_MIN_WIDTH: f32 = 900.0;
+/// A narrower window draws a sidebar only once the reader opens it there.
+const SIDEBAR_WINDOW_MIN_WIDTH: f32 = 600.0;
+const SIDEBAR_RESIZE_GRAB_RADIUS: f32 = 5.0;
+/// The same for a table's columns, whose cells are near.
+const COLUMN_RESIZE_GRAB_RADIUS: f32 = 3.0;
 const EXPLORER_RIGHT_RESIZE_GUTTER: i8 = 12;
 const CONTENT_RIGHT_RESIZE_GUTTER: i8 = 10;
 
@@ -150,12 +193,231 @@ fn with_folding<'f>(viewer: CommonMarkViewer<'f>, document: &Path) -> CommonMark
         .fold_scope(document)
 }
 
-fn content_default_width(full_width_content: bool) -> Option<usize> {
-    if full_width_content {
-        None
-    } else {
-        Some(CONTENT_OPTIMAL_WIDTH as usize)
+/// How wide the document's column gets (Settings → Text, devlog 250).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum PageWidth {
+    /// About 80 characters a line.
+    #[default]
+    Normal,
+    /// A quarter wider, about 100 characters, for a large screen.
+    Wide,
+    /// All the room there is.
+    Full,
+    /// What there is room for (`text_place`); nobody chooses it.
+    #[serde(skip)]
+    Room(u16),
+}
+
+impl PageWidth {
+    const ALL: [Self; 3] = [Self::Normal, Self::Wide, Self::Full];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Wide => "Wide",
+            Self::Full => "Full",
+            Self::Room(_) => "",
+        }
     }
+
+    fn column(self) -> Option<usize> {
+        match self {
+            Self::Normal => Some(CONTENT_OPTIMAL_WIDTH as usize),
+            Self::Wide => Some(CONTENT_OPTIMAL_WIDTH as usize * 5 / 4),
+            Self::Full => None,
+            Self::Room(width) => Some(usize::from(width)),
+        }
+    }
+
+    /// Ctrl+Shift+W.
+    fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Wide,
+            Self::Wide => Self::Full,
+            Self::Full | Self::Room(_) => Self::Normal,
+        }
+    }
+}
+
+/// How round the sheet's corners are.
+const SHEET_CORNER: f32 = 12.0;
+
+/// Between the sheet and the panels, in a look that has one.
+const SHEET_GAP: i8 = 8;
+
+/// Less room than this beside the page is part of it.
+const LEAST_PAGE_GAP: f32 = 24.0;
+
+/// Where a document's text is across the screen, for the page around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextColumn {
+    x: egui::Rangef,
+}
+
+impl TextColumn {
+    /// The page around the text, in the document area `area`.
+    fn page(&self, area: egui::Rangef) -> egui::Rangef {
+        let margin = f32::from(CONTENT_SIDE_MARGIN);
+        let (left, right) = (self.x.min - margin, self.x.max + margin);
+        egui::Rangef::new(
+            if left - area.min < LEAST_PAGE_GAP {
+                area.min
+            } else {
+                left
+            },
+            if area.max - right < LEAST_PAGE_GAP {
+                area.max
+            } else {
+                right
+            },
+        )
+    }
+}
+
+/// The document's left margin; a heading's fold toggle fits in it.
+const CONTENT_LEFT_MARGIN: i8 = 20;
+
+/// Room on both sides of the page's text in a window wide enough for it.
+const CONTENT_SIDE_MARGIN: i8 = 32;
+
+/// Empty space above a document, which scrolls away with it.
+const DOCUMENT_TOP_PADDING: f32 = 24.0;
+
+/// Room the document leaves above itself for a find bar that covers its column.
+const FIND_BAR_ROOM: f32 = 36.0;
+
+/// What the find bar's field and its three toggles need beside the match
+/// count.
+const FIND_FIELD_ROOM: f32 = 200.0;
+
+/// The document's text in its own family, a little larger where that is
+/// Folio's book face, which looks smaller than the interface's.
+fn document_text_style(ui: &mut egui::Ui, look: theme::Look) {
+    let family = egui::FontFamily::Name(system_fonts::READING_FONT_FAMILY.into());
+    if !ui
+        .ctx()
+        .fonts(|fonts| fonts.definitions().families.contains_key(&family))
+    {
+        return;
+    }
+    let mut body = egui::TextStyle::Body.resolve(ui.style());
+    if look == theme::Look::Folio {
+        body.size *= 1.0625;
+    }
+    body.family = family;
+    let styles = &mut ui.style_mut().text_styles;
+    styles.insert(egui::TextStyle::Body, body);
+}
+
+/// The find bar's inner width over a document area `document` points wide.
+fn find_bar_width(document: f32) -> f32 {
+    (document - 48.0).clamp(280.0, 430.0)
+}
+
+/// Whether the find bar, at the right edge of a pane `pane` points wide,
+/// reaches over the text column.
+fn find_bar_covers_text(pane: f32, page: PageWidth) -> bool {
+    let (left, width) = editor_column(pane, page);
+    left + width > pane - find_bar_width(pane) - 20.0
+}
+
+/// The editor's left margin and text width in a pane `pane` points wide: the
+/// reading column's, or on a full page the pane's.
+fn editor_column(pane: f32, page: PageWidth) -> (f32, f32) {
+    /// Keeps the text clear of the scrollbar.
+    const RIGHT: f32 = 16.0;
+    let room = (pane - RIGHT).max(1.0);
+    let column = page.column().map_or(f32::INFINITY, |width| width as f32);
+    let width = room.min(column);
+    (((pane - width) * 0.5).clamp(0.0, room - width), width)
+}
+
+/// The room left and right of the text and its scroll bar in a document area
+/// `area` points wide, of which notes beside the text take `notes`.
+fn page_margins(area: f32, page: PageWidth, notes: f32) -> (i8, i8) {
+    // The scrollbar needs less than the text's margin. The same at both
+    // sides puts the text in the middle, where its margin is kept anyway.
+    let margins = 2.0 * f32::from(CONTENT_SIDE_MARGIN);
+    if page
+        .column()
+        .is_some_and(|column| column as f32 + margins + notes <= area)
+    {
+        return (CONTENT_SIDE_MARGIN / 2, CONTENT_SIDE_MARGIN / 2);
+    }
+    // Little by little, or the text jumps while a sidebar is dragged.
+    let share = ((area - 640.0) / 120.0).clamp(0.0, 1.0);
+    let between =
+        |narrow: i8, wide: i8| egui::lerp(f32::from(narrow)..=f32::from(wide), share).round() as i8;
+    (
+        between(CONTENT_LEFT_MARGIN, CONTENT_SIDE_MARGIN),
+        between(CONTENT_RIGHT_RESIZE_GUTTER, CONTENT_SIDE_MARGIN / 2),
+    )
+}
+
+/// How far a picture or table may reach past a text `column` wide in the
+/// middle of a pane `pane` wide, on each side.
+fn wide_room(pane: f32, column: f32) -> f32 {
+    /// Clear of the lists and the scroll bar.
+    const EDGE: f32 = 20.0;
+    const MOST: f32 = 128.0;
+    let room = ((pane - column) * 0.5 - EDGE).min(MOST).floor();
+    // A little looks like a mistake.
+    if room < 24.0 {
+        0.0
+    } else {
+        room
+    }
+}
+
+/// `path` with leading folders replaced by "…" until `fits` takes it; its last
+/// part always stays.
+fn shorten_path_start(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    let separator = |c: char| c == '/' || c == '\\';
+    if fits(path) {
+        return path.to_owned();
+    }
+    let mut rest = path;
+    while let Some(at) = rest.char_indices().skip(1).find(|&(_, c)| separator(c)) {
+        rest = &rest[at.0..];
+        let short = format!("…{rest}");
+        if fits(&short) || !rest.chars().skip(1).any(separator) {
+            return short;
+        }
+    }
+    rest.to_owned()
+}
+
+/// A row of Quick Open or Search in Folder. The selected one is what Enter
+/// opens, so it takes the selection's colour, not the quiet fill of a tab.
+fn palette_row(ui: &egui::Ui, selected: bool, job: egui::text::LayoutJob) -> egui::Button<'static> {
+    let row = egui::Button::selectable(selected, job);
+    if selected {
+        row.fill(ui.visuals().selection.bg_fill)
+    } else {
+        row
+    }
+}
+
+/// A path in the top bar, small and quiet, shortened from its start to
+/// `max_width`; the whole of it on hover.
+fn path_label(ui: &mut egui::Ui, path: &str, full: &str, max_width: f32) -> egui::Response {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let shown = shorten_path_start(path, |text| width(text) <= max_width);
+    let text = egui::RichText::new(shown)
+        .small()
+        .color(ui.visuals().weak_text_color());
+    ui.scope(|ui| {
+        ui.set_max_width(max_width);
+        ui.add(egui::Label::new(text).truncate())
+    })
+    .inner
+    .on_hover_text(full)
 }
 
 /// Points scrolled per mouse-wheel line: 2x egui's native default, the
@@ -180,59 +442,23 @@ impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for ChromeButto
         let mut style: egui::widget_style::ButtonStyle =
             egui::theme::StyleProvider::style(&mut self.0, args);
         style.atom_layout.text_style.font_id = egui::TextStyle::Button.resolve(args.style);
+        // A selected tab, row or toggle is a neutral fill, not the colour of
+        // selected text (devlog 237).
+        if args.has_class(&egui::Button::CLASS_SELECTED) {
+            style.atom_layout.frame.fill = theme::selected_fill(&args.style.visuals);
+        }
+        // Under the pointer the fill changes; the outline is a divider's.
+        if args.state == egui::widget_style::WidgetState::Hovered {
+            style.atom_layout.frame.stroke.color = egui::Color32::TRANSPARENT;
+        }
         style
     }
 }
 
-fn content_width_limit(full_width_content: bool, available_width: f32) -> usize {
+fn content_width_limit(page: PageWidth, available_width: f32) -> usize {
     let available_width = available_width.max(0.0) as usize;
-    content_default_width(full_width_content)
+    page.column()
         .map_or(available_width, |preferred| preferred.min(available_width))
-}
-
-/// Draw a visible affordance for a resizable sidebar's drag strip.
-///
-/// egui's `SidePanel` resize interaction paints nothing — the only hint is a
-/// cursor change on hover — and the strip (`±SIDEBAR_RESIZE_GRAB_RADIUS`
-/// around the panel border) sits over the content pane's edge, where users
-/// reach for table column separators and scrollbars. Pressing there grabs the
-/// sidebar resizer instead of the content, and the reflow reads as "the table
-/// slid behind the sidebar". A line that brightens on hover and while
-/// resizing makes the grab zone discoverable.
-fn paint_sidebar_resize_affordance(
-    ctx: &egui::Context,
-    boundary_x: f32,
-    y_range: egui::Rangef,
-    panel_id: egui::Id,
-) {
-    // egui reads this same response at the top of `SidePanel::show`, so one
-    // frame of latency is already inherent to hover feedback there.
-    let Some(resize_response) = ctx.read_response(panel_id.with("__resize")) else {
-        return;
-    };
-    let resizing = resize_response.dragged();
-    let hover = resize_response.hovered();
-    if !hover && !resizing {
-        return;
-    }
-    let visuals = &ctx.global_style().visuals;
-    let stroke = if resizing {
-        visuals.widgets.active.bg_stroke
-    } else {
-        visuals.widgets.hovered.bg_stroke
-    };
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique(panel_id).with("resize_affordance"),
-    ));
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(boundary_x - 1.0, y_range.min),
-            egui::pos2(boundary_x + 1.0, y_range.max),
-        ),
-        0.0,
-        stroke.color,
-    );
 }
 
 /// Height of one Explorer row: the tallest thing a row holds (a folder
@@ -244,85 +470,6 @@ fn explorer_row_height(ui: &egui::Ui) -> f32 {
     let body = ui.text_style_height(&egui::TextStyle::Body);
     let button = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * spacing.button_padding.y;
     spacing.interact_size.y.max(body).max(button)
-}
-
-/// Draw a small vector "document" icon (page with folded corner) for file
-/// rows in the explorer. Pure painter drawing — no font or emoji involved.
-fn paint_file_icon(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let stroke = egui::Stroke::new(1.2_f32, ui.visuals().weak_text_color());
-    let body = egui::Rect::from_min_max(
-        rect.left_top() + egui::vec2(2.0, 1.0),
-        rect.right_bottom() - egui::vec2(2.0, 1.0),
-    );
-    let fold = body.width() * 0.3;
-    // Page outline: top edge stops at the fold, then a diagonal to the right.
-    painter.line_segment(
-        [
-            egui::pos2(body.right_top().x - fold, body.top()),
-            body.left_top(),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(body.right_top().x - fold, body.top()),
-            body.right_top() + egui::vec2(0.0, fold),
-        ],
-        stroke,
-    );
-    painter.line_segment([body.left_top(), body.left_bottom()], stroke);
-    painter.line_segment([body.left_bottom(), body.right_bottom()], stroke);
-    painter.line_segment(
-        [
-            body.right_bottom(),
-            body.right_top() + egui::vec2(0.0, fold),
-        ],
-        stroke,
-    );
-}
-
-/// Draw a small vector folder icon for directory rows in the explorer.
-/// An expanded folder is drawn slightly open (raised tab, lighter fill).
-fn paint_folder_icon(ui: &mut egui::Ui, size: f32, expanded: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let visuals = ui.visuals();
-    let stroke = egui::Stroke::new(1.2_f32, visuals.weak_text_color());
-    let fill = if expanded {
-        visuals.extreme_bg_color
-    } else {
-        visuals.faint_bg_color
-    };
-    let tab_w = rect.width() * 0.5;
-    let tab_h = rect.height() * 0.25;
-    let body_top = rect.top() + tab_h;
-    // Tab (only spans the left half, like a real folder).
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            rect.left_top() + egui::vec2(1.0, 1.0),
-            egui::pos2(rect.left() + tab_w, body_top + 1.0),
-        ),
-        2.0,
-        fill,
-    );
-    painter.rect_stroke(
-        egui::Rect::from_min_max(
-            rect.left_top() + egui::vec2(1.0, 1.0),
-            egui::pos2(rect.left() + tab_w, body_top + 1.0),
-        ),
-        2.0,
-        stroke,
-        egui::StrokeKind::Middle,
-    );
-    // Body.
-    let body = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0, body_top),
-        rect.right_bottom() - egui::vec2(1.0, 1.0),
-    );
-    painter.rect_filled(body, 2.0, fill);
-    painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
 }
 
 /// Check whether the desktop portal exposes the interface used by rfd's
@@ -381,7 +528,7 @@ fn path_from_picker_output(stdout: Vec<u8>) -> Option<PathBuf> {
 /// Use Python's Tk binding as a fallback file picker on Linux desktops where
 /// xdg-desktop-portal is not available.
 #[cfg(target_os = "linux")]
-fn pick_file_with_tkinter(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn pick_files_with_tkinter(initial_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     const SCRIPT: &str = r#"
 import os
 import sys
@@ -402,9 +549,9 @@ try:
     }
     if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
         options["initialdir"] = sys.argv[1]
-    selected = filedialog.askopenfilename(**options)
+        selected = filedialog.askopenfilenames(**options)
     if selected:
-        sys.stdout.buffer.write(os.fsencode(selected))
+        sys.stdout.buffer.write(b"\0".join(map(os.fsencode, selected)))
 finally:
     root.destroy()
 "#;
@@ -433,8 +580,12 @@ finally:
         });
     }
 
-    let selected = path_from_picker_output(output.stdout);
-    if let Some(path) = &selected {
+    let selected: Vec<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|path| path_from_picker_output(path.to_vec()))
+        .collect();
+    for path in &selected {
         if !path.is_file() {
             return Err(format!(
                 "File picker returned a file that does not exist: {}",
@@ -445,7 +596,8 @@ finally:
     Ok(selected)
 }
 
-fn pick_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+/// Ask for the files to open: none when the dialog was cancelled.
+fn pick_files(initial_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     let mut dialog = rfd::FileDialog::new()
         .add_filter("Markdown", &["md", "markdown"])
         .add_filter("Text", &["txt"])
@@ -457,16 +609,16 @@ fn pick_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "linux")]
     {
         if portal_file_chooser_available() {
-            return Ok(dialog.pick_file());
+            return Ok(dialog.pick_files().unwrap_or_default());
         }
 
         log::info!("XDG Desktop Portal FileChooser is unavailable; using the Tkinter file picker");
-        pick_file_with_tkinter(initial_dir)
+        pick_files_with_tkinter(initial_dir)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(dialog.pick_file())
+        Ok(dialog.pick_files().unwrap_or_default())
     }
 }
 
@@ -745,6 +897,12 @@ fn zoomed(current: f32, factor: f32) -> f32 {
     (current * factor).clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
+/// The zoom in whole steps of 5 %, so that a touch of the wheel or an old
+/// state file does not leave it at 98 %, where text is a little uneven.
+fn stepped_zoom(zoom: f32) -> f32 {
+    ((zoom * 20.0).round() / 20.0).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
 /// A recently opened file, for the welcome page's "Recent" list.
 #[derive(Serialize, Deserialize, Clone)]
 struct RecentEntry {
@@ -760,8 +918,7 @@ struct RecentEntry {
 
 /// A reading position that survives a new layout (devlog 192): the source
 /// byte of the unit at the top of the pane and how far the pane's top is
-/// below that unit's top, the `ScrollAnchor::Source` a live reload and
-/// leaving Edit mode use.
+/// below that unit's top, the `ScrollAnchor::Source` a live reload uses.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct ReadingPlace {
     source: usize,
@@ -958,9 +1115,100 @@ fn format_relative_time(epoch_secs: u64, now: u64) -> String {
     }
 }
 
+/// Below this window width the tabs have a row of their own (devlog 237).
+const ONE_ROW_MIN_WIDTH: f32 = 1000.0;
+/// A narrower window's top bar leaves out the word count while it shows
+/// changes.
+const SMALL_BAR_WIDTH: f32 = 600.0;
+
+/// A tab in the strip: its label, the dot of a reload it has not shown yet
+/// and its close button. Returns the tab's response and the close button's.
+fn tab_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    changed: bool,
+) -> (egui::Response, egui::Response) {
+    const HEIGHT: f32 = 26.0;
+    const PAD: f32 = 10.0;
+    const CLOSE: f32 = 18.0;
+    const DOT: f32 = 10.0;
+    const MAX_TEXT: f32 = 220.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(MAX_TEXT);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let dot = if changed { DOT } else { 0.0 };
+    let width = PAD + galley.size().x + dot + 4.0 + CLOSE + 4.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::click());
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 4.0 - CLOSE * 0.5, rect.center().y),
+        egui::Vec2::splat(CLOSE),
+    );
+    // After the tab, so it takes the click there.
+    let close = ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {label}"))
+    });
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let hovered = response.hovered() || close.hovered();
+        if active {
+            ui.painter()
+                .rect_filled(rect, 6.0, theme::tab_fill(visuals));
+        } else if hovered {
+            ui.painter()
+                .rect_filled(rect, 6.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        let text_pos = egui::pos2(rect.left() + PAD, rect.center().y - galley.size().y * 0.5);
+        let text_end = text_pos.x + galley.size().x;
+        let color = if active || hovered {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        ui.painter().galley(text_pos, galley, color);
+        if changed {
+            ui.painter().circle_filled(
+                egui::pos2(text_end + DOT * 0.5 + 1.0, rect.center().y),
+                3.0,
+                change_dot_color(visuals),
+            );
+        }
+        if active || hovered || close.has_focus() {
+            if close.hovered() {
+                ui.painter()
+                    .rect_filled(close_rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+            }
+            icons::paint(
+                ui.painter(),
+                close_rect.shrink(2.0),
+                Icon::Close,
+                if close.hovered() {
+                    visuals.strong_text_color()
+                } else {
+                    visuals.weak_text_color()
+                },
+            );
+        }
+        if response.has_focus() {
+            icons::paint_focus_ring(ui, rect);
+        } else if close.has_focus() {
+            icons::paint_focus_ring(ui, close_rect);
+        }
+    }
+    (response, close)
+}
+
 /// The tab bar shows when the user has not hidden it (#208), and always while
-/// the active tab is in Edit mode: the bar carries the Preview|Edit toggle,
-/// the unsaved-changes marker and the save confirmation.
+/// the active tab is in Edit mode: in a narrow window the bar carries the
+/// Preview|Edit toggle, the unsaved-changes marker and the save confirmation.
+/// A window with one row for all has them there either way (devlog 237).
 fn tab_bar_visible(show_tab_bar: bool, active_tab_editing: bool) -> bool {
     show_tab_bar || active_tab_editing
 }
@@ -968,6 +1216,11 @@ fn tab_bar_visible(show_tab_bar: bool, active_tab_editing: bool) -> bool {
 /// Persisted state saved between sessions
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedState {
+    /// Files opened from outside go to the open window (devlog 249); `None`
+    /// in older state means yes.
+    #[serde(default)]
+    one_window: Option<bool>,
+
     dark_mode: Option<bool>,
     follow_system_theme: Option<bool>,
     zoom_level: Option<f32>,
@@ -978,10 +1231,14 @@ struct PersistedState {
     /// files) leaves them off.
     code_line_numbers: Option<bool>,
     /// The code colour theme in dark and light mode (devlog 197): a bundled
-    /// syntect theme or a `.tmTheme` file's stem. `None` is base16-ocean.
+    /// syntect theme or a `.tmTheme` file's stem. `None` is the default.
     code_theme_dark: Option<String>,
     code_theme_light: Option<String>,
+    /// What `page_width` was until devlog 250: full or not.
     full_width_content: Option<bool>,
+    page_width: Option<PageWidth>,
+    /// The width the reader dragged the text to (devlog 259).
+    #[serde(default)]
     math_scale: Option<f32>,
     /// Selection/highlight background color override, stored as premultiplied
     /// RGBA bytes (`Color32`'s canonical representation — see `Color32::r/g/b/a`
@@ -1008,6 +1265,12 @@ struct PersistedState {
     font_preset: Option<FontPreset>,
     /// Shared text-size class; `None` keeps the Normal default.
     text_size_class: Option<TextSizeClass>,
+    /// View → Theme's look; `None` is the default one.
+    look: Option<theme::Look>,
+    /// The page set off from the bars and lists around it (devlog 261).
+    framed_page: Option<bool>,
+    /// Footnotes stand beside the text (devlog 261).
+    side_notes: Option<bool>,
     open_tabs: Option<Vec<PathBuf>>,
     active_tab: Option<usize>,
     // File explorer state
@@ -1019,9 +1282,6 @@ struct PersistedState {
     explorer_sort_order: Option<SortOrder>,
     explorer_width: Option<f32>,
     outline_width: Option<f32>,
-    /// Split mode's divider: the editor's share of the panes (devlog 216);
-    /// `None` in older state.
-    split_ratio: Option<f32>,
     recent_files: Option<Vec<RecentEntry>>,
     recent_folders: Option<Vec<PathBuf>>,
     /// The find bar's options (devlog 187); `None` in older state.
@@ -1047,30 +1307,11 @@ fn saved_tab_index(saved: impl Iterator<Item = bool>, active: usize) -> usize {
     saved.take(active).filter(|&saved| saved).count()
 }
 
-/// The widest a sidebar is drawn in a window `window` points wide with
-/// `shown` sidebars open (devlog 148). The document keeps
-/// `CONTENT_OPTIMAL_WIDTH`, or 60 % of a window narrower than 1000 pt, and
-/// the open sidebars share the rest equally, each at least
-/// `SIDEBAR_MIN_WIDTH`. A window of unknown width caps nothing.
-#[cfg(test)]
 fn sidebar_cap(window: f32, shown: usize) -> f32 {
-    sidebar_cap_for(window, shown, false)
-}
-
-/// `sidebar_cap` for a document area that holds the Split editor too
-/// (devlog 213): with `split`, the document keeps room for two columns of
-/// `CONTENT_OPTIMAL_WIDTH` and the gap between them, still at most 60 % of
-/// the window, so the sidebars give the two panes their room first.
-fn sidebar_cap_for(window: f32, shown: usize, split: bool) -> f32 {
     if !(window.is_finite() && window > 0.0) {
         return f32::INFINITY;
     }
-    let content = if split {
-        2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP
-    } else {
-        CONTENT_OPTIMAL_WIDTH
-    };
-    let content_min = content.min(0.6 * window);
+    let content_min = CONTENT_OPTIMAL_WIDTH.min(0.6 * window);
     let room = (window - content_min).max(0.0);
     (room / shown.max(1) as f32).max(SIDEBAR_MIN_WIDTH)
 }
@@ -1091,6 +1332,8 @@ struct SidebarSizing {
     /// The user resizes the panel this frame: drags its divider, lets go of
     /// it, or resizes it through an assistive technology.
     resizing: bool,
+    /// The divider is dragged, with the pointer here.
+    held_at: Option<f32>,
 }
 
 impl SidebarSizing {
@@ -1098,10 +1341,11 @@ impl SidebarSizing {
     /// panel is shown.
     fn begin(ctx: &egui::Context, panel_id: egui::Id, chosen: f32, cap: f32) -> Self {
         // egui's id for a panel's divider (`resize_widget_id` in its
-        // `panel.rs`); `paint_sidebar_resize_affordance` reads it too.
+        // `panel.rs`); `sidebar_dividers` reads it too.
         let resize_id = panel_id.with("__resize");
-        let dragging = ctx
-            .read_response(resize_id)
+        let divider = ctx.read_response(resize_id);
+        let dragging = divider
+            .as_ref()
             .is_some_and(|response| response.dragged() || response.drag_stopped());
         let assistive = ctx.input(|input| {
             use egui::accesskit::Action;
@@ -1125,7 +1369,27 @@ impl SidebarSizing {
             width: chosen.min(cap),
             cap,
             resizing,
+            held_at: divider
+                .filter(egui::Response::dragged)
+                .and_then(|response| response.interact_pointer_pos())
+                .map(|pointer| pointer.x),
         }
+    }
+
+    /// Dragged so narrow that the reader wants it gone: less than half its
+    /// minimum from the window's edge at `edge`.
+    fn closes(self, edge: f32) -> bool {
+        self.held_at
+            .is_some_and(|x| (x - edge).abs() < SIDEBAR_MIN_WIDTH / 2.0)
+    }
+
+    /// The room for the contents of the panel whose `ui` this is. What is
+    /// wider than the panel is cut off: egui would leave its width empty
+    /// beside the panel, a bar in the window's own colour (devlog 280).
+    fn inside(ui: &mut egui::Ui) -> egui::Ui {
+        let room = ui.max_rect();
+        ui.expand_to_include_rect(room);
+        ui.new_child(egui::UiBuilder::new().max_rect(room))
     }
 
     /// `panel` with this frame's width and drag range.
@@ -1133,6 +1397,11 @@ impl SidebarSizing {
         panel
             .default_size(self.width)
             .size_range(SIDEBAR_MIN_WIDTH..=self.cap)
+    }
+
+    /// The width to choose for contents `width` wide.
+    fn fitting(self, width: f32) -> f32 {
+        width.min(self.cap).max(SIDEBAR_MIN_WIDTH).ceil()
     }
 
     /// The chosen width once the panel was drawn `drawn` wide. Only a resize
@@ -1634,25 +1903,6 @@ fn char_index_to_byte(text: &str, index: usize) -> usize {
         .char_indices()
         .nth(remaining)
         .map_or(text.len(), |(byte, _)| start + byte)
-}
-
-/// The index of the first character of `galley`'s row at height `y`: the
-/// first row whose bottom is at or below `y` (on a row, the one
-/// `Galley::cursor_from_pos` picks), 0 above the first row and the text's
-/// end below the last.
-///
-/// `cursor_from_pos` asks `Row::char_at` for the column on every row above
-/// `y`, and with the vendored epaint's bidi layout `char_at` first scans the
-/// row's glyphs for a right-to-left one: at the end of a 3 MB text that read
-/// every glyph, 16 ms each editor frame. A binary search and the rows' char
-/// counts take 0.2 ms (devlog 221). The row's start is also what the
-/// editor's top means for a right-to-left row, where x = 0 is its end.
-fn galley_row_start_at(galley: &egui::Galley, y: f32) -> usize {
-    let row = galley.rows.partition_point(|row| row.max_y() < y);
-    galley.rows[..row]
-        .iter()
-        .map(|row| row.char_count_including_newline().0)
-        .sum()
 }
 
 /// Each key pressed in a frame (repeats included, like `key_pressed`) with
@@ -2473,6 +2723,7 @@ struct PendingHeadingScan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QuickOpenTarget {
     File(PathBuf),
+    Command(commands::Command),
     /// A heading: its file, its position in the file's outline when the
     /// index read it, and its title, which finds it if the file changed.
     Heading {
@@ -2524,6 +2775,9 @@ fn append_marked(
 #[derive(Default)]
 struct QuickOpenState {
     is_open: bool,
+    /// Opened with + or Ctrl+T (devlog 248): the choice gets a tab of its
+    /// own, and a button leads to the file dialog.
+    for_new_tab: bool,
     query: String,
     /// Row selected among the ranked matches.
     selected: usize,
@@ -2543,6 +2797,9 @@ struct QuickOpenState {
     /// `ranked` indexes `headings`, not `entries`: the query starts with
     /// `#` (devlog 166).
     heading_mode: bool,
+    /// The query starts with `>`: `ranked` indexes `commands` (devlog 254).
+    command_mode: bool,
+    commands: Vec<commands::CommandRow>,
     headings: Vec<QuickOpenHeading>,
     /// The `heading_index_version` the headings were built from.
     headings_key: Option<u64>,
@@ -2557,13 +2814,19 @@ struct QuickOpenState {
 impl QuickOpenState {
     /// How many rows the palette shows.
     fn rows(&self) -> usize {
+        if self.command_mode {
+            return self.ranked.len();
+        }
         self.ranked.len().min(QUICK_OPEN_ROWS)
     }
 
     /// Row `row`'s title and detail.
     fn row_text(&self, row: usize) -> Option<(&str, &str)> {
         let index = *self.ranked.get(row)?;
-        if self.heading_mode {
+        if self.command_mode {
+            let command = self.commands.get(index)?;
+            Some((command.label, command.detail))
+        } else if self.heading_mode {
             let heading = self.headings.get(index)?;
             Some((&heading.title, &heading.detail))
         } else {
@@ -2572,10 +2835,21 @@ impl QuickOpenState {
         }
     }
 
+    /// The keys of the command in row `row`.
+    fn row_keys(&self, row: usize) -> &'static str {
+        let command = self.ranked.get(row).filter(|_| self.command_mode);
+        command
+            .and_then(|&index| self.commands.get(index))
+            .map_or("", |command| command.keys)
+    }
+
     /// Where row `row` leads.
     fn target(&self, row: usize) -> Option<QuickOpenTarget> {
         let index = *self.ranked.get(row)?;
-        if self.heading_mode {
+        if self.command_mode {
+            let command = self.commands.get(index)?;
+            Some(QuickOpenTarget::Command(command.command))
+        } else if self.heading_mode {
             let heading = self.headings.get(index)?;
             Some(QuickOpenTarget::Heading {
                 path: heading.path.clone(),
@@ -2592,17 +2866,28 @@ impl QuickOpenState {
     fn rank(&mut self) {
         let query = self.query.clone();
         self.heading_mode = heading_query(&query).is_some();
-        if let Some(text) = heading_query(&query) {
+        let command = commands::command_query(&query);
+        self.command_mode = command.is_some();
+        if let Some(text) = command {
+            self.ranked = commands::rank_commands(text, &self.commands);
+        } else if let Some(text) = heading_query(&query) {
             self.ranked = quick_open_heading_rank(text, &self.headings);
         } else {
             self.ranked = quick_open_rank(&query, &self.entries);
         }
-        let chars = quick_open_query_chars(heading_query(&query).unwrap_or(&query));
+        let typed = command.or(heading_query(&query)).unwrap_or(&query);
+        let chars = quick_open_query_chars(typed);
         self.marks = (0..self.rows())
             .map(|row| {
                 let index = self.ranked[row];
                 if chars.is_empty() {
                     RowMarks::default()
+                } else if self.command_mode {
+                    RowMarks {
+                        title: marked_ranges(&chars, self.commands[index].label)
+                            .unwrap_or_default(),
+                        detail: Vec::new(),
+                    }
                 } else if self.heading_mode {
                     RowMarks {
                         title: marked_ranges(&chars, &self.headings[index].title)
@@ -2622,6 +2907,8 @@ impl QuickOpenState {
 /// What the palette asks for, applied after it is drawn.
 enum QuickOpenAction {
     Close,
+    /// Pick files with the system's dialog instead.
+    Browse,
     Open {
         target: QuickOpenTarget,
         new_tab: bool,
@@ -2635,7 +2922,8 @@ struct ExplorerAction {
     /// it replaces the active document or opens a tab from the Ctrl modifier.
     file_to_open: Option<PathBuf>,
     /// File to close (middle-click on open file)
-    file_to_close: Option<PathBuf>,
+    /// A file for a tab of its own (a middle click, or the row's menu).
+    file_for_new_tab: Option<PathBuf>,
     /// Directory to toggle expansion (deferred to avoid clone)
     dir_to_toggle: Option<PathBuf>,
 }
@@ -3750,132 +4038,13 @@ fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> 
     Ok(())
 }
 
-/// How a tab shows its document (devlog 213): the rendered preview, the
-/// raw Markdown in an editor, or both side by side.
+/// Whether a tab's document can be changed (devlog 272). It looks the same
+/// either way: Edit only lets a click open a block or tick a checkbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ViewMode {
     #[default]
     Preview,
     Edit,
-    /// The editor on the left, the live preview on the right.
-    Split,
-}
-
-impl ViewMode {
-    /// The editor is shown: the text can change, be dirty and be saved.
-    fn is_editing(self) -> bool {
-        matches!(self, ViewMode::Edit | ViewMode::Split)
-    }
-
-    /// The rendered document is shown: its positions, the outline's active
-    /// heading, change marks and jumps mean something.
-    fn shows_preview(self) -> bool {
-        matches!(self, ViewMode::Preview | ViewMode::Split)
-    }
-}
-
-/// The mode a toggle for `mode` (Ctrl+E for Edit, Ctrl+Alt+E for Split, or
-/// their View menu entries) switches to from `current`: `mode`, or back to
-/// Preview when the tab is in it already (devlog 213).
-fn toggled_view_mode(current: ViewMode, mode: ViewMode) -> ViewMode {
-    if current == mode {
-        ViewMode::Preview
-    } else {
-        mode
-    }
-}
-
-/// The gap between Split mode's panes, with the divider in its middle. The
-/// whole gap is the divider's handle (devlog 216).
-const SPLIT_PANE_GAP: f32 = 16.0;
-
-/// The editor's share of Split mode's panes until the divider is dragged,
-/// and after a double-click on it (devlog 216).
-const SPLIT_RATIO_DEFAULT: f32 = 0.5;
-/// The narrowest share either pane keeps: the divider stops there.
-const SPLIT_RATIO_MIN: f32 = 0.2;
-const SPLIT_RATIO_MAX: f32 = 1.0 - SPLIT_RATIO_MIN;
-
-/// `ratio` as an editor share Split mode can draw: within
-/// `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`, the default for no number.
-fn clamped_split_ratio(ratio: f32) -> f32 {
-    if ratio.is_finite() {
-        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
-    } else {
-        SPLIT_RATIO_DEFAULT
-    }
-}
-
-/// The divider position saved in the session, sanitized (devlog 216): none
-/// (state from before it existed) is the default.
-fn restored_split_ratio(ratio: Option<f32>) -> f32 {
-    ratio.map_or(SPLIT_RATIO_DEFAULT, clamped_split_ratio)
-}
-
-/// Split mode's panes in the document area `area` (devlog 213): the editor
-/// on the left with the share `ratio` of the width the gap leaves (clamped,
-/// devlog 216), the preview on the right with the rest, `SPLIT_PANE_GAP`
-/// between.
-fn split_pane_rects(area: egui::Rect, ratio: f32) -> (egui::Rect, egui::Rect) {
-    let room = (area.width() - SPLIT_PANE_GAP).max(0.0);
-    let editor_width = room * clamped_split_ratio(ratio);
-    let editor = egui::Rect::from_min_size(area.min, egui::vec2(editor_width, area.height()));
-    let preview = egui::Rect::from_min_max(
-        egui::pos2(area.right() - (room - editor_width), area.top()),
-        area.max,
-    );
-    (editor, preview)
-}
-
-/// The editor share that puts the middle of the divider at pointer x `x` in
-/// the document area `area` (devlog 216), clamped like any other.
-fn split_ratio_at(area: egui::Rect, x: f32) -> f32 {
-    let room = area.width() - SPLIT_PANE_GAP;
-    if !(room.is_finite() && room > 0.0) {
-        return SPLIT_RATIO_DEFAULT;
-    }
-    clamped_split_ratio((x - area.left() - SPLIT_PANE_GAP / 2.0) / room)
-}
-
-/// The divider between Split mode's panes, in the gap `split_pane_rects`
-/// leaves.
-fn split_divider_rect(editor: egui::Rect, preview: egui::Rect) -> egui::Rect {
-    egui::Rect::from_x_y_ranges(editor.right()..=preview.left(), editor.y_range())
-}
-
-/// What the divider's `response` this frame does to the editor's share
-/// `ratio` of the document area `area` (devlog 216): a drag (and its
-/// release) puts the divider under the pointer, a double-click puts it back
-/// in the middle. Returns whether a drag holds it (or let it go this frame).
-/// The pointer's place, not its motion, sets it, so a pass egui runs again
-/// does the same.
-fn split_divider_input(
-    response: Option<&egui::Response>,
-    area: egui::Rect,
-    ratio: &mut f32,
-) -> bool {
-    let Some(response) = response else {
-        return false;
-    };
-    if response.double_clicked() {
-        *ratio = SPLIT_RATIO_DEFAULT;
-    } else if response.dragged() || response.drag_stopped() {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            *ratio = split_ratio_at(area, pointer.x);
-        }
-    }
-    response.dragged() || response.drag_stopped()
-}
-
-/// The Split pane under the pointer at `pos`, if any.
-fn split_pane_at(editor: egui::Rect, preview: egui::Rect, pos: egui::Pos2) -> Option<SplitPane> {
-    if editor.contains(pos) {
-        Some(SplitPane::Editor)
-    } else if preview.contains(pos) {
-        Some(SplitPane::Preview)
-    } else {
-        None
-    }
 }
 
 /// Whether a click on the hooked link `link` may show another document: not
@@ -3885,96 +4054,6 @@ fn leaves_document(link: &str) -> bool {
         return false;
     }
     !split_wikilink(link).is_some_and(|(note, _)| note.is_empty())
-}
-
-/// One of the two panes of Split mode (devlog 213).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SplitPane {
-    #[default]
-    Editor,
-    Preview,
-}
-
-impl SplitPane {
-    fn other(self) -> Self {
-        match self {
-            SplitPane::Editor => SplitPane::Preview,
-            SplitPane::Preview => SplitPane::Editor,
-        }
-    }
-}
-
-/// Where a pane's top was when the sync last looked (devlog 213).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Synced {
-    /// Not synced yet: the pane's first known top moves the other pane.
-    #[default]
-    Never,
-    /// The sync was moving this pane: its next known top is the sync's own
-    /// doing, not the reader's, and moves nothing.
-    Moving,
-    /// The source byte at the pane's top.
-    At(usize),
-}
-
-/// Split mode's scroll sync (devlog 213): the pane the reader last scrolled
-/// or pointed at leads, and where each pane's top was when the sync last
-/// looked at it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SplitSync {
-    leader: SplitPane,
-    editor: Synced,
-    preview: Synced,
-}
-
-/// The sync rule (devlog 213): the follower moves only when the leader's
-/// top source byte is known and differs from the one last synced (or the
-/// leader was never synced), never for a top the sync itself was moving
-/// the leader to. Returns the pane to move.
-fn split_sync(
-    leader: SplitPane,
-    top_byte: Option<usize>,
-    last_synced: Synced,
-) -> Option<SplitPane> {
-    let top = top_byte?;
-    let moved = match last_synced {
-        Synced::Never => true,
-        Synced::Moving => false,
-        Synced::At(last) => last != top,
-    };
-    moved.then_some(leader.other())
-}
-
-impl SplitSync {
-    /// One frame with the panes' top bytes (`None` while unknown, or while
-    /// a placement moves the pane). Returns the pane to move to the
-    /// leader's text. The follower's top is recorded every frame (`Moving`
-    /// while it moves), so a move the sync made never counts as the
-    /// reader's once that pane leads: the panes never feed back.
-    fn step(&mut self, editor_top: Option<usize>, preview_top: Option<usize>) -> Option<SplitPane> {
-        let (top, follower_top, last, follower) = match self.leader {
-            SplitPane::Editor => (editor_top, preview_top, &mut self.editor, &mut self.preview),
-            SplitPane::Preview => (preview_top, editor_top, &mut self.preview, &mut self.editor),
-        };
-        *follower = follower_top.map_or(Synced::Moving, Synced::At);
-        let moved = split_sync(self.leader, top, *last);
-        if let Some(top) = top {
-            *last = Synced::At(top);
-        }
-        moved
-    }
-
-    /// The preview took a new text, so its layout moved. When the editor
-    /// leads, its text is synced again into the new layout, even unmoved;
-    /// when the preview leads (the pointer went to it while a slow preview
-    /// waited for a pause in typing, devlog 215), its new top is the
-    /// layout's move, not the reader's, and the editor stays.
-    fn preview_relaid_out(&mut self) {
-        match self.leader {
-            SplitPane::Editor => self.editor = Synced::Never,
-            SplitPane::Preview => self.preview = Synced::Moving,
-        }
-    }
 }
 
 /// Per-tab state for a document
@@ -4035,6 +4114,13 @@ struct Tab {
     /// Where a zoom step keeps the reader until the new zoom is in effect
     /// (#375, devlog 191).
     pending_zoom_anchor: Option<ZoomAnchor>,
+    /// The room right of the text its last pass left (devlog 256).
+    side_room: f32,
+    /// How far pictures and tables may reach past it.
+    wide: [f32; 2],
+    /// Where the page was and when it last moved, for its scroll bar.
+    bar_offset: f32,
+    scrolled_at: f64,
     /// The scroll offset when `settle_change_jump` last asked for one, and
     /// how many times it has: a jump near the end is clamped against an
     /// extent that may still grow, so it asks again until the offset holds.
@@ -4051,16 +4137,8 @@ struct Tab {
     last_viewport_height: f32,
     content_lines: usize,
     /// Words in `content`, shown in the top bar with a reading time
-    /// (devlog 179): counted by the load's parse, and again in Edit mode
-    /// once typing pauses (devlog 221).
+    /// (devlog 179): counted by the parse of a load or an edit.
     word_count: usize,
-    /// The editor changed `content` since `word_count` was counted.
-    words_dirty: bool,
-    /// When the editor last changed `content` (egui's `input.time`).
-    words_edited_at: f64,
-    /// What Edit mode's last `count_words` took, in seconds: the pause it
-    /// waits for grows with it (`word_count_pause`).
-    word_count_cost: f64,
     local_links: Vec<String>,
     /// The file each `[[wikilink]]` hook in `local_links` resolved to; a
     /// wikilink that names no file found is missing (devlog 149).
@@ -4094,75 +4172,29 @@ struct Tab {
     /// parsed events and split_points can survive across frames without
     /// re-hashing the entire content.
     content_version: u64,
-    /// Preview, Edit (a TextEdit instead of CommonMarkViewer) or Split (both
-    /// side by side, devlog 213). Read through `is_editing` and
-    /// `shows_preview`.
+    /// Whether clicks change the text (devlog 272).
     view_mode: ViewMode,
-    /// Split mode's scroll sync between the editor and the preview.
-    split_sync: SplitSync,
-    /// When Split mode last parsed the edited text again for the outline,
-    /// the link hooks and the word count (egui's `input.time`).
-    split_parsed_at: f64,
-    /// That parse while it runs on the `split-parse` thread (devlog 227);
-    /// `refresh_split_parse` applies it when it lands.
-    pending_split_parse: Option<Receiver<SplitParse>>,
-    /// How long the last preview pass on a new text took, in seconds: the
-    /// parse and first layout an edit costs the preview (devlog 215).
-    preview_change_cost: f64,
-    /// The text changed since the last preview pass, so the next one is
-    /// timed for `preview_change_cost`. A mode switch re-lays the same
-    /// text out without parsing it again, so it does not count.
-    time_next_pass: bool,
-    /// Split mode, when the preview is slow to take a new text (devlog
-    /// 215): the text it shows, as of the last pause in typing. `None`: it
-    /// shows `content`.
-    split_preview: Option<String>,
-    /// When the editor last changed the text while the preview keeps an
-    /// older one (egui's `input.time`); `None` while it shows the editor's.
-    split_edited_at: Option<f64>,
-
-    /// Split mode's pane widths (editor, preview) in the last frame, so a
-    /// frame that changes them (the divider, the window, a sidebar) keeps
-    /// each pane's text (`keep_split_places`, devlog 216). `None` until
-    /// Split mode draws.
-    split_widths: Option<(f32, f32)>,
-    /// Preview mode's pane width and zoom factor in the last frame it drew,
+    /// The parse of an edited text while it runs on the `edit-parse` thread
+    /// (devlog 227); `poll_edit_parse` applies it when it lands.
+    pending_edit_parse: Option<Receiver<EditParse>>,
+    /// While a block is edited: the text the page shows, from before
+    /// (devlog 241). `None`: it shows `content`.
+    shown_text: Option<String>,
+    /// The page's pane width and zoom factor in the last frame it drew,
     /// so an anchor still landing when either changes goes on under the new
     /// layout (`keep_preview_anchor`, devlog 231).
     preview_geometry: Option<(f32, f32)>,
+    preview_column: Option<(f32, f32)>,
     /// Snapshot of the on-disk content at last load/save. The edit buffer is
     /// dirty when `content != saved_content`.
     saved_content: String,
     /// "Saved ✓" / "Save failed" flash trigger for the edit toolbar
     /// (true = success, false = failure).
     save_flash: Option<(bool, Instant)>,
-    /// Scroll ratio (0..=1) captured when entering edit mode, applied to the
-    /// editor's ScrollArea on its first frame.
-    pending_edit_scroll: Option<f32>,
-    /// The editor offset computed from `pending_edit_scroll` once the editor's
-    /// content height is known, applied through the ScrollArea's offset
-    /// builder on the following frame (egui 0.37 keeps `State::offset`
-    /// private; the old direct `State` store also took effect one frame later).
-    pending_edit_offset: Option<f32>,
-    /// The editor's focus and selection, kept through a scrollbar press (#258).
-    edit_focus: EditorFocus,
-    /// View-mode content height captured when entering edit mode; converts
-    /// the edit scroll ratio back to an absolute offset when leaving edit.
-    pre_edit_view_content_height: f32,
-    /// Where the editor opens (devlog 175): the source byte of the unit at
-    /// the top of the preview and how far the pane top was below that unit's
-    /// top. Placed on the editor's first frame; the ratio in
-    /// `pending_edit_scroll` is only the fallback when nothing was measured.
-    pending_edit_target: Option<(usize, f32)>,
-    /// The editor's text at the top of its pane, from its last frame: the
-    /// source byte that opens the top row and how far the pane top is below
-    /// that row. Leaving Edit mode anchors the preview there.
-    edit_top: Option<(usize, f32)>,
-    /// The target the editor's last frame placed (`pending_edit_target`
-    /// taken), until a frame shows it at the top: meanwhile `edit_top` was
-    /// read at the offset before the placement, and this is the editor's
-    /// text (devlog 216).
-    edit_placing: Option<(usize, f32)>,
+    /// The editor's Markdown keys and `/` menu (devlog 239).
+    edit_assist: md_edit::EditorAssist,
+    /// The block edited in place in Preview (devlog 241).
+    in_place: block_edit::InPlace,
     /// The documents of this tab read from standard input (`md-viewer -`)
     /// or a web address (devlog 212), kept so Back can return to them after
     /// a link was followed: they exist nowhere else. Empty for tabs opened
@@ -4350,34 +4382,7 @@ impl Tab {
     /// passes, so a tab reloaded in the background keeps the mark until the
     /// reader switches to it.
     fn has_unseen_changes(&self) -> bool {
-        !self.change_marks.is_empty() && !self.shown_since_reload && self.shows_preview()
-    }
-
-    /// The editor changed `content` at `now` (egui's `input.time`).
-    fn words_edited(&mut self, now: f64) {
-        self.words_dirty = true;
-        self.words_edited_at = now;
-    }
-
-    /// Count the words again after an edit, once typing has paused for
-    /// `word_count_pause` (devlog 221; `now` is egui's `input.time`).
-    /// Returns how long to wait before an edit that is still uncounted can
-    /// be counted, so the caller can ask for a repaint then.
-    fn refresh_word_count(&mut self, now: f64) -> Option<f64> {
-        // Split mode counts them with its parse of the edited text
-        // (`refresh_split_parse`), which waits for the preview.
-        if !self.words_dirty || self.view_mode == ViewMode::Split {
-            return None;
-        }
-        let wait = word_count_pause(self.word_count_cost) - (now - self.words_edited_at);
-        if wait > 0.0 {
-            return Some(wait);
-        }
-        let start = Instant::now();
-        self.word_count = count_words(&self.content);
-        self.word_count_cost = start.elapsed().as_secs_f64();
-        self.words_dirty = false;
-        None
+        !self.change_marks.is_empty() && !self.shown_since_reload
     }
 
     fn with_content(path: PathBuf, content: String) -> Self {
@@ -4415,6 +4420,10 @@ impl Tab {
             changed_headers: Vec::new(),
             pending_change_jump: None,
             pending_zoom_anchor: None,
+            side_room: 0.0,
+            wide: [0.0; 2],
+            bar_offset: 0.0,
+            scrolled_at: f64::NEG_INFINITY,
             change_jump_reveal: None,
             change_cursor: None,
             shown_since_reload: false,
@@ -4422,9 +4431,6 @@ impl Tab {
             last_viewport_height: 0.0,
             content_lines,
             word_count: stats.words,
-            words_dirty: false,
-            words_edited_at: f64::NEG_INFINITY,
-            word_count_cost: 0.0,
             local_links,
             wikilink_paths: HashMap::new(),
             wikilinks_resolved_for: None,
@@ -4438,48 +4444,49 @@ impl Tab {
             search_matches: Vec::new(),
             content_version: 1,
             view_mode: ViewMode::Preview,
-            split_sync: SplitSync::default(),
-            split_parsed_at: f64::NEG_INFINITY,
-            pending_split_parse: None,
-            preview_change_cost: 0.0,
-            time_next_pass: true,
-            split_preview: None,
-            split_edited_at: None,
+            pending_edit_parse: None,
+            shown_text: None,
 
-            split_widths: None,
             preview_geometry: None,
+            preview_column: None,
             saved_content,
             save_flash: None,
-            pending_edit_scroll: None,
-            pending_edit_offset: None,
-            edit_focus: EditorFocus::default(),
-            pre_edit_view_content_height: 0.0,
-            pending_edit_target: None,
-            edit_top: None,
-            edit_placing: None,
+            edit_assist: md_edit::EditorAssist::default(),
+            in_place: block_edit::InPlace::default(),
             virtual_docs: Vec::new(),
         }
     }
 
-    /// The editor is shown (Edit or Split mode, devlog 213): the text can be
-    /// changed and saved.
+    /// Clicks change the text (Edit).
     fn is_editing(&self) -> bool {
-        self.view_mode.is_editing()
+        self.view_mode == ViewMode::Edit
     }
 
-    /// The rendered document is shown (Preview or Split mode).
-    fn shows_preview(&self) -> bool {
-        self.view_mode.shows_preview()
+    /// Switch editing on or off (devlog 272). The page stays as it is, where
+    /// it is. Standard input and web documents have no file to write to.
+    fn set_view_mode(&mut self, to: ViewMode) {
+        if to == self.view_mode || (to == ViewMode::Edit && self.is_virtual()) {
+            return;
+        }
+        self.close_block();
+        self.clear_page_selection();
+        self.view_mode = to;
+        if self.is_editing() && self.content.trim().is_empty() {
+            // Nothing to click: type at once.
+            self.open_block(
+                0,
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start,
+            );
+        }
     }
 
-    /// Switch between the rendered view and the editor, as Ctrl+E does from
-    /// Preview or Edit mode.
-    #[cfg(test)]
-    fn set_edit_mode(&mut self, to_edit: bool) {
-        self.set_view_mode(if to_edit {
-            ViewMode::Edit
-        } else {
+    /// Ctrl+E.
+    fn toggle_editing(&mut self) {
+        self.set_view_mode(if self.is_editing() {
             ViewMode::Preview
+        } else {
+            ViewMode::Edit
         });
     }
 
@@ -4493,214 +4500,17 @@ impl Tab {
             .map(|unit| (unit.source.start, self.scroll_offset - unit.top))
     }
 
-    /// Switch to Preview, Edit or Split mode (DSH-better-sidebar-style mode
-    /// toggle), keeping the text at the top of the pane. Standard input and
-    /// web documents have no file to edit and save, so they stay in Preview.
-    fn set_view_mode(&mut self, to: ViewMode) {
-        let from = self.view_mode;
-        if from == to || (to.is_editing() && self.is_virtual()) {
-            return;
-        }
-        self.reload_anchor = None;
-        self.change_marks.clear();
-        self.changed_headers.clear();
-        self.pending_change_jump = None;
-        self.change_cursor = None;
-        self.cache.clear_change_marks();
-        // Across the mode switch the text at the top of the pane stays there
-        // (devlog 175): the preview's top unit opens the editor, the editor's
-        // top row anchors the preview. A ratio of the scroll range is only the
-        // fallback: images, diagrams and formulas are one source line tall
-        // and many rows on screen, so a ratio lands far from the text.
-        let ratio = self.scroll_offset / self.last_content_height.max(1.0);
-        if !from.is_editing() {
-            // Preview -> Edit or Split: the editor opens at the preview's
-            // top unit.
-            self.pending_edit_target = self.preview_top();
-            self.pending_edit_scroll = self.pending_edit_target.is_none().then_some(ratio);
-            self.pre_edit_view_content_height = self.last_content_height;
-            self.edit_top = None;
-        } else if to.is_editing() {
-            // Edit <-> Split: the editor moves to another pane, whose scroll
-            // state is its own, and opens at the text it showed (devlog 213).
-            self.pending_edit_target = self.edit_top;
-            self.pending_edit_scroll = None;
-        } else if let Some((source, delta)) = self.edit_top.take() {
-            self.pending_scroll_offset = None;
-            self.reload_anchor = Some(ReloadAnchor {
-                anchor: ScrollAnchor::Source { source, delta },
-                base: None,
-            });
-        } else if from == ViewMode::Split {
-            // Split -> Preview with nothing measured in the editor: the
-            // preview's own offset, at the wider width.
-            self.pending_scroll_offset = Some(self.scroll_offset);
-        } else {
-            // Leaving edit: first-frame estimate for the view; the
-            // renderer's own correctives refine it after.
-            self.pending_scroll_offset = Some(ratio * self.pre_edit_view_content_height.max(1.0));
-        }
-        if to == ViewMode::Split {
-            // The editor leads at first: the preview follows the text it
-            // opens at (devlog 213).
-            self.split_sync = SplitSync::default();
-            self.split_parsed_at = f64::NEG_INFINITY;
-            // The panes' first widths are no resize (devlog 216).
-            self.split_widths = None;
-        }
-        // A document whose preview is slow to take a new text keeps the
-        // one it shows while the reader types (devlog 215); other modes
-        // show `content` itself.
-        self.split_edited_at = None;
-        self.split_preview =
-            (to == ViewMode::Split && self.split_preview_slow()).then(|| self.content.clone());
-        self.view_mode = to;
-        // The preview keeps its measured layout (devlog 230): a mode whose
-        // column has the same width shows it at once (an edit keeps what is
-        // before it, devlog 228), and a switch to another width keeps it
-        // aside for the way back. The anchor set above starts afresh.
-        self.cache.reset_scroll_anchor(self.id);
-        self.cache.park_layout_on_resize(self.id);
-        self.content_version = self.content_version.wrapping_add(1);
-    }
-
-    /// Split mode, after both panes' passes (devlog 213): move the pane
-    /// that follows to the leader's text when the leader's top changed.
-    /// `editor_settled` is false while the editor waits for a placement, so
-    /// its top is not the reader's yet. Returns whether a pane was moved.
-    fn sync_split_panes(&mut self, editor_settled: bool) -> bool {
-        // While the preview keeps an older text (devlog 215) its bytes are
-        // not the editor's: the panes sync again once it takes the text.
-        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
-            return false;
-        }
-        let editor = self.edit_top.filter(|_| editor_settled);
-        // A preview the sync is moving (its anchor measured toward, or a
-        // move waiting for the next pass) has no top of the reader's yet.
-        let preview_moving = self.cache.scroll_anchor_moving(self.id)
-            || self.cache.scroll_anchor_status(self.id) == Some(ScrollAnchorStatus::Measuring);
-        let preview = self.preview_top().filter(|_| !preview_moving);
-        match self.split_sync.step(
-            editor.map(|(source, _)| source),
-            preview.map(|(source, _)| source),
-        ) {
-            Some(SplitPane::Preview) => {
-                let (source, delta) = editor.expect("the editor led with a top");
-                self.pending_scroll_offset = None;
-                self.reload_anchor = Some(ReloadAnchor {
-                    anchor: ScrollAnchor::Source { source, delta },
-                    base: None,
-                });
-                true
-            }
-            Some(SplitPane::Editor) => {
-                self.pending_edit_target = preview;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Split mode: the editor changed the text (devlog 213). The preview
-    /// parses it again (`content_version`), and the editor leads: its text
-    /// is synced to the preview again, whose layout changed. The find
-    /// bar's byte ranges belong to the older text until the next parse.
-    /// A preview slow to take a new text keeps the one it shows until
-    /// typing pauses (devlog 215, `refresh_split_parse`); `now` is egui's
-    /// `input.time`.
-    fn split_edited(&mut self, now: f64) {
-        self.split_sync.leader = SplitPane::Editor;
-        if self.split_preview.is_some() {
-            self.split_edited_at = Some(now);
-            return;
-        }
-        self.preview_takes_content();
-    }
-
     /// The preview parses `content` again: its version moves on, the find
-    /// bar's byte ranges belong to the older text, and the leader's text is
-    /// synced again into the new layout.
+    /// bar's byte ranges belong to the older text and go.
     fn preview_takes_content(&mut self) {
         self.content_version = self.content_version.wrapping_add(1);
-        self.time_next_pass = true;
         self.search_matches.clear();
-        self.split_sync.preview_relaid_out();
     }
 
-    /// Whether the last preview pass on a new text was too slow to follow
-    /// each keystroke in Split mode (devlog 215).
-    fn split_preview_slow(&self) -> bool {
-        self.preview_change_cost > SPLIT_LIVE_BUDGET
-    }
-
-    /// The text the preview shows: `content`, or in Split mode on a
-    /// document slow to lay out, the text as of the last pause in typing
-    /// (devlog 215). The find bar's byte ranges are this text's.
+    /// The text the page shows: `content`, or while a block is edited the
+    /// text from before. The find bar's byte ranges are this text's.
     fn preview_text(&self) -> &str {
-        self.split_preview.as_deref().unwrap_or(&self.content)
-    }
-
-    /// After a preview pass that took `seconds` (devlog 215). The first
-    /// pass on a new text gives what an edit costs the preview: in Split
-    /// mode a slow one makes the preview keep its text while the reader
-    /// types, and a fast one lets it follow each keystroke again.
-    fn preview_pass_timed(&mut self, seconds: f64) {
-        if !std::mem::take(&mut self.time_next_pass) {
-            return;
-        }
-        self.preview_change_cost = seconds;
-        // An edit made while the preview keeps an older text waits for its
-        // pause; until then `split_preview` is the text the pass showed.
-        if self.view_mode != ViewMode::Split || self.split_edited_at.is_some() {
-            return;
-        }
-        if !self.split_preview_slow() {
-            self.split_preview = None;
-        } else if self.split_preview.is_none() {
-            self.split_preview = Some(self.content.clone());
-        }
-    }
-
-    /// Split mode, before the panes' passes (devlog 216): a pane now
-    /// `editor_width` / `preview_width` wide that had another width last
-    /// frame (the divider dragged, the window or a sidebar resized) keeps
-    /// the text at its top while its text wraps anew. The editor is placed
-    /// again at its text: the target being placed, else its top. The preview
-    /// keeps its anchor, else anchors its top unit. The viewer releases an
-    /// anchor set under another width, so its anchor state is reset and the
-    /// anchor is a fresh one under the new width; the viewer forgets the
-    /// layout of another width itself, and keeps the one kept aside for
-    /// Preview (devlog 230). The lead stays: each pane
-    /// keeps its own text, and the sync goes on from there. Returns whether
-    /// a width changed.
-    fn keep_split_places(&mut self, editor_width: f32, preview_width: f32) -> bool {
-        let Some((last_editor, last_preview)) =
-            self.split_widths.replace((editor_width, preview_width))
-        else {
-            return false;
-        };
-        if editor_width != last_editor {
-            // `edit_top` is the reader's only once no offset waits.
-            let top = self.edit_top.filter(|_| self.pending_edit_offset.is_none());
-            if let Some(place) = self.pending_edit_target.or(self.edit_placing).or(top) {
-                self.pending_edit_target = Some(place);
-            }
-        }
-        if preview_width != last_preview {
-            let anchor = self.reload_anchor.take().or_else(|| {
-                // At the very top the top stays without one.
-                let (source, delta) = self.preview_top().filter(|_| self.scroll_offset >= 0.5)?;
-                Some(ReloadAnchor {
-                    anchor: ScrollAnchor::Source { source, delta },
-                    base: None,
-                })
-            });
-            if anchor.is_some() {
-                self.reload_anchor = anchor;
-                self.cache.reset_scroll_anchor(self.id);
-            }
-        }
-        (editor_width, preview_width) != (last_editor, last_preview)
+        self.shown_text.as_deref().unwrap_or(&self.content)
     }
 
     /// Preview mode, before the preview's pass (devlog 231): an anchor the
@@ -4711,8 +4521,8 @@ impl Tab {
     /// measured the new layout down to the old offset at once, which lands
     /// on other text: a zoom keeps End's anchor, so zooming while End is
     /// followed froze the window and left the end. So the viewer's anchor
-    /// state is reset, and the anchor is a fresh one under the new layout,
-    /// as in Split (`keep_split_places`). Returns whether either changed.
+    /// state is reset, and the anchor is a fresh one under the new layout.
+    /// Returns whether either changed.
     fn keep_preview_anchor(&mut self, width: f32, zoom: f32) -> bool {
         let changed = self
             .preview_geometry
@@ -4724,113 +4534,110 @@ impl Tab {
         changed
     }
 
-    /// Whether a scroll or a jump waits for the preview: an offset (a key,
-    /// a find-bar step), or a heading, find-bar or change jump.
-    fn preview_scroll_requested(&self) -> bool {
-        self.pending_scroll_offset.is_some()
-            || self.pending_header_jump.is_some()
-            || self.pending_search_jump.is_some()
-            || self.pending_change_jump.is_some()
+    /// Before the preview's pass: the text is `width` wide in a pane `pane`
+    /// wide. The row at the top of the pane stays there when one of them
+    /// changes: for a new pane, too, all is laid out again.
+    fn keep_column(&mut self, width: f32, pane: f32) {
+        let last = self.preview_column.replace((width, pane));
+        if last.is_none_or(|last| last == (width, pane)) {
+            return;
+        }
+        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
+            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
+                anchor: ScrollAnchor::Source { source, delta },
+                base: None,
+            });
+        }
+        self.cache.reset_scroll_anchor(self.id);
     }
 
-    /// Split mode (devlog 213): parse the edited text again for the
-    /// outline, the link hooks, the hidden `<details>` spans and the word
-    /// count, at most every `WORD_RECOUNT_INTERVAL` seconds (`now` is
-    /// egui's `input.time`), so the outline and links follow the preview.
-    /// A preview slow to take a new text (devlog 215) takes the editor's
-    /// once typing has paused for `split_pause`, and this parse with it,
-    /// so the outline's offsets and the find bar's matches stay the
-    /// preview's.
-    /// The parse runs on a `split-parse` thread (devlog 227), which asks
-    /// `ctx` for a repaint when it is done, and applies on the call after.
-    /// Returns `Ok(true)` when a parse applied, `Err(wait)` while an edit
-    /// waits.
-    fn refresh_split_parse(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
-        // A parse that landed applies in any mode: it is the outline and
-        // the word count of the text the editor had.
-        let landed = self.poll_split_parse();
-        match self.start_split_parse_when_due(ctx, now) {
-            Ok(applied) => Ok(landed || applied),
-            Err(wait) if landed => {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-                Ok(true)
-            }
-            Err(wait) => Err(wait),
+    /// Whether the page scrolled within the last moment.
+    fn just_scrolled(&mut self, ctx: &egui::Context) -> bool {
+        const STAYS: f64 = 0.9;
+        let now = ctx.input(|i| i.time);
+        if (self.scroll_offset - self.bar_offset).abs() > 0.5 {
+            (self.bar_offset, self.scrolled_at) = (self.scroll_offset, now);
         }
+        let rests = now - self.scrolled_at;
+        if rests < STAYS {
+            ctx.request_repaint_after(Duration::from_secs_f64(STAYS - rests));
+        }
+        rests < STAYS
     }
 
-    /// `refresh_split_parse`'s timing: start a parse of the edited text once
-    /// typing paused (a slow preview) or the interval passed (a live one).
-    /// Returns `Ok(true)` when the parse ran here instead, as the thread
-    /// could not start.
-    fn start_split_parse_when_due(&mut self, ctx: &egui::Context, now: f64) -> Result<bool, f64> {
-        if self.view_mode != ViewMode::Split
-            || (!self.outline_stale && self.split_edited_at.is_none())
-        {
-            return Ok(false);
-        }
-        if let Some(edited) = self.split_edited_at {
-            let wait = split_pause(self.preview_change_cost) - (now - edited);
-            if wait > 0.0 {
-                return Err(wait);
-            }
-            self.split_edited_at = None;
-            if let Some(text) = self.split_preview.as_mut() {
-                text.clone_from(&self.content);
-            }
-            self.preview_takes_content();
-            // The preview shows this text now, and the find bar's matches
-            // need its `<details>` spans: a parse of an older text still
-            // running gives way to this one.
-            self.pending_split_parse = None;
-        } else {
-            // A live preview's next parse waits for the one running, so a
-            // text that takes longer than the interval to parse still gets
-            // its outline.
-            if self.pending_split_parse.is_some() {
-                return Ok(false);
-            }
-            let since = now - self.split_parsed_at;
-            if since < WORD_RECOUNT_INTERVAL {
-                return Err(WORD_RECOUNT_INTERVAL - since);
-            }
-        }
-        self.split_parsed_at = now;
-        Ok(self.start_split_parse(ctx))
+    /// How much larger than usual the title may be on a text `column` wide:
+    /// so that it stays on one row, and at most by a quarter. On a narrow
+    /// text little by little less, or all below it jumps as it is dragged.
+    fn title_scale(&self, ui: &egui::Ui, column: f32) -> f32 {
+        const NONE: f32 = 480.0;
+        const ALL: f32 = CONTENT_OPTIMAL_WIDTH - 72.0;
+        let share = ((column - NONE) / (ALL - NONE)).clamp(0.0, 1.0);
+        let title = self.outline_headers.iter().find(|header| header.level == 1);
+        let Some(title) = title.filter(|_| share > 0.0) else {
+            return 1.0;
+        };
+        let size = egui::TextStyle::Body.resolve(ui.style()).size * 2.0;
+        let family = egui::FontFamily::Name(egui_commonmark_extended::HEADING_FONT_FAMILY.into());
+        let font = egui::FontId::new(size, family);
+        let text = title.title.clone();
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(text, font, egui::Color32::PLACEHOLDER));
+        let fits = (column - 4.0) / galley.size().x.max(1.0);
+        ((1.0 + (fits.clamp(1.0, 1.25) - 1.0) * share) * 50.0).floor() / 50.0
     }
 
-    /// Parse a copy of the text on a `split-parse` thread, which asks `ctx`
+    /// Preview mode, before the preview's pass: `room` points right of the
+    /// text go to the footnotes (devlog 261), and what needs it may reach
+    /// `wide` past the text. When that moves or narrows the column, the text
+    /// at the top of the pane stays there, and the layout from before is kept
+    /// for the way back.
+    fn keep_side_room(&mut self, room: f32, wide: [f32; 2]) {
+        let had = (self.side_room, self.wide);
+        (self.side_room, self.wide) = (room, wide);
+        if had == (room, wide) {
+            return;
+        }
+        if self.reload_anchor.is_none() && self.scroll_offset >= 0.5 {
+            self.reload_anchor = self.preview_top().map(|(source, delta)| ReloadAnchor {
+                anchor: ScrollAnchor::Source { source, delta },
+                base: None,
+            });
+        }
+        self.cache.reset_scroll_anchor(self.id);
+        self.cache.park_layout_on_resize(self.id);
+    }
+
+    /// Parse a copy of the text on a `edit-parse` thread, which asks `ctx`
     /// for a repaint once it sent its result. Returns `true` when the
     /// thread could not start and the text was parsed and applied here.
-    fn start_split_parse(&mut self, ctx: &egui::Context) -> bool {
+    fn start_edit_parse(&mut self, ctx: &egui::Context) -> bool {
         let text = self.content.clone();
         let path = self.path.clone();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
-            .name("split-parse".to_owned())
+            .name("edit-parse".to_owned())
             .spawn(move || {
-                let _ = tx.send(SplitParse::of(text, &path));
+                let _ = tx.send(EditParse::of(text, &path));
                 ctx.request_repaint();
             });
         match spawned {
             Ok(_) => {
-                self.pending_split_parse = Some(rx);
+                self.pending_edit_parse = Some(rx);
                 false
             }
             Err(error) => {
-                log::error!("Unable to start the split parse: {error}");
-                self.pending_split_parse = None;
-                self.apply_split_parse(SplitParse::of(self.content.clone(), &self.path));
+                log::error!("Unable to start the edit parse: {error}");
+                self.pending_edit_parse = None;
+                self.apply_edit_parse(EditParse::of(self.content.clone(), &self.path));
                 true
             }
         }
     }
 
-    /// Apply the parse the `split-parse` thread finished, if it did.
+    /// Apply the parse the `edit-parse` thread finished, if it did.
     /// Returns whether one applied.
-    fn poll_split_parse(&mut self) -> bool {
-        let Some(receiver) = &self.pending_split_parse else {
+    fn poll_edit_parse(&mut self) -> bool {
+        let Some(receiver) = &self.pending_edit_parse else {
             return false;
         };
         let parsed = match receiver.try_recv() {
@@ -4839,33 +4646,33 @@ impl Tab {
             // The thread died: the outline stays stale, and the next
             // refresh parses again.
             Err(TryRecvError::Disconnected) => {
-                self.pending_split_parse = None;
+                self.pending_edit_parse = None;
                 return false;
             }
         };
-        self.pending_split_parse = None;
-        self.apply_split_parse(parsed);
+        self.pending_edit_parse = None;
+        self.apply_edit_parse(parsed);
         true
     }
 
     /// Wait for the running parse and apply it: the tests' way to see the
     /// thread's result.
     #[cfg(test)]
-    fn wait_split_parse(&mut self) -> bool {
-        let Some(receiver) = self.pending_split_parse.take() else {
+    fn wait_edit_parse(&mut self) -> bool {
+        let Some(receiver) = self.pending_edit_parse.take() else {
             return false;
         };
         let parsed = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the split parse lands");
-        self.apply_split_parse(parsed);
+            .expect("the edit parse lands");
+        self.apply_edit_parse(parsed);
         true
     }
 
     /// Take a parse of the edited text: the outline, title, hidden spans,
     /// word count and line count it gives, and a hook for each new link.
-    fn apply_split_parse(&mut self, parsed: SplitParse) {
-        let SplitParse {
+    fn apply_edit_parse(&mut self, parsed: EditParse) {
+        let EditParse {
             text,
             headers,
             local_links,
@@ -4889,7 +4696,6 @@ impl Tab {
         self.outline_stale = stale;
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
-        self.words_dirty = stale;
         self.content_lines = lines;
         let hooked: HashSet<&String> = self.local_links.iter().collect();
         let added: Vec<&String> = local_links
@@ -4905,39 +4711,6 @@ impl Tab {
             self.cache.add_link_hook(link);
         }
         self.local_links = local_links;
-    }
-
-    /// After an editor frame whose text laid out as `galley`, its top
-    /// `galley_top` into the scrolled content, scrolled to `offset`
-    /// (devlog 175): place a pending target, the text the preview showed, at
-    /// the top of the pane, and record the text at the top for leaving Edit
-    /// mode. Returns whether a placement waits for the next frame.
-    fn editor_frame(&mut self, galley: &egui::Galley, galley_top: f32, offset: f32) -> bool {
-        self.edit_placing = self.pending_edit_target.take();
-        let placed = self.edit_placing.map(|(source, delta)| {
-            let index = byte_to_char_index(&self.content, source);
-            let row_top = galley
-                .pos_from_cursor(egui::text::CCursor::new(index))
-                .top();
-            self.pending_edit_offset = Some((galley_top + row_top + delta).max(0.0));
-        });
-        let pane_top = offset - galley_top;
-        let top = galley_row_start_at(galley, pane_top);
-        let byte = char_index_to_byte(&self.content, top);
-        // A blank line at the top belongs to the block above it in the
-        // preview: anchor the text after it, starting below the pane top.
-        let text = self.content[byte..]
-            .find(|c: char| !c.is_whitespace())
-            .map_or(byte, |skip| byte + skip);
-        let row_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &self.content,
-                text,
-            )))
-            .top();
-        let delta = pane_top - row_top;
-        self.edit_top = Some((text, if text == byte { delta.max(0.0) } else { delta }));
-        placed.is_some()
     }
 
     fn title(&self) -> String {
@@ -4976,6 +4749,7 @@ impl Tab {
             .and_then(|held| held.base.as_ref())
             .map(|base| TextChange::new(&base.text, &content));
         let anchor = self.reload_anchor_for(&change, from_base.as_ref(), held);
+        let selection = self.selection_after(&change, &content);
         // A jump in progress survives when the line it goes to did; it then
         // decides where the view goes. Their offsets are for the old text.
         let header_jump = self
@@ -4994,6 +4768,7 @@ impl Tab {
             .map(|header| change.map(header.source_start))
             .filter(|mapped| mapped.unchanged);
         self.apply_loaded_content(self.path.clone(), content, false);
+        self.keep_selection(selection);
         // Against the reader's text when a staged rewrite is under way: the
         // stages in between (an empty file) would mark everything.
         let marks = match &from_base {
@@ -5081,12 +4856,8 @@ impl Tab {
     /// Where a step to `zoom` keeps this tab's reader (#375, devlog 191):
     /// the unit at the middle of the pane. An anchor still waiting for an
     /// earlier step keeps its text; none at the very top (the top stays) or
-    /// while the view follows the end, and none in Edit mode, whose editor
-    /// scrolls on its own.
+    /// while the view follows the end.
     fn zoom_anchor(&self, zoom: f32) -> Option<ZoomAnchor> {
-        if !self.shows_preview() {
-            return None;
-        }
         if let Some(waiting) = self.pending_zoom_anchor {
             return Some(ZoomAnchor { zoom, ..waiting });
         }
@@ -5173,9 +4944,6 @@ impl Tab {
         from_base: Option<&TextChange>,
         held: Option<ReloadAnchor>,
     ) -> Option<ReloadAnchor> {
-        if !self.shows_preview() {
-            return None;
-        }
         if let Some(held) = held {
             return Some(match (held.anchor, held.base, from_base) {
                 (ScrollAnchor::Source { .. }, Some(base), Some(from_base)) => {
@@ -5240,13 +5008,14 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        let tmp = PathBuf::from(format!(
-            "{}.mdv-tmp-{}",
-            self.path.display(),
-            std::process::id()
-        ));
+        // Through a symbolic link, or the rename would put a file in its place.
+        let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
         fs::write(&tmp, &self.content)?;
-        if let Err(error) = fs::rename(&tmp, &self.path) {
+        if let Ok(metadata) = fs::metadata(&path) {
+            let _ = fs::set_permissions(&tmp, metadata.permissions());
+        }
+        if let Err(error) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(error);
         }
@@ -5254,10 +5023,53 @@ impl Tab {
         Ok(())
     }
 
+    /// Tick or clear the task whose marker starts at `source` (devlog 239).
+    /// In Preview with nothing unsaved the file is written at once: there is
+    /// no Save to press there. Otherwise it is one more unsaved edit.
+    fn toggle_task(&mut self, source: usize) -> Result<(), String> {
+        // Not while a block is edited: the page shows the text from before.
+        if self.shown_text.is_some() && self.preview_text() != self.content {
+            return Ok(());
+        }
+        let Some((marker, text)) = md_edit::toggled_task(&self.content, source) else {
+            return Ok(());
+        };
+        let write = !self.has_unsaved_edits();
+        if write {
+            let on_disk = fs::read(&self.path)
+                .map_err(|error| format!("Unable to read {}: {error}", self.path.display()))?;
+            if on_disk != self.content.as_bytes() {
+                return Err(format!(
+                    "{} changed on disk; the checkbox was left as it was",
+                    self.path.display()
+                ));
+            }
+        }
+        let before = self.content[marker.clone()].to_owned();
+        let fits = egui::util::hash(&self.content);
+        self.content.replace_range(marker.clone(), text);
+        if write {
+            if let Err(error) = self.save_to_disk() {
+                self.content.replace_range(marker, &before);
+                return Err(format!("Unable to save {}: {error}", self.path.display()));
+            }
+            self.save_flash = Some((true, Instant::now()));
+        }
+        // Ctrl+Z takes a tick back too.
+        let change = block_edit::Change {
+            start: marker.start,
+            before,
+            after: text.to_owned(),
+        };
+        self.record_step(fits, change);
+        // The marker keeps its length, so every offset kept into the text
+        // still fits it.
+        self.content_version = self.content_version.wrapping_add(1);
+        Ok(())
+    }
+
     /// Rebuild `search_matches` for `query`. Empty query clears matches.
     fn rebuild_search(&mut self, query: &str, options: SearchOptions) {
-        // The preview's text: in Split mode it may keep an older one while
-        // the reader types (devlog 215).
         self.search_matches =
             find_matches_with(self.preview_text(), query, options, &self.details_hidden);
     }
@@ -5426,17 +5238,14 @@ impl Tab {
         self.content_lines = content.lines().count();
         self.content = content;
         self.saved_content = self.content.clone();
-        // The preview shows the new text, and its first pass tells whether
-        // Split mode can follow each keystroke on it (devlog 215).
-        self.split_preview = None;
-        self.split_edited_at = None;
-        self.time_next_pass = true;
+        self.forget_in_place();
+        self.shown_text = None;
         self.path = path;
         self.id = egui::Id::unique(&self.path);
         if reset_scroll {
             self.cache = CommonMarkCache::default();
         } else {
-            // A reload keeps the cache, as a Split edit does (devlog 228):
+            // A reload keeps the cache, as an edit does (devlog 228):
             // the preview keeps the layout measured for the text before the
             // first change, and the formulas, diagrams and highlighted code
             // already done. What the pointer was on belongs to the old text.
@@ -5459,14 +5268,13 @@ impl Tab {
         }
         self.base_uri = self.document_base_uri();
 
-        // A Split parse still running read the text this one replaces.
-        self.pending_split_parse = None;
+        // A parse still running after an edit read the text this one replaces.
+        self.pending_edit_parse = None;
         let (parsed, local_links, details_hidden, stats) =
             parse_document_with_stats(&self.content, &self.path);
         let local_links = document_link_hooks(&self.path, local_links);
         self.details_hidden = details_hidden;
         self.word_count = stats.words;
-        self.words_dirty = false;
         self.document_title = parsed.document_title;
         self.outline_headers = parsed.outline_headers;
         self.collapsed_headers.clear();
@@ -5475,7 +5283,7 @@ impl Tab {
         if !reset_scroll {
             // The kept layout laid text that spells a hook out as a link,
             // and text that spells a hook gone as prose. The cache's own
-            // hooks: a Split parse only ever adds them.
+            // hooks: an edit's parse only ever adds them.
             let old: HashSet<&String> = self.cache.link_hooks().keys().collect();
             let new: HashSet<&String> = local_links.iter().collect();
             let changed: Vec<String> = old
@@ -5541,7 +5349,7 @@ impl Tab {
     /// 169), from the unit on the reading line. Returns whether there was
     /// one to go to.
     fn jump_to_change(&mut self, forward: bool) -> bool {
-        if !self.shows_preview() || self.change_marks.is_empty() {
+        if self.change_marks.is_empty() {
             return false;
         }
         let targets: Vec<usize> = self
@@ -5580,9 +5388,6 @@ impl Tab {
     /// change jump does (a footnote click, devlog 177). Unlike F7 it leaves
     /// the change cursor alone.
     fn jump_to_source(&mut self, target: usize) {
-        if !self.shows_preview() {
-            return;
-        }
         self.pending_change_jump = Some(target);
         self.change_jump_reveal = None;
         self.pending_header_jump = None;
@@ -5604,9 +5409,6 @@ impl Tab {
     /// Which of the marked changes the reader is on, counted from 0: the one
     /// last jumped to, while it is on screen (devlog 171).
     fn current_change(&self) -> Option<usize> {
-        if !self.shows_preview() {
-            return None;
-        }
         let cursor = self.change_cursor_on_screen()?;
         self.change_marks
             .iter()
@@ -5655,9 +5457,6 @@ impl Tab {
     /// Unfold All at the text in the middle of the pane, as a zoom step
     /// keeps it. Nothing moves at the top of the document.
     fn fold_all(&mut self, open: bool) {
-        if !self.shows_preview() {
-            return;
-        }
         self.cache.queue_fold_all(open);
         if self.scroll_offset < 0.5 {
             return;
@@ -5711,9 +5510,6 @@ impl Tab {
     /// heading from the active one, as an outline click does. Returns
     /// whether it jumped.
     fn jump_to_adjacent_header(&mut self, forward: bool) -> bool {
-        if !self.shows_preview() {
-            return false;
-        }
         let active = self
             .active_header
             .filter(|&index| index < self.outline_headers.len());
@@ -5870,10 +5666,10 @@ impl Tab {
     }
 
     /// Where the reader is (devlog 192): the unit at the top of the pane and
-    /// how far the pane's top is below it, as entering Edit mode takes it.
-    /// `None` at the top, in Edit mode, or before anything is measured.
+    /// how far the pane's top is below it. `None` at the top, or before
+    /// anything is measured.
     fn reading_place(&self) -> Option<ReadingPlace> {
-        if !self.shows_preview() || self.scroll_offset < 0.5 {
+        if self.scroll_offset < 0.5 {
             return None;
         }
         self.cache
@@ -6463,9 +6259,10 @@ fn parse_document_with_stats(
     let mut links = LinkCollector::new(document_path);
     let mut details = egui_commonmark_extended::details::DetailsCollector::new(content);
     let mut words = WordCounter::default();
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    // As the preview reads it, so a price in a heading is no formula here
+    // either (devlog 265).
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         headers.event(&event, &range);
         links.event(&event);
         details.event(&event, &range);
@@ -6488,10 +6285,10 @@ struct DocumentStats {
     words: usize,
 }
 
-/// Split mode's parse of the edited text (devlog 227): what
+/// The parse of an edited text (devlog 227): what
 /// `parse_document_with_stats` gives for `text`, and its line count, read
-/// on the `split-parse` thread.
-struct SplitParse {
+/// on the `edit-parse` thread.
+struct EditParse {
     /// The text parsed. The outline's offsets are the current text's only
     /// while `content` still equals it.
     text: String,
@@ -6502,7 +6299,7 @@ struct SplitParse {
     lines: usize,
 }
 
-impl SplitParse {
+impl EditParse {
     fn of(text: String, path: &Path) -> Self {
         let (headers, local_links, details_hidden, stats) = parse_document_with_stats(&text, path);
         let lines = text.lines().count();
@@ -6519,32 +6316,6 @@ impl SplitParse {
 
 /// Words a minute the reading time assumes.
 const READING_WORDS_PER_MINUTE: usize = 230;
-
-/// How often Split mode parses the edited text again for the outline,
-/// the links and the word count while the reader types (devlog 213).
-const WORD_RECOUNT_INTERVAL: f64 = 0.3;
-
-/// How long typing must pause before Edit mode counts the words again
-/// (devlog 221): ten times what the last count took, within these bounds.
-/// A count costs about 16 ms a megabyte, so a long document waits for a
-/// break in the typing rather than the gap between two keys, and its
-/// count never stalls the keys typed after it; a short one is counted
-/// almost at once.
-fn word_count_pause(cost: f64) -> f64 {
-    (10.0 * cost).clamp(0.15, 1.0)
-}
-
-/// Split mode (devlog 215): when the preview's pass on a new text takes
-/// longer than this (seconds), the preview keeps the text it shows while
-/// the reader types and takes the edited one once typing pauses.
-const SPLIT_LIVE_BUDGET: f64 = 0.032;
-
-/// How long typing must pause before a preview slow to take a new text
-/// takes it (devlog 215): twice what that costs, so a slow typist's gaps
-/// between keys do not set it off each time, within these bounds.
-fn split_pause(cost: f64) -> f64 {
-    (2.0 * cost).clamp(0.15, 1.0)
-}
 
 /// Counts the words a reader reads: the text of prose, headings, lists,
 /// tables and inline code. Code blocks, HTML, front matter, math and image
@@ -6629,18 +6400,6 @@ fn is_ideographic_word(c: char) -> bool {
         | 0xFF66..=0xFF9F     // half-width Katakana
         | 0x20000..=0x2FA1F   // CJK extensions B.. and compatibility supplement
     )
-}
-
-/// The words of `content` alone, for Edit mode, where nothing else needs a
-/// parse.
-fn count_words(content: &str) -> usize {
-    let mut words = WordCounter::default();
-    for (event, _) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
-        words.event(&event);
-    }
-    words.finish()
 }
 
 /// Whole minutes to read `words`, rounded up.
@@ -7032,9 +6791,10 @@ fn resolve_local_link_path(destination: &str, document_dir: &Path) -> io::Result
 /// editor changed when a section is copied (`Tab::section_source`).
 fn parse_headers(content: &str) -> ParsedHeaders {
     let mut headers = HeaderCollector::new(content);
-    for (event, range) in
-        egui_commonmark_extended::parse_with_front_matter(content, pulldown_cmark::Options::all())
-    {
+    // As the preview reads it, so a price in a heading is no formula here
+    // either (devlog 265).
+    let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+    for (event, range) in read.events() {
         headers.event(&event, &range);
     }
     headers.finish()
@@ -7426,6 +7186,8 @@ fn any_header_has_children(headers: &[Header]) -> bool {
     false
 }
 
+use wayland_raise::Raise;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -7441,8 +7203,14 @@ struct Args {
     /// Relative links and images in Markdown read from standard input resolve
     /// against the current directory; in a web document, against its address.
     /// GitHub file pages and gists are read from their raw text.
+    /// More files open in tabs beside the first. Files and web addresses go to
+    /// the window that is open already, if there is one.
     #[arg(value_name = "PATH")]
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
+
+    /// Open a window of its own, even if one is open already
+    #[arg(long)]
+    new_window: bool,
 
     /// Disable live reload (watching is enabled by default)
     #[arg(long)]
@@ -7455,6 +7223,37 @@ struct Args {
     /// Internal marker used by the detached child process to avoid respawn loops
     #[arg(long, hide = true)]
     no_detach: bool,
+}
+
+impl Args {
+    fn file(&self) -> Option<&Path> {
+        self.files.first().map(PathBuf::as_path)
+    }
+
+    /// What the window that is open already can take over: files that exist
+    /// and web addresses, unless this start asks for something of its own.
+    fn for_open_window(&self) -> Option<one_window::Request> {
+        if self.new_window || self.no_watch || self.foreground || self.no_detach {
+            return None;
+        }
+        let open: Option<Vec<String>> = self
+            .files
+            .iter()
+            .map(|path| match path.to_str() {
+                Some(url) if url_fetch::is_web_url(url) => Some(url.trim().to_owned()),
+                _ if path.is_file() => {
+                    let path = std::path::absolute(path).ok()?;
+                    path.to_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+        Some(one_window::Request {
+            open: open.filter(|open| !open.is_empty())?,
+            token: token.filter(|token| !token.is_empty()),
+        })
+    }
 }
 
 /// File → Open URL…'s dialog (devlog 212).
@@ -7668,12 +7467,18 @@ fn main() -> eframe::Result<()> {
 
     let args = Args::parse();
 
+    if args
+        .for_open_window()
+        .is_some_and(|request| one_window::hand_over(&request))
+    {
+        return Ok(());
+    }
+
     // `-` reads the whole document while still attached to the terminal: a
     // detached child must not read a terminal the shell has taken back, and
     // a read error still reaches the user. The child is handed the text.
     let stdin_markdown = args
-        .file
-        .as_deref()
+        .file()
         .is_some_and(is_stdin_arg)
         .then(read_stdin_markdown);
 
@@ -7714,13 +7519,21 @@ fn run_native_once(args: &Args, stdin_markdown: Option<String>) -> eframe::Resul
         ..Default::default()
     };
 
-    let target = startup_target(args.file.as_deref(), stdin_markdown);
+    let target = startup_target(args.file(), stdin_markdown);
+    let others = args.files.get(1..).unwrap_or_default().to_vec();
     let watch = !args.no_watch;
 
     eframe::run_native(
         "md-viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(MarkdownApp::new(cc, target, watch)))),
+        Box::new(move |cc| {
+            let mut app = MarkdownApp::new(cc, target, watch);
+            app.raise = Raise::new(cc).map(|raise| Arc::new(Mutex::new(Some(raise))));
+            for path in others {
+                app.open_from_outside(&path.to_string_lossy(), &cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -7781,29 +7594,42 @@ fn wayland_display_socket_path(display: Option<&str>, runtime_dir: &OsStr) -> Op
     Some(Path::new(runtime_dir).join(name))
 }
 
-/// Source of a lightbox texture. Mermaid pre-rasterizes its own texture so we
-/// own the handle to keep it alive; loader-managed images (egui_extras) just
-/// give us an id whose lifetime is governed by the loader.
+/// Source of a lightbox texture. A diagram is drawn again for every size it is
+/// shown at; loader-managed images (egui_extras) just give us an id whose
+/// lifetime is governed by the loader.
 enum LightboxTexture {
-    Owned(egui::TextureHandle),
+    Diagram(egui_commonmark_extended::Diagram),
     Loaded(egui::TextureId),
 }
 
 impl LightboxTexture {
-    fn id(&self) -> egui::TextureId {
+    /// The texture for a picture `width` points wide.
+    fn id(&self, ctx: &egui::Context, width: f32) -> egui::TextureId {
         match self {
-            Self::Owned(handle) => handle.id(),
+            Self::Diagram(diagram) => diagram.texture_at(ctx, width),
             Self::Loaded(id) => *id,
         }
     }
 }
 
 struct LightboxState {
-    /// GPU-resident texture (mermaid-owned or loader-owned). Zoom scales it — instant.
     texture: LightboxTexture,
     /// Original rasterized pixel dimensions (before any zoom)
     base_size: egui::Vec2,
     zoom: f32,
+    /// The zoom follows the window ([`fitting_zoom`]) until the reader zooms
+    /// (devlog 267).
+    fitted: bool,
+    /// The zoom the last frame drew the picture at; none before the first.
+    drawn_zoom: Option<f32>,
+    /// The zoom was changed with a double-click: from where it was.
+    zoom_at_pointer: bool,
+    /// The picture opened taller than the window and still is: the wheel and
+    /// the document's keys scroll it, and Ctrl+wheel zooms (devlog 268).
+    wheel_scrolls: bool,
+    /// The picture was clicked: the next click can be a double-click on it,
+    /// and not the second half of the one that opened it.
+    was_clicked: bool,
     /// Unique ID per open — prevents stale egui Area/ScrollArea state between opens
     open_id: u64,
     /// Tracks scroll offset for zoom-to-cursor (we maintain our own copy because
@@ -7825,11 +7651,46 @@ impl LightboxState {
             texture,
             base_size,
             zoom: 1.0,
+            fitted: true,
+            drawn_zoom: None,
+            zoom_at_pointer: false,
+            wheel_scrolls: false,
+            was_clicked: false,
             open_id,
             scroll_offset: egui::Vec2::ZERO,
             gallery: None,
             pending_step: None,
             load_failed: None,
+        }
+    }
+
+    /// Show another picture, from its beginning and fitted to the window.
+    fn show(&mut self, texture: LightboxTexture, base_size: egui::Vec2) {
+        self.texture = texture;
+        self.base_size = base_size;
+        self.scroll_offset = egui::Vec2::ZERO;
+        self.fitted = true;
+        self.drawn_zoom = None;
+    }
+
+    /// The part of the window the picture is shown in: below the close button,
+    /// above the zoom, and between the buttons that step through the images.
+    fn picture_area(&self, window: egui::Rect) -> egui::Rect {
+        let side = if self.gallery.is_some() { 48.0 } else { 12.0 };
+        window.shrink2(egui::vec2(side, 44.0))
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        // A fitted picture can be smaller than the least zoom.
+        self.zoom = (self.zoom * factor).clamp(self.zoom.min(0.1), 10.0);
+        self.fitted = false;
+    }
+
+    /// From the fitted picture to its own size, and back.
+    fn toggle_fit(&mut self) {
+        self.fitted = !self.fitted;
+        if !self.fitted {
+            self.zoom = 1.0;
         }
     }
 
@@ -7848,6 +7709,41 @@ impl LightboxState {
         let index = self.pending_step.unwrap_or(gallery.index);
         Some(format!("{} / {}", index + 1, gallery.uris.len()))
     }
+}
+
+/// The zoom that shows a picture of `size` whole in `area`, never enlarged.
+/// One so tall that it would come out narrower than `least` points fits the
+/// area's width only, and is read from the top.
+fn fitting_zoom(size: egui::Vec2, area: egui::Vec2, least: f32) -> f32 {
+    let wide = (area.x / size.x.max(1.0)).min(1.0);
+    let whole = (area.y / size.y.max(1.0)).min(wide);
+    let zoom = if size.x * whole < least.min(size.x * wide) {
+        wide
+    } else {
+        whole
+    };
+    // A window with no room at all still needs a size to draw at.
+    zoom.max(0.001)
+}
+
+/// Where the document's scroll keys take an enlarged picture scrolled `from`
+/// its top, `page` points of which show; `None` without such a key.
+fn tall_picture_scroll(input: &egui::InputState, from: f32, page: f32, range: f32) -> Option<f32> {
+    let (key, modifiers) = key_presses(&input.events).into_iter().next()?;
+    if modifiers.ctrl || modifiers.alt || modifiers.command {
+        return None;
+    }
+    let to = match key {
+        egui::Key::ArrowDown => from + 60.0,
+        egui::Key::ArrowUp => from - 60.0,
+        egui::Key::Space if modifiers.shift => from - page * 0.9,
+        egui::Key::PageDown | egui::Key::Space => from + page * 0.9,
+        egui::Key::PageUp => from - page * 0.9,
+        egui::Key::Home => 0.0,
+        egui::Key::End => range,
+        _ => return None,
+    };
+    Some(to.clamp(0.0, range.max(0.0)))
 }
 
 /// The image after (or before) `index` among `len`, wrapping around.
@@ -7975,15 +7871,29 @@ struct MarkdownApp {
     system_theme: system_theme::SystemTheme,
     zoom_level: f32,
     show_outline: bool,
+    /// With both sidebars on and room for one, the outline is drawn: the one
+    /// opened last (devlog 243).
+    outline_in_front: bool,
+    /// The window has room for one sidebar only; set each frame.
+    one_sidebar: bool,
+    /// The window has no room for any, unless the reader opened one in it
+    /// (`sidebar_asked`); set each frame.
+    no_sidebar: bool,
+    sidebar_asked: bool,
     /// Whether the tab bar is shown (#208). The bar is still shown while the
     /// active tab is in Edit mode, because it holds the Preview|Edit toggle
     /// and the unsaved-changes marker.
     show_tab_bar: bool,
-    /// Number the lines of code blocks (View → Code Line Numbers, devlog 189).
+    /// Number the lines of code blocks (Settings → Code, devlog 189).
     code_line_numbers: bool,
     /// The code colour themes and the ones to choose from (devlog 197).
     code_themes: code_theme::CodeThemes,
-    full_width_content: bool,
+    page_width: PageWidth,
+    /// Only the page: no bars, no panels (F9, devlog 250). Not kept for the
+    /// next start.
+    reading: bool,
+    /// Until when the note on how to leave it shows.
+    reading_note_until: f64,
     math_scale: f32,
     // Selection/highlight background color override. `None` = theme default.
     highlight_color: Option<egui::Color32>,
@@ -7997,7 +7907,10 @@ struct MarkdownApp {
     last_applied_code_bg_color: Option<egui::Color32>,
     // Inline code text colour override (#389). `None` = the text's colour.
     code_text_color: Option<egui::Color32>,
-    show_color_settings_dialog: bool,
+    /// The Settings dialog (devlog 252) and the page of it shown.
+    settings_open: bool,
+    last_command: Option<commands::Command>,
+    settings_page: settings::Page,
     // Document body/heading font. `None` = auto-detected system sans-serif.
     selected_font_family: Option<String>,
     // Body-font families the picker offers, scanned in a background thread
@@ -8005,13 +7918,12 @@ struct MarkdownApp {
     font_families: FontFamilyList,
     // Mirrors the font setup inputs (picked family, preset, size class): only
     // reload fonts when this tuple changes.
-    last_applied_font_config: Option<(Option<String>, FontPreset, TextSizeClass)>,
+    last_applied_font_config: Option<FontConfig>,
     // Full font set (every script and emoji fallback) being built off the UI
     // thread after a startup that only needed the base set (devlog 100). The
     // config is the one it was built for; a result for an older config is
     // dropped.
     pending_full_fonts: Option<Receiver<(FontConfig, egui::FontDefinitions)>>,
-    show_font_dialog: bool,
     // Transient UI-only search text for the font picker (not persisted).
     font_filter: String,
     // Disables egui's glyph pixel-snapping when true. Applied unconditionally
@@ -8024,6 +7936,15 @@ struct MarkdownApp {
     font_preset: FontPreset,
     // Shared text-size class across all presets.
     text_size_class: TextSizeClass,
+    /// Colours and heading face (Settings → Appearance, devlog 238).
+    look: theme::Look,
+    /// The page is set off from the bars and lists around it, as it was until
+    /// devlog 261; else all share one ground.
+    framed_page: bool,
+    /// Footnotes stand beside the text where there is room.
+    side_notes: bool,
+    last_applied_framed: Option<bool>,
+    last_applied_look: Option<theme::Look>,
     watch_enabled: bool,
     error_message: Option<String>,
     /// An action that would lose unsaved edits, waiting for the reader's
@@ -8046,10 +7967,21 @@ struct MarkdownApp {
     open_url_dialog: OpenUrlDialog,
     is_dragging: bool,
     /// The document area (the `CentralPanel` rect) as of this frame. The
-    /// lightbox backdrop and the drop overlay cover exactly this area; egui
+    /// drop overlay covers exactly this area; egui
     /// 0.33's `Context::available_rect()` returned it after the panels were
     /// laid out, and egui 0.37 removed that method.
     document_rect: egui::Rect,
+    /// The document's text this frame, `None` without one.
+    text_column: Option<TextColumn>,
+    /// The sidebars' widths while none is resized, and whether one is.
+    before_resize: [f32; 2],
+    sidebar_resizing: bool,
+    /// Make the explorer or the outline as wide as its longest entry.
+    fit_sidebar: [bool; 2],
+    text_place: text_place::TextPlace,
+    scroll: page_scroll::PageScroll,
+    /// The sheet's right edge, in a look that has one.
+    sheet_right: Option<f32>,
     // File watcher state (inotify for local, poll for GVFS/remote)
     watcher: Option<FileWatcher>,
     watcher_rx: Option<Receiver<Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>>>,
@@ -8064,17 +7996,16 @@ struct MarkdownApp {
     /// Whether the last explorer watch set was cut to the budget, so the
     /// warning is logged once when it starts rather than on every reconcile.
     explorer_watches_cut: bool,
-    // Tab being hovered for close button
-    hovered_tab: Option<usize>,
+    /// The Explorer lists a folder, so its rows have a chevron column.
+    explorer_has_folders: bool,
+    /// The tab last scrolled into view in the tab strip.
+    /// And the width of the bar then: a narrower one can hide it again.
+    revealed_tab: Option<(egui::Id, u32)>,
     // File explorer state
     file_explorer: FileExplorer,
     show_explorer: bool,
     explorer_width: f32,
     outline_width: f32,
-    /// Split mode's divider (devlog 216): the editor's share of the width
-    /// the panes share, `SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX`; the same for
-    /// every tab.
-    split_ratio: f32,
     /// The highlighted outline row last scrolled into view, as (tab id,
     /// heading index): the outline follows the active heading only when it
     /// changes, so it can still be scrolled by hand (devlog 145).
@@ -8095,6 +8026,14 @@ struct MarkdownApp {
     last_applied_dark_mode: Option<bool>,
     // Last zoom level handed to set_zoom_factor; skips redundant writes
     last_applied_zoom_level: Option<f32>,
+    /// Settings → General (devlog 249).
+    one_window: bool,
+    /// Listens for them while that is on.
+    other_starts: Option<one_window::OneWindow>,
+    /// Shared with the thread that listens; empty once the window closes.
+    raise: Option<Arc<Mutex<Option<Raise>>>>,
+    /// The zoom the wheel asked for, before `stepped_zoom`.
+    wheel_zoom: f32,
     last_window_title: String,
     selftest_frames: usize,
     title_dirty: bool,
@@ -8115,10 +8054,14 @@ struct MarkdownApp {
     backlinks: backlinks::BacklinksState,
     /// The hover preview of a linked note (devlog 194).
     link_preview: link_preview::LinkPreviewState,
+    /// The shown editor's coloured text (devlog 240).
+    editor_text: edit_text::EditorText,
     /// Fold choices per document, kept across restarts (devlog 200).
     fold_memory: fold_memory::FoldMemory,
     /// Bookmarked lines per document (devlog 211).
     bookmarks: bookmarks::BookmarkMemory,
+    /// The footnotes beside the text (devlog 261).
+    footnotes: side_notes::SideNotes,
     // Recently opened files (most-recent first), shown on the welcome page
     recent_files: Vec<RecentEntry>,
     recent_folders: Vec<PathBuf>,
@@ -8130,7 +8073,7 @@ struct MarkdownApp {
 }
 
 /// The inputs of a font setup: picked family, preset, size class.
-type FontConfig = (Option<String>, FontPreset, TextSizeClass);
+type FontConfig = (Option<String>, FontPreset, TextSizeClass, theme::Look);
 
 impl MarkdownApp {
     fn new(cc: &eframe::CreationContext<'_>, target: StartupTarget, watch: bool) -> Self {
@@ -8143,6 +8086,7 @@ impl MarkdownApp {
         let selected_font_family = persisted.selected_font_family;
         let font_preset = persisted.font_preset.unwrap_or_default();
         let text_size_class = persisted.text_size_class.unwrap_or_default();
+        let look = persisted.look.unwrap_or_default();
 
         // Install the base font set: the user's picked family (font picker)
         // or the preset's emulated stack, with its bold and mono faces. The
@@ -8153,6 +8097,7 @@ impl MarkdownApp {
         let base_fonts = font_loader.definitions(
             selected_font_family.as_deref(),
             font_preset,
+            look,
             FontScope::Base,
         );
         install_fonts(&cc.egui_ctx, base_fonts.clone(), text_size_class);
@@ -8170,11 +8115,21 @@ impl MarkdownApp {
         // selection workaround that re-applied every wheel delta on top of
         // egui's own scrolling; egui 0.37 removed the API it used. Keeping the
         // speed users know (devlog 089). Trackpad pixel deltas stay 1x.
-        cc.egui_ctx
-            .options_mut(|opt| opt.input_options.line_scroll_speed = WHEEL_LINE_SCROLL_SPEED);
+        cc.egui_ctx.options_mut(|opt| {
+            opt.input_options.line_scroll_speed = WHEEL_LINE_SCROLL_SPEED;
+            // egui derives Ctrl+wheel's zoom from the same distance: at this
+            // speed a notch went from 100 % to 223 %. Now it is 10 %.
+            opt.input_options.scroll_zoom_speed = 1.1_f32.ln() / WHEEL_LINE_SCROLL_SPEED;
+            // Passes run only as asked for. Two are not enough for an edit far
+            // down a document still being measured: the new height, the place
+            // laid out again, the view moved there (devlog 278).
+            opt.max_passes = std::num::NonZeroUsize::new(4).expect("not zero");
+        });
 
         // Set constant styles once at init (never changes at runtime)
         cc.egui_ctx.all_styles_mut(|style| {
+            // Room between a dialog's edge and its words.
+            style.spacing.window_margin = egui::Margin::same(14);
             // Constant floating-scrollbar geometry (#139).
             //
             // egui's floating bar animates its width between `floating_width`
@@ -8191,7 +8146,14 @@ impl MarkdownApp {
             // both builds produce an identical state map across x, so this
             // removes the oscillation rather than moving it out of view.
             // `scripts/hover-stability.sh` is that measurement.
+            style.spacing.scroll.bar_width = 6.0;
             style.spacing.scroll.floating_width = style.spacing.scroll.bar_width;
+            // A quiet handle, stronger under the pointer (devlog 237).
+            style.spacing.scroll.active_handle_opacity = 0.25;
+            style.spacing.scroll.interact_handle_opacity = 0.6;
+            // It can stand beside the page, where a track would be a stripe.
+            style.spacing.scroll.active_background_opacity = 0.0;
+            style.spacing.scroll.interact_background_opacity = 0.0;
             style.url_in_tooltip = true;
             use egui::{FontId, TextStyle};
             style
@@ -8215,10 +8177,11 @@ impl MarkdownApp {
             style.interaction.resize_grab_radius_side = SIDEBAR_RESIZE_GRAB_RADIUS;
 
             // egui 0.37 enlarged the default button padding (4,1 -> 8,2) and
-            // widget height (18 -> 20). Keep 0.33's compact chrome
-            // (devlog 089).
-            style.spacing.button_padding = egui::vec2(4.0, 1.0);
-            style.spacing.interact_size.y = 18.0;
+            // widget height (18 -> 20). Devlog 089 kept 0.33's sizes; since
+            // the redesign (devlog 237) rows and buttons have more room.
+            style.spacing.button_padding = egui::vec2(8.0, 3.0);
+            style.spacing.interact_size.y = 24.0;
+            style.spacing.menu_margin = egui::Margin::same(6);
         });
         cc.egui_ctx
             .replace_widget_theme(ChromeButtonStyle(egui::theme::DefaultStyle));
@@ -8230,7 +8193,7 @@ impl MarkdownApp {
         let dark_mode = persisted
             .dark_mode
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
-        let zoom_level = persisted.zoom_level.unwrap_or(1.0).clamp(0.5, 3.0);
+        let zoom_level = stepped_zoom(persisted.zoom_level.unwrap_or(1.0));
         let show_outline = persisted.show_outline.unwrap_or(true);
         let show_tab_bar = persisted.show_tab_bar.unwrap_or(true);
         let code_line_numbers = persisted.code_line_numbers.unwrap_or(false);
@@ -8240,7 +8203,16 @@ impl MarkdownApp {
         );
         // A custom theme chosen last time is read before code needs it.
         code_themes.rescan();
-        let full_width_content = persisted.full_width_content.unwrap_or(true);
+        // The reading column, except for an install that has used Full
+        // Width, the default until devlog 237.
+        let full = persisted
+            .full_width_content
+            .unwrap_or(persisted.dark_mode.is_some());
+        let page_width = persisted.page_width.unwrap_or(if full {
+            PageWidth::Full
+        } else {
+            PageWidth::Normal
+        });
         let math_scale = persisted.math_scale.unwrap_or(1.0).clamp(1.0, 2.0);
         let highlight_color = persisted
             .highlight_color
@@ -8262,7 +8234,6 @@ impl MarkdownApp {
         let explorer_width =
             restored_sidebar_width(persisted.explorer_width, EXPLORER_DEFAULT_WIDTH);
         let outline_width = restored_sidebar_width(persisted.outline_width, OUTLINE_DEFAULT_WIDTH);
-        let split_ratio = restored_split_ratio(persisted.split_ratio);
 
         // Determine initial tabs
         let mut startup_error = None;
@@ -8378,10 +8349,16 @@ impl MarkdownApp {
             system_theme,
             zoom_level,
             show_outline,
+            outline_in_front: true,
+            one_sidebar: false,
+            no_sidebar: false,
+            sidebar_asked: false,
             show_tab_bar,
             code_line_numbers,
             code_themes,
-            full_width_content,
+            page_width,
+            reading: false,
+            reading_note_until: 0.0,
             math_scale,
             // Frame 1 always rebuilds Visuals anyway (last_applied_dark_mode
             // starts at None), so this just avoids a spurious second rebuild
@@ -8393,7 +8370,9 @@ impl MarkdownApp {
             code_bg_color,
             last_applied_code_bg_color: code_bg_color,
             code_text_color,
-            show_color_settings_dialog: false,
+            settings_open: false,
+            last_command: None,
+            settings_page: settings::Page::default(),
             // Already applied in `new` (base set, then the full set now or
             // from `pending_full_fonts`); last_applied starts in sync so
             // update() doesn't redundantly reload fonts on frame 1.
@@ -8401,16 +8380,21 @@ impl MarkdownApp {
                 selected_font_family.clone(),
                 font_preset,
                 text_size_class,
+                look,
             )),
             selected_font_family,
             font_families: FontFamilyList::default(),
             pending_full_fonts: None,
-            show_font_dialog: false,
             font_filter: String::new(),
             smooth_text_rendering,
             remote_images,
             font_preset,
             text_size_class,
+            look,
+            framed_page: persisted.framed_page.unwrap_or(false),
+            side_notes: persisted.side_notes.unwrap_or(true),
+            last_applied_framed: None,
+            last_applied_look: None,
             watch_enabled: watch,
             error_message: startup_error,
             unsaved_prompt: None,
@@ -8422,18 +8406,25 @@ impl MarkdownApp {
             export_done: None,
             is_dragging: false,
             document_rect: egui::Rect::NOTHING,
+            text_column: None,
+            before_resize: [SIDEBAR_MIN_WIDTH; 2],
+            sidebar_resizing: false,
+            fit_sidebar: [false; 2],
+            text_place: text_place::TextPlace::default(),
+            scroll: page_scroll::PageScroll::default(),
+            sheet_right: None,
             watcher: None,
             watcher_rx: None,
             watcher_retry_count: 0,
             watched_paths: HashSet::new(),
             watched_explorer_dirs: HashSet::new(),
             explorer_watches_cut: false,
-            hovered_tab: None,
+            explorer_has_folders: false,
+            revealed_tab: None,
             file_explorer,
             show_explorer,
             explorer_width,
             outline_width,
-            split_ratio,
             outline_revealed: None,
             outline_toggled: false,
             outline_hold: None,
@@ -8442,6 +8433,10 @@ impl MarkdownApp {
             egui_ctx: cc.egui_ctx.clone(),
             last_applied_dark_mode: None,
             last_applied_zoom_level: None,
+            one_window: persisted.one_window.unwrap_or(true),
+            other_starts: None,
+            raise: None,
+            wheel_zoom: zoom_level,
             last_window_title: String::new(),
             selftest_frames: 0,
             title_dirty: true,
@@ -8462,8 +8457,10 @@ impl MarkdownApp {
             folder_search: folder_search::FolderSearchState::default(),
             backlinks: backlinks::BacklinksState::default(),
             link_preview: link_preview::LinkPreviewState::default(),
+            editor_text: edit_text::EditorText::default(),
             fold_memory: restored_fold_memory(persisted.fold_states.unwrap_or_default()),
             bookmarks: restored_bookmarks(persisted.bookmarks.unwrap_or_default()),
+            footnotes: side_notes::SideNotes::default(),
             recent_files: persisted.recent_files.unwrap_or_default(),
             recent_folders: persisted.recent_folders.unwrap_or_default(),
             welcome_show_all: false,
@@ -8539,6 +8536,7 @@ impl MarkdownApp {
             self.selected_font_family.clone(),
             self.font_preset,
             self.text_size_class,
+            self.look,
         );
         let covered = {
             let texts = self.startup_texts();
@@ -8546,7 +8544,8 @@ impl MarkdownApp {
         };
         if !covered {
             log::info!("Startup text needs fallback fonts; installing the full set now");
-            let full = font_loader.definitions(config.0.as_deref(), config.1, FontScope::Full);
+            let full =
+                font_loader.definitions(config.0.as_deref(), config.1, config.3, FontScope::Full);
             install_fonts(ctx, full, config.2);
             return;
         }
@@ -8558,8 +8557,12 @@ impl MarkdownApp {
         let spawned = std::thread::Builder::new()
             .name("font-fallbacks".to_owned())
             .spawn(move || {
-                let full =
-                    FontLoader::new().definitions(config.0.as_deref(), config.1, FontScope::Full);
+                let full = FontLoader::new().definitions(
+                    config.0.as_deref(),
+                    config.1,
+                    config.3,
+                    FontScope::Full,
+                );
                 let _ = tx.send((config, full));
             })
             .is_ok();
@@ -8570,6 +8573,7 @@ impl MarkdownApp {
             let full = FontLoader::new().definitions(
                 self.selected_font_family.as_deref(),
                 self.font_preset,
+                self.look,
                 FontScope::Full,
             );
             install_fonts(ctx, full, self.text_size_class);
@@ -8601,9 +8605,12 @@ impl MarkdownApp {
             .map(Path::to_path_buf)
             .or_else(|| self.file_explorer.root.clone());
 
-        match pick_file(initial_dir.as_deref()) {
-            Ok(Some(path)) => self.open_in_new_tab(path),
-            Ok(None) => {}
+        match pick_files(initial_dir.as_deref()) {
+            Ok(paths) => {
+                for path in paths {
+                    self.open_in_new_tab(path);
+                }
+            }
             Err(error) => {
                 log::error!("Unable to open file picker: {error}");
                 self.error_message = Some(format!("Unable to open file picker: {error}"));
@@ -8767,7 +8774,7 @@ impl MarkdownApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        if tab.is_virtual() || !tab.shows_preview() {
+        if tab.is_virtual() {
             return;
         }
         let source = tab.reading_place().map_or(0, |place| place.source);
@@ -8835,6 +8842,8 @@ impl MarkdownApp {
         push_recent_folder(&mut self.recent_folders, &path);
         self.file_explorer.set_root(path);
         self.show_explorer = true;
+        self.outline_in_front = false;
+        self.sidebar_asked = true;
         if self.watch_enabled {
             self.start_watching();
         }
@@ -8909,6 +8918,46 @@ impl MarkdownApp {
 
     /// Open the web documents read since the last frame, and report those
     /// that could not be: the tab clicked in keeps its document then.
+    /// Open what a second start handed over, and come to the front.
+    fn poll_other_starts(&mut self, ctx: &egui::Context) {
+        if !self.one_window {
+            self.other_starts = None;
+            return;
+        }
+        if self.other_starts.is_none() && !cfg!(test) {
+            let raise = self.raise.clone();
+            self.other_starts = one_window::OneWindow::new(ctx, move |token| {
+                let raise = raise.as_ref().and_then(|raise| raise.lock().ok());
+                if let Some(raise) = raise.as_ref().and_then(|raise| raise.as_ref()) {
+                    if let Err(error) = raise.with_token(token) {
+                        log::warn!("The window stays where it is: {error}");
+                    }
+                }
+            });
+        }
+        while let Some(request) = self.other_starts.as_ref().and_then(|starts| starts.poll()) {
+            for target in &request.open {
+                self.open_from_outside(target, ctx);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if request.token.is_none() {
+                // Where the desktop does not let it come to the front.
+                let kind = egui::UserAttentionType::Informational;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+            }
+        }
+    }
+
+    /// A file or web address given to a start of the program, in a new tab.
+    fn open_from_outside(&mut self, target: &str, ctx: &egui::Context) {
+        if url_fetch::is_web_url(target) {
+            let request = url_fetch::FetchRequest::new(target, url_fetch::FetchTarget::NewTab);
+            self.start_url_fetch(request, ctx);
+        } else {
+            self.open_in_new_tab(PathBuf::from(target));
+        }
+    }
+
     fn poll_url_fetches(&mut self, ctx: &egui::Context) {
         for done in self.url_fetches.poll() {
             let markdown = match done.result {
@@ -9163,6 +9212,7 @@ impl MarkdownApp {
     /// Run `action` now when it loses no unsaved edits, else hold it behind
     /// the Save / Don't Save / Cancel question (devlog 214).
     fn request_unsaved_action(&mut self, action: AfterPrompt) {
+        self.tabs.iter_mut().for_each(Tab::close_block);
         if unsaved_tabs_for(&self.tabs, action).is_empty() {
             self.perform_unsaved_action(action);
         } else {
@@ -9223,7 +9273,10 @@ impl MarkdownApp {
         let names: Vec<String> = indices.iter().map(|&i| self.tabs[i].title()).collect();
         let question = unsaved_prompt_text(&names, action);
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::unique("unsaved-prompt")).show(ctx, |ui| {
+        close_page_tooltips(ctx);
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-prompt"));
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(14.0);
+        let modal = modal.frame(frame).show(ctx, |ui| {
             ui.set_max_width(420.0);
             ui.label(egui::RichText::new(&question).strong());
             if names.len() > 1 {
@@ -9236,19 +9289,12 @@ impl MarkdownApp {
             ui.label("Your changes are lost if you don't save them.");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let save = ui.button("Save");
+                let save = ui.add(main_button(ui, "Save"));
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Unsaved: Save", "button", &save, None);
                 if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     choice = Some(PromptChoice::Save);
-                }
-                let discard = ui.button("Don't Save");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Unsaved: Don't Save", "button", &discard, None);
-                if discard.clicked() {
-                    choice = Some(PromptChoice::DontSave);
                 }
                 let cancel = ui.button("Cancel");
                 #[cfg(feature = "mcp")]
@@ -9256,6 +9302,15 @@ impl MarkdownApp {
                     .register_widget("Unsaved: Cancel", "button", &cancel, None);
                 if cancel.clicked() {
                     choice = Some(PromptChoice::Cancel);
+                }
+                // Apart from the two safe ones.
+                ui.add_space(16.0);
+                let discard = ui.button("Don't Save");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Unsaved: Don't Save", "button", &discard, None);
+                if discard.clicked() {
+                    choice = Some(PromptChoice::DontSave);
                 }
             });
         });
@@ -9315,24 +9370,47 @@ impl MarkdownApp {
         }
     }
 
+    /// F2: edit the block at the top of the window in place.
+    fn edit_top_block(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            // The first text that starts in view, not one cut off above.
+            let view = tab.scroll_offset..tab.scroll_offset + tab.last_viewport_height;
+            let top = tab
+                .cache
+                .measured_units(tab.id, view)
+                .into_iter()
+                .find(|unit| unit.top >= tab.scroll_offset)
+                .map_or_else(
+                    || tab.preview_top().map_or(0, |(source, _)| source),
+                    |unit| unit.source.start,
+                );
+            tab.set_view_mode(ViewMode::Edit);
+            tab.open_block(
+                top,
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start,
+            );
+        }
+    }
+
     fn close_active_tab(&mut self) {
         self.close_tab(self.active_tab);
     }
 
-    /// Ctrl+S: writes the edit buffer of the tab `id` when it is in Edit or
-    /// Split mode with unsaved changes. The flash label in the edit toolbar
-    /// reports the outcome; that toolbar is drawn before the document, so
-    /// the next frame is asked for.
+    /// Ctrl+S: writes the text of the tab `id` when it has unsaved changes.
+    /// The label beside the mode toggle reports the outcome; it is drawn
+    /// before the document, so the next frame is asked for.
     fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        if !tab.is_editing() || tab.content == tab.saved_content {
+        if !tab.has_unsaved_edits() {
             return;
         }
         match tab.save_to_disk() {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
+                tab.saved_in_place();
                 tab.save_flash = Some((true, Instant::now()));
             }
             Err(error) => {
@@ -9704,9 +9782,19 @@ impl MarkdownApp {
             // A note added or removed under the root: the next wikilink not
             // found walks the folder again (devlog 149).
             self.file_explorer.watched_path_changed(&path);
-            // Trigger flash effect for the changed file (use canonical path for consistent lookup)
+            // Trigger flash effect for the changed file (use canonical path for consistent lookup),
+            // but not for a save of ours: the top bar says "Saved" already.
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            self.flashing_paths.insert(canonical, now);
+            let ours = self.tabs.iter().any(|tab| {
+                matches!(tab.save_flash, Some((true, _)))
+                    && tab
+                        .path
+                        .canonicalize()
+                        .is_ok_and(|shown| shown == canonical)
+            });
+            if !ours {
+                self.flashing_paths.insert(canonical, now);
+            }
 
             // Also flash parent directories up to the explorer root
             if let Some(root) = &self.file_explorer.root {
@@ -9717,7 +9805,7 @@ impl MarkdownApp {
                     }
                 }
 
-                let mut current = path.parent();
+                let mut current = path.parent().filter(|_| !ours);
                 while let Some(parent) = current {
                     if parent.starts_with(root) || parent == root {
                         self.flashing_paths.insert(
@@ -9749,7 +9837,7 @@ impl MarkdownApp {
     }
 
     /// Outcome of rendering the find bar (consumed after panel renders, before global input handler runs)
-    fn render_search_bar(&mut self, ui: &mut egui::Ui) -> SearchBarOutcome {
+    fn render_search_bar(&mut self, ctx: &egui::Context) -> SearchBarOutcome {
         let mut outcome = SearchBarOutcome::default();
         if !self.search.is_open {
             return outcome;
@@ -9763,130 +9851,187 @@ impl MarkdownApp {
             .unwrap_or(0);
         let active_idx = self.search.active_match_index;
 
-        egui::Panel::top("search_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut text_edit = egui::TextEdit::singleline(&mut self.search.query)
-                    .id(input_id)
-                    .hint_text("Find in document")
-                    .desired_width(280.0);
-                if self.search.pattern_error.is_some() {
-                    text_edit = text_edit.text_color(ui.visuals().error_fg_color);
-                }
-                let response = ui.add(text_edit);
+        // A card over the document's top right corner: opening it moves
+        // nothing (devlog 237).
+        let document = if self.document_rect.is_positive() {
+            self.document_rect
+        } else {
+            ctx.content_rect()
+        };
+        let width = find_bar_width(document.width());
+        egui::Area::new(egui::Id::unique("search_bar"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(egui::pos2(
+                self.sheet_right.unwrap_or(document.right()) - 20.0,
+                document.top() + 10.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // From the right, so the field takes the room left.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = icons::button(ui, Icon::Close, "Close")
+                                .on_hover_text("Close (Esc)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Close",
+                                "button",
+                                &close_btn,
+                                None,
+                            );
+                            if close_btn.clicked() {
+                                outcome.close_requested = true;
+                            }
 
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Input", "textbox", &response, None);
+                            let next_btn = ui
+                                .add_enabled_ui(total_matches > 0, |ui| {
+                                    icons::button(ui, Icon::Down, "Next match")
+                                })
+                                .inner
+                                .on_hover_text("Next match (Enter / ↓)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Next",
+                                "button",
+                                &next_btn,
+                                None,
+                            );
+                            if next_btn.clicked() {
+                                outcome.next_clicked = true;
+                            }
 
-                if self.search.focus_requested {
-                    response.request_focus();
-                    self.search.focus_requested = false;
-                }
+                            let prev_btn = ui
+                                .add_enabled_ui(total_matches > 0, |ui| {
+                                    icons::button(ui, Icon::Up, "Previous match")
+                                })
+                                .inner
+                                .on_hover_text("Previous match (Shift+Enter / ↑)");
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Previous",
+                                "button",
+                                &prev_btn,
+                                None,
+                            );
+                            if prev_btn.clicked() {
+                                outcome.prev_clicked = true;
+                            }
 
-                ui.add_space(8.0);
+                            let label_text = if self.search.query.is_empty() {
+                                String::new()
+                            } else if self.search.pattern_error.is_some() {
+                                "Invalid pattern".to_string()
+                            } else if total_matches == 0 {
+                                "No matches".to_string()
+                            } else {
+                                format!("{} / {}", active_idx + 1, total_matches)
+                            };
+                            let size = egui::TextStyle::Small.resolve(ui.style());
+                            let label_width = ui
+                                .painter()
+                                .layout_no_wrap(label_text.clone(), size, egui::Color32::WHITE)
+                                .size()
+                                .x;
+                            // The field and the three toggles come first: in a
+                            // narrow window a short sign says the same.
+                            let room = ui.available_width() - label_width;
+                            let label_text = match label_text.as_str() {
+                                "Invalid pattern" if room < FIND_FIELD_ROOM => "!".to_owned(),
+                                "No matches" if room < FIND_FIELD_ROOM => "0".to_owned(),
+                                _ => label_text,
+                            };
+                            let label_color = if self.search.pattern_error.is_some() {
+                                ui.visuals().error_fg_color
+                            } else if total_matches == 0 {
+                                ui.visuals().warn_fg_color
+                            } else {
+                                ui.style().visuals.weak_text_color()
+                            };
+                            let mut label_response = ui
+                                .label(egui::RichText::new(&label_text).color(label_color).small());
+                            if let Some(error) = &self.search.pattern_error {
+                                label_response = label_response.on_hover_text(error);
+                            }
 
-                // Match case, whole word, regex (devlog 187).
-                for (on, label, hover, name) in [
-                    (
-                        &mut self.search.case_sensitive,
-                        "Aa",
-                        "Match case (Alt+C)",
-                        "Search: Match Case",
-                    ),
-                    (
-                        &mut self.search.whole_word,
-                        "ab",
-                        "Whole word (Alt+W)",
-                        "Search: Whole Word",
-                    ),
-                    (
-                        &mut self.search.regex,
-                        ".*",
-                        "Regular expression (Alt+R)",
-                        "Search: Regex",
-                    ),
-                ] {
-                    let toggle = ui
-                        .selectable_label(*on, egui::RichText::new(label).monospace())
-                        .on_hover_text(hover);
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        name,
-                        "checkbox",
-                        &toggle,
-                        Some(if *on { "checked" } else { "unchecked" }),
-                    );
-                    #[cfg(not(feature = "mcp"))]
-                    let _ = name;
-                    if toggle.clicked() {
-                        *on = !*on;
-                    }
-                }
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Match Count",
+                                "label",
+                                &label_response,
+                                Some(&label_text),
+                            );
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = label_response;
 
-                ui.add_space(8.0);
+                            ui.add_space(4.0);
+                            // Match case, whole word, regex (devlog 187).
+                            for (on, label, hover, name) in [
+                                (
+                                    &mut self.search.regex,
+                                    ".*",
+                                    "Regular expression (Alt+R)",
+                                    "Search: Regex",
+                                ),
+                                (
+                                    &mut self.search.whole_word,
+                                    "ab",
+                                    "Whole word (Alt+W)",
+                                    "Search: Whole Word",
+                                ),
+                                (
+                                    &mut self.search.case_sensitive,
+                                    "Aa",
+                                    "Match case (Alt+C)",
+                                    "Search: Match Case",
+                                ),
+                            ] {
+                                let toggle = ui
+                                    .selectable_label(*on, egui::RichText::new(label).monospace())
+                                    .on_hover_text(hover);
+                                #[cfg(feature = "mcp")]
+                                self.mcp_bridge.register_widget(
+                                    name,
+                                    "checkbox",
+                                    &toggle,
+                                    Some(if *on { "checked" } else { "unchecked" }),
+                                );
+                                #[cfg(not(feature = "mcp"))]
+                                let _ = name;
+                                if toggle.clicked() {
+                                    *on = !*on;
+                                }
+                            }
 
-                let label_text = if self.search.query.is_empty() {
-                    String::new()
-                } else if self.search.pattern_error.is_some() {
-                    "Invalid pattern".to_string()
-                } else if total_matches == 0 {
-                    "0 matches".to_string()
-                } else {
-                    format!("{} / {}", active_idx + 1, total_matches)
-                };
-                let label_color = if self.search.pattern_error.is_some() {
-                    ui.visuals().error_fg_color
-                } else {
-                    ui.style().visuals.weak_text_color()
-                };
-                let mut label_response =
-                    ui.label(egui::RichText::new(&label_text).color(label_color).small());
-                if let Some(error) = &self.search.pattern_error {
-                    label_response = label_response.on_hover_text(error);
-                }
+                            ui.add_space(4.0);
+                            let mut text_edit = egui::TextEdit::singleline(&mut self.search.query)
+                                .id(input_id)
+                                .hint_text("Find in document")
+                                .frame(egui::Frame::NONE)
+                                .desired_width(ui.available_width() - 6.0);
+                            if self.search.pattern_error.is_some() {
+                                text_edit = text_edit.text_color(ui.visuals().error_fg_color);
+                            }
+                            let response = ui.add(text_edit);
 
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge.register_widget(
-                    "Search: Match Count",
-                    "label",
-                    &label_response,
-                    Some(&label_text),
-                );
-                #[cfg(not(feature = "mcp"))]
-                let _ = label_response;
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                "Search: Input",
+                                "textbox",
+                                &response,
+                                None,
+                            );
 
-                ui.add_space(4.0);
-                let prev_btn = ui
-                    .add_enabled(total_matches > 0, egui::Button::new("↑").small())
-                    .on_hover_text("Previous match (Shift+Enter / ↑)");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Previous", "button", &prev_btn, None);
-                if prev_btn.clicked() {
-                    outcome.prev_clicked = true;
-                }
-
-                let next_btn = ui
-                    .add_enabled(total_matches > 0, egui::Button::new("↓").small())
-                    .on_hover_text("Next match (Enter / ↓)");
-                #[cfg(feature = "mcp")]
-                self.mcp_bridge
-                    .register_widget("Search: Next", "button", &next_btn, None);
-                if next_btn.clicked() {
-                    outcome.next_clicked = true;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let close_btn = ui.small_button("✕").on_hover_text("Close (Esc)");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge
-                        .register_widget("Search: Close", "button", &close_btn, None);
-                    if close_btn.clicked() {
-                        outcome.close_requested = true;
-                    }
+                            if self.search.focus_requested {
+                                response.request_focus();
+                                self.search.focus_requested = false;
+                            }
+                        });
+                    });
                 });
             });
-        });
 
         outcome
     }
@@ -9977,107 +10122,6 @@ impl MarkdownApp {
 
     /// Open `path` in a text editor (devlog 180): on a thread, since finding
     /// the system's editor starts `xdg-mime` and a launcher is waited for.
-    /// View → Code Theme (devlog 197): a submenu per mode listing the
-    /// bundled themes, then the themes folder's, and the folder itself.
-    fn render_code_theme_menu(&mut self, ui: &mut egui::Ui) {
-        for dark in [true, false] {
-            let label = if dark { "Dark Mode" } else { "Light Mode" };
-            ui.menu_button(label, |ui| {
-                let bundled = self.code_themes.bundled().to_vec();
-                let custom = self.code_themes.custom_names().to_vec();
-                if bundled.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Reading themes…")
-                            .text_style(egui::TextStyle::Button)
-                            .weak(),
-                    );
-                }
-                let mut chosen = None;
-                for (index, name) in bundled.iter().chain(custom.iter()).enumerate() {
-                    if index == bundled.len() && !custom.is_empty() {
-                        ui.separator();
-                    }
-                    let current = if dark {
-                        &self.code_themes.dark
-                    } else {
-                        &self.code_themes.light
-                    };
-                    let text = if name == current {
-                        format!("✓ {name}")
-                    } else {
-                        name.clone()
-                    };
-                    let btn = ui.add(egui::Button::new(text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        &format!("Menu: Code Theme {label} → {name}"),
-                        "button",
-                        &btn,
-                        Some(if name == current { "on" } else { "off" }),
-                    );
-                    if btn.clicked() {
-                        chosen = Some(name.clone());
-                    }
-                }
-                if let Some(name) = chosen {
-                    if dark {
-                        self.code_themes.dark = name;
-                    } else {
-                        self.code_themes.light = name;
-                    }
-                    ui.close();
-                }
-            });
-        }
-        ui.separator();
-        let skipped = self.code_themes.skipped();
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped
-                .iter()
-                .map(|(name, reason)| format!("{name}.tmTheme: {reason}"))
-                .collect();
-            ui.label(
-                egui::RichText::new(format!("{} theme file(s) not loaded", skipped.len()))
-                    .text_style(egui::TextStyle::Button)
-                    .weak(),
-            )
-            .on_hover_text(names.join("\n"));
-        }
-        let folder_btn = ui
-            .add(egui::Button::new("Open Themes Folder"))
-            .on_hover_text("Put .tmTheme files here; they show up the next time this menu opens");
-        #[cfg(feature = "mcp")]
-        self.mcp_bridge
-            .register_widget("Menu: Open Themes Folder", "button", &folder_btn, None);
-        if folder_btn.clicked() {
-            ui.close();
-            match code_theme::themes_dir() {
-                Some(dir) => match std::fs::create_dir_all(&dir) {
-                    Ok(()) => {
-                        self.launch_in_background(dir, ui.ctx(), "in the file manager", |path| {
-                            vec![desktop_launch::default_app_launch(
-                                path,
-                                desktop_launch::DesktopPlatform::current(),
-                            )]
-                        })
-                    }
-                    Err(error) => {
-                        let _ = self
-                            .launch_errors
-                            .0
-                            .send(format!("Unable to create {}: {error}", dir.display()));
-                    }
-                },
-                None => {
-                    let _ = self
-                        .launch_errors
-                        .0
-                        .send("No folder for themes: the home folder is unknown".to_owned());
-                }
-            }
-        }
-    }
-
     fn open_in_editor(&self, path: PathBuf, ctx: &egui::Context) {
         self.launch_in_background(path, ctx, "in an editor", |path| {
             let platform = desktop_launch::DesktopPlatform::current();
@@ -10155,6 +10199,108 @@ impl MarkdownApp {
             .map(|tab| tab.path.clone())
     }
 
+    /// The active tab's mode, Preview | Edit, its unsaved-changes dot
+    /// and the save confirmation, for a right-to-left row. Standard input and
+    /// web documents are read-only, so they have none.
+    fn render_mode_toggle(&mut self, ui: &mut egui::Ui) {
+        // Collect widget data for MCP registration (name, widget_type, rect, value)
+        #[cfg(feature = "mcp")]
+        let mut widget_data: Vec<(String, &'static str, egui::Rect, Option<String>)> = Vec::new();
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .filter(|tab| !tab.is_virtual())
+        else {
+            return;
+        };
+        let mut switch_mode: Option<ViewMode> = None;
+        egui::Frame::NONE
+            .fill(theme::track_fill(ui.visuals()))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 1.0);
+                    // Right to left: [Preview|Edit].
+                    for (label, mode, hint) in [
+                        (
+                            "Edit",
+                            ViewMode::Edit,
+                            "Click the text to change it (Ctrl+E). Esc or a click elsewhere \
+                             saves it, Ctrl+Z then takes it back.",
+                        ),
+                        ("Preview", ViewMode::Preview, "Read only (Ctrl+E)"),
+                    ] {
+                        let active = tab.view_mode == mode;
+                        // The page looks the same: Edit is in the accent.
+                        let editing = active && mode == ViewMode::Edit;
+                        let text_color = if editing {
+                            ui.visuals().panel_fill
+                        } else if active {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let mut button =
+                            egui::Button::new(egui::RichText::new(label).small().color(text_color))
+                                .corner_radius(5);
+                        if editing {
+                            button = button.fill(ui.visuals().hyperlink_color);
+                        } else if active {
+                            button = button.fill(theme::raised_fill(ui.visuals()));
+                        }
+                        let response = ui.add(button).on_hover_text(hint);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, label)
+                        });
+                        if response.has_focus() {
+                            icons::paint_focus_ring(ui, response.rect);
+                        }
+                        #[cfg(feature = "mcp")]
+                        widget_data.push((
+                            format!("View Mode: {label}"),
+                            "button",
+                            response.rect,
+                            Some(if active { "active" } else { "inactive" }.to_string()),
+                        ));
+                        if response.clicked() && !active {
+                            switch_mode = Some(mode);
+                        }
+                    }
+                });
+            });
+        if let Some(mode) = switch_mode {
+            tab.set_view_mode(mode);
+        }
+        if tab.has_unsaved_edits() {
+            ui.label(
+                egui::RichText::new("● Unsaved")
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            )
+            .on_hover_text("Unsaved changes — press Ctrl+S to save");
+        }
+        if let Some((ok, at)) = tab.save_flash {
+            if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
+                let (label, color) = if ok {
+                    ("Saved ✓", change_dot_color(ui.visuals()))
+                } else {
+                    ("Save failed", ui.visuals().error_fg_color)
+                };
+                ui.label(egui::RichText::new(label).small().color(color));
+            } else {
+                tab.save_flash = None;
+            }
+        }
+        #[cfg(feature = "mcp")]
+        for (name, widget_type, rect, value) in widget_data {
+            self.mcp_bridge
+                .register_widget_rect(&name, widget_type, rect, value.as_deref());
+        }
+    }
+
     /// Render the custom tab bar
     fn render_tab_bar(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let mut tab_to_close: Option<usize> = None;
@@ -10199,50 +10345,44 @@ impl MarkdownApp {
             .collect();
 
         let tab_count = tab_info.len();
-        let hovered_tab = self.hovered_tab;
 
         // Collect widget data for MCP registration (name, widget_type, rect, value)
         #[cfg(feature = "mcp")]
         let mut widget_data: Vec<(String, &'static str, egui::Rect, Option<String>)> = Vec::new();
 
+        // A tab that became the active one is scrolled into view.
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let width = ui.available_width().round() as u32;
+        let shown = active_id.map(|id| (id, width));
+        let reveal = shown != self.revealed_tab;
+        self.revealed_tab = shown;
+
         ui.horizontal(|ui| {
-            // Scrollable tab area
+            // Scrollable tab area, less the room of the + button.
             egui::ScrollArea::horizontal()
-                .max_width(ui.available_width() - 30.0)
+                .id_salt("tabs")
+                .max_width((ui.available_width() - icons::BUTTON_SIZE - 8.0).max(0.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
                         for (idx, (title, is_active, changed)) in tab_info.iter().enumerate() {
-                            let is_hovered = hovered_tab == Some(idx);
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = title;
+                            let hover = if *changed {
+                                format!("{}\nChanged since you last looked", paths[idx])
+                            } else {
+                                paths[idx].clone()
+                            };
+                            let (response, close_btn) =
+                                tab_button(ui, &labels[idx], *is_active, *changed);
+                            let response = response.on_hover_text(hover);
+                            if *is_active && reveal {
+                                response.scroll_to_me(None);
+                            }
 
-                            // Tab frame
-                            let tab_response = ui.horizontal(|ui| {
-                                // Tab button
-                                let text = egui::RichText::new(&labels[idx]);
-                                let text = if *is_active { text.strong() } else { text };
-
-                                let mut response = ui.selectable_label(*is_active, text);
-                                if labels[idx] != *title {
-                                    response = response.on_hover_text(&paths[idx]);
-                                }
-
-                                // A reload changed it while another tab was
-                                // shown (devlog 170).
-                                if *changed {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(6.0, response.rect.height()),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        dot.center(),
-                                        3.0,
-                                        change_dot_color(ui.visuals()),
-                                    );
-                                    response =
-                                        response.on_hover_text("Changed since you last looked");
-                                }
-
-                                // Collect tab widget data for MCP
-                                #[cfg(feature = "mcp")]
+                            // Collect tab widget data for MCP
+                            #[cfg(feature = "mcp")]
+                            {
                                 widget_data.push((
                                     format!("Tab: {}", title),
                                     "tab",
@@ -10255,195 +10395,81 @@ impl MarkdownApp {
                                         "".to_string()
                                     }),
                                 ));
-
-                                if response.clicked() {
-                                    new_active = Some(idx);
-                                }
-
-                                // Middle-click to close
-                                if response.middle_clicked() {
-                                    tab_to_close = Some(idx);
-                                }
-
-                                // Close button (show on hover or active)
-                                if *is_active || is_hovered {
-                                    let close_btn = ui.small_button("×");
-
-                                    // Collect close button widget data for MCP
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        format!("Close Tab: {}", title),
-                                        "button",
-                                        close_btn.rect,
-                                        None,
-                                    ));
-
-                                    if close_btn.clicked() {
-                                        tab_to_close = Some(idx);
-                                    }
-                                }
-
-                                // Context menu
-                                response.context_menu(|ui| {
-                                    if ui.button("Close").clicked() {
-                                        tab_to_close = Some(idx);
-                                        ui.close();
-                                    }
-                                    if tab_count > 1 && ui.button("Close Others").clicked() {
-                                        close_others = Some(idx);
-                                        ui.close();
-                                    }
-                                    // Only while the menu is open, so the
-                                    // file is looked up then, not each frame.
-                                    if let Some(path) =
-                                        files[idx].as_ref().filter(|path| path.exists())
-                                    {
-                                        ui.separator();
-                                        if ui.button("Copy Path").clicked() {
-                                            ui.ctx().copy_text(path.display().to_string());
-                                            ui.close();
-                                        }
-                                        if ui.button("Copy File URI").clicked() {
-                                            ui.ctx().copy_text(desktop_launch::file_uri(path));
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Open in Editor").clicked() {
-                                            path_action =
-                                                Some((TabPathAction::OpenInEditor, path.clone()));
-                                            ui.close();
-                                        }
-                                        if ui.button("Reveal in Folder").clicked() {
-                                            path_action =
-                                                Some((TabPathAction::RevealInFolder, path.clone()));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-
-                                response
-                            });
-
-                            // Track hover state
-                            if tab_response.response.hovered() {
-                                self.hovered_tab = Some(idx);
+                                widget_data.push((
+                                    format!("Close Tab: {}", title),
+                                    "button",
+                                    close_btn.rect,
+                                    None,
+                                ));
                             }
 
-                            ui.separator();
+                            if response.clicked() {
+                                new_active = Some(idx);
+                            }
+                            // The × or a middle click closes it.
+                            if close_btn.clicked()
+                                || response.middle_clicked()
+                                || close_btn.middle_clicked()
+                            {
+                                tab_to_close = Some(idx);
+                            }
+
+                            // Context menu
+                            response.context_menu(|ui| {
+                                menu_rows(ui);
+                                if ui.button("Close").clicked() {
+                                    tab_to_close = Some(idx);
+                                    ui.close();
+                                }
+                                if tab_count > 1 && ui.button("Close Others").clicked() {
+                                    close_others = Some(idx);
+                                    ui.close();
+                                }
+                                // Only while the menu is open, so the
+                                // file is looked up then, not each frame.
+                                if let Some(path) = files[idx].as_ref().filter(|path| path.exists())
+                                {
+                                    ui.separator();
+                                    if ui.button("Copy Path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy File URI").clicked() {
+                                        ui.ctx().copy_text(desktop_launch::file_uri(path));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open in Editor").clicked() {
+                                        path_action =
+                                            Some((TabPathAction::OpenInEditor, path.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Reveal in Folder").clicked() {
+                                        path_action =
+                                            Some((TabPathAction::RevealInFolder, path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     });
                 });
 
             // Placeholder hint when no document is open (the welcome page is showing)
             if tab_count == 0 {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("No file open").weak());
-                ui.add_space(4.0);
+                ui.label(egui::RichText::new("No file open").small().weak());
             }
 
             // Opening a file is what creates a new tab; there is no empty-tab state.
-            let new_tab_btn = ui
-                .button("+")
-                .on_hover_text("Open File in New Tab... (Ctrl+T)");
+            let new_tab_btn =
+                icons::button(ui, Icon::Plus, "New tab").on_hover_text("New tab (Ctrl+T)");
 
             // Collect the open-file action for MCP.
             #[cfg(feature = "mcp")]
-            widget_data.push((
-                "Open File in New Tab".to_string(),
-                "button",
-                new_tab_btn.rect,
-                None,
-            ));
+            widget_data.push(("New Tab".to_string(), "button", new_tab_btn.rect, None));
 
             if new_tab_btn.clicked() {
-                self.open_file_dialog();
-            }
-
-            // Preview|Edit segmented toggle for the active tab, right-aligned
-            // in the tab bar (DSH-better-sidebar editor-header placement).
-            // Borderless on purpose: the tab bar strip already carries a
-            // border, so only the filled active segment provides the frame.
-            // Standard input and web documents are read-only, so they have
-            // no toggle.
-            if let Some(tab) = self
-                .tabs
-                .get_mut(self.active_tab)
-                .filter(|tab| !tab.is_virtual())
-            {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut switch_mode: Option<ViewMode> = None;
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.set_min_height(ui.text_style_height(&egui::TextStyle::Small));
-                            ui.horizontal(|ui| {
-                                // Added in Split, Edit, Preview order so the
-                                // right-to-left layout renders
-                                // [Preview|Edit|Split] (devlog 213).
-                                for (label, mode) in [
-                                    ("Split", ViewMode::Split),
-                                    ("Edit", ViewMode::Edit),
-                                    ("Preview", ViewMode::Preview),
-                                ] {
-                                    let active = tab.view_mode == mode;
-                                    let text_color = if active {
-                                        ui.visuals().text_color()
-                                    } else {
-                                        ui.visuals().weak_text_color()
-                                    };
-                                    let response = ui.add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label).small().color(text_color),
-                                        )
-                                        .fill(if active {
-                                            ui.visuals().widgets.inactive.weak_bg_fill
-                                        } else {
-                                            egui::Color32::TRANSPARENT
-                                        })
-                                        .corner_radius(egui::CornerRadius::same(4)),
-                                    );
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        format!("View Mode: {label}"),
-                                        "button",
-                                        response.rect,
-                                        Some(
-                                            if active { "active" } else { "inactive" }.to_string(),
-                                        ),
-                                    ));
-                                    if response.clicked() && !active {
-                                        switch_mode = Some(mode);
-                                    }
-                                }
-                            });
-                        });
-                    if let Some(mode) = switch_mode {
-                        tab.set_view_mode(mode);
-                    }
-                    if tab.content != tab.saved_content {
-                        ui.label(
-                            egui::RichText::new("●")
-                                .small()
-                                .color(ui.visuals().warn_fg_color),
-                        )
-                        .on_hover_text("Unsaved changes — press Ctrl+S to save");
-                    }
-                    if let Some((ok, at)) = tab.save_flash {
-                        if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
-                            let (label, color) = if ok {
-                                ("Saved ✓", egui::Color32::from_rgb(90, 200, 120))
-                            } else {
-                                ("Save failed", ui.visuals().error_fg_color)
-                            };
-                            ui.label(egui::RichText::new(label).small().color(color));
-                        } else {
-                            tab.save_flash = None;
-                        }
-                    }
-                });
+                self.open_new_tab_palette();
             }
         });
 
@@ -10504,15 +10530,143 @@ impl MarkdownApp {
         )
     }
 
+    /// How many sidebars a window `width` points wide has room for. Two
+    /// panes need more of it than one.
+    fn size_up_window(&mut self, width: f32) {
+        let any = SIDEBAR_WINDOW_MIN_WIDTH;
+        self.one_sidebar = width < BOTH_SIDEBARS_MIN_WIDTH;
+        self.sidebar_asked &= width < any;
+        self.no_sidebar = self.reading || width < any && !self.sidebar_asked;
+    }
+
+    /// Hide everything but the page, or bring it back.
+    fn toggle_reading(&mut self, ctx: &egui::Context) {
+        const NOTE_SECONDS: f64 = 3.0;
+        self.reading = !self.reading;
+        self.reading_note_until = ctx.input(|i| i.time) + NOTE_SECONDS;
+    }
+
+    fn render_reading_note(&self, ctx: &egui::Context) {
+        let left = self.reading_note_until - ctx.input(|i| i.time);
+        if !self.reading || left <= 0.0 {
+            return;
+        }
+        // Asked for in every frame: the next one forgets it.
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+        egui::Area::new(egui::Id::unique("reading_note"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label("Reading mode: F9 or Esc to leave");
+                });
+            });
+    }
+
+    /// The page is drawn as a sheet.
+    fn has_sheet(&self) -> bool {
+        self.look.has_sheet() && self.framed_page && !self.reading
+    }
+
+    /// Lines set the bars and lists off from the page.
+    fn has_panel_lines(&self) -> bool {
+        self.framed_page && !self.look.has_sheet()
+    }
+
+    /// Whether a sidebar's divider was dragged to the window's edge `edge`,
+    /// which closes the sidebar: its width is as before the drag then.
+    fn sidebar_divider(&mut self, sizing: SidebarSizing, edge: f32) -> bool {
+        self.sidebar_resizing |= sizing.resizing;
+        if !sizing.closes(edge) {
+            return false;
+        }
+        [self.explorer_width, self.outline_width] = self.before_resize;
+        self.sidebar_resizing = false;
+        true
+    }
+
+    /// The lines the sidebars are dragged by, over the page so that they lie
+    /// on top of it. A click on one is no click on the page, which lies over
+    /// half of the divider. A double-click makes the sidebar as wide as its
+    /// longest entry.
+    fn sidebar_dividers(&mut self, ui: &egui::Ui, area: egui::Rect) {
+        let explorer = self.show_explorer && !self.explorer_covered();
+        let outline = self.outline_shown() && !self.outline_covered();
+        let sidebars = [
+            (explorer, "file_explorer", area.left()),
+            (outline, "outline", area.right()),
+        ];
+        for (side, (shown, name, x)) in sidebars.into_iter().enumerate() {
+            if !shown {
+                continue;
+            }
+            let strip = egui::Rangef::point(x).expand(SIDEBAR_RESIZE_GRAB_RADIUS);
+            let strip = egui::Rect::from_x_y_ranges(strip, area.y_range());
+            let id = egui::Id::unique("divider clicks").with(side);
+            if ui.interact(strip, id, egui::Sense::CLICK).double_clicked() {
+                self.fit_sidebar[side] = true;
+                ui.ctx().request_repaint();
+            }
+            // egui's own response, as `SidebarSizing::begin` reads it.
+            let panel = ui.scope_id().with_salt(egui::IdSalt::new(name));
+            if let Some(held) = ui.ctx().read_response(panel.with("__resize")) {
+                page_line::paint(ui, x, area, &held);
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge.register_widget(
+                    &format!("Divider: {name}"),
+                    "splitter",
+                    &held,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// The outline is on, but the explorer has the only room.
+    fn outline_covered(&self) -> bool {
+        self.no_sidebar || self.one_sidebar && self.show_explorer && !self.outline_in_front
+    }
+
+    /// The explorer is on, but the outline has the only room.
+    fn explorer_covered(&self) -> bool {
+        self.no_sidebar || self.one_sidebar && self.outline_shown() && self.outline_in_front
+    }
+
+    /// Open or close the outline; one the explorer covers comes to the front.
+    fn toggle_outline(&mut self) {
+        self.show_outline = !self.show_outline || self.outline_covered();
+        self.reading = false;
+        self.outline_in_front = self.show_outline;
+        self.sidebar_asked = self.show_outline;
+    }
+
+    /// Open or close the explorer; one the outline covers comes to the front.
+    fn toggle_explorer(&mut self) {
+        self.show_explorer = !self.show_explorer || self.explorer_covered();
+        self.reading = false;
+        self.outline_in_front = !self.show_explorer;
+        self.sidebar_asked = self.show_explorer;
+    }
+
     /// The widest a sidebar is drawn this frame: `sidebar_cap` for the
     /// window's width and the sidebars drawn in it.
-    fn current_sidebar_cap(&self, ctx: &egui::Context) -> f32 {
-        let shown = usize::from(self.show_explorer) + usize::from(self.outline_shown());
-        let split = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.view_mode == ViewMode::Split);
-        sidebar_cap_for(ctx.content_rect().width(), shown, split)
+    /// More where the other one, `other` wide if it shows, leaves the text
+    /// enough besides.
+    fn current_sidebar_cap(&self, ctx: &egui::Context, other: Option<f32>) -> f32 {
+        /// The text and the room around it.
+        const TEXT: f32 = 568.0;
+        let window = ctx.content_rect().width();
+        let shown = if self.one_sidebar {
+            1
+        } else {
+            usize::from(self.show_explorer) + usize::from(self.outline_shown())
+        };
+        let cap = sidebar_cap(window, shown);
+        if self.one_sidebar {
+            return cap;
+        }
+        cap.max(window - TEXT - other.unwrap_or(0.0))
     }
 
     /// Render the outline sidebar (right panel)
@@ -10526,18 +10680,28 @@ impl MarkdownApp {
         if self.show_outline {
             self.refresh_backlinks(ctx);
         }
-        if !self.outline_shown() {
+        if !self.outline_shown() || self.outline_covered() {
             return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            self.scroll.go_on(tab, ctx);
         }
         let mut backlink_open = None;
         // Panel::id in egui 0.37: parent scope id combined with the salt.
+        let mut fitted = None;
+        let fit = std::mem::take(&mut self.fit_sidebar[1]);
         let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("outline"));
         let sizing = SidebarSizing::begin(
             ctx,
             panel_id,
             self.outline_width,
-            self.current_sidebar_cap(ctx),
+            self.current_sidebar_cap(ctx, self.show_explorer.then_some(self.explorer_width)),
         );
+        if self.sidebar_divider(sizing, ctx.content_rect().right()) {
+            self.toggle_outline();
+            return;
+        }
+        let lines = self.has_panel_lines();
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -10570,16 +10734,23 @@ impl MarkdownApp {
         let is_dragging = ctx.input(|i| i.pointer.any_down());
 
         let panel = sizing
-            .size(egui::Panel::right("outline").resizable(true))
+            .size(
+                egui::Panel::right("outline")
+                    .resizable(true)
+                    .show_separator_line(lines),
+            )
             .frame(
-                egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
-                    left: 8,
-                    right: 0,
-                    top: 8,
-                    bottom: 0,
-                }),
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(theme::side_fill(&ctx.global_style().visuals))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 8,
+                        top: 8,
+                        bottom: 0,
+                    }),
             )
             .show(ui, |ui| {
+                let ui = &mut SidebarSizing::inside(ui);
                 // No headings: the panel holds "Linked from" alone, from the
                 // top (devlog 207).
                 if tab.outline_headers.is_empty() {
@@ -10588,7 +10759,10 @@ impl MarkdownApp {
                 }
                 // "Linked from" (devlog 193): shown first, so it takes the
                 // panel's bottom before the headings' list fills the rest.
-                if self.backlinks.visible() {
+                // Not in an outline too low for both.
+                if self.backlinks.visible()
+                    && ui.available_height() > self.backlinks.panel_height() + 100.0
+                {
                     egui::Panel::bottom("backlinks")
                         .resizable(false)
                         .exact_size(self.backlinks.panel_height() + 8.0)
@@ -10599,6 +10773,7 @@ impl MarkdownApp {
                 if !bookmark_labels.is_empty() {
                     egui::CollapsingHeader::new(format!("Bookmarks ({})", bookmark_labels.len()))
                         .id_salt("outline-bookmarks")
+                        .icon(icons::disclosure)
                         .default_open(true)
                         .show(ui, |ui| {
                             for (index, label) in bookmark_labels.iter().enumerate() {
@@ -10616,6 +10791,7 @@ impl MarkdownApp {
                                     bookmark_action = Some((index, false));
                                 }
                                 row.context_menu(|ui| {
+                                    menu_rows(ui);
                                     if ui.button("Remove Bookmark").clicked() {
                                         bookmark_action = Some((index, true));
                                         ui.close();
@@ -10625,50 +10801,66 @@ impl MarkdownApp {
                         });
                     ui.separator();
                 }
-                // Expand/Collapse All buttons (only if there are nested headers)
-                let has_nested = any_header_has_children(&tab.outline_headers);
-                if has_nested {
-                    // Wrapped: a capped outline can be narrower than the row,
-                    // and a right panel's overflowing content shifts its rect
-                    // into the document, which then covers it (devlog 148).
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(6.0);
-                        let expand_btn = ui.small_button("Expand All");
-
-                        // Collect Expand All button for MCP
-                        #[cfg(feature = "mcp")]
-                        widget_data.push((
-                            "Outline: Expand All".to_string(),
-                            "button",
-                            expand_btn.rect,
-                            None,
-                        ));
-
-                        if expand_btn.clicked() {
-                            tab.collapsed_headers.clear();
-                        }
-
-                        let collapse_btn = ui.small_button("Collapse All");
-
-                        // Collect Collapse All button for MCP
-                        #[cfg(feature = "mcp")]
-                        widget_data.push((
-                            "Outline: Collapse All".to_string(),
-                            "button",
-                            collapse_btn.rect,
-                            None,
-                        ));
-
-                        if collapse_btn.clicked() {
-                            for i in 0..tab.outline_headers.len() {
-                                if header_has_children(&tab.outline_headers, i) {
-                                    tab.collapsed_headers.insert(i);
-                                }
+                // The document's title stands over its chapters and stays open.
+                let has_title = tab.outline_headers.len() > 1
+                    && tab.outline_headers[0].level == 1
+                    && tab.outline_headers[1..].iter().all(|h| h.level > 1);
+                let first_chapter = usize::from(has_title);
+                if has_title {
+                    tab.collapsed_headers.remove(&0);
+                }
+                let has_nested = any_header_has_children(&tab.outline_headers[first_chapter..]);
+                // The title and, when headings nest, Expand and Collapse All.
+                let title = egui::RichText::new("Outline")
+                    .text_style(egui::TextStyle::Button)
+                    .strong();
+                let title = egui::Label::new(title).truncate().selectable(false);
+                let mut fold_buttons = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if !has_nested {
+                        return;
+                    }
+                    let collapse_btn =
+                        icons::button(ui, Icon::CollapseAll, "Collapse all headings")
+                            .on_hover_text("Collapse all");
+                    #[cfg(feature = "mcp")]
+                    widget_data.push((
+                        "Outline: Collapse All".to_string(),
+                        "button",
+                        collapse_btn.rect,
+                        None,
+                    ));
+                    if collapse_btn.clicked() {
+                        for i in first_chapter..tab.outline_headers.len() {
+                            if header_has_children(&tab.outline_headers, i) {
+                                tab.collapsed_headers.insert(i);
                             }
                         }
+                    }
+                    let expand_btn = icons::button(ui, Icon::ExpandAll, "Expand all headings")
+                        .on_hover_text("Expand all");
+                    #[cfg(feature = "mcp")]
+                    widget_data.push((
+                        "Outline: Expand All".to_string(),
+                        "button",
+                        expand_btn.rect,
+                        None,
+                    ));
+                    if expand_btn.clicked() {
+                        tab.collapsed_headers.clear();
+                    }
+                };
+                ui.horizontal(|ui| {
+                    ui.set_min_height(icons::BUTTON_SIZE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        fold_buttons(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.add(title);
+                        });
                     });
-                    ui.separator();
-                }
+                });
+                ui.add_space(4.0);
                 // Pre-compute the visible header indices (skip those hidden
                 // by collapsed ancestors). This lets us virtualize via
                 // show_rows, paying O(visible-on-screen) instead of
@@ -10677,18 +10869,33 @@ impl MarkdownApp {
                 // smooth outline interactions.
                 let visible_indices =
                     visible_header_indices(&tab.outline_headers, &tab.collapsed_headers);
-                let show_fold_indicators = any_header_has_children(&tab.outline_headers);
-                // Row height: fold indicator is 20px tall, fold-indicator-less
-                // rows fall back to the standard interact_size which is
-                // typically 18–20px anyway. A small fudge keeps neighboring
-                // rows from clipping into each other.
-                let row_height = ui.spacing().interact_size.y.max(20.0);
+                let show_fold_indicators = has_nested;
+                let list = ui.available_rect_before_wrap();
+                let over = ui.rect_contains_pointer(list);
+                let chevrons = ui.ctx().animate_bool(egui::Id::unique("chevrons"), over);
+                // The list keeps still under a click, until the reader leaves
+                // it or scrolls on.
+                let quiet = self.scroll.quiet && over && tab.jumped_header.is_some();
+                self.scroll.quiet = quiet;
+                if fit {
+                    let widest = visible_indices
+                        .iter()
+                        .map(|&index| {
+                            let header = &tab.outline_headers[index];
+                            let indent = (header.level.saturating_sub(2) as usize) * 12;
+                            let (title, indent) = (&header.title, indent as f32);
+                            icons::side_row_width(ui, title, indent, show_fold_indicators, false)
+                        })
+                        .fold(0.0, f32::max);
+                    fitted = Some(widest + 16.0);
+                }
+                // Every row is drawn exactly this tall, as `show_rows` needs.
+                let row_height = explorer_row_height(ui);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 // The row of the active heading, or of the collapsed ancestor
-                // hiding it (devlog 145). Positions belong to the preview, so
-                // Edit mode highlights nothing.
+                // hiding it (devlog 145).
                 let active_row = tab
                     .active_header
-                    .filter(|_| tab.shows_preview())
                     .and_then(|index| outline_row_of(&visible_indices, index));
                 let active_index = active_row.map(|row| visible_indices[row]);
                 // Headings whose text the last reload changed (devlog 169),
@@ -10723,9 +10930,19 @@ impl MarkdownApp {
                 // A fold toggle moves the highlight with it (to a collapsed
                 // parent, or back to its child) but never scrolls the list.
                 let toggled = std::mem::take(&mut self.outline_toggled);
-                if let Some(row) =
-                    active_row.filter(|_| !toggled && self.outline_revealed != revealed)
-                {
+                let (places, moved) = self.scroll.places(tab, &visible_indices);
+                let mut scroll_to = None;
+                // Held at an edge, the band takes the list along slowly.
+                let band_held = ui.ctx().is_being_dragged(page_scroll::band_id());
+                if band_held && places.is_some() {
+                    let furthest = visible_indices.len() as f32 * step - view;
+                    let by = self.scroll.past.clamp(-row_height, row_height) * 8.0;
+                    let by = by * ui.input(|i| i.stable_dt).min(0.05);
+                    outline_offset = (outline_offset + by).clamp(0.0, furthest.max(0.0));
+                }
+                if let Some(row) = active_row.filter(|_| {
+                    !toggled && !band_held && !quiet && self.outline_revealed != revealed
+                }) {
                     if let Some(offset) = outline_reveal_offset(
                         row,
                         visible_indices.len(),
@@ -10738,6 +10955,23 @@ impl MarkdownApp {
                     }
                 }
                 self.outline_revealed = revealed;
+                // The list follows the whole band, its beginning first.
+                if let Some(places) = places.as_ref().filter(|_| moved && !band_held && !quiet) {
+                    let (top, bottom) = places.band(tab.scroll_offset);
+                    let last = (bottom - 0.01).ceil() as usize - 1;
+                    for row in [last, (top + 0.01) as usize] {
+                        let rows = visible_indices.len();
+                        outline_offset = outline_reveal_offset(
+                            row,
+                            rows,
+                            row_height,
+                            step,
+                            outline_offset,
+                            view,
+                        )
+                        .unwrap_or(outline_offset);
+                    }
+                }
                 // After a collapse, blank rows keep the content reaching the
                 // bottom of the view, so egui has no reason to clamp the offset
                 // and the rows stay where they were (devlog 145).
@@ -10767,150 +11001,149 @@ impl MarkdownApp {
 
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    )
+                    .scroll_bar_visibility(if places.is_some() {
+                        // One bar at a time.
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    })
                     .id_salt("outline")
                     .vertical_scroll_offset(outline_offset)
                     .show_rows(ui, row_height, total_rows, |ui, row_range| {
                         let mut toggle_index: Option<usize> = None;
+                        if let Some(places) = &places {
+                            let first = ui.max_rect().top() - row_range.start as f32 * step;
+                            let at = tab.scroll_offset;
+                            (scroll_to, self.scroll.past) =
+                                page_scroll::outline_band(ui, places, at, first, step);
+                        }
+                        let on_screen = places.as_ref().map_or(0..0, |places| {
+                            let (top, bottom) = places.band(tab.scroll_offset);
+                            (top + 0.01) as usize..(bottom - 0.01).ceil() as usize
+                        });
+                        #[cfg(feature = "mcp")]
+                        if let Some(band) = ui.ctx().read_response(page_scroll::band_id()) {
+                            let place = tab.scroll_offset.to_string();
+                            let name = "Outline: Place in the document".to_string();
+                            widget_data.push((name, "slider", band.rect, Some(place)));
+                        }
                         // The blank rows of a hold show no heading.
                         let shown = row_range.start.min(visible_indices.len())
                             ..row_range.end.min(visible_indices.len());
-                        for &idx in &visible_indices[shown] {
+                        for (row, &idx) in shown.clone().zip(&visible_indices[shown]) {
                             let header = &tab.outline_headers[idx];
 
                             let has_children = header_has_children(&tab.outline_headers, idx);
                             let is_collapsed = tab.collapsed_headers.contains(&idx);
 
                             // Indent based on header level (h2 = 0, h3 = 1 indent, etc.)
-                            let indent = (header.level.saturating_sub(2) as usize) * 12;
+                            let mut indent = (header.level.saturating_sub(2) as usize) * 12;
+                            let is_title = has_title && idx == 0;
+                            if has_title && !is_title && !show_fold_indicators {
+                                indent += 12;
+                            }
 
-                            ui.horizontal(|ui| {
-                                // Add base indent
-                                if indent > 0 {
-                                    ui.add_space(indent as f32);
-                                }
-
-                                // Fold indicator (fixed width area for alignment)
-                                // Only allocate space if any header has children
-                                if show_fold_indicators {
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 20.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if has_children {
-                                        let indicator = if is_collapsed { "+" } else { "-" };
-                                        let text_color = if response.hovered() {
-                                            ui.visuals().strong_text_color()
-                                        } else {
-                                            ui.visuals().text_color()
-                                        };
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            indicator,
-                                            egui::FontId::monospace(16.0),
-                                            text_color,
-                                        );
-
-                                        // Collect fold indicator for MCP
-                                        #[cfg(feature = "mcp")]
-                                        widget_data.push((
-                                            format!("Toggle: {}", header.title),
-                                            "button",
-                                            rect,
-                                            Some(if is_collapsed {
-                                                "collapsed".to_string()
-                                            } else {
-                                                "expanded".to_string()
-                                            }),
-                                        ));
-
-                                        if !is_dragging && response.clicked() {
-                                            toggle_index = Some(idx);
-                                        }
-                                    }
-                                }
-
-                                let response = ui.add(
-                                    egui::Button::selectable(
-                                        active_index == Some(idx),
-                                        &header.title,
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                                let changed = changed_rows.contains(&idx);
-                                if changed {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(8.0, response.rect.height()),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(dot.center(), 3.0, change_dot);
-                                }
-
-                                // Collect header for MCP
+                            let changed = changed_rows.contains(&idx);
+                            let SideRowResponse {
+                                row: response,
+                                chevron,
+                            } = SideRow {
+                                text: &header.title,
+                                indent: indent as f32,
+                                height: row_height,
+                                selected: active_index == Some(idx),
+                                // The column only if any header has children.
+                                chevron: (show_fold_indicators && !is_title)
+                                    .then_some(has_children.then_some(!is_collapsed)),
+                                icon: None,
+                                dot: changed.then_some(change_dot),
+                                near: is_title || on_screen.contains(&row),
+                                chevron_shown: chevrons,
+                            }
+                            .show(ui);
+                            if let Some(chevron) = chevron {
+                                // Collect fold indicator for MCP
                                 #[cfg(feature = "mcp")]
                                 widget_data.push((
-                                    format!("Header: {}", header.title),
-                                    "header",
-                                    response.rect,
-                                    Some(format!(
-                                        "h{}{}{}",
-                                        header.level,
-                                        if active_index == Some(idx) {
-                                            " active"
-                                        } else {
-                                            ""
-                                        },
-                                        if changed { " changed" } else { "" }
-                                    )),
+                                    format!("Toggle: {}", header.title),
+                                    "button",
+                                    chevron.rect,
+                                    Some(if is_collapsed {
+                                        "collapsed".to_string()
+                                    } else {
+                                        "expanded".to_string()
+                                    }),
                                 ));
-
-                                if !is_dragging && response.clicked() {
-                                    clicked_header_index = Some(idx);
+                                if !is_dragging && chevron.clicked() {
+                                    toggle_index = Some(idx);
                                 }
+                            }
 
-                                response.context_menu(|ui| {
-                                    let copy = ui.button("Copy Section as Markdown");
+                            // Collect header for MCP
+                            #[cfg(feature = "mcp")]
+                            widget_data.push((
+                                format!("Header: {}", header.title),
+                                "header",
+                                response.rect,
+                                Some(format!(
+                                    "h{}{}{}",
+                                    header.level,
+                                    if active_index == Some(idx) {
+                                        " active"
+                                    } else {
+                                        ""
+                                    },
+                                    if changed { " changed" } else { "" }
+                                )),
+                            ));
+
+                            if !is_dragging && response.clicked() {
+                                clicked_header_index = Some(idx);
+                                if has_children && !is_title && response.double_clicked() {
+                                    toggle_index = Some(idx);
+                                }
+                            }
+
+                            response.context_menu(|ui| {
+                                menu_rows(ui);
+                                let copy = ui.button("Copy Section as Markdown");
+                                #[cfg(feature = "mcp")]
+                                widget_data.push((
+                                    "Outline: Copy Section as Markdown".to_string(),
+                                    "button",
+                                    copy.rect,
+                                    None,
+                                ));
+                                if copy.clicked() {
+                                    copy_section_index = Some(idx);
+                                    ui.close();
+                                }
+                                let link = ui.button("Copy Link to Heading");
+                                #[cfg(feature = "mcp")]
+                                widget_data.push((
+                                    "Outline: Copy Link to Heading".to_string(),
+                                    "button",
+                                    link.rect,
+                                    None,
+                                ));
+                                if link.clicked() {
+                                    copy_link = Some((idx, false));
+                                    ui.close();
+                                }
+                                if link_with_file {
+                                    let with_file = ui.button("Copy Link with File");
                                     #[cfg(feature = "mcp")]
                                     widget_data.push((
-                                        "Outline: Copy Section as Markdown".to_string(),
+                                        "Outline: Copy Link with File".to_string(),
                                         "button",
-                                        copy.rect,
+                                        with_file.rect,
                                         None,
                                     ));
-                                    if copy.clicked() {
-                                        copy_section_index = Some(idx);
+                                    if with_file.clicked() {
+                                        copy_link = Some((idx, true));
                                         ui.close();
                                     }
-                                    let link = ui.button("Copy Link to Heading");
-                                    #[cfg(feature = "mcp")]
-                                    widget_data.push((
-                                        "Outline: Copy Link to Heading".to_string(),
-                                        "button",
-                                        link.rect,
-                                        None,
-                                    ));
-                                    if link.clicked() {
-                                        copy_link = Some((idx, false));
-                                        ui.close();
-                                    }
-                                    if link_with_file {
-                                        let with_file = ui.button("Copy Link with File");
-                                        #[cfg(feature = "mcp")]
-                                        widget_data.push((
-                                            "Outline: Copy Link with File".to_string(),
-                                            "button",
-                                            with_file.rect,
-                                            None,
-                                        ));
-                                        if with_file.clicked() {
-                                            copy_link = Some((idx, true));
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                                }
                             });
                         }
                         // Apply toggle after iteration to avoid borrow issues
@@ -10924,6 +11157,9 @@ impl MarkdownApp {
                             }
                         }
                     });
+                if scroll_to.is_some() {
+                    tab.pending_scroll_offset = scroll_to;
+                }
                 if let Some(collapsed) = toggle_applied {
                     self.outline_toggled = true;
                     if collapsed {
@@ -10937,14 +11173,10 @@ impl MarkdownApp {
                 }
             });
         self.outline_width = sizing.chosen_after(self.outline_width, panel.response.rect.width());
-        // Right panel: the draggable edge is its left border.
-        paint_sidebar_resize_affordance(
-            ctx,
-            panel.response.rect.left(),
-            panel.response.rect.y_range(),
-            panel_id,
-        );
-
+        if let Some(width) = fitted {
+            self.outline_width = sizing.fitting(width);
+            ctx.request_repaint();
+        }
         // Register all collected widgets with MCP bridge
         #[cfg(feature = "mcp")]
         for (name, widget_type, rect, value) in widget_data {
@@ -10957,6 +11189,8 @@ impl MarkdownApp {
             let here = tab.here();
             tab.jump_to_header(idx);
             tab.push_history_step(here);
+            self.scroll.go_to(tab, idx, ctx.input(|i| i.time));
+            ctx.request_repaint();
         }
 
         if let Some((idx, with_file)) = copy_link {
@@ -11083,14 +11317,12 @@ impl MarkdownApp {
             .show(ui, |ui| {
                 ui.add_space(64.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Markdown").size(56.0).weak());
-                    ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new("Open a file or folder")
-                            .size(22.0)
+                            .size(24.0)
                             .strong(),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     ui.label(egui::RichText::new("No document is open.").weak());
                 });
                 ui.add_space(18.0);
@@ -11150,12 +11382,18 @@ impl MarkdownApp {
                                     .map(|p| p.to_string_lossy().to_string())
                                     .unwrap_or_default();
                                 let when = format_relative_time(entry.last_opened, now);
-                                ui.with_layout(
+                                let row = egui::vec2(ui.available_width(), 24.0);
+                                ui.allocate_ui_with_layout(
+                                    row,
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let remove_button = ui
-                                            .small_button("✕")
-                                            .on_hover_text("Remove from history");
+                                        let remove_button = icons::sized_button(
+                                            ui,
+                                            Icon::Close,
+                                            "Remove from history",
+                                            20.0,
+                                        )
+                                        .on_hover_text("Remove from history");
                                         #[cfg(feature = "mcp")]
                                         self.mcp_bridge.register_widget(
                                             &format!("Remove Recent File: {name}"),
@@ -11166,40 +11404,55 @@ impl MarkdownApp {
                                         if remove_button.clicked() {
                                             remove_recent = Some(entry.path.clone());
                                         }
+                                        // Beside the button, so a long folder cannot push it out.
+                                        ui.label(egui::RichText::new(&when).weak().small());
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 // Keep long names out of the remove button's hit area.
-                                                ui.set_clip_rect(
-                                                    ui.clip_rect().intersect(ui.max_rect()),
+                                                // Only sideways: letters reach below the row.
+                                                let sides = egui::Rect::from_x_y_ranges(
+                                                    ui.max_rect().x_range(),
+                                                    ui.clip_rect().y_range(),
                                                 );
+                                                ui.set_clip_rect(ui.clip_rect().intersect(sides));
                                                 let label =
                                                     egui::RichText::new(name.as_str()).size(14.0);
                                                 let label =
                                                     if *exists { label } else { label.weak() };
+                                                // The folder and the time keep their share.
+                                                let most = ui.available_width() * 0.6;
+                                                let row = egui::vec2(most, ui.max_rect().height());
+                                                let middle = egui::Layout::left_to_right(
+                                                    egui::Align::Center,
+                                                );
                                                 let resp = ui
-                                                    .add_enabled(
-                                                        *exists,
-                                                        egui::Button::new(label)
-                                                            .frame(false)
-                                                            .truncate(),
-                                                    )
+                                                    .allocate_ui_with_layout(row, middle, |ui| {
+                                                        ui.add_enabled(
+                                                            *exists,
+                                                            egui::Button::new(label)
+                                                                .frame(false)
+                                                                .truncate(),
+                                                        )
+                                                    })
+                                                    .inner
                                                     .on_hover_text(entry.path.to_string_lossy())
                                                     .on_disabled_hover_text(format!(
                                                         "File not found: {}",
                                                         entry.path.display()
                                                     ));
+                                                if resp.has_focus() {
+                                                    icons::paint_focus_ring(ui, resp.rect);
+                                                }
                                                 if resp.clicked() {
                                                     open_path = Some(entry.path.clone());
                                                 }
                                                 if ui.available_width() > 0.0 {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "{dir}   ·   {when}"
-                                                            ))
-                                                            .weak()
-                                                            .small(),
+                                                            egui::RichText::new(&dir)
+                                                                .weak()
+                                                                .small(),
                                                         )
                                                         .truncate(),
                                                     );
@@ -11255,6 +11508,8 @@ impl MarkdownApp {
     ) -> Option<(PathBuf, Option<String>)> {
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
         let mut navigation_error = None;
+        let page_area = ui.max_rect().x_range();
+        self.text_column = None;
 
         // Snapshot search state before taking a mutable borrow on the active tab
         let search_is_open = self.search.is_open;
@@ -11262,6 +11517,32 @@ impl MarkdownApp {
         let mut always_load_remote = false;
         let active_idx = self.search.active_match_index;
 
+        if !self.tabs.get(self.active_tab).is_some_and(Tab::edits_block) {
+            self.editor_text = edit_text::EditorText::default();
+        }
+
+        // Another tab is shown: what was edited in place there is kept.
+        let active_tab = self.active_tab;
+        let mut missed = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != active_tab {
+                tab.close_block();
+            }
+            if tab.take_missed_reload() {
+                missed.push(tab.path.clone());
+            }
+            if let Some(error) = tab.settle_in_place(ui.ctx()) {
+                self.error_message = Some(error);
+            }
+        }
+        for path in missed {
+            let failed = reload_tabs_showing(&mut self.tabs, active_tab, &mut self.search, &path);
+            if failed.is_some() {
+                self.error_message = failed;
+            }
+        }
+
+        let sheet = self.has_sheet();
         // No document open → render the welcome / idle page instead.
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             self.render_welcome(ui);
@@ -11272,21 +11553,13 @@ impl MarkdownApp {
         // 194): the renderer shows it after egui's tooltip delay.
         tab.cache.set_link_preview(self.link_preview.shown());
 
-        // Split mode (devlog 213): the outline, link hooks and word count
-        // follow the edited text, parsed again at most every 0.3 s on a
-        // `split-parse` thread (devlog 227), and so do the find bar's
-        // matches once that parse lands.
+        // What an edit changed for the outline, the links and the word count
+        // (devlog 227), and for the find bar's matches with it.
         let mut active_idx = active_idx;
-        match tab.refresh_split_parse(ui.ctx(), ui.input(|i| i.time)) {
-            Ok(true) if search_is_open => {
-                tab.rebuild_search(&self.search.query, self.search.options());
-                active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
-                self.search.active_match_index = active_idx;
-            }
-            Ok(_) => {}
-            Err(wait) => ui
-                .ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(wait)),
+        if tab.poll_edit_parse() && search_is_open {
+            tab.rebuild_search(&self.search.query, self.search.options());
+            active_idx = active_idx.min(tab.search_matches.len().saturating_sub(1));
+            self.search.active_match_index = active_idx;
         }
 
         // Push current search match ranges into the cache so the renderer can paint highlights
@@ -11329,7 +11602,7 @@ impl MarkdownApp {
                 }
                 let always = ui
                     .small_button("Always load")
-                    .on_hover_text("View → Remote Images → Load automatically");
+                    .on_hover_text("Settings (Ctrl+,) → General → Load automatically");
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge.register_widget(
                     "Remote Images: Always Load",
@@ -11345,14 +11618,29 @@ impl MarkdownApp {
         let load_remote_images = remote_images.allows(tab.remote_images_allowed);
 
         // Content area (no inner CentralPanel needed - we're already in one)
+        let notes = self.footnotes.beside.map_or(0.0, side_notes::Beside::taken);
+        let page = self.text_place.page;
+        let (left, right) = page_margins(ui.available_width(), page, notes);
         // Left margin for breathing room, right margin prevents scrollbar/resize-handle overlap jitter
         egui::Frame::NONE
             .inner_margin(egui::Margin {
-                left: 8,
-                right: CONTENT_RIGHT_RESIZE_GUTTER,
+                left,
+                right,
                 ..Default::default()
             })
             .show(ui, |ui| {
+                document_text_style(ui, self.look);
+                let accent = ui.visuals().hyperlink_color;
+                let task_fill = (self.look == theme::Look::Folio).then_some(accent);
+                set_task_fill(ui.ctx(), task_fill);
+                // Keep the document's first lines clear of the find bar where it
+                // reaches over them: at the top they cannot be scrolled away.
+                if self.search.is_open
+                    && (self.sheet_right.is_some()
+                        || find_bar_covers_text(ui.available_width(), page))
+                {
+                    ui.add_space(FIND_BAR_ROOM);
+                }
                 let content_rect = ui.available_rect_before_wrap();
 
                 // The renderer owns the ScrollArea now (via show_scrollable),
@@ -11360,360 +11648,260 @@ impl MarkdownApp {
                 // version through builder methods. The returned ScrollAreaOutput
                 // exposes state.offset and inner_rect for the post-render
                 // selection-preserving wheel hack below.
-                // View mode: CommonMarkViewer
-                // Edit mode: scrollable TextEdit for raw markdown
-                // Split mode: both, the editor left (devlog 213)
-                // (the Preview|Edit|Split toggle lives in the tab bar)
-
-                let mut scroll_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
-                let mode = tab.view_mode;
-                let split = mode == ViewMode::Split;
-                // Split mode's divider (devlog 216). Its response to this
-                // frame's input (egui hit-tests against last frame's
-                // widgets) moves it before the panes are laid out, as egui's
-                // own panels do, so the panes follow the pointer without a
-                // frame's lag.
-                let divider_id = tab.id.with("split-divider");
-                let divider_held = split
-                    && split_divider_input(
-                        ui.ctx().read_response(divider_id).as_ref(),
-                        content_rect,
-                        &mut self.split_ratio,
-                    );
-                let (editor_rect, preview_rect) = split_pane_rects(content_rect, self.split_ratio);
-                if split {
-                    // A pane whose width changed keeps its text.
-                    tab.keep_split_places(editor_rect.width(), preview_rect.width());
-                } else if mode == ViewMode::Preview {
-                    // An anchor the app holds goes on under a new width or
-                    // zoom.
-                    tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
-                }
-                // Split mode: the pane the reader points at or scrolls with
-                // leads the scroll sync (devlog 213). Only input moves the
-                // lead, so a pointer resting on a pane does not take it back
-                // while the other pane is being moved; nor does a pointer
-                // dragging the divider into a pane.
-                if split && !divider_held {
-                    let (pointer, active) = ui.ctx().input(|i| {
-                        (
-                            i.pointer.hover_pos(),
-                            i.pointer.delta() != egui::Vec2::ZERO
-                                || i.smooth_scroll_delta != egui::Vec2::ZERO
-                                || i.pointer.any_pressed(),
-                        )
-                    });
-                    if let Some(pane) = pointer
-                        .filter(|_| active)
-                        .and_then(|pos| split_pane_at(editor_rect, preview_rect, pos))
-                    {
-                        tab.split_sync.leader = pane;
-                    }
-                }
-                // Whether the editor's top is the reader's: no placement
-                // waits for a later frame.
-                let mut editor_settled = true;
-
-                if mode.is_editing() {
-                    // Split mode lays the editor out in the left pane.
-                    let mut pane = split.then(|| {
-                        ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt("split-editor")
-                                .max_rect(editor_rect)
-                                .layout(*ui.layout()),
-                        )
-                    });
-                    let ui = match pane.as_mut() {
-                        Some(pane) => pane,
-                        None => &mut *ui,
+                // An anchor the app holds goes on under a new width or zoom.
+                tab.keep_preview_anchor(content_rect.width(), ui.ctx().zoom_factor());
+                // Notes beside the text (devlog 256).
+                let beside = self
+                    .footnotes
+                    .beside
+                    .map(|width| side_notes::Beside::new(content_rect, page, width));
+                self.text_column = Some({
+                    let (side, width) = editor_column(content_rect.width(), page);
+                    // As the renderer: on a whole pixel.
+                    let pixels = ui.pixels_per_point();
+                    let left = ((content_rect.left() + side) * pixels).floor() / pixels;
+                    let left = left.max(content_rect.left());
+                    let centred = TextColumn {
+                        x: egui::Rangef::new(left, left + width),
                     };
-                    let content_rect = if split { editor_rect } else { content_rect };
-                    // Edit mode: scrollable TextEdit with the raw markdown.
-                    // The TextEdit's own ScrollArea handles the wheel natively;
-                    // scroll_output stays None so the view-mode hacks below skip.
-                    let pending_edit = tab.pending_edit_scroll.take();
-                    let mut edit_area =
-                        egui::ScrollArea::vertical().id_salt(tab.id.with("edit-scroll"));
-                    if let Some(offset) = tab.pending_edit_offset.take() {
-                        edit_area = edit_area.vertical_scroll_offset(offset);
-                    }
-                    let edit_out = edit_area
-                        .auto_shrink(false)
-                        .max_width(content_rect.width())
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                let frame = egui::Frame::NONE
-                                    .inner_margin(egui::Margin::symmetric(4_i8, 2_i8));
-                                frame
-                                    .show(ui, |ui| {
-                                        egui::TextEdit::multiline(&mut tab.content)
-                                            .id_salt(ui.scope_id().with("edit"))
-                                            .desired_width(content_rect.width() - 8.0)
-                                            .desired_rows(24)
-                                            .frame(egui::Frame::NONE)
-                                            .show(ui)
-                                    })
-                                    .inner
-                            })
-                            .inner
-                        });
-                    let editor = &edit_out.inner;
-                    // Where the galley's top sits in the scrolled content.
-                    let galley_top = editor.galley_pos.y - edit_out.inner_rect.top()
-                        + edit_out.state.unclamped_offset().y;
-                    if tab.editor_frame(
-                        &editor.galley,
-                        galley_top,
-                        edit_out.state.unclamped_offset().y,
-                    ) {
-                        editor_settled = false;
-                        ui.ctx().request_repaint();
-                    }
-                    let edit_response = &editor.response.response;
-                    if edit_response.changed() {
-                        let now = ui.input(|i| i.time);
-                        tab.outline_stale = true;
-                        tab.words_edited(now);
-                        if split {
-                            tab.split_edited(now);
-                        }
-                    }
-                    // Drag-selecting past the top or bottom edge scrolls the
-                    // text (#258). egui's TextEdit only scrolls to its cursor
-                    // when the selection changes, and a pointer held still
-                    // below the area changes nothing, so the view never moved.
-                    if edit_response.dragged() {
-                        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-                            let area = edit_out.inner_rect;
-                            let speed = edge_autoscroll_speed(pointer.y, area.top(), area.bottom());
-                            if speed != 0.0 {
-                                let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-                                let max_offset = (edit_out.content_size.y - area.height()).max(0.0);
-                                let offset = (edit_out.state.unclamped_offset().y + speed * dt)
-                                    .clamp(0.0, max_offset);
-                                tab.pending_edit_offset = Some(offset);
-                                ui.ctx().request_repaint();
+                    beside
+                        .as_ref()
+                        .filter(|beside| beside.room > 0.0)
+                        .map_or(centred, |beside| {
+                            let right = beside.text_right();
+                            TextColumn {
+                                x: egui::Rangef::new(right - beside.column, right),
                             }
-                        }
-                    }
-                    tab.edit_focus.keep_through_scrollbar_press(
-                        ui,
-                        edit_response.id,
-                        edit_out.inner_rect,
-                    );
-                    // In Split mode these are the preview's.
-                    if !split {
-                        tab.scroll_offset = edit_out.state.unclamped_offset().y;
-                        tab.last_viewport_height = edit_out.inner_rect.height();
-                        tab.last_content_height = edit_out.content_size.y;
-                    }
-                    if let Some(ratio) = pending_edit {
-                        tab.pending_edit_offset = Some(ratio * edit_out.content_size.y.max(1.0));
-                        ui.ctx().request_repaint();
-                    }
-                    editor_settled &= tab.pending_edit_offset.is_none();
+                        })
+                });
+                // Where it stands otherwise than in the middle.
+                let mut shift = 0.0;
+                if let (Some(to), None, Some(text)) =
+                    (self.text_place.left, &beside, &mut self.text_column)
+                {
+                    let pixels = ui.pixels_per_point();
+                    shift = ((to - text.x.min) * pixels).round() / pixels;
+                    text.x = egui::Rangef::new(text.x.min + shift, text.x.max + shift);
                 }
-                if mode.shows_preview() {
-                    // Split mode lays the preview out in the right pane.
-                    let mut pane = split.then(|| {
-                        ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt("split-preview")
-                                .max_rect(preview_rect)
-                                .layout(*ui.layout()),
-                        )
-                    });
-                    let ui = match pane.as_mut() {
-                        Some(pane) => pane,
-                        None => &mut *ui,
-                    };
-                    let content_rect = if split { preview_rect } else { content_rect };
-                    // A jump or scroll asked of the preview (an outline click,
-                    // the find bar, F7, a key) makes it lead the sync.
-                    if split && tab.preview_scroll_requested() {
-                        tab.split_sync.leader = SplitPane::Preview;
+                // The page ends where its text does; the scroll area does not.
+                let fade_x = self
+                    .text_column
+                    .filter(|_| sheet)
+                    .map(|text| text.page(page_area).shrink(SHEET_CORNER));
+                // Heading and find-bar jumps never force a full layout:
+                // the renderer measures toward their target instead
+                // (devlogs 115, 130).
+                // A zoom step's anchor (devlog 191), once the new zoom is
+                // in effect: the pane's height is then the new one, and
+                // a fresh anchor carries the new layout signature.
+                tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
+                let (pending, measure_target) = tab.take_scroll_requests();
+                let default_width = page.column();
+                let content_width = content_width_limit(page, content_rect.width());
+                // Line heights follow the emulated viewer (GitHub 1.5/1.45,
+                // VS Code preview 1.6/1.36); the font preset owns the metrics.
+                let (mut preset_line_height, preset_code_line_height) =
+                    self.font_preset.line_heights();
+                let folio = self.look == theme::Look::Folio;
+                if folio {
+                    // A book face wants more room between its lines.
+                    preset_line_height = preset_line_height.max(1.6);
+                }
+                // The chosen code colours (devlog 197), or the default
+                // while a custom theme is not read yet.
+                let (code_theme_dark, code_theme_light) = self.code_themes.prepare(&mut tab.cache);
+                // A click edits (devlogs 241, 272).
+                let editing = tab.is_editing();
+                tab.watch_presses(ui.ctx());
+                let text_places = tab.wants_text_places(ui.ctx());
+                let side_room = beside.as_ref().map_or(0.0, |beside| beside.room);
+                let column = beside.as_ref().map_or_else(
+                    || editor_column(content_rect.width(), page).1,
+                    |beside| beside.column,
+                );
+                // On an open page, what is wider than the text may use
+                // some of the room beside it (devlog 261).
+                let open = !self.framed_page;
+                let wide = match &beside {
+                    _ if !open => [0.0; 2],
+                    None if self.text_place.gliding => [wide_room(content_rect.width(), column); 2],
+                    None => {
+                        let pane = content_rect.width() - 2.0 * shift.abs();
+                        [wide_room(pane, column); 2]
                     }
-                    // Heading and find-bar jumps never force a full layout:
-                    // the renderer measures toward their target instead
-                    // (devlogs 115, 130).
-                    // A zoom step's anchor (devlog 191), once the new zoom is
-                    // in effect: the pane's height is then the new one, and
-                    // a fresh anchor carries the new layout signature.
-                    tab.apply_zoom_anchor(ui.ctx().zoom_factor(), ui.available_height());
-                    let (pending, measure_target) = tab.take_scroll_requests();
-                    let default_width = content_default_width(self.full_width_content);
-                    let content_width =
-                        content_width_limit(self.full_width_content, content_rect.width());
-                    // Line heights follow the emulated viewer (GitHub 1.5/1.45,
-                    // VS Code preview 1.6/1.36); the font preset owns the metrics.
-                    let (preset_line_height, preset_code_line_height) =
-                        self.font_preset.line_heights();
-                    // The chosen code colours (devlog 197), or the default
-                    // while a custom theme is not read yet.
-                    let (code_theme_dark, code_theme_light) =
-                        self.code_themes.prepare(&mut tab.cache);
-                    // In Split mode on a document slow to lay out, the text
-                    // as of the last pause in typing (devlog 215).
-                    let preview_text = tab.split_preview.as_deref().unwrap_or(&tab.content);
-                    let pass_started = Instant::now();
-                    scroll_output = Some(
-                        with_folding(CommonMarkViewer::new(), &tab.path)
-                            .default_implicit_uri_scheme(&tab.base_uri)
-                            .max_image_width(Some(800))
-                            .default_width(default_width)
-                            // Full Width governs the complete document layout. With
-                            // the reading cap active, tables reflow within it; their
-                            // horizontal scroller still handles minimum-width or
-                            // user-resized overflow (#110).
-                            .table_max_width(Some(content_width))
-                            .indentation_spaces(2)
-                            .use_strong_font_family(true)
-                            // Large documents: lay out the first screens in the
-                            // first frame and measure the rest over the next
-                            // frames, instead of all of it before the first
-                            // paint (devlog 103).
-                            .progressive_measure(true)
-                            // Frontmatter is metadata, not prose: show it as a
-                            // key/value table rather than a thematic break plus a
-                            // paragraph of raw `key: value` lines (#117).
-                            .render_frontmatter(true)
-                            // `[[note]]` links between notes (devlog 149).
-                            .wikilinks(true)
-                            .math_scale(self.math_scale)
-                            .load_remote_images(load_remote_images)
-                            .code_line_numbers(self.code_line_numbers)
-                            .inline_code_color(self.code_text_color)
-                            .show_alt_text_on_hover(true)
-                            .syntax_theme_dark(code_theme_dark)
-                            .syntax_theme_light(code_theme_light)
-                            .line_height(preset_line_height)
-                            .code_line_height(preset_code_line_height)
-                            .paragraph_spacing(2.0)
-                            .heading_spacing_above(2.0)
-                            .heading_spacing_below(0.75)
-                            .content_version(tab.content_version)
-                            .pending_scroll_offset(pending)
-                            .measure_to_source(measure_target)
-                            .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
-                            .scroll_source(egui::scroll_area::ScrollSource {
-                                scroll_bar: true,
-                                drag: egui::scroll_area::DragScroll::Never,
-                                mouse_wheel: true,
-                            })
-                            .show_scrollable(tab.id, ui, &mut tab.cache, preview_text),
-                    );
-                    tab.preview_pass_timed(pass_started.elapsed().as_secs_f64());
+                    // The notes make way for it.
+                    Some(beside) => [0.0, beside.past_text()],
+                };
+                let title_scale = if open {
+                    tab.title_scale(ui, column)
+                } else {
+                    1.0
+                };
+                tab.keep_side_room(side_room, wide);
+                tab.keep_column(column, content_rect.width());
+                let code_theme = if ui.visuals().dark_mode {
+                    &code_theme_dark
+                } else {
+                    &code_theme_light
+                };
+                let code_style = edit_text::CodeStyle {
+                    theme: code_theme.to_string(),
+                    line_height: ui.text_style_height(&egui::TextStyle::Monospace)
+                        * preset_code_line_height,
+                };
+                self.footnotes.mark(tab);
+                let block_gap = tab.block_gap(ui, &mut self.editor_text, column, &code_style);
+                // While a block is edited, the text from before.
+                let preview_text = tab.shown_text.as_deref().unwrap_or(&tab.content);
+                let so = with_folding(CommonMarkViewer::new(), &tab.path)
+                    .default_implicit_uri_scheme(&tab.base_uri)
+                    .max_image_width(Some(800))
+                    .default_width(default_width)
+                    // Full Width governs the complete document layout. With
+                    // the reading cap active, tables reflow within it; their
+                    // horizontal scroller still handles minimum-width or
+                    // user-resized overflow (#110).
+                    .table_max_width(Some(content_width))
+                    .indentation_spaces(edit_text::LIST_SPACES)
+                    .use_strong_font_family(true)
+                    .use_heading_font_family(true)
+                    .use_emphasis_font_family(system_fonts::has_italics(ui.ctx()))
+                    .table_lines_only(folio)
+                    // Large documents: lay out the first screens in the
+                    // first frame and measure the rest over the next
+                    // frames, instead of all of it before the first
+                    // paint (devlog 103).
+                    .progressive_measure(true)
+                    // Frontmatter is metadata, not prose: show it as a
+                    // key/value table rather than a thematic break plus a
+                    // paragraph of raw `key: value` lines (#117).
+                    .render_frontmatter(true)
+                    // `[[note]]` links between notes (devlog 149).
+                    .wikilinks(true)
+                    .math_scale(self.math_scale)
+                    .load_remote_images(load_remote_images)
+                    .code_line_numbers(self.code_line_numbers)
+                    // No code block holds up the scrolling (devlog 284).
+                    .colour_code_ahead(true)
+                    .clickable_tasks(editing)
+                    // A press anywhere may begin a selection (devlog 276).
+                    .text_clicks(true)
+                    .text_places(text_places)
+                    .block_gap(block_gap)
+                    .top_padding(DOCUMENT_TOP_PADDING)
+                    .side_room(side_room)
+                    .column_shift(shift)
+                    .wide(wide[0], wide[1])
+                    .title_scale(title_scale)
+                    // `page_scroll` draws it.
+                    .scroll_bar(false)
+                    .fade_x(fade_x)
+                    .inline_code_color(self.code_text_color)
+                    .inline_code_scale(if folio { 0.88 } else { 1.0 })
+                    .show_alt_text_on_hover(true)
+                    .syntax_theme_dark(code_theme_dark)
+                    .syntax_theme_light(code_theme_light)
+                    .line_height(preset_line_height)
+                    .code_line_height(preset_code_line_height)
+                    .paragraph_spacing(2.0)
+                    .heading_spacing_above(2.0)
+                    .heading_spacing_below(0.75)
+                    .content_version(tab.content_version)
+                    .pending_scroll_offset(pending)
+                    .measure_to_source(measure_target)
+                    .scroll_anchor(tab.reload_anchor.as_ref().map(|held| held.anchor))
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: false,
+                        drag: egui::scroll_area::DragScroll::Never,
+                        mouse_wheel: true,
+                    })
+                    .show_scrollable(tab.id, ui, &mut tab.cache, preview_text);
+                if self.footnotes.changed(tab) && self.side_notes {
+                    // Known only now: lay the text out with room for them
+                    // before anything is shown.
+                    ui.ctx().request_discard("footnotes beside the text");
+                }
 
-                    if let Some(so) = scroll_output.as_ref() {
-                        let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
-                        tab.record_preview_pass(so, body_line_height);
-                        // The outline was drawn before this pass: show a
-                        // new active heading on the next frame.
-                        if tab.update_active_header(body_line_height) {
-                            ui.ctx().request_repaint();
-                        }
-                    }
+                let body_line_height = ui.text_style_height(&egui::TextStyle::Body);
+                tab.record_preview_pass(&so, body_line_height);
+                // The outline was drawn before this pass: show a
+                // new active heading on the next frame.
+                if tab.update_active_header(body_line_height) {
+                    ui.ctx().request_repaint();
                 }
-                if split {
-                    // The panes were laid out in children: take their room,
-                    // and draw the divider between them. Its handle is the
-                    // gap, on top of the panes (devlog 216).
-                    ui.allocate_rect(content_rect, egui::Sense::hover());
-                    let divider = ui.interact(
-                        split_divider_rect(editor_rect, preview_rect),
-                        divider_id,
-                        egui::Sense::click_and_drag(),
-                    );
+                let pane = so.inner_rect;
+                let column = self.text_column.map_or(pane.x_range(), |column| column.x);
+                if !editing {
+                    // Read only: it can be selected and copied.
+                    tab.page_select_pass(ui, pane, column);
+                    let _ = tab.cache.take_text_click();
+                } else {
+                    tab.block_edit_pass(ui, &mut self.editor_text, pane, &code_style, column);
                     #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Split: Divider",
-                        "splitter",
-                        &divider,
-                        Some(&format!("{:.2}", self.split_ratio)),
-                    );
-                    let visuals = &ui.visuals().widgets;
-                    let stroke = if divider.dragged() {
-                        visuals.active.fg_stroke
-                    } else if divider.hovered() {
-                        visuals.hovered.fg_stroke
-                    } else {
-                        visuals.noninteractive.bg_stroke
-                    };
-                    if divider.hovered() || divider.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    ui.painter()
-                        .vline(divider.rect.center().x, content_rect.y_range(), stroke);
-                    if tab.sync_split_panes(editor_settled) {
-                        ui.ctx().request_repaint();
+                    for (name, row) in std::mem::take(&mut tab.edit_assist.menu_rows) {
+                        let name = format!("Insert: {name}");
+                        self.mcp_bridge.register_widget(&name, "button", &row, None);
                     }
                 }
-
+                if let Some(beside) = &beside {
+                    let height = so.content_size.y;
+                    self.footnotes
+                        .show_beside(ui, tab, so.inner_rect, height, beside);
+                }
+                // Pending jump to a change (F7, devlog 169).
+                if tab.settle_change_jump() {
+                    ui.ctx().request_repaint();
+                }
                 // Pending find-bar jump: bring the match into view once its
                 // position is recorded. Until then, measure toward it, or move
                 // the view to its measured block so the viewport slice lays
                 // it out (devlog 130). The jump is consumed by its last
                 // scroll, so it never fights the wheel afterwards (#19).
-                // Pending jump to a change (F7, devlog 169).
-                if scroll_output.is_none() {
-                    tab.pending_change_jump = None;
-                } else if tab.settle_change_jump() {
-                    ui.ctx().request_repaint();
-                }
                 if let Some(jump) = tab.pending_search_jump {
-                    match scroll_output.as_ref() {
-                        // Edit mode renders no document; drop the jump.
-                        None => tab.pending_search_jump = None,
-                        Some(so) => {
-                            let current_scroll = so.state.unclamped_offset().y;
-                            let viewport_height = tab.last_viewport_height;
-                            let inset = search_target_inset(viewport_height);
-                            match resolve_search_jump(
-                                jump,
-                                tab.cache.active_search_y(),
-                                tab.cache.measured_source_end(tab.id),
-                                tab.cache.measured_block_top(tab.id, jump.source_start),
-                            ) {
-                                SearchJumpStep::Reveal(actual_y) => {
-                                    tab.pending_search_jump = None;
-                                    // Scroll only when the match is outside the
-                                    // view, with a small margin.
-                                    let margin_outside = 20.0_f32;
-                                    let needs_scroll = actual_y < current_scroll + margin_outside
-                                        || actual_y
-                                            > current_scroll + viewport_height - margin_outside;
-                                    let want_scroll = (actual_y - inset).max(0.0);
-                                    if needs_scroll
-                                        && viewport_height > 0.0
-                                        && (want_scroll - current_scroll).abs() > 2.0
-                                    {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                }
-                                SearchJumpStep::Wait => ui.ctx().request_repaint(),
-                                SearchJumpStep::Locate(block_top) => {
-                                    tab.pending_search_jump = Some(PendingSearchJump {
-                                        located: true,
-                                        ..jump
-                                    });
-                                    let want_scroll = (block_top - inset).max(0.0);
-                                    if (want_scroll - current_scroll).abs() > 2.0 {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                    ui.ctx().request_repaint();
-                                }
-                                SearchJumpStep::Stop => tab.pending_search_jump = None,
-                                SearchJumpStep::Estimate => {
-                                    tab.pending_search_jump = None;
-                                    if tab.last_content_height > 0.0 && tab.content_lines > 0 {
-                                        let estimated_y = (jump.line_number as f32
-                                            / tab.content_lines as f32)
-                                            * tab.last_content_height;
-                                        tab.pending_scroll_offset =
-                                            Some((estimated_y - inset).max(0.0));
-                                    }
-                                }
+                    let current_scroll = so.state.unclamped_offset().y;
+                    let viewport_height = tab.last_viewport_height;
+                    let inset = search_target_inset(viewport_height);
+                    match resolve_search_jump(
+                        jump,
+                        tab.cache.active_search_y(),
+                        tab.cache.measured_source_end(tab.id),
+                        tab.cache.measured_block_top(tab.id, jump.source_start),
+                    ) {
+                        SearchJumpStep::Reveal(actual_y) => {
+                            tab.pending_search_jump = None;
+                            // Scroll only when the match is outside the
+                            // view, with a small margin.
+                            let margin_outside = 20.0_f32;
+                            let needs_scroll = actual_y < current_scroll + margin_outside
+                                || actual_y > current_scroll + viewport_height - margin_outside;
+                            let want_scroll = (actual_y - inset).max(0.0);
+                            if needs_scroll
+                                && viewport_height > 0.0
+                                && (want_scroll - current_scroll).abs() > 2.0
+                            {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                        }
+                        SearchJumpStep::Wait => ui.ctx().request_repaint(),
+                        SearchJumpStep::Locate(block_top) => {
+                            tab.pending_search_jump = Some(PendingSearchJump {
+                                located: true,
+                                ..jump
+                            });
+                            let want_scroll = (block_top - inset).max(0.0);
+                            if (want_scroll - current_scroll).abs() > 2.0 {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        SearchJumpStep::Stop => tab.pending_search_jump = None,
+                        SearchJumpStep::Estimate => {
+                            tab.pending_search_jump = None;
+                            if tab.last_content_height > 0.0 && tab.content_lines > 0 {
+                                let estimated_y = (jump.line_number as f32
+                                    / tab.content_lines as f32)
+                                    * tab.last_content_height;
+                                tab.pending_scroll_offset = Some((estimated_y - inset).max(0.0));
                             }
                         }
                     }
@@ -11724,36 +11912,29 @@ impl MarkdownApp {
                 // until then, and fall back to the line-ratio estimate if the
                 // document is measured past it without a position (devlog 115).
                 if let Some(jump) = tab.pending_header_jump {
-                    match scroll_output.as_ref() {
-                        // Edit mode renders no document; drop the jump.
-                        None => tab.pending_header_jump = None,
-                        Some(so) => {
-                            let position = tab
-                                .cache
-                                .get_header_position(&header_position_key(jump.source_start));
-                            match resolve_header_jump(
-                                position,
-                                tab.cache.measured_source_end(tab.id),
-                                jump.source_start,
-                            ) {
-                                HeaderJumpStep::ScrollTo(want_scroll) => {
-                                    tab.pending_header_jump = None;
-                                    let current_scroll = so.state.unclamped_offset().y;
-                                    if (want_scroll - current_scroll).abs() > 2.0 {
-                                        tab.pending_scroll_offset = Some(want_scroll);
-                                    }
-                                }
-                                HeaderJumpStep::Wait => ui.ctx().request_repaint(),
-                                HeaderJumpStep::Estimate => {
-                                    tab.pending_header_jump = None;
-                                    if tab.last_content_height > 0.0 && tab.content_lines > 0 {
-                                        let estimated_y = (jump.line_number as f32
-                                            / tab.content_lines as f32)
-                                            * tab.last_content_height;
-                                        tab.pending_scroll_offset =
-                                            Some((estimated_y - 50.0).max(0.0));
-                                    }
-                                }
+                    let position = tab
+                        .cache
+                        .get_header_position(&header_position_key(jump.source_start));
+                    match resolve_header_jump(
+                        position,
+                        tab.cache.measured_source_end(tab.id),
+                        jump.source_start,
+                    ) {
+                        HeaderJumpStep::ScrollTo(want_scroll) => {
+                            tab.pending_header_jump = None;
+                            let current_scroll = so.state.unclamped_offset().y;
+                            if (want_scroll - current_scroll).abs() > 2.0 {
+                                tab.pending_scroll_offset = Some(want_scroll);
+                            }
+                        }
+                        HeaderJumpStep::Wait => ui.ctx().request_repaint(),
+                        HeaderJumpStep::Estimate => {
+                            tab.pending_header_jump = None;
+                            if tab.last_content_height > 0.0 && tab.content_lines > 0 {
+                                let estimated_y = (jump.line_number as f32
+                                    / tab.content_lines as f32)
+                                    * tab.last_content_height;
+                                tab.pending_scroll_offset = Some((estimated_y - 50.0).max(0.0));
                             }
                         }
                     }
@@ -11787,8 +11968,9 @@ impl MarkdownApp {
         if let Some(clicked_link) = tab.check_link_hooks() {
             // With unsaved edits (devlogs 213, 214) a link to another
             // document opens in a new tab, so this tab keeps the edits.
+            let middle = ui.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
             let ctrl_held =
-                ctrl_held || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
+                ctrl_held || middle || (leaves_document(&clicked_link) && tab.has_unsaved_edits());
             let web_wikilink = document_url
                 .as_deref()
                 .filter(|_| wikilink_target(&clicked_link).is_some());
@@ -11852,8 +12034,69 @@ impl MarkdownApp {
         open_in_new_tab
     }
 
-    /// Render the file explorer sidebar
-    /// Returns actions for files to open or close
+    /// The Explorer's sort order, refresh, collapse and expand buttons, in the
+    /// order a right-to-left row takes them.
+    fn explorer_buttons(&mut self, ui: &mut egui::Ui) {
+        let order_label = self.file_explorer.sort_order.label();
+        let sort_btn = icons::button(ui, Icon::Sort, "Sort order")
+            .on_hover_text(format!("Sort: {order_label}"));
+        egui::Popup::menu(&sort_btn).show(|ui| {
+            menu_rows(ui);
+            for order in [
+                SortOrder::NameAsc,
+                SortOrder::NameDesc,
+                SortOrder::DateAsc,
+                SortOrder::DateDesc,
+            ] {
+                let is_selected = self.file_explorer.sort_order == order;
+                if ui.selectable_label(is_selected, order.label()).clicked() {
+                    self.file_explorer.set_sort_order(order);
+                    ui.close();
+                }
+            }
+        });
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge.register_widget(
+            "Explorer: Sort Order",
+            "combobox",
+            &sort_btn,
+            Some(order_label),
+        );
+
+        let refresh_btn = icons::button(ui, Icon::Refresh, "Refresh").on_hover_text("Refresh");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Refresh", "button", &refresh_btn, None);
+        if refresh_btn.clicked() {
+            self.file_explorer.refresh();
+        }
+
+        let collapse_btn = icons::button(ui, Icon::CollapseAll, "Collapse all directories")
+            .on_hover_text("Collapse all directories");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Collapse All", "button", &collapse_btn, None);
+        if collapse_btn.clicked() {
+            self.file_explorer.collapse_all();
+            self.reconcile_explorer_watches();
+        }
+
+        let can_expand =
+            self.file_explorer.root.is_some() && self.file_explorer.pending_scan.is_none();
+        let expand_btn = ui
+            .add_enabled_ui(can_expand, |ui| {
+                icons::button(ui, Icon::ExpandAll, "Expand all directories")
+            })
+            .inner
+            .on_hover_text("Expand all directories");
+        #[cfg(feature = "mcp")]
+        self.mcp_bridge
+            .register_widget("Explorer: Expand All", "button", &expand_btn, None);
+        if expand_btn.clicked() && !self.file_explorer.expand_all() {
+            self.error_message = Some("Unable to start expanding directories.".into());
+        }
+    }
+
     fn render_empty_explorer(&mut self, ui: &mut egui::Ui) {
         ui.strong("No folder open");
         if ui.button("Open Folder…").clicked() {
@@ -11902,7 +12145,8 @@ impl MarkdownApp {
                         |ui| {
                             // Reserve the remove button's actual width before laying out the name.
                             let remove_button =
-                                ui.small_button("✕").on_hover_text("Remove from history");
+                                icons::sized_button(ui, Icon::Close, "Remove from history", 20.0)
+                                    .on_hover_text("Remove from history");
                             #[cfg(feature = "mcp")]
                             self.mcp_bridge.register_widget(
                                 &format!("Remove Recent Folder: {name}"),
@@ -11949,119 +12193,74 @@ impl MarkdownApp {
         }
     }
 
+    /// Render the file explorer sidebar
+    /// Returns actions for files to open or close
     fn render_file_explorer(&mut self, ui: &mut egui::Ui) -> ExplorerAction {
         // egui 0.37: panels are shown in the root `Ui`, not on the `Context`.
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
         let mut action = ExplorerAction::default();
 
-        if !self.show_explorer {
+        if !self.show_explorer || self.explorer_covered() {
             return action;
         }
 
+        let fit = std::mem::take(&mut self.fit_sidebar[0]);
+        let mut fitted = None;
         let panel_id = ui.scope_id().with_salt(egui::IdSalt::new("file_explorer"));
         let sizing = SidebarSizing::begin(
             ctx,
             panel_id,
             self.explorer_width,
-            self.current_sidebar_cap(ctx),
+            self.current_sidebar_cap(ctx, self.outline_shown().then_some(self.outline_width)),
         );
+        if self.sidebar_divider(sizing, ctx.content_rect().left()) {
+            self.toggle_explorer();
+            return action;
+        }
         let panel = sizing
-            .size(egui::Panel::left("file_explorer").resizable(true))
+            .size(
+                egui::Panel::left("file_explorer")
+                    .resizable(true)
+                    .show_separator_line(self.has_panel_lines()),
+            )
             .frame(
-                egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
-                    left: 8,
-                    right: EXPLORER_RIGHT_RESIZE_GUTTER,
-                    top: 8,
-                    bottom: 8,
-                }),
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(theme::side_fill(&ctx.global_style().visuals))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: EXPLORER_RIGHT_RESIZE_GUTTER,
+                        top: 8,
+                        bottom: 8,
+                    }),
             )
             .show(ui, |ui| {
-                // Header with folder name - OUTSIDE ScrollArea
-                if let Some(root) = &self.file_explorer.root {
-                    let folder_name = root
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| root.display().to_string());
-                    ui.strong(&folder_name);
-                } else {
+                let ui = &mut SidebarSizing::inside(ui);
+                // The folder's name and the buttons - OUTSIDE ScrollArea
+                let Some(root) = self.file_explorer.root.clone() else {
                     self.render_empty_explorer(ui);
                     return;
-                }
-
-                // Expand/collapse/refresh buttons - OUTSIDE ScrollArea
+                };
+                let folder_name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| root.display().to_string());
+                let title = egui::RichText::new(folder_name)
+                    .text_style(egui::TextStyle::Button)
+                    .strong();
+                let title = egui::Label::new(title).truncate().selectable(false);
+                // `SIDEBAR_MIN_WIDTH` leaves room for both.
                 ui.horizontal(|ui| {
-                    let expand_btn = ui
-                        .add_enabled(
-                            self.file_explorer.root.is_some()
-                                && self.file_explorer.pending_scan.is_none(),
-                            egui::Button::new("⊞").small(),
-                        )
-                        .on_hover_text("Expand all directories");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Expand All",
-                        "button",
-                        &expand_btn,
-                        None,
-                    );
-                    if expand_btn.clicked() && !self.file_explorer.expand_all() {
-                        self.error_message = Some("Unable to start expanding directories.".into());
-                    }
-
-                    let collapse_btn = ui
-                        .small_button("⊟")
-                        .on_hover_text("Collapse all directories");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Collapse All",
-                        "button",
-                        &collapse_btn,
-                        None,
-                    );
-                    if collapse_btn.clicked() {
-                        self.file_explorer.collapse_all();
-                        self.reconcile_explorer_watches();
-                    }
-
-                    if ui.small_button("↻").on_hover_text("Refresh").clicked() {
-                        self.file_explorer.refresh();
-                    }
-                });
-
-                // Sort order dropdown, wrapped below its label when a capped
-                // Explorer is narrower than the row (devlog 148).
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Sort:");
-                    #[allow(unused_variables)]
-                    let current_label = self.file_explorer.sort_order.label();
-                    let combo_response = egui::ComboBox::from_id_salt("explorer_sort")
-                        .selected_text(self.file_explorer.sort_order.label())
-                        .show_ui(ui, |ui| {
-                            for order in [
-                                SortOrder::NameAsc,
-                                SortOrder::NameDesc,
-                                SortOrder::DateAsc,
-                                SortOrder::DateDesc,
-                            ] {
-                                let is_selected = self.file_explorer.sort_order == order;
-                                if ui.selectable_label(is_selected, order.label()).clicked() {
-                                    self.file_explorer.set_sort_order(order);
-                                }
-                            }
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.explorer_buttons(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.add(title);
                         });
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Explorer: Sort Order",
-                        "combobox",
-                        &combo_response.response,
-                        Some(current_label),
-                    );
-                    #[cfg(not(feature = "mcp"))]
-                    let _ = combo_response;
+                    });
                 });
-
-                ui.separator();
+                ui.add_space(4.0);
 
                 // Take the tree so its rows can be borrowed while `self`
                 // renders them, then put it back.
@@ -12077,7 +12276,24 @@ impl MarkdownApp {
                     &mut rows,
                     &mut unloaded,
                 );
+                self.explorer_has_folders = tree
+                    .iter()
+                    .any(|node| matches!(node, FileTreeNode::Directory { .. }));
+                if fit {
+                    let around = 8.0 + f32::from(EXPLORER_RIGHT_RESIZE_GUTTER);
+                    let widest = rows
+                        .iter()
+                        .map(|(depth, node)| {
+                            let (FileTreeNode::File { name, .. }
+                            | FileTreeNode::Directory { name, .. }) = node;
+                            let chevron = *depth > 0 || self.explorer_has_folders;
+                            icons::side_row_width(ui, name, *depth as f32 * 16.0, chevron, true)
+                        })
+                        .fold(0.0, f32::max);
+                    fitted = Some(widest + around);
+                }
                 let row_height = explorer_row_height(ui);
+                ui.spacing_mut().item_spacing.y = 1.0;
 
                 // Lay out only the rows in view: an expanded tree can list
                 // thousands, and laying them all out every frame cost most
@@ -12092,8 +12308,8 @@ impl MarkdownApp {
                             if row_action.file_to_open.is_some() {
                                 action.file_to_open = row_action.file_to_open;
                             }
-                            if row_action.file_to_close.is_some() {
-                                action.file_to_close = row_action.file_to_close;
+                            if row_action.file_for_new_tab.is_some() {
+                                action.file_for_new_tab = row_action.file_for_new_tab;
                             }
                             if row_action.dir_to_toggle.is_some() {
                                 action.dir_to_toggle = row_action.dir_to_toggle;
@@ -12120,14 +12336,10 @@ impl MarkdownApp {
                 }
             });
         self.explorer_width = sizing.chosen_after(self.explorer_width, panel.response.rect.width());
-        // Left panel: the draggable edge is its right border.
-        paint_sidebar_resize_affordance(
-            ctx,
-            panel.response.rect.right(),
-            panel.response.rect.y_range(),
-            panel_id,
-        );
-
+        if let Some(width) = fitted {
+            self.explorer_width = sizing.fitting(width);
+            ctx.request_repaint();
+        }
         action
     }
 
@@ -12169,62 +12381,68 @@ impl MarkdownApp {
                 let flash_intensity = self.get_flash_intensity(path);
                 let dark_mode = self.dark_mode;
 
-                // Render file row and get its rect
-                let row_response = ui.horizontal(|ui| {
-                    ui.set_min_height(row_height);
-                    ui.add_space(indent as f32);
-
-                    // File icon (vector-drawn — no emoji in app chrome)
-                    paint_file_icon(ui, 14.0);
-
-                    // Highlight if file is open in a tab
-                    let is_open = open_paths.contains(path);
-                    let text = if is_open {
-                        egui::RichText::new(name.as_str()).strong()
-                    } else {
-                        egui::RichText::new(name.as_str())
-                    };
-
-                    let response = ui.add(
-                        egui::Button::selectable(is_open, text)
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                // Highlight if file is open in a tab
+                let is_open = open_paths.contains(path);
+                let is_active = self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tab| tab.path == *path);
+                let response = SideRow {
+                    text: name.as_str(),
+                    indent: indent as f32,
+                    height: row_height,
+                    selected: is_active,
+                    // The folders' chevron column, so names line up.
+                    chevron: (depth > 0 || self.explorer_has_folders).then_some(None),
+                    icon: Some(Icon::File),
+                    // Open in another tab.
+                    dot: (is_open && !is_active).then(|| ui.visuals().weak_text_color()),
+                    near: false,
+                    chevron_shown: 1.0,
+                }
+                .show(ui)
+                .row;
+                #[cfg(feature = "mcp")]
+                {
+                    let state_value = if is_open { "open" } else { "" };
+                    self.mcp_bridge.register_widget(
+                        &format!("File: {}", name),
+                        "button",
+                        &response,
+                        Some(state_value),
                     );
-                    #[cfg(feature = "mcp")]
-                    {
-                        let state_value = if is_open { "open" } else { "" };
-                        self.mcp_bridge.register_widget(
-                            &format!("File: {}", name),
-                            "button",
-                            &response,
-                            Some(state_value),
-                        );
-                    }
+                }
 
-                    if response.clicked() {
-                        action.file_to_open = Some(path.clone());
-                    }
-                    // Middle-click to close tab (only if file is open)
-                    if response.middle_clicked() && is_open {
-                        action.file_to_close = Some(path.clone());
-                    }
+                if response.clicked() {
+                    action.file_to_open = Some(path.clone());
+                }
+                if response.middle_clicked() {
+                    action.file_for_new_tab = Some(path.clone());
+                }
 
-                    // Context menu for file actions
-                    response.context_menu(|ui| {
-                        if ui.button("Copy Contents").clicked() {
-                            if let Ok(contents) = fs::read_to_string(path) {
-                                ui.ctx().copy_text(contents);
-                            }
-                            ui.close();
+                // Context menu for file actions
+                response.context_menu(|ui| {
+                    menu_rows(ui);
+                    let new_tab = egui::Button::new("Open in New Tab").shortcut_text("Ctrl+Click");
+                    if ui.add(new_tab).clicked() {
+                        action.file_for_new_tab = Some(path.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Copy Contents").clicked() {
+                        if let Ok(contents) = fs::read_to_string(path) {
+                            ui.ctx().copy_text(contents);
                         }
-                        if ui.button("Copy Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
-                            ui.close();
-                        }
-                        if ui.button("Copy File URI").clicked() {
-                            ui.ctx().copy_text(desktop_launch::file_uri(path));
-                            ui.close();
-                        }
-                    });
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                        ui.close();
+                    }
+                    if ui.button("Copy File URI").clicked() {
+                        ui.ctx().copy_text(desktop_launch::file_uri(path));
+                        ui.close();
+                    }
                 });
 
                 // Paint flash overlay on top using the row rect
@@ -12235,7 +12453,7 @@ impl MarkdownApp {
                     } else {
                         egui::Color32::from_rgba_unmultiplied(80, 200, 80, alpha)
                     };
-                    let rect = row_response.response.rect;
+                    let rect = response.rect;
                     // Use debug_painter which draws on top of everything
                     ui.ctx().debug_painter().rect_filled(rect, 4.0, flash_color);
                 }
@@ -12251,48 +12469,47 @@ impl MarkdownApp {
                 // Get current expansion state
                 let is_expanded = self.file_explorer.is_expanded(path);
 
-                // Render directory row
-                let row_response = ui.horizontal(|ui| {
-                    ui.set_min_height(row_height);
-                    ui.add_space(indent as f32);
-
-                    // Expand/collapse indicator
-                    let indicator = if is_expanded { "v" } else { ">" };
-
+                let SideRowResponse {
+                    row: response,
+                    chevron,
+                } = SideRow {
+                    text: name.as_str(),
+                    indent: indent as f32,
+                    height: row_height,
+                    selected: false,
+                    chevron: Some(Some(is_expanded)),
+                    icon: Some(Icon::Folder),
+                    dot: None,
+                    near: false,
+                    chevron_shown: 1.0,
+                }
+                .show(ui);
+                if let Some(chevron) = chevron {
                     #[cfg(feature = "mcp")]
-                    let expand_btn = ui.mcp_small_button(format!("Toggle: {}", name), indicator);
-                    #[cfg(not(feature = "mcp"))]
-                    let expand_btn = ui.small_button(indicator);
-
-                    if expand_btn.clicked() {
-                        should_toggle = true;
-                    }
-
-                    // Vector folder icon; expanded state shows in the fill.
-                    paint_folder_icon(ui, 14.0, is_expanded);
-
-                    let response = ui.add(
-                        egui::Label::new(name.as_str())
-                            .extend()
-                            .selectable(false)
-                            .sense(egui::Sense::click()),
+                    self.mcp_bridge.register_widget(
+                        &format!("Toggle: {}", name),
+                        "button",
+                        &chevron,
+                        None,
                     );
-                    #[cfg(feature = "mcp")]
-                    {
-                        let state_value = if is_expanded { "expanded" } else { "collapsed" };
-                        self.mcp_bridge.register_widget(
-                            &format!("Directory: {}", name),
-                            "button",
-                            &response,
-                            Some(state_value),
-                        );
-                    }
-
-                    // Click directory name to toggle expansion
-                    if response.clicked() {
+                    if chevron.clicked() {
                         should_toggle = true;
                     }
-                });
+                }
+                #[cfg(feature = "mcp")]
+                {
+                    let state_value = if is_expanded { "expanded" } else { "collapsed" };
+                    self.mcp_bridge.register_widget(
+                        &format!("Directory: {}", name),
+                        "button",
+                        &response,
+                        Some(state_value),
+                    );
+                }
+                // Click directory name to toggle expansion
+                if response.clicked() {
+                    should_toggle = true;
+                }
 
                 // Defer toggle to after tree is restored (avoids clone)
                 if should_toggle {
@@ -12307,7 +12524,7 @@ impl MarkdownApp {
                     } else {
                         egui::Color32::from_rgba_unmultiplied(80, 200, 80, alpha)
                     };
-                    let rect = row_response.response.rect;
+                    let rect = response.rect;
                     // Use debug_painter which draws on top of everything
                     ui.ctx().debug_painter().rect_filled(rect, 4.0, flash_color);
                 }
@@ -12328,62 +12545,55 @@ impl MarkdownApp {
         let mut submit = false;
         let mut cancel = false;
         let valid = url_fetch::is_web_url(&self.open_url_dialog.text);
-        egui::Window::new("Open URL")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
-            .show(ctx, |ui| {
-                ui.label("Address of a Markdown document (http:// or https://):");
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.open_url_dialog.text)
-                        .hint_text("https://github.com/owner/repo/blob/main/README.md")
-                        .desired_width(420.0),
+        dialog(ctx, "Open URL", 420.0, true, &mut open, |ui| {
+            ui.label("Address of a Markdown document (http:// or https://):");
+            let field = outlined_field(
+                ui,
+                egui::TextEdit::singleline(&mut self.open_url_dialog.text)
+                    .hint_text("https://github.com/owner/repo/blob/main/README.md")
+                    .desired_width(f32::INFINITY),
+            )
+            .accessible_name("Address of the document");
+            #[cfg(feature = "mcp")]
+            self.mcp_bridge.register_widget(
+                "Open URL: Address",
+                "textbox",
+                &field,
+                Some(self.open_url_dialog.text.as_str()),
+            );
+            if std::mem::take(&mut self.open_url_dialog.focus) {
+                field.request_focus();
+            }
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            let typed = !self.open_url_dialog.text.trim().is_empty();
+            if typed && !valid {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Enter an address that starts with http:// or https://",
                 );
+            }
+            ui.horizontal(|ui| {
+                let open_btn = ui.add_enabled(valid, main_button(ui, "Open"));
                 #[cfg(feature = "mcp")]
-                self.mcp_bridge.register_widget(
-                    "Open URL: Address",
-                    "textbox",
-                    &field,
-                    Some(self.open_url_dialog.text.as_str()),
-                );
-                if std::mem::take(&mut self.open_url_dialog.focus) {
-                    field.request_focus();
-                }
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.mcp_bridge
+                    .register_widget("Open URL: Open", "button", &open_btn, None);
+                if open_btn.clicked() {
                     submit = true;
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                let cancel_btn = ui.button("Cancel");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge
+                    .register_widget("Open URL: Cancel", "button", &cancel_btn, None);
+                if cancel_btn.clicked() {
                     cancel = true;
                 }
-                let typed = !self.open_url_dialog.text.trim().is_empty();
-                if typed && !valid {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        "Enter an address that starts with http:// or https://",
-                    );
-                }
-                ui.horizontal(|ui| {
-                    let open_btn = ui.add_enabled(valid, egui::Button::new("Open"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge
-                        .register_widget("Open URL: Open", "button", &open_btn, None);
-                    if open_btn.clicked() {
-                        submit = true;
-                    }
-                    let cancel_btn = ui.button("Cancel");
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Open URL: Cancel",
-                        "button",
-                        &cancel_btn,
-                        None,
-                    );
-                    if cancel_btn.clicked() {
-                        cancel = true;
-                    }
-                });
             });
+        });
         if !open || cancel {
             self.open_url_dialog.open = false;
             return None;
@@ -12399,79 +12609,7 @@ impl MarkdownApp {
         None
     }
 
-    fn render_color_settings(&mut self, ctx: &egui::Context) {
-        if !self.show_color_settings_dialog {
-            return;
-        }
-
-        let mut open = true;
-        // Set inside the window closure, applied after `.show()` returns —
-        // same one-shot-flag pattern the font/tab-close deferred actions use
-        // elsewhere in this file. Each row is independently resettable, so
-        // each gets its own flag.
-        let mut new_highlight_color: Option<Option<egui::Color32>> = None;
-        let mut new_link_color: Option<Option<egui::Color32>> = None;
-        let mut new_code_bg_color: Option<Option<egui::Color32>> = None;
-        let mut new_code_text_color: Option<Option<egui::Color32>> = None;
-
-        egui::Window::new("Colors")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                // Read the currently *effective* colours (override or theme
-                // default — update() already applied Visuals for this frame)
-                // rather than re-deriving egui's own defaults by hand.
-                let highlight = ui.visuals().selection.bg_fill;
-                if let Some(change) = self.color_row(
-                    ui,
-                    "Highlight Color",
-                    highlight,
-                    self.highlight_color.is_some(),
-                ) {
-                    new_highlight_color = Some(change);
-                }
-                let link = ui.visuals().hyperlink_color;
-                if let Some(change) =
-                    self.color_row(ui, "Link Color", link, self.link_color.is_some())
-                {
-                    new_link_color = Some(change);
-                }
-
-                // Inline code (#389). The background may be made fully
-                // transparent with the picker's alpha.
-                let code_bg = ui.visuals().code_bg_color;
-                if let Some(change) =
-                    self.color_row(ui, "Code Background", code_bg, self.code_bg_color.is_some())
-                {
-                    new_code_bg_color = Some(change);
-                }
-                let code_text = self
-                    .code_text_color
-                    .unwrap_or_else(|| ui.visuals().text_color());
-                if let Some(change) =
-                    self.color_row(ui, "Code Text", code_text, self.code_text_color.is_some())
-                {
-                    new_code_text_color = Some(change);
-                }
-            });
-
-        self.show_color_settings_dialog = open;
-        if let Some(color) = new_highlight_color {
-            self.highlight_color = color;
-        }
-        if let Some(color) = new_link_color {
-            self.link_color = color;
-        }
-        if let Some(color) = new_code_bg_color {
-            self.code_bg_color = color;
-        }
-        if let Some(color) = new_code_text_color {
-            self.code_text_color = color;
-        }
-    }
-
-    /// One row of the Colors dialog: `label`, a colour button showing
+    /// One row of colours in the settings: `label`, a colour button showing
     /// `current` and a Reset button enabled while an override is set.
     /// Returns `Some(Some(colour))` for a pick, `Some(None)` for Reset.
     fn color_row(
@@ -12483,9 +12621,31 @@ impl MarkdownApp {
     ) -> Option<Option<egui::Color32>> {
         let mut change = None;
         ui.horizontal(|ui| {
-            ui.label(format!("{label}:"));
+            // One column for the labels, so the swatches line up.
+            let height = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                egui::vec2(130.0, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(130.0);
+                    ui.label(label);
+                },
+            );
             let mut color = current;
-            let color_btn = ui.color_edit_button_srgba(&mut color);
+            // Its edge shows a colour close to the dialog's own.
+            let color_btn = ui
+                .color_edit_button_srgba(&mut color)
+                .accessible_name(label);
+            if color_btn.has_focus() {
+                icons::paint_focus_ring(ui, color_btn.rect.expand(2.0));
+            } else {
+                ui.painter().rect_stroke(
+                    color_btn.rect,
+                    ui.visuals().widgets.inactive.corner_radius,
+                    egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+                    egui::StrokeKind::Inside,
+                );
+            }
             #[cfg(feature = "mcp")]
             self.mcp_bridge.register_widget(
                 &format!("Colors Dialog: {label}"),
@@ -12496,7 +12656,10 @@ impl MarkdownApp {
             if color_btn.changed() {
                 change = Some(Some(color));
             }
-            let reset_btn = ui.add_enabled(overridden, egui::Button::new("Reset"));
+            if !overridden {
+                return;
+            }
+            let reset_btn = ui.button("Reset");
             #[cfg(feature = "mcp")]
             self.mcp_bridge.register_widget(
                 &format!("Colors Dialog: {label} Reset"),
@@ -12515,6 +12678,32 @@ impl MarkdownApp {
     /// are walked in the background if they are not listed yet, and the
     /// palette's list fills in when the walk lands (devlog 158).
     fn open_quick_open(&mut self) {
+        self.open_palette(false);
+    }
+
+    /// A new tab: the files to choose from, in the palette.
+    fn open_new_tab_palette(&mut self) {
+        self.open_palette(true);
+    }
+
+    /// The palette with the sign for headings or commands typed already.
+    fn open_palette_with(&mut self, sign: &str) {
+        self.open_palette(false);
+        self.quick_open.query.push_str(sign);
+    }
+
+    fn toggle_watching(&mut self) {
+        if self.watcher.is_some() {
+            self.stop_watching();
+            self.watch_enabled = false;
+        } else {
+            self.watch_enabled = true;
+            self.start_watching();
+        }
+    }
+
+    fn open_palette(&mut self, for_new_tab: bool) {
+        self.quick_open.for_new_tab = for_new_tab;
         self.folder_search.is_open = false;
         self.file_explorer.request_folder_notes();
         self.quick_open.is_open = true;
@@ -12590,6 +12779,7 @@ impl MarkdownApp {
         if !self.folder_search.is_open {
             return None;
         }
+        close_page_tooltips(ctx);
         self.refresh_folder_search(ctx);
         let screen = ctx.content_rect();
         let mut action = None;
@@ -12620,6 +12810,7 @@ impl MarkdownApp {
                     let pattern_error = self.folder_search.results.pattern_error.clone();
                     ui.horizontal(|ui| {
                         let mut field = egui::TextEdit::singleline(&mut self.folder_search.query)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                             .hint_text("Search the folder's notes")
                             .desired_width(ui.available_width() - 110.0);
                         if pattern_error.is_some() {
@@ -12753,7 +12944,10 @@ impl MarkdownApp {
                                     job.append(
                                         &format!("{:>5}  ", hit.line_number),
                                         0.0,
-                                        egui::TextFormat::simple(body.clone(), weak),
+                                        egui::TextFormat::simple(
+                                            body.clone(),
+                                            if selected { strong } else { weak },
+                                        ),
                                     );
                                     append_marked(
                                         &mut job,
@@ -12767,7 +12961,8 @@ impl MarkdownApp {
                                         if selected { selected_mark } else { mark },
                                     );
                                     let response = ui.add(
-                                        egui::Button::selectable(selected, job)
+                                        palette_row(ui, selected, job)
+                                            .truncate()
                                             .min_size(egui::vec2(ui.available_width(), 0.0)),
                                     );
                                     #[cfg(feature = "mcp")]
@@ -12818,15 +13013,21 @@ impl MarkdownApp {
         }
     }
 
-    fn apply_quick_open(&mut self, action: QuickOpenAction) {
+    fn apply_quick_open(&mut self, action: QuickOpenAction, ctx: &egui::Context) {
         self.quick_open.is_open = false;
         match action {
             QuickOpenAction::Close => {}
+            QuickOpenAction::Browse => self.open_file_dialog(),
+            QuickOpenAction::Open {
+                target: QuickOpenTarget::Command(command),
+                ..
+            } => self.run_command(command, ctx),
             // As an Explorer click does: the current tab, or a new one with
             // Ctrl.
             // The current document opens as no change.
             QuickOpenAction::Open { target, new_tab } => {
                 let (path, heading) = match target {
+                    QuickOpenTarget::Command(_) => return,
                     QuickOpenTarget::File(path) => (path, None),
                     QuickOpenTarget::Heading { path, index, title } => (path, Some((index, title))),
                 };
@@ -12962,6 +13163,9 @@ impl MarkdownApp {
             }
         }
         if self.quick_open.ranked_query.as_deref() != Some(self.quick_open.query.as_str()) {
+            if commands::command_query(&self.quick_open.query).is_some() {
+                self.quick_open.commands = self.commands();
+            }
             self.quick_open.rank();
         }
     }
@@ -12972,9 +13176,19 @@ impl MarkdownApp {
         if !self.quick_open.is_open {
             return None;
         }
+        close_page_tooltips(ctx);
         self.refresh_quick_open();
         let screen = ctx.content_rect();
+        // In line with the rows' own text.
+        let hint = |ui: &mut egui::Ui, text: &str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(ui.spacing().button_padding.x);
+                ui.weak(text);
+            });
+        };
         let mut action = None;
+        // The field above the list and the hint below it stay in the window.
+        let list_room = (screen.height() - 170.0).clamp(90.0, 360.0);
         egui::Area::new(egui::Id::unique("quick_open_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -13009,7 +13223,12 @@ impl MarkdownApp {
                     ui.set_width(width);
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_open.query)
-                            .hint_text("Go to a file by name, or # and a heading")
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                            .hint_text(if self.quick_open.for_new_tab {
+                                "New tab: a file's name, or # and a heading"
+                            } else {
+                                "Go to a file by name, # heading, > command"
+                            })
                             .desired_width(f32::INFINITY),
                     );
                     #[cfg(feature = "mcp")]
@@ -13018,6 +13237,14 @@ impl MarkdownApp {
                     if self.quick_open.focus_requested {
                         input.request_focus();
                         self.quick_open.focus_requested = false;
+                        // Behind the sign a command opened it with, not where
+                        // the caret was the last time.
+                        let end = egui::text::CCursor::new(self.quick_open.query.chars().count());
+                        let mut state =
+                            egui::TextEdit::load_state(ui.ctx(), input.id).unwrap_or_default();
+                        let caret = egui::text::CCursorRange::one(end);
+                        state.cursor.set_char_range(Some(caret));
+                        state.store(ui.ctx(), input.id);
                     } else if !input.has_focus() && action.is_none() {
                         // Typing goes to the field even after a row click
                         // took the focus.
@@ -13027,7 +13254,9 @@ impl MarkdownApp {
                     let quick_open = &mut self.quick_open;
                     let rows = quick_open.rows();
                     if rows == 0 {
-                        let message = if quick_open.heading_mode {
+                        let message = if quick_open.command_mode {
+                            "No matching command"
+                        } else if quick_open.heading_mode {
                             if reading_headings || walking {
                                 "Reading headings…"
                             } else {
@@ -13040,7 +13269,7 @@ impl MarkdownApp {
                         } else {
                             "No matching file"
                         };
-                        ui.weak(message);
+                        hint(ui, message);
                     }
                     // Sized for the rows up front: a scroll area otherwise
                     // takes its height from the previous frame's content, and
@@ -13049,9 +13278,16 @@ impl MarkdownApp {
                         + 2.0 * ui.spacing().button_padding.y)
                         .max(ui.spacing().interact_size.y)
                         + ui.spacing().item_spacing.y;
-                    let list_height = (rows as f32 * row_height).min(360.0);
+                    // Whole rows: half a one looks like a faint command.
+                    let list_room = (list_room / row_height).floor().max(2.0) * row_height;
+                    let scrolls = rows as f32 * row_height > list_room;
+                    let list_height = (rows as f32 * row_height).min(list_room);
+                    // Shows that there is more below.
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.dormant_handle_opacity = 0.6;
+                    scroll.dormant_background_opacity = 0.2;
                     egui::ScrollArea::vertical()
-                        .max_height(360.0)
+                        .max_height(list_room)
                         .min_scrolled_height(list_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -13063,6 +13299,10 @@ impl MarkdownApp {
                             // selection's text colour, underlined.
                             let mark = ui.visuals().hyperlink_color;
                             let selected_mark = ui.visuals().selection.stroke.color;
+                            if scrolls {
+                                // Clear of the scroll bar.
+                                ui.set_max_width(ui.available_width() - 12.0);
+                            }
                             for row in 0..rows {
                                 let Some((title, detail)) = quick_open.row_text(row) else {
                                     continue;
@@ -13091,8 +13331,18 @@ impl MarkdownApp {
                                         mark,
                                     );
                                 }
+                                let keys = quick_open.row_keys(row);
+                                let mut button = palette_row(ui, selected, job);
+                                if !keys.is_empty() {
+                                    let mut text = egui::RichText::new(keys).small();
+                                    if selected {
+                                        text = text.color(selected_mark);
+                                    }
+                                    button = button.shortcut_text(text);
+                                }
                                 let response = ui.add(
-                                    egui::Button::selectable(selected, job)
+                                    button
+                                        .truncate()
                                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                                 );
                                 #[cfg(feature = "mcp")]
@@ -13113,207 +13363,65 @@ impl MarkdownApp {
                                     action = quick_open.target(row).map(|target| {
                                         QuickOpenAction::Open {
                                             target,
-                                            new_tab: ctrl_held,
+                                            new_tab: ctrl_held || quick_open.for_new_tab,
                                         }
                                     });
                                 }
                             }
                             quick_open.scroll_to_selected = false;
                         });
-                    if reading_headings && rows > 0 {
-                        ui.weak("Reading headings…");
-                    } else if walking && rows > 0 {
-                        ui.weak("Searching the folder…");
-                    } else if truncated {
-                        ui.weak("The folder is large: only part of it was searched");
-                    }
-                    if rows > 0 {
+                    if quick_open.command_mode {
                         ui.separator();
-                        ui.weak(PALETTE_HINT);
+                        hint(
+                            ui,
+                            if rows > 0 {
+                                "Enter: run  ·  delete > to go to a file"
+                            } else {
+                                "Esc: close  ·  delete > to go to a file"
+                            },
+                        );
+                    } else if reading_headings && rows > 0 {
+                        hint(ui, "Reading headings…");
+                    } else if walking && rows > 0 {
+                        hint(ui, "Searching the folder…");
+                    } else if truncated {
+                        hint(ui, "The folder is large: only part of it was searched");
+                    }
+                    if quick_open.command_mode {
+                        // Said above.
+                    } else if quick_open.for_new_tab {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new("Browse Files…").shortcut_text("Ctrl+O"))
+                                .clicked()
+                            {
+                                action = Some(QuickOpenAction::Browse);
+                            }
+                            if rows > 0 {
+                                ui.weak("Enter: open in a new tab");
+                            }
+                        });
+                    } else if rows > 0 {
+                        ui.separator();
+                        hint(ui, PALETTE_HINT);
                     }
                 });
             });
         action
     }
 
-    fn render_font_settings(&mut self, ctx: &egui::Context) {
-        if !self.show_font_dialog {
-            return;
-        }
-        // The family list is only needed here, so scan on first open rather
-        // than at every startup (devlog 109).
-        self.font_families.request(spawn_font_family_scan);
-
-        let mut open = true;
-        // Set inside the window closure, applied after `.show()` returns —
-        // the list rows borrow `font_families.names` while the closure
-        // runs, so a picked name can't mutate `self` in place.
-        let mut new_selection: Option<Option<String>> = None;
-
-        // Single font dialog: preset, text size, and family picker in one
-        // place. Handlers only mutate state — the `last_applied_font_config`
-        // diff gate in update() rebuilds the font chains once per change.
-        egui::Window::new("Fonts")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                // Markdown font presets. Missing preset faces degrade to the
-                // app's own fallback chain.
-                ui.label("Preset");
-                ui.horizontal_wrapped(|ui| {
-                    for preset in FontPreset::ALL {
-                        let active = self.font_preset == preset;
-                        let preset_btn = ui
-                            .selectable_label(active, preset.label())
-                            .on_hover_text(preset.description());
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            &format!("Font Dialog: Preset: {}", preset.label()),
-                            "button",
-                            &preset_btn,
-                            Some(if active { "selected" } else { "" }),
-                        );
-                        if preset_btn.clicked() && !active {
-                            self.font_preset = preset;
-                        }
-                    }
-                });
-                if self.selected_font_family.is_some() {
-                    ui.small(
-                        "A picked family leads the body chain; presets still \
-                         set the code font and line heights.",
-                    );
-                }
-
-                // Shared text-size classes: one scale for every preset.
-                ui.add_space(2.0);
-                ui.label("Text Size");
-                ui.horizontal_wrapped(|ui| {
-                    for size in TextSizeClass::ALL {
-                        let active = self.text_size_class == size;
-                        let size_btn = ui
-                            .selectable_label(active, size.label())
-                            .on_hover_text("Base text size; headings and code scale with it");
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            &format!("Font Dialog: Size: {}", size.label()),
-                            "button",
-                            &size_btn,
-                            Some(if active { "selected" } else { "" }),
-                        );
-                        if size_btn.clicked() && !active {
-                            self.text_size_class = size;
-                        }
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.label("Family");
-
-                ui.horizontal(|ui| {
-                    ui.label("Search:");
-                    let filter_edit = ui.text_edit_singleline(&mut self.font_filter);
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Font Dialog: Search",
-                        "textbox",
-                        &filter_edit,
-                        None,
-                    );
-                    #[cfg(not(feature = "mcp"))]
-                    let _ = filter_edit;
-                });
-
-                // One canonical name per body-capable family, scanned once in
-                // the background when the dialog first opens. While the scan is
-                // running, only "System Default" is offered.
-                if self.font_families.scanning() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Scanning installed fonts…");
-                    });
-                }
-
-                // Only the empty-filter (common) case avoids allocating: it
-                // reuses `font_families.names` directly. A non-empty
-                // filter needs one Vec<usize> of matching indices, built from
-                // the precomputed lowercase names (no per-name allocation).
-                let filter = self.font_filter.to_ascii_lowercase();
-                let filtered_indices: Option<Vec<usize>> = if filter.is_empty() {
-                    None
-                } else {
-                    Some(
-                        self.font_families
-                            .names_lower
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, lower)| lower.contains(&filter))
-                            .map(|(i, _)| i)
-                            .collect(),
-                    )
-                };
-                let match_count = filtered_indices
-                    .as_ref()
-                    .map_or(self.font_families.names.len(), Vec::len);
-
-                let row_height = ui.spacing().interact_size.y;
-                // auto_shrink_x = false: egui's default (TRUE) shrinks the
-                // area to its widest row, which paints the floating scrollbar
-                // mid-dialog instead of at the window's right edge.
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, true])
-                    .max_height(300.0)
-                    .show_rows(
-                        ui,
-                        row_height,
-                        match_count + 1, // + 1 for the pinned "System Default" row
-                        |ui, rows| {
-                            for row in rows {
-                                if row == 0 {
-                                    let default_selected = self.selected_font_family.is_none();
-                                    let default_btn =
-                                        ui.selectable_label(default_selected, "System Default");
-                                    #[cfg(feature = "mcp")]
-                                    self.mcp_bridge.register_widget(
-                                        "Font Dialog: System Default",
-                                        "button",
-                                        &default_btn,
-                                        Some(if default_selected { "selected" } else { "" }),
-                                    );
-                                    if default_btn.clicked() {
-                                        new_selection = Some(None);
-                                    }
-                                    continue;
-                                }
-                                let font_index = filtered_indices
-                                    .as_ref()
-                                    .map_or(row - 1, |indices| indices[row - 1]);
-                                let name = &self.font_families.names[font_index];
-                                let is_selected =
-                                    self.selected_font_family.as_deref() == Some(name.as_str());
-                                if ui.selectable_label(is_selected, name).clicked() {
-                                    new_selection = Some(Some(name.clone()));
-                                }
-                            }
-                        },
-                    );
-            });
-
-        self.show_font_dialog = open;
-        if let Some(choice) = new_selection {
-            self.selected_font_family = choice;
-        }
-    }
-
     fn render_lightbox(&mut self, ctx: &egui::Context) {
+        let page_width = self
+            .text_column
+            .map_or(CONTENT_OPTIMAL_WIDTH, |column| column.x.span());
         let Some(lightbox) = &mut self.lightbox else {
             return;
         };
 
-        let screen_rect = self.document_rect;
+        // The whole window: beside the sidebars a wide picture had no more
+        // room than on the page.
+        let screen_rect = ctx.content_rect();
         let mut should_close = false;
 
         // ← / →: the previous or next image of the document (devlog 176).
@@ -13337,10 +13445,7 @@ impl MarkdownApp {
             ) {
                 Ok(egui::load::TexturePoll::Ready { texture }) => {
                     gallery.index = target;
-                    lightbox.texture = LightboxTexture::Loaded(texture.id);
-                    lightbox.base_size = texture.size;
-                    lightbox.zoom = 1.0;
-                    lightbox.scroll_offset = egui::Vec2::ZERO;
+                    lightbox.show(LightboxTexture::Loaded(texture.id), texture.size);
                     lightbox.pending_step = None;
                     lightbox.load_failed = None;
                     self.lightbox_open_count += 1;
@@ -13367,7 +13472,7 @@ impl MarkdownApp {
         .rect_filled(
             screen_rect,
             0.0,
-            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 245),
         );
 
         // 2. Full-screen input sink at Tooltip order — blocks all input to lower layers.
@@ -13385,22 +13490,39 @@ impl MarkdownApp {
             });
 
         // 3. Apply scroll-wheel zoom (proportional to scroll amount for smooth feel)
-        let old_zoom = lightbox.zoom;
-        if self.lightbox_scroll != 0.0 {
-            // ~10% per scroll notch, smooth with proportional delta
-            let factor = (1.0_f32 + self.lightbox_scroll * 0.08).clamp(0.5, 2.0);
-            lightbox.zoom = (lightbox.zoom * factor).clamp(0.1, 10.0);
-        }
-        let zoom_changed = (lightbox.zoom - old_zoom).abs() > f32::EPSILON;
-
-        // 4. Image — GPU texture scaling, no re-rasterization
-        let padding = 40.0;
-        let area_rect = screen_rect.shrink(padding);
+        let area_rect = lightbox.picture_area(screen_rect);
         let area_size = area_rect.size();
+        let by_wheel = self.lightbox_scroll != 0.0;
+        if by_wheel {
+            // ~10% per scroll notch, smooth with proportional delta
+            lightbox.zoom_by((1.0_f32 + self.lightbox_scroll * 0.08).clamp(0.5, 2.0));
+        }
+        // A diagram is there to be read: not smaller than on the page. A tall
+        // photo is better seen whole.
+        let on_page = page_width.min(lightbox.base_size.x);
+        let least = match lightbox.texture {
+            LightboxTexture::Diagram(_) => on_page,
+            LightboxTexture::Loaded(_) => on_page / 2.0,
+        };
+        let fitting = fitting_zoom(lightbox.base_size, area_size, least);
+        if lightbox.fitted {
+            lightbox.zoom = fitting;
+        }
+        // Not by the zoom now alone: else a picture zoomed in by the wheel
+        // would start to scroll halfway.
+        let least_zoom = lightbox.zoom.min(fitting);
+        lightbox.wheel_scrolls = lightbox.base_size.y * least_zoom > area_size.y + 0.5;
+        // Also what a key or a double-click changed since the last frame.
+        let old_zoom = lightbox.drawn_zoom.unwrap_or(lightbox.zoom);
+        let zoom_changed = (lightbox.zoom - old_zoom).abs() > f32::EPSILON;
+        lightbox.drawn_zoom = Some(lightbox.zoom);
+
+        // 4. Image. A zoom step scales the texture at once; a diagram's sharp
+        //    drawing for the new size follows from a thread.
         let zoom = lightbox.zoom;
         let base_size = lightbox.base_size;
         let display_size = base_size * zoom;
-        let tex_id = lightbox.texture.id();
+        let tex_id = lightbox.texture.id(ctx, display_size.x);
         let tex_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         // Use fixed_pos instead of anchor to avoid position jitter when content
@@ -13413,43 +13535,50 @@ impl MarkdownApp {
 
         // Pre-compute zoom-to-cursor offset BEFORE ScrollArea renders,
         // so it uses the correct offset on the same frame (no one-frame jitter).
-        let pre_offset: Option<egui::Vec2> = if zoom_changed {
-            ctx.input(|i| i.pointer.latest_pos()).map(|mouse_pos| {
-                // area_pos ≈ viewport origin (no scrollbar/frame margins)
-                let mouse_in_vp = mouse_pos - area_pos;
+        let at_pointer = by_wheel || std::mem::take(&mut lightbox.zoom_at_pointer);
+        let pre_offset: Option<egui::Vec2> = zoom_changed.then(|| {
+            // What is under the pointer stays there; for a key, the middle.
+            let pointer = ctx.input(|i| i.pointer.latest_pos());
+            let mouse_pos = pointer.filter(|_| at_pointer).unwrap_or(area_rect.center());
+            // area_pos ≈ viewport origin (no scrollbar/frame margins)
+            let mouse_in_vp = mouse_pos - area_pos;
 
-                let old_display = base_size * old_zoom;
-                let new_display = display_size;
+            let old_display = base_size * old_zoom;
+            let new_display = display_size;
 
-                let old_content = egui::vec2(
-                    old_display.x.max(area_size.x),
-                    old_display.y.max(area_size.y),
-                );
-                let new_content = egui::vec2(
-                    new_display.x.max(area_size.x),
-                    new_display.y.max(area_size.y),
-                );
+            let old_content = egui::vec2(
+                old_display.x.max(area_size.x),
+                old_display.y.max(area_size.y),
+            );
+            let new_content = egui::vec2(
+                new_display.x.max(area_size.x),
+                new_display.y.max(area_size.y),
+            );
 
-                let old_pad = (old_content - old_display) * 0.5;
-                let new_pad = (new_content - new_display) * 0.5;
+            let old_pad = (old_content - old_display) * 0.5;
+            let new_pad = (new_content - new_display) * 0.5;
 
-                let frac = (mouse_in_vp + lightbox.scroll_offset - old_pad) / old_display;
+            let frac = (mouse_in_vp + lightbox.scroll_offset - old_pad) / old_display;
 
-                let new_offset = frac * new_display + new_pad - mouse_in_vp;
+            let new_offset = frac * new_display + new_pad - mouse_in_vp;
 
-                let max_offset = egui::vec2(
-                    (new_content.x - area_size.x).max(0.0),
-                    (new_content.y - area_size.y).max(0.0),
-                );
+            let max_offset = egui::vec2(
+                (new_content.x - area_size.x).max(0.0),
+                (new_content.y - area_size.y).max(0.0),
+            );
 
-                egui::vec2(
-                    new_offset.x.clamp(0.0, max_offset.x),
-                    new_offset.y.clamp(0.0, max_offset.y),
-                )
-            })
-        } else {
-            None
-        };
+            egui::vec2(
+                new_offset.x.clamp(0.0, max_offset.x),
+                new_offset.y.clamp(0.0, max_offset.y),
+            )
+        });
+
+        let pre_offset = pre_offset.or_else(|| {
+            let range = display_size.y - area_size.y;
+            let from = lightbox.scroll_offset;
+            let to = ctx.input(|i| tall_picture_scroll(i, from.y, area_size.y, range))?;
+            lightbox.wheel_scrolls.then_some(egui::vec2(from.x, to))
+        });
 
         if let Some(offset) = pre_offset {
             lightbox.scroll_offset = offset;
@@ -13462,16 +13591,22 @@ impl MarkdownApp {
             .show(ctx, |ui| {
                 ui.set_min_size(area_size);
                 ui.set_max_size(area_size);
+                // The scroll bar lies on the dark backdrop in light looks too.
+                ui.visuals_mut().widgets = egui::style::Widgets::dark();
 
                 // Only enable scroll/drag on axes where image overflows the viewport
                 let mut scroll_area = egui::ScrollArea::new([
-                    display_size.x > area_size.x,
-                    display_size.y > area_size.y,
+                    display_size.x > area_size.x + 0.5,
+                    display_size.y > area_size.y + 0.5,
                 ])
                 .id_salt(egui::Id::unique("lightbox_scroll").with(oid))
                 .max_width(area_size.x)
                 .max_height(area_size.y)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .scroll_bar_visibility(if lightbox.wheel_scrolls {
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                } else {
+                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                })
                 .scroll_source(egui::scroll_area::ScrollSource {
                     // Mouse drag pans the zoomed image (not only on touch).
                     drag: egui::scroll_area::DragScroll::Always,
@@ -13496,19 +13631,32 @@ impl MarkdownApp {
                     let (content_rect, response) =
                         ui.allocate_exact_size(content_size, egui::Sense::click());
                     // Draw image centered within the content rect
-                    let image_rect =
-                        egui::Rect::from_center_size(content_rect.center(), display_size);
+                    let image_rect = egui_commonmark_extended::on_pixels(
+                        ctx,
+                        egui::Rect::from_center_size(content_rect.center(), display_size),
+                    );
                     if lightbox.load_failed.is_none() && ui.is_rect_visible(image_rect) {
                         let mut mesh = egui::Mesh::with_texture(tex_id);
                         mesh.add_rect_with_uv(image_rect, tex_uv, egui::Color32::WHITE);
                         ui.painter().add(egui::Shape::mesh(mesh));
                     }
-                    if response.double_clicked() {
-                        lightbox.zoom = 1.0;
-                        lightbox.scroll_offset = egui::Vec2::ZERO;
+                    let opened_it = response.double_clicked() && !lightbox.was_clicked;
+                    lightbox.was_clicked |= response.clicked();
+                    if content_size.x > area_size.x + 0.5 || content_size.y > area_size.y + 0.5 {
+                        // It can be dragged.
+                        let held = ui.input(|i| i.pointer.primary_down());
+                        response.clone().on_hover_cursor(if held {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
+                    if response.double_clicked() && !opened_it {
+                        lightbox.toggle_fit();
+                        lightbox.zoom_at_pointer = true;
                     }
                     // Click outside image area → close lightbox
-                    if response.clicked() {
+                    if response.clicked() && !opened_it {
                         if let Some(pos) = response.interact_pointer_pos() {
                             if !image_rect.contains(pos) {
                                 should_close = true;
@@ -13528,8 +13676,8 @@ impl MarkdownApp {
             .order(egui::Order::Tooltip)
             .movable(false)
             .fixed_pos(egui::pos2(
-                screen_rect.right() - 48.0,
-                screen_rect.top() + 8.0,
+                screen_rect.right() - 44.0,
+                screen_rect.top() + 6.0,
             ))
             .show(ctx, |ui| {
                 let btn = ui.add(
@@ -13538,7 +13686,11 @@ impl MarkdownApp {
                             .size(20.0)
                             .color(egui::Color32::from_gray(200)),
                     )
-                    .frame(false),
+                    // Its own ground: the top bar shows through around it.
+                    .fill(egui::Color32::from_gray(45))
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(16)
+                    .min_size(egui::Vec2::splat(32.0)),
                 );
                 if btn.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -13651,90 +13803,214 @@ impl MarkdownApp {
     }
 }
 
-/// Height of the band inside each edge of the edit area where a drag
-/// selection starts scrolling (#258). On a touchpad the pointer often cannot
-/// leave the window, so scrolling must begin before the edge.
-const EDGE_AUTOSCROLL_ZONE: f32 = 24.0;
-
-/// Scroll speed, in points per second (negative is up), for a drag selection
-/// whose pointer is at `pointer_y` in an area spanning `top..bottom`. Zero
-/// away from the edges; inside the edge band it starts at a crawl and grows
-/// with how far the pointer has gone, up to a cap.
-fn edge_autoscroll_speed(pointer_y: f32, top: f32, bottom: f32) -> f32 {
-    const MIN_SPEED: f32 = 120.0;
-    const SPEED_PER_POINT: f32 = 12.0;
-    const MAX_SPEED: f32 = 3000.0;
-    let zone = EDGE_AUTOSCROLL_ZONE.min((bottom - top) / 4.0).max(0.0);
-    let speed = |depth: f32| (MIN_SPEED + depth * SPEED_PER_POINT).min(MAX_SPEED);
-    if pointer_y > bottom - zone {
-        speed(pointer_y - (bottom - zone))
-    } else if pointer_y < top + zone {
-        -speed((top + zone) - pointer_y)
-    } else {
-        0.0
-    }
+/// Close the tooltips of the page and its bars while something covers them.
+/// egui keeps an open one as long as the pointer stays on its widget, covered or
+/// not, unless a popup is open in that widget's layer: this says so. Without a
+/// place of its own, the popup draws nothing (devlog 255).
+fn close_page_tooltips(ctx: &egui::Context) {
+    egui::Popup::new(
+        egui::Id::unique("page_covered"),
+        ctx.clone(),
+        egui::PopupAnchor::PointerFixed,
+        egui::LayerId::background(),
+    )
+    .open(true)
+    .show(|_| ());
 }
 
-/// The editor's focus and selection as of the end of the previous frame.
-///
-/// A press on the editor's scrollbar is a press outside the TextEdit: egui
-/// takes the focus away, and an unfocused TextEdit collapses its selection to
-/// the cursor (`TextEdit::show`, when it does not own the IME events), so the
-/// selection was gone after a click on the scrollbar track (#258).
-#[derive(Default)]
-struct EditorFocus {
-    had_focus: bool,
-    selection: Option<egui::text::CCursorRange>,
+/// Room around the words of a menu's rows: egui's 2 px put them against the
+/// edge of the row under the pointer.
+fn menu_rows(ui: &mut egui::Ui) {
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
 }
 
-impl EditorFocus {
-    /// Call after the editor's ScrollArea has been shown. If a press in its
-    /// scrollbar strip took the focus this frame, restores the selection and
-    /// the focus; then records both for the next frame.
-    fn keep_through_scrollbar_press(
-        &mut self,
-        ui: &egui::Ui,
-        edit_id: egui::Id,
-        inner_rect: egui::Rect,
-    ) {
-        let focused = ui.memory(|m| m.has_focus(edit_id));
-        if self.had_focus && !focused {
-            // A press and release in one frame (a quick click) has no
-            // press origin any more; the pointer is still where it pressed.
-            let press = ui.input(|i| {
-                i.pointer
-                    .any_pressed()
-                    .then(|| i.pointer.press_origin().or(i.pointer.latest_pos()))
-                    .flatten()
+/// A menu of the top bar. Where the window is lower than its rows, they
+/// scroll.
+fn top_menu(
+    ui: &mut egui::Ui,
+    label: &str,
+    add_rows: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<Option<()>> {
+    ui.menu_button(label, |ui| {
+        let window = ui.ctx().content_rect();
+        let room = window.bottom() - ui.cursor().top() - 12.0;
+        // A menu's own room ends at 400 points, however high the window is.
+        ui.set_max_height(room);
+        // The bar stays in view: it is what tells that there are more rows.
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.4;
+        egui::ScrollArea::vertical()
+            .max_height(room)
+            .show(ui, |ui| {
+                menu_rows(ui);
+                add_rows(ui);
             });
-            let strip = edit_scrollbar_strip(inner_rect, &ui.spacing().scroll);
-            if press.is_some_and(|pos| strip.contains(pos)) {
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
-                    state.cursor.set_char_range(self.selection);
-                    state.store(ui.ctx(), edit_id);
-                }
-                ui.memory_mut(|m| m.request_focus(edit_id));
-                ui.ctx().request_repaint();
+    })
+}
+
+/// A row of a menu whose rows can be ticked: every label starts at the same
+/// place, ticked or not.
+fn menu_check(ui: &egui::Ui, on: bool, label: &str) -> egui::text::LayoutJob {
+    const COLUMN: f32 = 18.0;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let format = egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER);
+    let mut job = egui::text::LayoutJob::default();
+    let mut lead = COLUMN;
+    if on {
+        const TICK: &str = "✓ ";
+        let tick = ui
+            .painter()
+            .layout_no_wrap(TICK.to_owned(), font, egui::Color32::PLACEHOLDER);
+        lead = (COLUMN - tick.size().x).max(0.0);
+        job.append(TICK, 0.0, format.clone());
+    }
+    job.append(label, lead, format);
+    job
+}
+
+/// A dialog's main button, in the accent colour.
+fn main_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
+    let visuals = ui.visuals();
+    egui::Button::new(egui::RichText::new(label).color(visuals.panel_fill))
+        .fill(visuals.hyperlink_color)
+}
+
+/// A text field in a dialog, with an edge that shows where it is.
+fn outlined_field(ui: &mut egui::Ui, field: egui::TextEdit<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let edge = ui.visuals().weak_text_color();
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, edge);
+        ui.add(field)
+    })
+    .inner
+}
+
+/// A dialog in the upper middle of the window, with its title and a close
+/// button. egui's own title bar has heading-sized letters and a 14 px ×.
+fn dialog(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    // Keep the keyboard and the clicks in it.
+    modal: bool,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let window = ctx.content_rect();
+    let place = egui::pos2(window.center().x, (window.height() * 0.12).min(80.0));
+    let (pivot, fixed) = (egui::Align2::CENTER_TOP, false);
+    dialog_at(
+        ctx,
+        title,
+        width,
+        modal,
+        open,
+        (place, pivot, fixed),
+        add_contents,
+    );
+}
+
+/// A dialog at the right edge of the window, or in the middle of one too
+/// narrow for text beside it. It does not move: its pages differ in height,
+/// and their buttons should stay under the pointer.
+fn side_dialog(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let window = ctx.content_rect();
+    let place = if window.width() < 800.0 {
+        let place = egui::pos2(window.center().x, 44.0);
+        (place, egui::Align2::CENTER_TOP, true)
+    } else {
+        let place = egui::pos2(window.right() - 8.0, 44.0);
+        (place, egui::Align2::RIGHT_TOP, true)
+    };
+    dialog_at(ctx, title, width, false, open, place, add_contents);
+}
+
+fn dialog_at(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    modal: bool,
+    open: &mut bool,
+    (place, pivot, fixed): (egui::Pos2, egui::Align2, bool),
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let window = ctx.content_rect();
+    let size = window.size();
+    let size_id = egui::Id::unique(("dialog", title));
+    let known = ctx.data(|data| data.get_temp::<egui::Vec2>(size_id));
+    ctx.data_mut(|data| data.insert_temp(size_id, size));
+    let mut dialog = egui::Window::new(title)
+        .title_bar(false)
+        .resizable(false)
+        .pivot(pivot)
+        .default_pos(place);
+    if fixed {
+        dialog = dialog.fixed_pos(place);
+    }
+    // Back to the middle when the window gets another size: it would lie at
+    // the side of a larger one, or outside a smaller one.
+    if !fixed && known.is_some_and(|known| known != size) {
+        dialog = dialog.current_pos(place);
+    }
+    dialog.show(ctx, |ui| {
+        if modal {
+            let layer = ui.layer_id();
+            ctx.memory_mut(|memory| memory.set_modal_layer(layer));
+        }
+        ui.set_width(width.min(window.width() - 48.0));
+        // The interface's letters, not the document's.
+        let small = egui::TextStyle::Button.resolve(ui.style()).size + 1.0;
+        for style in [egui::TextStyle::Body, egui::TextStyle::Monospace] {
+            if let Some(font) = ui.style_mut().text_styles.get_mut(&style) {
+                font.size = small;
             }
         }
-        self.had_focus = ui.memory(|m| m.has_focus(edit_id));
-        if self.had_focus {
-            self.selection = egui::TextEdit::load_state(ui.ctx(), edit_id)
-                .and_then(|state| state.cursor.char_range());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).size(16.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Close, &format!("Close {title}")).clicked() {
+                    *open = false;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // A colour picker or menu open in it takes Esc first. A modal
+        // dialog answers Esc itself.
+        if !modal
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            *open = false;
         }
-    }
+        add_contents(ui);
+    });
 }
 
-/// The strip along the right edge of the editor's ScrollArea where its
-/// vertical scrollbar is drawn and takes presses. Depending on the style the
-/// bar lies over the content inside `inner_rect` or just outside it, so the
-/// strip covers both sides of the edge.
-fn edit_scrollbar_strip(inner_rect: egui::Rect, scroll: &egui::style::ScrollStyle) -> egui::Rect {
-    let reach = scroll.bar_inner_margin + scroll.bar_width + scroll.bar_outer_margin;
-    egui::Rect::from_x_y_ranges(
-        inner_rect.right() - reach..=inner_rect.right() + reach,
-        inner_rect.y_range(),
-    )
+/// The style of the top bar: a menu bar's, with roomier buttons.
+fn top_bar_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.button_padding = egui::vec2(8.0, 3.0);
+    style.spacing.item_spacing.x = 2.0;
+    // The tabs' height, so everything in the row has one centre line.
+    style.spacing.interact_size.y = 26.0;
+}
+
+/// "Live" with a dot: the open files are watched.
+fn live_label(ui: &mut egui::Ui) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new("Live").small().weak());
+        let (dot, _) = ui.allocate_exact_size(egui::Vec2::splat(7.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot.center(), 3.5, change_dot_color(ui.visuals()));
+    })
+    .response
+    .on_hover_text("The open files are watched and reload when they change (F5)");
 }
 
 /// Frame milestones for the `MDV_SELFTEST` harness: scroll injection and
@@ -13748,7 +14024,7 @@ const SELFTEST_DUMP_FRAME: usize = 120;
 const SELFTEST_EXIT_FRAME: usize = 140;
 
 /// Reload every tab of `tabs` that shows `path`; returns the error of a reload
-/// that failed. A tab with unsaved Edit-mode edits is left alone
+/// that failed. A tab with unsaved edits is left alone
 /// (dirty-reload suppression, mirroring the dsh-better-sidebar editor), and
 /// identical content, such as our own save echoing back through the watcher,
 /// is not reloaded at all (`Tab::reload`). With the find bar open, the active
@@ -13776,8 +14052,9 @@ fn reload_tabs_showing(
         if tab.path != path {
             continue;
         }
-        if tab.is_editing() && tab.content != tab.saved_content {
+        if tab.has_unsaved_edits() {
             log::info!("Skipping reload of dirty edit tab: {:?}", path);
+            tab.in_place.missed_reload = true;
             continue;
         }
         let searched = search.is_open && index == active_tab;
@@ -13805,6 +14082,14 @@ fn reload_tabs_showing(
 }
 
 impl eframe::App for MarkdownApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.other_starts = None;
+        // Its surface goes with the window.
+        if let Some(mut raise) = self.raise.as_ref().and_then(|raise| raise.lock().ok()) {
+            *raise = None;
+        }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(feature = "mcp")]
         {
@@ -13849,17 +14134,23 @@ impl eframe::App for MarkdownApp {
 
         // When lightbox is open, intercept scroll events before they reach InputState.
         // This prevents the document's ScrollArea from scrolling while letting us
-        // use the captured delta for lightbox zoom.
+        // use the captured delta for lightbox zoom. Those that scroll a tall
+        // picture go through: the lightbox lies over everything else.
         self.lightbox_scroll = 0.0;
-        if self.lightbox.is_some() {
-            for event in &raw_input.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    self.lightbox_scroll += delta.y;
+        if let Some(lightbox) = &self.lightbox {
+            let scrolls = lightbox.wheel_scrolls;
+            raw_input.events.retain(|event| match event {
+                egui::Event::MouseWheel { modifiers, .. }
+                    if scrolls && !(modifiers.ctrl || modifiers.command) =>
+                {
+                    true
                 }
-            }
-            raw_input
-                .events
-                .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+                egui::Event::MouseWheel { delta, .. } => {
+                    self.lightbox_scroll += delta.y;
+                    false
+                }
+                _ => true,
+            });
         }
     }
 
@@ -13883,9 +14174,11 @@ impl eframe::App for MarkdownApp {
             show_outline: Some(self.show_outline),
             show_tab_bar: Some(self.show_tab_bar),
             code_line_numbers: Some(self.code_line_numbers),
+            one_window: Some(self.one_window),
             code_theme_dark: self.code_themes.persisted().0,
             code_theme_light: self.code_themes.persisted().1,
-            full_width_content: Some(self.full_width_content),
+            full_width_content: Some(self.page_width == PageWidth::Full),
+            page_width: Some(self.page_width),
             math_scale: Some(self.math_scale),
             highlight_color: self.highlight_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
             link_color: self.link_color.map(|c| [c.r(), c.g(), c.b(), c.a()]),
@@ -13896,6 +14189,9 @@ impl eframe::App for MarkdownApp {
             remote_images: Some(self.remote_images),
             font_preset: Some(self.font_preset),
             text_size_class: Some(self.text_size_class),
+            look: Some(self.look),
+            framed_page: Some(self.framed_page),
+            side_notes: Some(self.side_notes),
             open_tabs: Some(self.get_open_tab_paths()),
             // Counted among the saved tabs: a stdin tab or a deleted file is
             // left out, and would otherwise shift the restored selection.
@@ -13910,7 +14206,6 @@ impl eframe::App for MarkdownApp {
             explorer_sort_order: Some(self.file_explorer.sort_order),
             explorer_width: Some(self.explorer_width),
             outline_width: Some(self.outline_width),
-            split_ratio: Some(self.split_ratio),
             recent_files: Some(self.recent_files.clone()),
             recent_folders: Some(self.recent_folders.clone()),
             search_options: Some(self.search.options()),
@@ -13941,10 +14236,11 @@ impl eframe::App for MarkdownApp {
 
         // The window's close button (and any other close request): with
         // unsaved edits it waits for the reader's answer (devlog 214).
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.quit_confirmed
-            && self.tabs.iter().any(Tab::has_unsaved_edits)
-        {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing {
+            self.tabs.iter_mut().for_each(Tab::close_block);
+        }
+        if closing && !self.quit_confirmed && self.tabs.iter().any(Tab::has_unsaved_edits) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.unsaved_prompt = Some(AfterPrompt::Quit);
         }
@@ -13973,6 +14269,7 @@ impl eframe::App for MarkdownApp {
 
         // Web documents read in the background (devlog 212).
         self.poll_url_fetches(ctx);
+        self.poll_other_starts(ctx);
 
         // Poll for an export (devlogs 181, 196).
         if let Some((kind, rx)) = &self.export_rx {
@@ -14033,31 +14330,21 @@ impl eframe::App for MarkdownApp {
             .system_theme
             .apply(ctx, self.follow_system_theme, self.dark_mode);
 
-        // Apply theme settings when dark_mode or a color override changes
+        // Apply theme settings when dark_mode, the look or a color override changes
         if self.last_applied_dark_mode != Some(self.dark_mode)
+            || self.last_applied_look != Some(self.look)
+            || self.last_applied_framed != Some(self.framed_page)
             || self.last_applied_highlight_color != self.highlight_color
             || self.last_applied_link_color != self.link_color
             || self.last_applied_code_bg_color != self.code_bg_color
         {
             self.last_applied_dark_mode = Some(self.dark_mode);
+            self.last_applied_look = Some(self.look);
+            self.last_applied_framed = Some(self.framed_page);
             self.last_applied_highlight_color = self.highlight_color;
             self.last_applied_link_color = self.link_color;
             self.last_applied_code_bg_color = self.code_bg_color;
-            let mut visuals = if self.dark_mode {
-                let mut v = egui::Visuals::dark();
-                v.panel_fill = egui::Color32::from_rgb(0x12, 0x12, 0x12);
-                v.window_fill = egui::Color32::from_rgb(0x12, 0x12, 0x12);
-                v.extreme_bg_color = egui::Color32::from_rgb(0x1E, 0x1E, 0x1E);
-                v.override_text_color = Some(egui::Color32::from_rgb(0xE0, 0xE0, 0xE0));
-                v
-            } else {
-                let mut v = egui::Visuals::light();
-                v.panel_fill = egui::Color32::from_rgb(0xF8, 0xF8, 0xF8);
-                v.window_fill = egui::Color32::from_rgb(0xF8, 0xF8, 0xF8);
-                v.extreme_bg_color = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
-                v.override_text_color = Some(egui::Color32::from_rgb(0x33, 0x33, 0x33));
-                v
-            };
+            let mut visuals = theme::visuals(self.look, self.dark_mode, self.framed_page);
             if let Some(color) = self.highlight_color {
                 visuals.selection.bg_fill = color;
             }
@@ -14109,6 +14396,7 @@ impl eframe::App for MarkdownApp {
             self.selected_font_family.clone(),
             self.font_preset,
             self.text_size_class,
+            self.look,
         );
         if self.last_applied_font_config.as_ref() != Some(&font_config) {
             self.last_applied_font_config = Some(font_config.clone());
@@ -14117,6 +14405,7 @@ impl eframe::App for MarkdownApp {
                 self.selected_font_family.as_deref(),
                 self.font_preset,
                 self.text_size_class,
+                self.look,
             );
         }
 
@@ -14153,13 +14442,15 @@ impl eframe::App for MarkdownApp {
         let mut toggle_watch = false;
         // F7 / Shift+F7: the next or previous change (devlog 169).
         let mut change_jump: Option<bool> = None;
+        let mut toggle_reading = false;
+        let mut toggle_settings = false;
+        let popup_open = egui::Popup::is_any_open(ctx);
         let mut toggle_dark = false;
         let mut toggle_outline = false;
         let mut toggle_explorer = false;
         let mut toggle_full_width = false;
-        // Ctrl+E (Edit) or Ctrl+Alt+E (Split, devlog 213): the mode to
-        // toggle for the active tab.
-        let mut toggle_view_mode: Option<ViewMode> = None;
+        // Ctrl+E: Preview or Edit for the active tab.
+        let mut toggle_editing = false;
         let mut quit_app = false;
         let mut zoom_factor_request: Option<f32> = None;
         let mut zoom_reset = false;
@@ -14179,11 +14470,29 @@ impl eframe::App for MarkdownApp {
         let mut heading_jump: Option<bool> = None;
         // A focused text field (the find bar, the editor) keeps Space,
         // Home, End and Ctrl+↑/↓ for itself (devlog 178).
-        let typing = ctx.text_edit_focused();
+        // The keys for text selected on the page come first: they change it
+        // (devlog 274).
+        if self.lightbox.is_none()
+            && !self.quick_open.is_open
+            && !self.folder_search.is_open
+            && self.unsaved_prompt.is_none()
+            && !self.settings_open
+        {
+            let typing = ctx.text_edit_focused();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.page_selection_keys(ctx, typing);
+            }
+        }
+        let typing =
+            ctx.text_edit_focused() || self.tabs.get(self.active_tab).is_some_and(Tab::block_seeks);
+        let editing_block = self.tabs.get(self.active_tab).is_some_and(Tab::edits_block);
         let mut save_request = false;
         let mut open_quick_open = false;
+        let mut open_commands = false;
         let mut print_request = false;
         let mut add_bookmark = false;
+        let mut edit_block = false;
+        let mut undo_in_place: Option<bool> = None;
         let mut quick_open_move = 0;
         let mut quick_open_enter: Option<bool> = None;
         let mut close_quick_open = false;
@@ -14208,7 +14517,7 @@ impl eframe::App for MarkdownApp {
             if chord(egui::Key::Num0, |m| m.ctrl) {
                 if let Some(lightbox) = &mut self.lightbox {
                     // Reset lightbox zoom only; the document has its own reset.
-                    lightbox.zoom = 1.0;
+                    lightbox.fitted = true;
                 } else {
                     zoom_reset = true;
                 }
@@ -14218,7 +14527,7 @@ impl eframe::App for MarkdownApp {
         // Apply zoom to lightbox or document
         if let Some(factor) = zoom_factor_request {
             if let Some(lightbox) = &mut self.lightbox {
-                lightbox.zoom = (lightbox.zoom * factor).clamp(0.1, 10.0);
+                lightbox.zoom_by(factor);
             } else {
                 self.set_zoom(zoomed(self.zoom_level, factor));
             }
@@ -14279,7 +14588,20 @@ impl eframe::App for MarkdownApp {
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         quick_open_enter = Some(m.ctrl || m.command);
                     }
+                    if chord(egui::Key::F1, |m| m.is_none()) {
+                        open_commands = true;
+                    }
+                    if self.quick_open.for_new_tab && chord(egui::Key::O, |m| m.ctrl && !m.shift) {
+                        close_quick_open = true;
+                        open_dialog = true;
+                    }
                     return;
+                }
+                if chord(egui::Key::Comma, |m| m.ctrl) {
+                    toggle_settings = true;
+                }
+                if chord(egui::Key::F1, |m| m.is_none()) {
+                    open_commands = true;
                 }
                 // Ctrl+P: quick open
                 if chord(egui::Key::P, |m| m.ctrl && !m.shift) {
@@ -14288,6 +14610,19 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+B: bookmark the line at the top (devlog 211)
                 if chord(egui::Key::B, |m| m.ctrl && !m.shift) && !typing {
                     add_bookmark = true;
+                }
+                // F2: edit the block at the top of the window in place, and
+                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241).
+                if !typing {
+                    if chord(egui::Key::F2, |m| m.is_none()) {
+                        edit_block = true;
+                    }
+                    if chord(egui::Key::Z, |m| m.ctrl && !m.alt) {
+                        undo_in_place = Some(chord(egui::Key::Z, |m| m.ctrl && m.shift));
+                    }
+                    if chord(egui::Key::Y, |m| m.ctrl && !m.shift && !m.alt) {
+                        undo_in_place = Some(true);
+                    }
                 }
                 // Ctrl+Shift+P: print (devlog 196)
                 if chord(egui::Key::P, |m| m.ctrl && m.shift) {
@@ -14312,11 +14647,7 @@ impl eframe::App for MarkdownApp {
                 // Ctrl+E: Toggle Preview/Edit for the active tab. Reachable
                 // with the tab bar hidden, where the segmented toggle lives.
                 if chord(egui::Key::E, |m| m.ctrl && !m.shift && !m.alt) {
-                    toggle_view_mode = Some(ViewMode::Edit);
-                }
-                // Ctrl+Alt+E: Toggle the split editor (devlog 213).
-                if chord(egui::Key::E, |m| m.ctrl && !m.shift && m.alt) {
-                    toggle_view_mode = Some(ViewMode::Split);
+                    toggle_editing = true;
                 }
                 // Ctrl+Shift+W: Toggle full width
                 if chord(egui::Key::W, |m| m.ctrl && m.shift) {
@@ -14394,6 +14725,17 @@ impl eframe::App for MarkdownApp {
                 {
                     change_jump = Some(!m.shift);
                 }
+                if chord(egui::Key::F9, |m| m.is_none())
+                    || self.reading
+                        // Esc has taken a block's keyboard away already.
+                        && !typing
+                        && !editing_block
+                        && !popup_open
+                        && !self.search.is_open
+                        && chord(egui::Key::Escape, |m| m.is_none())
+                {
+                    toggle_reading = true;
+                }
                 // Ctrl+F: Open find bar (or refocus if already open)
                 if chord(egui::Key::F, |m| m.ctrl && !m.shift) {
                     open_search = true;
@@ -14401,7 +14743,9 @@ impl eframe::App for MarkdownApp {
                 // While the find bar is open, intercept Enter / Shift+Enter / ↑↓ / Esc.
                 // Up/Down are safe to bind even when the singleline TextEdit has focus
                 // because it doesn't use vertical arrows for cursor movement.
-                if self.search.is_open {
+                // Not while a block edited in place has the keyboard: its
+                // Enter, arrows and Esc are its own (devlog 241).
+                if self.search.is_open && !editing_block {
                     if let Some(&(_, m)) = presses.iter().find(|(k, _)| *k == egui::Key::Enter) {
                         if m.shift {
                             prev_match = true;
@@ -14468,7 +14812,12 @@ impl eframe::App for MarkdownApp {
         } // end lightbox guard
 
         if let Some(factor) = wheel_zoom {
-            self.set_zoom(zoomed(self.zoom_level, factor));
+            // The wheel's small steps add up until they make a whole one.
+            if (self.wheel_zoom / self.zoom_level - 1.0).abs() > 0.06 {
+                self.wheel_zoom = self.zoom_level;
+            }
+            self.wheel_zoom = zoomed(self.wheel_zoom, factor);
+            self.set_zoom(stepped_zoom(self.wheel_zoom));
         }
 
         if add_bookmark {
@@ -14476,6 +14825,13 @@ impl eframe::App for MarkdownApp {
         }
         if open_quick_open {
             self.open_quick_open();
+        }
+        if open_commands {
+            if self.quick_open.is_open && self.quick_open.command_mode {
+                self.quick_open.is_open = false;
+            } else {
+                self.open_palette_with(">");
+            }
         }
         if close_quick_open {
             self.quick_open.is_open = false;
@@ -14489,8 +14845,11 @@ impl eframe::App for MarkdownApp {
             }
         }
         if let Some(new_tab) = quick_open_enter {
+            // The letters of the last frame may not be ranked yet.
+            self.refresh_quick_open();
             if let Some(target) = self.quick_open.target(self.quick_open.selected) {
-                self.apply_quick_open(QuickOpenAction::Open { target, new_tab });
+                let new_tab = new_tab || self.quick_open.for_new_tab;
+                self.apply_quick_open(QuickOpenAction::Open { target, new_tab }, ctx);
             }
         }
         if open_folder_search {
@@ -14508,37 +14867,50 @@ impl eframe::App for MarkdownApp {
             }
         }
 
-        if open_dialog || new_tab {
+        if new_tab {
+            self.open_new_tab_palette();
+        }
+        if open_dialog {
             self.open_file_dialog();
         }
         if let Some(forward) = change_jump {
             self.jump_to_change(forward, ctx);
         }
         if toggle_watch {
-            if self.watcher.is_some() {
-                self.stop_watching();
-                self.watch_enabled = false;
-            } else {
-                self.watch_enabled = true;
-                self.start_watching();
-            }
+            self.toggle_watching();
         }
         if toggle_dark {
             self.follow_system_theme = false;
             self.dark_mode = !self.dark_mode;
         }
         if toggle_outline {
-            self.show_outline = !self.show_outline;
+            self.toggle_outline();
         }
         if toggle_explorer {
-            self.show_explorer = !self.show_explorer;
+            self.toggle_explorer();
         }
         if toggle_full_width {
-            self.full_width_content = !self.full_width_content;
+            self.page_width = self.page_width.next();
         }
-        if let Some(mode) = toggle_view_mode {
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
+        }
+        if toggle_reading {
+            self.toggle_reading(ctx);
+        }
+        if toggle_editing {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
+                tab.toggle_editing();
+            }
+        }
+        if edit_block {
+            self.edit_top_block();
+            ctx.request_repaint();
+        }
+        if let Some(redo) = undo_in_place {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.undo_in_place(redo);
+                ctx.request_repaint();
             }
         }
         if quit_app {
@@ -14593,18 +14965,13 @@ impl eframe::App for MarkdownApp {
             self.close_search();
         }
         if let Some(action) = keyboard_scroll_action {
-            // In Split mode the arrow and page keys typed in the editor move
-            // its cursor, not the preview (devlog 213).
+            // Typed in a block they move its cursor.
             if let Some(tab) = self
                 .tabs
                 .get_mut(self.active_tab)
-                .filter(|tab| !(typing && tab.view_mode == ViewMode::Split))
+                .filter(|tab| !(typing && tab.edits_block()))
             {
-                if tab.view_mode == ViewMode::Split {
-                    // The preview scrolls: it leads the sync.
-                    tab.split_sync.leader = SplitPane::Preview;
-                }
-                if matches!(action, KeyboardScrollAction::Bottom) && tab.shows_preview() {
+                if matches!(action, KeyboardScrollAction::Bottom) {
                     // End: the document's end at the bottom of the pane, as
                     // a reload at the end keeps it (devlog 178). An offset
                     // would come from `last_content_height`, which is an
@@ -14655,11 +15022,43 @@ impl eframe::App for MarkdownApp {
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
         // Menu bar
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
+        // One row for the menus, the tabs, the status and the mode toggle; a
+        // narrow window has the tabs and the toggle on a second (devlog 237).
+        self.size_up_window(ctx.content_rect().width());
+        let one_row = ctx.content_rect().width() >= ONE_ROW_MIN_WIDTH;
+        let mut tab_to_close: Option<usize> = None;
+        let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
+            .fill(theme::side_fill(&ctx.global_style().visuals))
+            .inner_margin(egui::Margin::symmetric(8, 5));
+        let menu_bar = egui::Panel::top("menu_bar")
+            .frame(top_frame)
+            .show_separator_line(self.has_panel_lines());
+        let menu_bar = (!self.reading).then_some(menu_bar);
+        menu_bar.map(|bar| bar.show(ui, |ui| {
+            egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
+                let explorer_btn = icons::button(ui, Icon::Explorer, "Toggle file explorer")
+                    .on_hover_text("File explorer (Ctrl+Shift+E)");
+                #[cfg(feature = "mcp")]
+                self.mcp_bridge.register_widget(
+                    "Toggle: Explorer",
+                    "button",
+                    &explorer_btn,
+                    Some(if self.show_explorer { "shown" } else { "hidden" }),
+                );
+                if explorer_btn.clicked() {
+                    self.toggle_explorer();
+                }
+                top_menu(ui, "File", |ui| {
+                                        if ui
+                        .add(egui::Button::new("New Tab...").shortcut_text("Ctrl+T"))
+                        .clicked()
+                    {
+                        self.open_new_tab_palette();
+                        ui.close();
+                    }
+
                     if ui
-                        .add(egui::Button::new("Open File in New Tab...").shortcut_text("Ctrl+T"))
+                        .add(egui::Button::new("Open Files...").shortcut_text("Ctrl+O"))
                         .clicked()
                     {
                         self.open_file_dialog();
@@ -14671,6 +15070,12 @@ impl eframe::App for MarkdownApp {
                         .clicked()
                     {
                         self.open_quick_open();
+                        ui.close();
+                    }
+
+                    let commands = egui::Button::new("Find a Command...").shortcut_text("F1");
+                    if ui.add(commands).clicked() {
+                        self.open_palette_with(">");
                         ui.close();
                     }
 
@@ -14783,13 +15188,7 @@ impl eframe::App for MarkdownApp {
                         .add(egui::Button::new(watch_text).shortcut_text("F5"))
                         .clicked()
                     {
-                        if is_watching {
-                            self.stop_watching();
-                            self.watch_enabled = false;
-                        } else {
-                            self.watch_enabled = true;
-                            self.start_watching();
-                        }
+                        self.toggle_watching();
                         ui.close();
                     }
 
@@ -14804,14 +15203,14 @@ impl eframe::App for MarkdownApp {
                     }
                 });
 
-                ui.menu_button("Navigate", |ui| {
+                top_menu(ui, "Navigate", |ui| {
                     let can_back = self
                         .tabs
                         .get(self.active_tab)
                         .map(|t| t.can_go_back())
                         .unwrap_or(false);
                     if ui
-                        .add_enabled(can_back, egui::Button::new("← Back").shortcut_text("Alt+←"))
+                        .add_enabled(can_back, egui::Button::new("Back").shortcut_text("Alt+←"))
                         .clicked()
                     {
                         self.navigate_active_history(true);
@@ -14826,7 +15225,7 @@ impl eframe::App for MarkdownApp {
                     if ui
                         .add_enabled(
                             can_forward,
-                            egui::Button::new("→ Forward").shortcut_text("Alt+→"),
+                            egui::Button::new("Forward").shortcut_text("Alt+→"),
                         )
                         .clicked()
                     {
@@ -14839,7 +15238,7 @@ impl eframe::App for MarkdownApp {
                     let has_changes = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.change_marks.is_empty() && tab.shows_preview());
+                        .is_some_and(|tab| !tab.change_marks.is_empty());
                     let next = ui.add_enabled(
                         has_changes,
                         egui::Button::new("Next Change").shortcut_text("F7"),
@@ -14876,7 +15275,7 @@ impl eframe::App for MarkdownApp {
                     let has_headings = self
                         .tabs
                         .get(self.active_tab)
-                        .is_some_and(|tab| !tab.outline_headers.is_empty() && tab.shows_preview());
+                        .is_some_and(|tab| !tab.outline_headers.is_empty());
                     let next_heading = ui.add_enabled(
                         has_headings,
                         egui::Button::new("Next Heading").shortcut_text("Ctrl+↓"),
@@ -14933,7 +15332,7 @@ impl eframe::App for MarkdownApp {
                     let (can_bookmark, labels) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| !tab.is_virtual() && tab.shows_preview())
+                        .filter(|tab| !tab.is_virtual())
                         .map_or((false, Vec::new()), |tab| {
                             let labels: Vec<String> = self
                                 .bookmarks
@@ -14960,6 +15359,7 @@ impl eframe::App for MarkdownApp {
                     }
                     ui.add_enabled_ui(!labels.is_empty(), |ui| {
                         ui.menu_button("Bookmarks", |ui| {
+                            menu_rows(ui);
                             let mut picked = None;
                             for (index, label) in labels.iter().enumerate() {
                                 let row = ui.button(label);
@@ -14984,8 +15384,9 @@ impl eframe::App for MarkdownApp {
                 });
 
                 #[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
-                let view_menu = ui.menu_button("View", |ui| {
-                    ui.menu_button("Theme", |ui| {
+                let view_menu = top_menu(ui, "View", |ui| {
+                    ui.menu_button(menu_check(ui, false, "Theme"), |ui| {
+                        menu_rows(ui);
                         let preference = (!self.follow_system_theme).then_some(self.dark_mode);
                         let target_label = if self.dark_mode { "Light" } else { "Dark" };
                         let shortcut_hint = if self.follow_system_theme {
@@ -14998,11 +15399,7 @@ impl eframe::App for MarkdownApp {
                             ("Dark", Some(true)),
                             ("System", None),
                         ] {
-                            let text = if preference == value {
-                                format!("✓ {label}")
-                            } else {
-                                label.to_owned()
-                            };
+                            let text = menu_check(ui, preference == value, label);
                             let mut button = egui::Button::new(text);
                             if value == Some(!self.dark_mode) {
                                 button = button.shortcut_text("Ctrl+D");
@@ -15024,13 +15421,28 @@ impl eframe::App for MarkdownApp {
                                 ui.close();
                             }
                         }
+                        ui.separator();
+                        for look in theme::Look::ALL {
+                            let label = look.label();
+                            let chosen = self.look == look;
+                            let text = menu_check(ui, chosen, label);
+                            let response = ui.button(text).on_hover_text(look.description());
+                            #[cfg(feature = "mcp")]
+                            self.mcp_bridge.register_widget(
+                                &format!("Menu: View → Theme → {label}"),
+                                "button",
+                                &response,
+                                Some(if chosen { "on" } else { "off" }),
+                            );
+                            if response.clicked() {
+                                self.look = look;
+                                ctx.request_repaint();
+                                ui.close();
+                            }
+                        }
                     });
 
-                    let explorer_text = if self.show_explorer {
-                        "✓ Show Explorer"
-                    } else {
-                        "Show Explorer"
-                    };
+                    let explorer_text = menu_check(ui, self.show_explorer && !self.explorer_covered(), "Show Explorer");
                     let explorer_btn =
                         ui.add(egui::Button::new(explorer_text).shortcut_text("Ctrl+Shift+E"));
                     #[cfg(feature = "mcp")]
@@ -15041,15 +15453,11 @@ impl eframe::App for MarkdownApp {
                         Some(if self.show_explorer { "on" } else { "off" }),
                     );
                     if explorer_btn.clicked() {
-                        self.show_explorer = !self.show_explorer;
+                        self.toggle_explorer();
                         ui.close();
                     }
 
-                    let outline_text = if self.show_outline {
-                        "✓ Show Outline"
-                    } else {
-                        "Show Outline"
-                    };
+                    let outline_text = menu_check(ui, self.show_outline && !self.outline_covered(), "Show Outline");
                     let outline_btn =
                         ui.add(egui::Button::new(outline_text).shortcut_text("Ctrl+Shift+O"));
                     #[cfg(feature = "mcp")]
@@ -15060,158 +15468,64 @@ impl eframe::App for MarkdownApp {
                         Some(if self.show_outline { "on" } else { "off" }),
                     );
                     if outline_btn.clicked() {
-                        self.show_outline = !self.show_outline;
+                        self.toggle_outline();
                         ui.close();
                     }
 
-                    let tab_bar_text = if self.show_tab_bar {
-                        "✓ Show Tab Bar"
-                    } else {
-                        "Show Tab Bar"
-                    };
-                    let tab_bar_btn = ui.add(egui::Button::new(tab_bar_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Show Tab Bar",
-                        "button",
-                        &tab_bar_btn,
-                        Some(if self.show_tab_bar { "on" } else { "off" }),
-                    );
-                    if tab_bar_btn.clicked() {
-                        self.show_tab_bar = !self.show_tab_bar;
-                        ui.close();
-                    }
-
-                    let line_numbers_text = if self.code_line_numbers {
-                        "✓ Code Line Numbers"
-                    } else {
-                        "Code Line Numbers"
-                    };
-                    let line_numbers_btn = ui.add(egui::Button::new(line_numbers_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Code Line Numbers",
-                        "button",
-                        &line_numbers_btn,
-                        Some(if self.code_line_numbers { "on" } else { "off" }),
-                    );
-                    if line_numbers_btn.clicked() {
-                        self.code_line_numbers = !self.code_line_numbers;
-                        ui.close();
-                    }
-
-                    // Code colours per light and dark mode (devlog 197).
-                    ui.menu_button("Code Theme", |ui| {
-                        self.code_themes.menu_shown();
-                        self.render_code_theme_menu(ui);
-                    });
-
-                    // Edit Mode and Split Editor (devlog 213): each is
-                    // checked in its own mode and toggles it on or off.
-                    let current_mode = self.tabs.get(self.active_tab).map(|tab| tab.view_mode);
-                    let can_edit = self
-                        .tabs
-                        .get(self.active_tab)
-                        .is_some_and(|tab| !tab.is_virtual());
-                    for (label, mode, shortcut) in [
-                        ("Edit Mode", ViewMode::Edit, "Ctrl+E"),
-                        ("Split Editor", ViewMode::Split, "Ctrl+Alt+E"),
-                    ] {
-                        let on = current_mode == Some(mode);
-                        let text = if on {
-                            format!("✓ {label}")
-                        } else {
-                            label.to_owned()
-                        };
-                        let button = ui
-                            .add_enabled(can_edit, egui::Button::new(text).shortcut_text(shortcut));
-                        #[cfg(feature = "mcp")]
-                        self.mcp_bridge.register_widget(
-                            &format!("Menu: View → {label}"),
-                            "button",
-                            &button,
-                            Some(if on { "on" } else { "off" }),
-                        );
-                        if button.clicked() {
-                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                tab.set_view_mode(toggled_view_mode(tab.view_mode, mode));
-                            }
-                            ui.close();
-                        }
-                    }
-
-                    let full_width_text = if self.full_width_content {
-                        "✓ Full Width"
-                    } else {
-                        "Full Width"
-                    };
-                    let full_width_btn =
-                        ui.add(egui::Button::new(full_width_text).shortcut_text("Ctrl+Shift+W"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Full Width",
-                        "button",
-                        &full_width_btn,
-                        Some(if self.full_width_content { "on" } else { "off" }),
-                    );
-                    if full_width_btn.clicked() {
-                        self.full_width_content = !self.full_width_content;
-                        ui.close();
-                    }
-
-                    let highlight_btn = ui.add(egui::Button::new("Colors…"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Colors",
-                        "button",
-                        &highlight_btn,
-                        None,
-                    );
-                    if highlight_btn.clicked() {
-                        self.show_color_settings_dialog = true;
-                        ui.close();
-                    }
-
-                    // Single font entry point: opens the Fonts dialog, which
-                    // holds the preset, the text size, and the family picker.
-                    let fonts_btn = ui.add(egui::Button::new("Fonts…"));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Fonts",
-                        "button",
-                        &fonts_btn,
-                        self.selected_font_family.as_deref(),
-                    );
-                    if fonts_btn.clicked() {
-                        self.show_font_dialog = true;
-                        ui.close();
-                    }
-
-                    let smooth_text_text = if self.smooth_text_rendering {
-                        "✓ Smooth Text Rendering"
-                    } else {
-                        "Smooth Text Rendering"
-                    };
-                    let smooth_text_btn = ui.add(egui::Button::new(smooth_text_text));
-                    #[cfg(feature = "mcp")]
-                    self.mcp_bridge.register_widget(
-                        "Menu: View → Smooth Text Rendering",
-                        "button",
-                        &smooth_text_btn,
-                        Some(if self.smooth_text_rendering {
-                            "on"
-                        } else {
-                            "off"
-                        }),
-                    );
-                    if smooth_text_btn.clicked() {
-                        self.smooth_text_rendering = !self.smooth_text_rendering;
+                    let reading = menu_check(ui, self.reading, "Reading Mode");
+                    if ui
+                        .add(egui::Button::new(reading).shortcut_text("F9"))
+                        .on_hover_text("Only the page, without bars and panels")
+                        .clicked()
+                    {
+                        self.toggle_reading(ui.ctx());
                         ui.close();
                     }
 
                     ui.separator();
 
-                    let zoom_in_btn = ui.add(egui::Button::new("Zoom In").shortcut_text("Ctrl++"));
+                    let editing = self.tabs.get(self.active_tab).map(Tab::is_editing);
+                    let can_edit = self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|tab| !tab.is_virtual());
+                    let on = editing == Some(true);
+                    let text = menu_check(ui, on, "Edit Mode");
+                    let button = ui
+                        .add_enabled(can_edit, egui::Button::new(text).shortcut_text("Ctrl+E"));
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Edit Mode",
+                        "button",
+                        &button,
+                        Some(if on { "on" } else { "off" }),
+                    );
+                    if button.clicked() {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.toggle_editing();
+                        }
+                        ui.close();
+                    }
+
+                    // Editing a block in place (devlog 241).
+                    let edit_block_btn = ui.add_enabled(
+                        can_edit,
+                        egui::Button::new(menu_check(ui, false, "Edit Top Block")).shortcut_text("F2"),
+                    );
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Menu: View → Edit Top Block",
+                        "button",
+                        &edit_block_btn,
+                        None,
+                    );
+                    if edit_block_btn.clicked() {
+                        self.edit_top_block();
+                        ui.close();
+                    }
+                    ui.separator();
+
+                    let zoom_in_btn = ui.add(egui::Button::new(menu_check(ui, false, "Zoom In")).shortcut_text("Ctrl++"));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Zoom In",
@@ -15224,7 +15538,7 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
                     let zoom_out_btn =
-                        ui.add(egui::Button::new("Zoom Out").shortcut_text("Ctrl+-"));
+                        ui.add(egui::Button::new(menu_check(ui, false, "Zoom Out")).shortcut_text("Ctrl+-"));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Zoom Out",
@@ -15237,7 +15551,7 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
                     let reset_zoom_btn =
-                        ui.add(egui::Button::new("Reset Zoom").shortcut_text("Ctrl+0"));
+                        ui.add(egui::Button::new(menu_check(ui, false, "Reset Zoom")).shortcut_text("Ctrl+0"));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Reset Zoom",
@@ -15251,73 +15565,29 @@ impl eframe::App for MarkdownApp {
                     }
 
                     ui.separator();
-                    // Distinct from zoom: zoom scales the whole UI, leaving
-                    // formulas and prose in the same ratio. This changes only
-                    // the formulas, relative to the text around them.
-                    ui.menu_button("Formula Size", |ui| {
-                        for (label, scale) in [
-                            ("100%", 1.0f32),
-                            ("110%", 1.1),
-                            ("125%", 1.25),
-                            ("150%", 1.5),
-                        ] {
-                            let selected = (self.math_scale - scale).abs() < 0.001;
-                            let text = if selected {
-                                format!("✓ {label}")
-                            } else {
-                                format!("   {label}")
-                            };
-                            let btn = ui.add(egui::Button::new(text));
-                            #[cfg(feature = "mcp")]
-                            self.mcp_bridge.register_widget(
-                                &format!("Menu: View → Formula Size → {label}"),
-                                "button",
-                                &btn,
-                                Some(if selected { "selected" } else { "unselected" }),
-                            );
-                            if btn.clicked() {
-                                self.math_scale = scale;
-                                ui.close();
-                            }
-                        }
-                    });
-                    // Images with an http(s) URI are the only thing a
-                    // document can make md-viewer fetch (#289).
-                    ui.menu_button("Remote Images", |ui| {
-                        for policy in RemoteImages::ALL {
-                            let selected = self.remote_images == policy;
-                            let text = if selected {
-                                format!("✓ {}", policy.label())
-                            } else {
-                                format!("   {}", policy.label())
-                            };
-                            let btn = ui.add(egui::Button::new(text));
-                            #[cfg(feature = "mcp")]
-                            self.mcp_bridge.register_widget(
-                                &format!("Menu: View → Remote Images → {}", policy.label()),
-                                "button",
-                                &btn,
-                                Some(if selected { "selected" } else { "unselected" }),
-                            );
-                            if btn.clicked() {
-                                self.remote_images = policy;
-                                ui.close();
-                            }
-                        }
-                    });
+                    let settings = menu_check(ui, self.settings_open, "Settings…");
+                    if ui
+                        .add(egui::Button::new(settings).shortcut_text("Ctrl+,"))
+                        .clicked()
+                    {
+                        self.settings_open = true;
+                        ui.close();
+                    }
                 });
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Menu: View", "button", &view_menu.response, None);
 
                 // Navigation buttons (visible arrows for back/forward)
-                ui.separator();
+                ui.add_space(4.0);
                 let can_back = self
                     .tabs
                     .get(self.active_tab)
                     .map(|t| t.can_go_back())
                     .unwrap_or(false);
-                let back_btn = ui.add_enabled(can_back, egui::Button::new("◀").small());
+                let back_btn = ui
+ .add_enabled_ui(can_back, |ui| icons::button(ui, Icon::Back, "Back"))
+ .inner;
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Back", "button", &back_btn, None);
@@ -15330,7 +15600,9 @@ impl eframe::App for MarkdownApp {
                     .get(self.active_tab)
                     .map(|t| t.can_go_forward())
                     .unwrap_or(false);
-                let forward_btn = ui.add_enabled(can_forward, egui::Button::new("▶").small());
+                let forward_btn = ui
+ .add_enabled_ui(can_forward, |ui| icons::button(ui, Icon::Forward, "Forward"))
+ .inner;
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Forward", "button", &forward_btn, None);
@@ -15340,6 +15612,23 @@ impl eframe::App for MarkdownApp {
 
                 // Show status on the right
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let outline_btn = icons::button(ui, Icon::Outline, "Toggle outline")
+                        .on_hover_text("Outline (Ctrl+Shift+O)");
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        "Toggle: Outline",
+                        "button",
+                        &outline_btn,
+                        Some(if self.show_outline { "shown" } else { "hidden" }),
+                    );
+                    if outline_btn.clicked() {
+                        self.toggle_outline();
+                    }
+                    if one_row {
+                        self.render_mode_toggle(ui);
+                    }
+
                     // Show zoom level if not at 100%
                     if (self.zoom_level - 1.0).abs() > 0.01 {
                         ui.label(
@@ -15350,7 +15639,6 @@ impl eframe::App for MarkdownApp {
                             .small()
                             .color(ui.visuals().weak_text_color()),
                         );
-                        ui.separator();
                     }
 
                     // A web document being read (devlog 212).
@@ -15369,7 +15657,6 @@ impl eframe::App for MarkdownApp {
                         );
                         #[cfg(not(feature = "mcp"))]
                         let _ = label;
-                        ui.separator();
                     }
 
                     // An export in flight, or the one just finished.
@@ -15379,7 +15666,6 @@ impl eframe::App for MarkdownApp {
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.separator();
                     } else if let Some((kind, path, _)) = &self.export_done {
                         let name = path
                             .file_name()
@@ -15391,7 +15677,6 @@ impl eframe::App for MarkdownApp {
                                 .color(ui.visuals().weak_text_color()),
                         )
                         .on_hover_text(path.display().to_string());
-                        ui.separator();
                     }
 
                     // How many places the last reload changed; a click goes
@@ -15399,7 +15684,6 @@ impl eframe::App for MarkdownApp {
                     let (changes, current) = self
                         .tabs
                         .get(self.active_tab)
-                        .filter(|tab| tab.shows_preview())
                         .map_or((0, None), |tab| {
                             (tab.change_marks.len(), tab.current_change())
                         });
@@ -15420,25 +15704,27 @@ impl eframe::App for MarkdownApp {
                         if button.clicked() {
                             self.jump_to_change(true, ui.ctx());
                         }
-                        ui.separator();
                     }
 
                     if self.watcher.is_some() {
-                        ui.label(
-                            egui::RichText::new("● LIVE")
-                                .color(egui::Color32::from_rgb(100, 200, 100)),
-                        );
-                        ui.separator();
+                        live_label(ui);
                     }
 
                     // How long the document is (devlog 179).
-                    let now = ui.input(|i| i.time);
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                        if let Some(wait) = tab.refresh_word_count(now) {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
-                        }
-                        if let Some((text, hover)) = word_count_label(tab.word_count) {
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                        // In a small window the changes need its room.
+                        let room = changes == 0
+                            || ui.ctx().content_rect().width() >= SMALL_BAR_WIDTH;
+                        // Nor does it go over the menus, as at a high zoom.
+                        let fits = |text: &str| {
+                            let font = egui::TextStyle::Small.resolve(ui.style());
+                            let color = egui::Color32::WHITE;
+                            let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+                            galley.size().x <= ui.available_width()
+                        };
+                        if let Some((text, hover)) = word_count_label(tab.word_count)
+                            .filter(|(text, _)| room && fits(text))
+                        {
                             let label = ui
                                 .add(
                                     egui::Label::new(
@@ -15458,26 +15744,49 @@ impl eframe::App for MarkdownApp {
                             );
                             #[cfg(not(feature = "mcp"))]
                             let _ = label;
-                            ui.separator();
-                        }
+                            }
                     }
 
+                    // The tabs take the room left, with the document's folder
+                    // beside them; hidden, the active file's path does.
+                    if one_row && self.show_tab_bar {
+                        if let Some(tab) = self.tabs.get(self.active_tab) {
+                            let location = tab.location();
+                            let folder = if tab.source_url().is_some() {
+                                Some(location.clone())
+                            } else {
+                                tab.path
+                                    .parent()
+                                    .filter(|_| tab.path.exists())
+                                    .map(|folder| folder.display().to_string())
+                            };
+                            if let Some(folder) = folder {
+                                let room = (ui.ctx().content_rect().width() * 0.16).min(280.0);
+                                // Narrower, it would be dots only.
+                                if room > 80.0 {
+                                    path_label(ui, &folder, &location, room);
+                                }
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            tab_to_close = self.render_tab_bar(ui);
+                        });
+                        return;
+                    }
                     // Show current file path from active tab
                     if let Some(tab) = self.tabs.get(self.active_tab) {
                         if tab.source_url().is_some() || tab.path.exists() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(tab.location())
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .truncate(),
-                            );
+                            let location = tab.location();
+                            let room = ui.available_width();
+                            if room > 80.0 {
+                                path_label(ui, &location, &location, room);
+                            }
                         }
                     }
                 });
             });
-        });
+        }));
 
         // Handle navigation button clicks (must be after menu bar UI)
         if go_back {
@@ -15491,16 +15800,18 @@ impl eframe::App for MarkdownApp {
         let mut clear_error = false;
         if let Some(error) = &self.error_message {
             egui::Panel::top("error_bar").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("⚠").color(egui::Color32::from_rgb(255, 200, 100)),
-                    );
-                    ui.label(
-                        egui::RichText::new(error).color(egui::Color32::from_rgb(255, 200, 100)),
-                    );
-                    if ui.small_button("✕").clicked() {
+                // The button first, at the right: a long message wraps
+                // beside it instead of pushing it out of the window.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if icons::button(ui, Icon::Close, "Dismiss").clicked() {
                         clear_error = true;
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                        let color = ui.visuals().warn_fg_color;
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("⚠").color(color));
+                        ui.add(egui::Label::new(egui::RichText::new(error).color(color)).wrap());
+                    });
                 });
             });
         }
@@ -15509,7 +15820,7 @@ impl eframe::App for MarkdownApp {
         }
 
         // Find bar (conditional, between error bar and tab bar)
-        let search_outcome = self.render_search_bar(ui);
+        let search_outcome = self.render_search_bar(ui.ctx());
         // Rebuild matches if query or tab changed (TextEdit may have mutated the query)
         self.maybe_rebuild_search();
         if search_outcome.close_requested {
@@ -15523,16 +15834,29 @@ impl eframe::App for MarkdownApp {
         }
 
         // Tab bar
-        let mut tab_to_close: Option<usize> = None;
-        if tab_bar_visible(
-            self.show_tab_bar,
-            self.tabs
-                .get(self.active_tab)
-                .is_some_and(|tab| tab.is_editing()),
-        ) {
-            egui::Panel::top("tab_bar").show(ui, |ui| {
-                tab_to_close = self.render_tab_bar(ui);
-            });
+        let editing = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.is_editing());
+        self.render_reading_note(ctx);
+        if !self.reading && !one_row && tab_bar_visible(self.show_tab_bar, editing) {
+            egui::Panel::top("tab_bar")
+                .frame(top_frame)
+                .show_separator_line(self.has_panel_lines())
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        top_bar_style(ui.style_mut());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.render_mode_toggle(ui);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    tab_to_close = self.render_tab_bar(ui);
+                                },
+                            );
+                        });
+                    });
+                });
         }
 
         // Close tab if requested
@@ -15553,15 +15877,16 @@ impl eframe::App for MarkdownApp {
             }
         }
 
-        // Close tab from explorer (middle-click on open file)
-        if let Some(path) = explorer_action.file_to_close {
-            if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
-                self.close_tab(idx);
-            }
+        if let Some(path) = explorer_action.file_for_new_tab {
+            self.open_in_new_tab(path);
         }
 
         // Outline sidebar (right) - at top level for proper layout
         self.render_outline(ui);
+        let gaps = f32::from(SHEET_GAP) * if self.has_sheet() { 2.0 } else { 0.0 };
+        let area_x = ui.available_rect_before_wrap().x_range().shrink(gaps / 2.0);
+        self.place_text(ctx, area_x);
+        self.make_room_for_footnotes(ui.available_width());
 
         // Main content area
         let mut open_in_new_tab: Option<(PathBuf, Option<String>)> = None;
@@ -15569,12 +15894,70 @@ impl eframe::App for MarkdownApp {
         // first pass (devlog 200).
         self.sync_tab_folds();
         let path_before_render = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
-        let central = egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin::ZERO))
-            .show(ui, |ui| {
+        let visuals = ctx.global_style().visuals.clone();
+        let sheet = self.has_sheet();
+        let around = egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin {
+            left: if sheet { SHEET_GAP } else { 0 },
+            right: if sheet { SHEET_GAP } else { 0 },
+            top: 0,
+            bottom: if sheet { SHEET_GAP } else { 0 },
+        });
+        let around = if sheet {
+            around.fill(theme::side_fill(&visuals))
+        } else {
+            around
+        };
+        let central = egui::CentralPanel::default().frame(around).show(ui, |ui| {
+            // The sheet is as wide as its text (devlog 259), which is known
+            // only once that is laid out; what is on it asks for its colour.
+            let under = ui.painter().add(egui::Shape::Noop);
+            let area = ui.available_rect_before_wrap();
+            ui.style_mut().interaction.resize_grab_radius_side = COLUMN_RESIZE_GRAB_RADIUS;
+            let paper = egui::UiStackInfo::new(egui::UiKind::Frame)
+                .with_frame(egui::Frame::NONE.fill(visuals.panel_fill));
+            // Off the sheet's outline.
+            let inside = area.shrink2(egui::vec2(0.0, if sheet { 1.0 } else { 0.0 }));
+            let builder = egui::UiBuilder::new().max_rect(inside).ui_stack_info(paper);
+            let page = ui.scope_builder(builder, |ui| {
+                ui.set_min_size(ui.available_size());
                 open_in_new_tab = self.render_tab_content(ui, ctrl_held);
             });
-        self.document_rect = central.response.rect;
+            if sheet {
+                let x = self
+                    .text_column
+                    .map_or(area.x_range(), |text| text.page(area.x_range()));
+                ui.painter().set(
+                    under,
+                    egui::epaint::RectShape::new(
+                        egui::Rect::from_x_y_ranges(x, area.y_range()),
+                        SHEET_CORNER,
+                        visuals.panel_fill,
+                        visuals.window_stroke,
+                        egui::StrokeKind::Inside,
+                    ),
+                );
+            }
+            let right = sheet.then_some(self.text_column).flatten();
+            self.sheet_right = right.map(|text| text.page(area.x_range()).max);
+            page.response
+        });
+        self.sidebar_dividers(ui, central.response.rect);
+        self.page_place(ui, central.response.rect);
+        if !std::mem::take(&mut self.sidebar_resizing) {
+            self.before_resize = [self.explorer_width, self.outline_width];
+        }
+        let page_rect = if sheet {
+            central.inner.rect
+        } else {
+            central.response.rect
+        };
+        if self.document_rect != page_rect {
+            self.document_rect = page_rect;
+            // The find bar was placed by last frame's.
+            if self.search.is_open {
+                ctx.request_repaint();
+            }
+        }
         if let Some(id) = save_tab {
             // Nothing to write unless the editor changed the text.
             self.save_tab_edits(id, ctx);
@@ -15608,15 +15991,22 @@ impl eframe::App for MarkdownApp {
         }
 
         // Check if a mermaid diagram was clicked → open lightbox
-        // Texture is pre-rasterized at 2x by background thread — no work on click
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            if let Some((texture, base_size)) = tab.cache.take_clicked_mermaid() {
+            if let Some(diagram) = tab.cache.take_clicked_mermaid() {
+                let base_size = diagram.size();
                 self.lightbox_open_count += 1;
                 self.lightbox = Some(LightboxState::new(
-                    LightboxTexture::Owned(texture),
+                    LightboxTexture::Diagram(diagram),
                     base_size,
                     self.lightbox_open_count,
                 ));
+            }
+            // A task item's checkbox was clicked.
+            if let Some(source) = tab.cache.take_clicked_task() {
+                if let Err(error) = tab.toggle_task(source) {
+                    self.error_message = Some(error);
+                }
+                ctx.request_repaint();
             }
             // A footnote reference or a definition's number was clicked.
             if let Some(target) = tab.cache.take_footnote_jump() {
@@ -15643,12 +16033,11 @@ impl eframe::App for MarkdownApp {
         self.render_unsaved_prompt(ctx);
 
         // Highlight color picker window
-        self.render_color_settings(ctx);
+        self.render_settings(ctx);
         // Document font picker window
-        self.render_font_settings(ctx);
         // Quick-open palette (Ctrl+P)
         if let Some(action) = self.render_quick_open(ctx) {
-            self.apply_quick_open(action);
+            self.apply_quick_open(action, ctx);
         }
         // Search in Folder (Ctrl+Shift+F)
         if let Some(action) = self.render_folder_search(ctx) {
@@ -15746,6 +16135,15 @@ impl eframe::App for MarkdownApp {
 mod tests {
     use super::*;
 
+    fn count_words(content: &str) -> usize {
+        let mut words = WordCounter::default();
+        let read = egui_commonmark_extended::ReadText::new(content, pulldown_cmark::Options::all());
+        for (event, _) in read.events() {
+            words.event(&event);
+        }
+        words.finish()
+    }
+
     /// Outlines with random levels and collapse sets: the forward pass shows
     /// exactly the headings the ancestor walk does (devlog 156).
     #[test]
@@ -15812,7 +16210,7 @@ mod tests {
 
     /// In-memory stand-in for eframe's key/value storage so persistence
     /// roundtrips run through the same RON encode/decode path as the app.
-    struct MemoryStorage(HashMap<String, String>);
+    pub(crate) struct MemoryStorage(pub(crate) HashMap<String, String>);
 
     impl eframe::Storage for MemoryStorage {
         fn get_string(&self, key: &str) -> Option<String> {
@@ -15825,6 +16223,20 @@ mod tests {
             self.0.remove(key);
         }
         fn flush(&mut self) {}
+    }
+
+    /// What the version with comments saved still loads, the rest of it kept
+    /// (devlog 269).
+    #[test]
+    fn state_with_fields_no_longer_known_still_loads() {
+        let mut storage = MemoryStorage(HashMap::new());
+        let state = r#"(show_outline:Some(false),bookmarks:None,
+            comments:Some([(path:"/a.md",comments:[(place:(at:3,quote:"x"),text:"why? (1)",sent:None)])]),
+            ai_memory_open:Some(true),side_notes:Some(false))"#;
+        eframe::Storage::set_string(&mut storage, APP_KEY, state.to_owned());
+        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
+        assert_eq!(restored.show_outline, Some(false));
+        assert_eq!(restored.side_notes, Some(false));
     }
 
     #[test]
@@ -15892,6 +16304,7 @@ mod tests {
         let app_state = PersistedState {
             font_preset: Some(FontPreset::Vscode),
             text_size_class: Some(TextSizeClass::Large),
+            look: Some(theme::Look::Forest),
             ..PersistedState::default()
         };
         eframe::set_value(&mut storage, APP_KEY, &app_state);
@@ -15900,6 +16313,7 @@ mod tests {
 
         assert_eq!(restored.font_preset, Some(FontPreset::Vscode));
         assert_eq!(restored.text_size_class, Some(TextSizeClass::Large));
+        assert_eq!(restored.look, Some(theme::Look::Forest));
 
         // Absent field (older state files) falls back to the default preset.
         let legacy: PersistedState = eframe::get_value(
@@ -15913,6 +16327,7 @@ mod tests {
         assert_eq!(legacy.font_preset, None);
         assert_eq!(legacy.font_preset.unwrap_or_default(), FontPreset::Current);
         assert_eq!(legacy.text_size_class, None);
+        assert_eq!(legacy.look.unwrap_or_default(), theme::Look::Folio);
         assert_eq!(
             legacy.text_size_class.unwrap_or_default(),
             TextSizeClass::Normal
@@ -16205,7 +16620,7 @@ mod tests {
         use clap::CommandFactory;
 
         let help = Args::command().render_long_help().to_string();
-        assert!(help.contains("[PATH]"), "{help}");
+        assert!(help.contains("[PATH]..."), "{help}");
         assert!(help.contains("folder"), "{help}");
         assert!(
             help.contains("`-` to read Markdown from standard input"),
@@ -16221,8 +16636,8 @@ mod tests {
             vec!["md-viewer", "--", "-"],
         ] {
             let args = Args::try_parse_from(&argv).unwrap();
-            assert_eq!(args.file.as_deref(), Some(Path::new("-")), "{argv:?}");
-            assert!(is_stdin_arg(args.file.as_deref().unwrap()));
+            assert_eq!(args.file(), Some(Path::new("-")), "{argv:?}");
+            assert!(is_stdin_arg(args.file().unwrap()));
             // Piped stdin with stdout on the terminal is a terminal launch.
             assert!(should_detach(&args, true), "{argv:?}");
         }
@@ -16235,7 +16650,7 @@ mod tests {
         let child =
             Args::try_parse_from(std::iter::once(OsString::from("md-viewer")).chain(child_args))
                 .unwrap();
-        assert_eq!(child.file.as_deref(), Some(Path::new("-")));
+        assert_eq!(child.file(), Some(Path::new("-")));
         assert!(!should_detach(&child, true));
     }
 
@@ -16422,7 +16837,7 @@ mod tests {
         assert_eq!(tab.path.parent(), Some(root.as_path()));
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(!tab.is_editing());
         assert!(tab.save_to_disk().is_err());
         tab.reload().unwrap();
@@ -16744,7 +17159,7 @@ mod tests {
         );
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(!tab.is_editing());
         assert!(tab.save_to_disk().is_err());
         tab.reload().unwrap();
@@ -16755,7 +17170,7 @@ mod tests {
         assert!(tab.navigate_to_link("guide.md").unwrap());
         assert!(!tab.is_stdin());
         assert_eq!(tab.title(), "guide.md");
-        tab.set_edit_mode(true);
+        tab.set_view_mode(ViewMode::Edit);
         assert!(tab.navigate_back().unwrap());
         assert!(tab.is_stdin());
         assert!(!tab.is_editing(), "Back from Edit mode must not edit stdin");
@@ -16809,23 +17224,23 @@ mod tests {
 
     #[test]
     fn capped_content_width_uses_optimal_width() {
-        assert_eq!(content_default_width(false), Some(600));
+        assert_eq!(PageWidth::Normal.column(), Some(672));
     }
 
     #[test]
     fn full_width_content_uses_available_width() {
-        assert_eq!(content_default_width(true), None);
+        assert_eq!(PageWidth::Full.column(), None);
     }
 
     #[test]
     fn capped_content_applies_the_same_limit_to_tables() {
-        assert_eq!(content_width_limit(false, 900.0), 600);
-        assert_eq!(content_width_limit(false, 480.0), 480);
+        assert_eq!(content_width_limit(PageWidth::Normal, 900.0), 672);
+        assert_eq!(content_width_limit(PageWidth::Normal, 480.0), 480);
     }
 
     #[test]
     fn full_width_tables_use_the_available_content_width() {
-        assert_eq!(content_width_limit(true, 900.0), 900);
+        assert_eq!(content_width_limit(PageWidth::Full, 900.0), 900);
     }
 
     #[cfg(target_os = "linux")]
@@ -19651,121 +20066,6 @@ mod tests {
         doc
     }
 
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture split_mode_edit_cost"]
-    fn split_mode_edit_cost_on_a_large_document() {
-        // Devlog 215: in Split every keystroke gave the preview a new text
-        // to parse and lay out, and the outline and word count parsed it
-        // again every WORD_RECOUNT_INTERVAL.
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        for bytes in [300_000, 1_000_000, 3_000_000] {
-            let path = reload_test_folder(&format!("split-large-{bytes}"));
-            fs::write(&path, large_document(bytes)).unwrap();
-            let ctx = egui::Context::default();
-            let mut tab = Tab::new(path.clone()).unwrap();
-            for _ in 0..60 {
-                folding_pass(&ctx, &mut tab, vec![]);
-            }
-            let timed = |tab: &mut Tab| {
-                let start = Instant::now();
-                folding_pass(&ctx, tab, vec![]);
-                ms(start)
-            };
-            let steady = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
-            let start = Instant::now();
-            let _ = parse_document_with_stats(&tab.content, &tab.path);
-            let parse = ms(start);
-            let start = Instant::now();
-            let words = count_words(&tab.content);
-            let count = ms(start);
-            let start = Instant::now();
-            let events = egui_commonmark_extended::parse_with_front_matter(
-                &tab.content,
-                pulldown_cmark::Options::all(),
-            )
-            .count();
-            let pulldown = ms(start);
-            // One character typed near the top, as at the editor's place.
-            let at = tab.content.find("Paragraph 3 ").unwrap();
-            tab.content.insert(at, 'x');
-            tab.split_edited(0.0);
-            let first = timed(&mut tab);
-            let after = (0..10).map(|_| timed(&mut tab)).fold(0.0, f64::max);
-            // A document with a wikilink parses once more for it (devlog 224);
-            // timed last, so what it allocates and frees cannot warm the
-            // keystroke's pass.
-            let linked = format!("[[x]]\n\n{}", tab.content);
-            let start = Instant::now();
-            let _ = parse_document_with_stats(&linked, &tab.path);
-            let linked_parse = ms(start);
-            eprintln!(
-                "{bytes} bytes: steady pass {steady:.1} ms, first pass after a keystroke \
-                 {first:.1} ms (worst of the next 10 {after:.1} ms); outline/word re-parse \
-                 {parse:.1} ms ({linked_parse:.1} ms with a wikilink), word count {count:.1} ms \
-                 ({words} words), pulldown alone \
-                 {pulldown:.1} ms ({events} events)"
-            );
-            // A keystroke where a reader in the middle is, the preview's
-            // first pass after it as now (devlog 228: the layout above the
-            // edit kept) and as before (all of it forgotten). Best of three,
-            // alternating.
-            tab.pending_scroll_offset = Some(tab.last_content_height / 2.0);
-            for _ in 0..10 {
-                folding_pass(&ctx, &mut tab, vec![]);
-            }
-            let reading = tab.reading_place().expect("a reader in the middle").source;
-            let at = reading + tab.content[reading..].find("Paragraph ").unwrap();
-            let mut best = [f64::MAX; 2];
-            for _ in 0..3 {
-                for (forget, kept) in best.iter_mut().enumerate() {
-                    tab.content.insert(at, 'x');
-                    tab.split_edited(0.0);
-                    if forget == 1 {
-                        forget_layout_on_next_text(&mut tab);
-                    }
-                    *kept = kept.min(timed(&mut tab));
-                    for _ in 0..5 {
-                        folding_pass(&ctx, &mut tab, vec![]);
-                    }
-                }
-            }
-            let [middle, forgotten] = best;
-            eprintln!(
-                "{bytes} bytes: first pass after a keystroke at a reader in the middle: before \
-                 {forgotten:.1} ms, now {middle:.1} ms"
-            );
-            // A recount's work on the UI thread (devlog 227): before, the
-            // parse and line count themselves; now a copy of the text and a
-            // thread to start, then the result to apply. Best of three,
-            // alternating.
-            tab.set_view_mode(ViewMode::Split);
-            let (mut inline, mut started, mut applied) = (f64::MAX, f64::MAX, f64::MAX);
-            for _ in 0..3 {
-                let start = Instant::now();
-                let parsed = parse_document_with_stats(&tab.content, &tab.path);
-                let lines = tab.content.lines().count();
-                inline = inline.min(ms(start));
-                drop((parsed, lines));
-                tab.outline_stale = true;
-                tab.split_parsed_at = f64::NEG_INFINITY;
-                let start = Instant::now();
-                assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
-                started = started.min(ms(start));
-                let parse = tab.pending_split_parse.take().expect("a parse runs");
-                let parsed = parse.recv().unwrap();
-                let start = Instant::now();
-                tab.apply_split_parse(parsed);
-                applied = applied.min(ms(start));
-            }
-            eprintln!(
-                "{bytes} bytes: a recount on the UI thread: parsed there {inline:.2} ms; \
-                 on the split-parse thread {:.2} ms (start {started:.2} + apply {applied:.2})",
-                started + applied
-            );
-            let _ = fs::remove_dir_all(path.parent().unwrap());
-        }
-    }
-
     /// The edits an agent makes to a file being read (devlog 228), each the
     /// whole new text: a paragraph appended, one line changed in the middle,
     /// the section after `reading` (the reader's top byte) replaced, and the
@@ -21024,6 +21324,37 @@ mod tests {
     }
 
     #[test]
+    fn the_find_bar_takes_room_only_over_the_text() {
+        assert!(find_bar_covers_text(1000.0, PageWidth::Normal));
+        assert!(find_bar_covers_text(420.0, PageWidth::Normal));
+        assert!(!find_bar_covers_text(1700.0, PageWidth::Normal));
+        assert!(find_bar_covers_text(1700.0, PageWidth::Full));
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        let shorten =
+            |path: &str, cap: usize| shorten_path_start(path, |text| text.chars().count() <= cap);
+        assert_eq!(shorten("/home/me/notes", 20), "/home/me/notes");
+        assert_eq!(shorten("/home/me/notes", 12), "…/me/notes");
+        assert_eq!(shorten("/home/me/notes", 7), "…/notes");
+        // The last part stays however long it is.
+        assert_eq!(shorten("/home/me/notes", 2), "…/notes");
+        assert_eq!(shorten("C:\\Users\\me", 5), "…\\me");
+        assert_eq!(shorten("notes", 2), "notes");
+        assert_eq!(shorten("/", 0), "/");
+    }
+
+    #[test]
+    fn the_editors_column_is_the_reading_column() {
+        let (side, width) = editor_column(1032.0, PageWidth::Normal);
+        assert_eq!((side, width), (180.0, CONTENT_OPTIMAL_WIDTH));
+        assert_eq!(editor_column(1032.0, PageWidth::Full), (0.0, 1016.0));
+        assert_eq!(editor_column(432.0, PageWidth::Normal), (0.0, 416.0));
+        assert!(editor_column(0.0, PageWidth::Normal).1 >= 1.0);
+    }
+
+    #[test]
     fn persisted_sidebar_widths_are_sanitized() {
         assert_eq!(restored_sidebar_width(Some(320.0), 200.0), 320.0);
         assert_eq!(restored_sidebar_width(Some(20.0), 200.0), SIDEBAR_MIN_WIDTH);
@@ -21036,14 +21367,14 @@ mod tests {
     fn sidebars_are_capped_so_the_document_keeps_its_room() {
         // The default widths fit the default window (1040 pt): nothing changes.
         let cap = sidebar_cap(1040.0, 2);
-        assert_eq!(cap, 220.0);
+        assert!((cap - 208.0).abs() < 1e-3);
         assert!(EXPLORER_DEFAULT_WIDTH.max(OUTLINE_DEFAULT_WIDTH) <= cap);
 
         // A 1440 px portrait monitor at 122 % zoom: 404/458 pt sidebars left
-        // the document about 320 pt. Capped, it keeps 600.
+        // the document about 320 pt. Capped, it keeps its column.
         let window = 1180.0;
         let cap = sidebar_cap(window, 2);
-        assert_eq!(cap, 290.0);
+        assert_eq!(cap, 254.0);
         let (explorer, outline) = (404.0_f32.min(cap), 458.0_f32.min(cap));
         assert_eq!(window - explorer - outline, CONTENT_OPTIMAL_WIDTH);
 
@@ -21073,6 +21404,7 @@ mod tests {
             width: 290.0,
             cap: 290.0,
             resizing,
+            held_at: None,
         };
         // Drawn at the cap, or squeezed by a tiny window: not a choice.
         assert_eq!(capped(false).chosen_after(404.0, 290.0), 404.0);
@@ -21196,7 +21528,7 @@ mod tests {
                     text.galley.text().to_owned(),
                     text.galley.rect.translate(text.pos.to_vec2()),
                 )),
-                egui::Shape::Path(path) if path.points.len() == 3 && path.closed => {
+                egui::Shape::Path(path) if path.points.len() == 3 => {
                     let sum = path
                         .points
                         .iter()
@@ -21739,17 +22071,10 @@ mod tests {
         let document = reload_test_folder("zoom-top");
         fs::write(&document, numbered_paragraphs("Paragraph", 120)).unwrap();
         let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
+        let tab = tab_at(&ctx, &document, 0.0);
         assert_eq!(tab.zoom_anchor(1.5), None, "the top stays the top");
         let mut tab_mid = tab_at(&ctx, &document, 1200.0);
-        tab_mid.view_mode = ViewMode::Edit;
-        assert_eq!(
-            tab_mid.zoom_anchor(1.5),
-            None,
-            "the editor scrolls on its own"
-        );
         // A step while one waits keeps the first step's text.
-        tab_mid.view_mode = ViewMode::Preview;
         let first = tab_mid.zoom_anchor(1.25).unwrap();
         tab_mid.pending_zoom_anchor = Some(first);
         let second = tab_mid.zoom_anchor(1.5625).unwrap();
@@ -21757,7 +22082,6 @@ mod tests {
             (second.source, second.into, second.zoom),
             (first.source, first.into, 1.5625)
         );
-        tab.view_mode = ViewMode::Preview;
     }
 
     #[test]
@@ -22154,7 +22478,7 @@ mod tests {
             "measured to {kept:?} of {}",
             old.len()
         );
-        // A hook a Split parse left registered after its link was typed
+        // A hook an edit's parse left registered after its link was typed
         // away (it only adds them) goes with the next reload too.
         tab.cache.add_link_hook("notes.md");
         let kept = reload_to(&mut tab, &old);
@@ -22167,8 +22491,8 @@ mod tests {
     }
 
     #[test]
-    fn a_link_typed_in_split_lays_its_mentions_out_again_on_the_next_edit() {
-        // Devlog 228: the Split parse adds the hooks of links typed, and the
+    fn a_link_typed_lays_its_mentions_out_again_on_the_next_edit() {
+        // Devlog 228: an edit's parse adds the hooks of links typed, and the
         // next edit keeps no layout from a mention of one on.
         let document = reload_test_folder("split-hook-mention");
         let old = format!(
@@ -22180,11 +22504,10 @@ mod tests {
         let at = old.find("notes.md").unwrap();
         let ctx = egui::Context::default();
         let mut tab = Tab::new(document.clone()).unwrap();
-        tab.set_view_mode(ViewMode::Split);
         let type_at_end = |tab: &mut Tab, typed: &str| {
             measure_all(&ctx, tab);
             tab.content.push_str(typed);
-            tab.split_edited(0.0);
+            tab.preview_takes_content();
             preview_pass(&ctx, tab, 400.0);
             tab.cache.measured_source_end(tab.id)
         };
@@ -22192,10 +22515,9 @@ mod tests {
         let kept = type_at_end(&mut tab, "See [the notes](notes.md).\n");
         assert!(kept.is_some_and(|end| end > at), "measured to {kept:?}");
         tab.outline_stale = true;
-        tab.split_parsed_at = f64::NEG_INFINITY;
-        assert_eq!(tab.refresh_split_parse(&ctx, 0.0), Ok(false));
-        let parse = tab.pending_split_parse.take().expect("a parse runs");
-        tab.apply_split_parse(parse.recv().unwrap());
+        tab.start_edit_parse(&ctx);
+        let parse = tab.pending_edit_parse.take().expect("a parse runs");
+        tab.apply_edit_parse(parse.recv().unwrap());
         assert!(tab.cache.link_hooks().contains_key("notes.md"));
         let kept = type_at_end(&mut tab, "More.\n");
         assert!(
@@ -22248,7 +22570,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_scrolls_and_jumps_take_over_from_the_reload_anchor() {
+    fn scrolls_and_jumps_take_over_from_the_reload_anchor() {
         let document = reload_test_folder("takeover");
         let old = format!(
             "{}## Target\n\n{}",
@@ -22258,16 +22580,6 @@ mod tests {
         fs::write(&document, &old).unwrap();
         let ctx = egui::Context::default();
         let mut tab = tab_at(&ctx, &document, 1200.0);
-
-        // Edit mode keeps the editor where it is: no anchor.
-        tab.set_edit_mode(true);
-        fs::write(&document, format!("Top.\n\n{old}")).unwrap();
-        assert!(tab.reload().unwrap().is_some());
-        assert_eq!(tab.reload_anchor, None);
-        tab.set_edit_mode(false);
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
 
         // An offset the app asks for drops an armed anchor.
         let text = tab.content.clone();
@@ -22911,42 +23223,6 @@ mod tests {
         assert_eq!(char_index_to_byte("", 0), 0);
     }
 
-    #[test]
-    fn the_editor_top_row_is_the_row_cursor_from_pos_finds() {
-        // Devlog 221: `galley_row_start_at` gives the index
-        // `cursor_from_pos` gives at x = 0, for every height on a row,
-        // without `char_at` on each row above.
-        let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |_| {})
-            .textures_delta
-            .clear();
-        let text = "# Title\n\nA paragraph long enough to wrap over several rows of a narrow column, twice over, with ünïcode 😀.\n\n\n- item\n  - nested\n\n```\ncode\n```\n".repeat(3);
-        let job = egui::text::LayoutJob::simple(
-            text.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            160.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        assert!(galley.rows.len() > 30, "{} rows", galley.rows.len());
-        let top = galley.rows[0].min_y();
-        let bottom = galley.rows.last().expect("rows").max_y();
-        let mut y = top;
-        while y <= bottom {
-            assert_eq!(
-                galley_row_start_at(&galley, y),
-                galley.cursor_from_pos(egui::vec2(0.0, y)).index.0,
-                "y = {y}"
-            );
-            y += 0.25;
-        }
-        assert_eq!(galley_row_start_at(&galley, top - 100.0), 0);
-        assert_eq!(
-            galley_row_start_at(&galley, bottom + 100.0),
-            text.chars().count()
-        );
-    }
-
     /// ← / → step through the document's images, wrapping at both ends, and
     /// a step taken while the last one still loads goes on from it (devlog
     /// 176).
@@ -22987,6 +23263,23 @@ mod tests {
     }
 
     #[test]
+    fn an_enlarged_picture_fits_the_window() {
+        let area = egui::vec2(1200.0, 570.0);
+        let zoom = |w: f32, h| fitting_zoom(egui::vec2(w, h), area, w.min(672.0) / 2.0);
+        assert_eq!(zoom(300.0, 200.0), 1.0, "a small one is not blown up");
+        assert_eq!(zoom(2400.0, 300.0), 0.5, "a wide one");
+        assert_eq!(zoom(24000.0, 300.0), 0.05);
+        assert_eq!(zoom(1200.0, 1600.0), 570.0 / 1600.0, "a portrait, whole");
+        assert_eq!(zoom(600.0, 4000.0), 1.0, "a long one is read from the top");
+        assert_eq!(zoom(2400.0, 9000.0), 0.5);
+        assert!(fitting_zoom(egui::Vec2::ZERO, egui::vec2(-10.0, 0.0), 0.0) > 0.0);
+        let read = |w: f32, h| fitting_zoom(egui::vec2(w, h), area, w.min(672.0));
+        assert_eq!(read(600.0, 1100.0), 1.0, "no smaller than on the page");
+        assert_eq!(read(1000.0, 700.0), 570.0 / 700.0, "larger, so whole");
+        assert_eq!(read(2400.0, 300.0), 0.5, "no taller than there is room");
+    }
+
+    #[test]
     fn same_named_tabs_show_their_folder() {
         let tab = |title: &str, path: &'static str| (title.to_owned(), Some(Path::new(path)));
         assert_eq!(
@@ -23016,628 +23309,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn edit_mode_opens_at_the_text_being_read_and_returns_to_it() {
-        let document = reload_test_folder("edit-position");
-        let old = format!(
-            "# Report\n\n{}## Later\n\n{}",
-            numbered_paragraphs("Paragraph", 20),
-            numbered_paragraphs("Later", 40)
-        );
-        fs::write(&document, &old).unwrap();
-        let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
-        let reading = old.find("Paragraph 11 has").unwrap();
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("Paragraph 11 is measured");
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let into = tab.scroll_offset - unit.top;
-        assert!((into - 3.0).abs() <= 0.5, "the pane top 3 pt into the row");
-
-        // Preview -> Edit: the editor opens at the unit the pane showed.
-        tab.set_edit_mode(true);
-        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
-        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            500.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        let (top, delta) = tab.edit_top.expect("the editor's top");
-        assert!(
-            tab.content[top..].starts_with("Paragraph 11 has"),
-            "the editor's top row opens Paragraph 11: {:?}",
-            &tab.content[top..top + 16]
-        );
-        assert!(
-            (delta - into).abs() <= 0.5,
-            "{delta:.1} into the row, was {into:.1}"
-        );
-
-        // A blank line at the editor's top: the text after it is anchored,
-        // starting below the pane top, not the paragraph before it.
-        let blank = reading - 1;
-        assert_eq!(&tab.content[blank - 1..=blank], "\n\n");
-        let blank_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                blank,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + blank_top + 1.0);
-        let (after_blank, below) = tab.edit_top.expect("the editor's top");
-        assert_eq!(after_blank, reading, "the paragraph after the blank line");
-        assert!(below < 0.0, "it starts below the pane top: {below:.1}");
-        tab.editor_frame(&galley, 2.0, offset);
-
-        // Edit -> Preview: the preview is anchored at that text again.
-        tab.set_edit_mode(false);
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == top
-        ));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let unit = tab
-            .cache
-            .measured_units(tab.id, tab.scroll_offset..tab.scroll_offset + 1.0)
-            .into_iter()
-            .next()
-            .expect("a unit at the top");
-        assert!(unit.source.contains(&reading), "back at Paragraph 11");
-        assert!(
-            (tab.scroll_offset - unit.top - into).abs() <= 1.0,
-            "{:.1} into the row, was {into:.1}",
-            tab.scroll_offset - unit.top
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn view_modes_say_what_they_show_and_toggle_back_to_preview() {
-        assert!(!ViewMode::Preview.is_editing());
-        assert!(ViewMode::Preview.shows_preview());
-        assert!(ViewMode::Edit.is_editing());
-        assert!(!ViewMode::Edit.shows_preview());
-        assert!(ViewMode::Split.is_editing());
-        assert!(ViewMode::Split.shows_preview());
-        assert_eq!(ViewMode::default(), ViewMode::Preview);
-
-        // Ctrl+E toggles Edit, Ctrl+Alt+E Split; each goes back to Preview
-        // from its own mode and switches from the other two.
-        use ViewMode::{Edit, Preview, Split};
-        assert_eq!(toggled_view_mode(Preview, Edit), Edit);
-        assert_eq!(toggled_view_mode(Edit, Edit), Preview);
-        assert_eq!(toggled_view_mode(Split, Edit), Edit);
-        assert_eq!(toggled_view_mode(Preview, Split), Split);
-        assert_eq!(toggled_view_mode(Edit, Split), Split);
-        assert_eq!(toggled_view_mode(Split, Split), Preview);
-    }
-
-    #[test]
-    fn split_sync_moves_the_follower_only_for_the_leaders_own_moves() {
-        use SplitPane::{Editor, Preview};
-        // The rule.
-        assert_eq!(split_sync(Editor, None, Synced::Never), None, "no top yet");
-        assert_eq!(split_sync(Editor, Some(0), Synced::Never), Some(Preview));
-        assert_eq!(split_sync(Editor, Some(40), Synced::At(40)), None);
-        assert_eq!(split_sync(Editor, Some(41), Synced::At(40)), Some(Preview));
-        assert_eq!(split_sync(Preview, Some(41), Synced::At(40)), Some(Editor));
-        assert_eq!(
-            split_sync(Preview, Some(41), Synced::Moving),
-            None,
-            "where the sync moved it"
-        );
-
-        // Entering Split: the editor leads, and its first top moves the
-        // preview, once.
-        let mut sync = SplitSync::default();
-        assert_eq!(sync.leader, Editor);
-        assert_eq!(sync.step(None, Some(0)), None, "the editor is placed first");
-        assert_eq!(sync.step(Some(100), Some(0)), Some(Preview));
-        assert_eq!(sync.step(Some(100), None), None, "the preview moves");
-        assert_eq!(sync.step(Some(100), Some(96)), None);
-        // The reader scrolls the editor.
-        assert_eq!(sync.step(Some(180), Some(96)), Some(Preview));
-        assert_eq!(sync.step(Some(180), Some(176)), None);
-
-        // The pointer moves to the preview: what the sync did to it moves
-        // nothing back.
-        sync.leader = Preview;
-        assert_eq!(sync.step(Some(180), Some(176)), None, "no feedback");
-        // The reader scrolls the preview; the editor follows, and its
-        // placement counts as the sync's once the editor leads again.
-        assert_eq!(sync.step(Some(180), Some(300)), Some(Editor));
-        assert_eq!(sync.step(None, Some(300)), None, "the editor is placed");
-        sync.leader = Editor;
-        assert_eq!(sync.step(Some(298), Some(300)), None, "absorbed");
-        assert_eq!(sync.step(Some(298), Some(300)), None);
-
-        // An edit syncs the leader's text again, unmoved.
-        sync.preview_relaid_out();
-        assert_eq!(sync.step(Some(298), Some(300)), Some(Preview));
-        assert_eq!(sync.step(Some(298), Some(300)), None);
-
-        // The preview leads when it takes a new text (devlog 215): its new
-        // top is the layout's, and only the reader's next scroll moves the
-        // editor.
-        sync.leader = Preview;
-        sync.preview_relaid_out();
-        assert_eq!(sync.step(Some(298), Some(240)), None, "the layout moved");
-        assert_eq!(sync.step(Some(298), Some(240)), None);
-        assert_eq!(sync.step(Some(298), Some(420)), Some(Editor));
-    }
-
-    #[test]
-    fn split_panes_halve_the_area_and_find_the_pointer() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
-        let (editor, preview) = split_pane_rects(area, SPLIT_RATIO_DEFAULT);
-        assert_eq!(editor.width(), 400.0);
-        assert_eq!(preview.width(), 400.0);
-        assert_eq!(editor.left(), area.left());
-        assert_eq!(preview.right(), area.right());
-        assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
-        assert_eq!((editor.height(), preview.height()), (500.0, 500.0));
-        let at = |x| split_pane_at(editor, preview, egui::pos2(x, 100.0));
-        assert_eq!(at(20.0), Some(SplitPane::Editor));
-        assert_eq!(at(800.0), Some(SplitPane::Preview));
-        assert_eq!(at(editor.right() + SPLIT_PANE_GAP / 2.0), None, "the gap");
-        // The divider's handle is the gap.
-        let divider = split_divider_rect(editor, preview);
-        assert_eq!(divider.x_range(), editor.right()..=preview.left());
-        assert_eq!(divider.y_range(), area.y_range());
-        // A sliver of an area leaves empty panes, never negative ones.
-        let (editor, preview) = split_pane_rects(
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4.0, 10.0)),
-            SPLIT_RATIO_DEFAULT,
-        );
-        assert_eq!((editor.width(), preview.width()), (0.0, 0.0));
-    }
-
-    #[test]
-    fn split_panes_share_the_area_at_the_dividers_ratio() {
-        // 816 points less the 16-point gap leave 800 to share.
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
-        for (ratio, editor_width) in [(0.2, 160.0), (0.5, 400.0), (0.8, 640.0)] {
-            let (editor, preview) = split_pane_rects(area, ratio);
-            assert_eq!(editor.width(), editor_width, "editor at {ratio}");
-            assert_eq!(preview.width(), 800.0 - editor_width, "preview at {ratio}");
-            assert_eq!(editor.left(), area.left());
-            assert_eq!(preview.right(), area.right());
-            assert_eq!(preview.left() - editor.right(), SPLIT_PANE_GAP);
-        }
-        // Past the stops, and no number at all, draw what the stops allow.
-        let editor_width = |ratio| split_pane_rects(area, ratio).0.width();
-        assert_eq!(editor_width(0.05), 160.0);
-        assert_eq!(editor_width(-3.0), 160.0);
-        assert_eq!(editor_width(0.95), 640.0);
-        assert_eq!(editor_width(7.0), 640.0);
-        assert_eq!(editor_width(f32::NAN), 400.0);
-        assert_eq!(editor_width(f32::INFINITY), 400.0);
-    }
-
-    #[test]
-    fn the_divider_follows_the_pointer_between_its_stops() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(816.0, 500.0));
-        // The divider's middle under the pointer: the panes either side of it.
-        for ratio in [0.2, 0.35, 0.5, 0.8] {
-            let (editor, preview) = split_pane_rects(area, ratio);
-            let middle = split_divider_rect(editor, preview).center().x;
-            assert!(
-                (split_ratio_at(area, middle) - ratio).abs() < 1e-6,
-                "{ratio}"
-            );
-        }
-        assert_eq!(split_ratio_at(area, 10.0 + 8.0 + 400.0), 0.5);
-        // Past the stops, and off the area, the divider stays at a stop.
-        assert_eq!(split_ratio_at(area, 30.0), SPLIT_RATIO_MIN);
-        assert_eq!(split_ratio_at(area, -500.0), SPLIT_RATIO_MIN);
-        assert_eq!(split_ratio_at(area, 820.0), SPLIT_RATIO_MAX);
-        assert_eq!(split_ratio_at(area, 5000.0), SPLIT_RATIO_MAX);
-        assert_eq!(split_ratio_at(area, f32::NAN), SPLIT_RATIO_DEFAULT);
-        // An area too narrow to share keeps the middle.
-        let sliver = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(12.0, 10.0));
-        assert_eq!(split_ratio_at(sliver, 3.0), SPLIT_RATIO_DEFAULT);
-    }
-
-    #[test]
-    fn split_ratio_survives_a_persistence_roundtrip() {
-        let mut storage = MemoryStorage(HashMap::new());
-        let app_state = PersistedState {
-            split_ratio: Some(0.3),
-            ..PersistedState::default()
-        };
-        eframe::set_value(&mut storage, APP_KEY, &app_state);
-        let restored: PersistedState = eframe::get_value(&storage, APP_KEY).expect("state decodes");
-        assert_eq!(restored.split_ratio, Some(0.3));
-        assert_eq!(restored_split_ratio(restored.split_ratio), 0.3);
-
-        // A state file from before devlog 216 has no field: the middle.
-        let mut old_storage = MemoryStorage(HashMap::new());
-        eframe::Storage::set_string(&mut old_storage, APP_KEY, "()".to_owned());
-        let old: PersistedState =
-            eframe::get_value(&old_storage, APP_KEY).expect("old state decodes");
-        assert_eq!(old.split_ratio, None);
-        assert_eq!(restored_split_ratio(old.split_ratio), SPLIT_RATIO_DEFAULT);
-
-        // A value no build writes is sanitized like the sidebar widths.
-        assert_eq!(restored_split_ratio(Some(f32::NAN)), SPLIT_RATIO_DEFAULT);
-        assert_eq!(
-            restored_split_ratio(Some(f32::INFINITY)),
-            SPLIT_RATIO_DEFAULT
-        );
-        assert_eq!(restored_split_ratio(Some(0.01)), SPLIT_RATIO_MIN);
-        assert_eq!(restored_split_ratio(Some(1.5)), SPLIT_RATIO_MAX);
-    }
-
-    #[test]
-    fn split_preview_keeps_its_text_while_the_divider_moves() {
-        let document = reload_test_folder("split-divider-preview");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 60));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 30 has").unwrap();
-        // A tab in a window 640 wide, a few points into Paragraph 30. An
-        // offset past the end measures the whole document at once; the time
-        // budget of a few passes reaches Paragraph 30 only on a fast machine.
-        let tab_reading = |ctx: &egui::Context| {
-            let mut tab = tab_at(ctx, &document, 1.0e6);
-            let unit = tab
-                .cache
-                .measured_units(tab.id, 0.0..f32::INFINITY)
-                .into_iter()
-                .find(|unit| unit.source.contains(&reading))
-                .expect("Paragraph 30 is measured");
-            tab.pending_scroll_offset = Some(unit.top + 3.0);
-            for _ in 0..3 {
-                preview_pass(ctx, &mut tab, 400.0);
-            }
-            tab
-        };
-        let top_text = |tab: &Tab| {
-            let (source, _) = tab.preview_top().expect("a unit at the top");
-            tab.content[source..].chars().take(16).collect::<String>()
-        };
-        let narrow = |width| egui::vec2(width, 400.0);
-
-        // Nothing kept, a narrower pane shows other text at the same offset:
-        // the paragraphs above wrap into more rows.
-        let ctx = egui::Context::default();
-        let mut drifted = tab_reading(&ctx);
-        assert_eq!(top_text(&drifted), "Paragraph 30 has");
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut drifted, narrow(300.0));
-        }
-        assert_ne!(top_text(&drifted), "Paragraph 30 has");
-
-        let ctx = egui::Context::default();
-        let mut tab = tab_reading(&ctx);
-        assert!(!tab.keep_split_places(300.0, 640.0), "the first widths");
-        assert_eq!(tab.reload_anchor, None);
-        // The divider moves: the preview anchors the unit at its top.
-        assert!(tab.keep_split_places(300.0, 300.0));
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == reading
-        ));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(300.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // It moves on while the anchor holds: the same text at that width.
-        assert!(tab.reload_anchor.is_some(), "placed, not released");
-        assert!(tab.keep_split_places(300.0, 260.0));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(260.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // Wider again, where the paragraphs above wrap into fewer rows (the
-        // drift above): the anchor held at the narrow width moves this one
-        // too (devlog 230).
-        assert!(tab.reload_anchor.is_some(), "placed, not released");
-        assert!(tab.keep_split_places(300.0, 640.0));
-        for _ in 0..4 {
-            preview_pass_sized(&ctx, &mut tab, narrow(640.0));
-        }
-        assert_eq!(top_text(&tab), "Paragraph 30 has");
-        // A frame with the same widths leaves the preview alone.
-        let held = tab.reload_anchor.clone();
-        assert!(!tab.keep_split_places(300.0, 640.0));
-        assert_eq!(tab.reload_anchor, held);
-
-        // At the very top the top stays without an anchor.
-        let ctx = egui::Context::default();
-        let mut at_top = tab_at(&ctx, &document, 0.0);
-        at_top.keep_split_places(300.0, 640.0);
-        assert!(at_top.keep_split_places(300.0, 300.0));
-        assert_eq!(at_top.reload_anchor, None);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_editor_keeps_its_text_while_the_divider_moves() {
-        let document = reload_test_folder("split-divider-editor");
-        let text = numbered_paragraphs("Paragraph", 30);
-        fs::write(&document, &text).unwrap();
-        let ctx = egui::Context::default();
-        // The fonts exist from the first pass on.
-        ctx.run_pass(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        // The editor shows Paragraph 12 at its top.
-        let reading = text.find("Paragraph 12 has").unwrap();
-        let row_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                reading,
-            )))
-            .top();
-        assert!(!tab.editor_frame(&galley, 2.0, 2.0 + row_top));
-        let top = tab.edit_top.expect("the editor's top");
-        assert_eq!(top.0, reading);
-
-        assert!(!tab.keep_split_places(300.0, 300.0), "the first widths");
-        assert_eq!(tab.pending_edit_target, None);
-        // Only the preview's width changed: the editor stays as it is.
-        assert!(tab.keep_split_places(300.0, 280.0));
-        assert_eq!(tab.pending_edit_target, None);
-        // The divider moves: the editor is placed at its text again.
-        assert!(tab.keep_split_places(320.0, 260.0));
-        assert_eq!(tab.pending_edit_target, Some(top));
-        // The placement runs, and the divider moves on before a frame shows
-        // it: the top read meanwhile is not the editor's text, the one
-        // being placed is.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        assert_ne!(tab.edit_top, Some(top));
-        assert!(tab.keep_split_places(340.0, 240.0));
-        assert_eq!(tab.pending_edit_target, Some(top));
-        // Placed and shown: its top is the editor's text again.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0));
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        assert_eq!(tab.edit_placing, None);
-        assert_eq!(tab.edit_top.map(|(source, _)| source), Some(reading));
-        assert!(!tab.keep_split_places(340.0, 240.0));
-        assert_eq!(tab.pending_edit_target, None);
-        // An offset still waiting with no target (a ratio, a drag past the
-        // edge): the top read before it is not the reader's.
-        tab.pending_edit_offset = Some(50.0);
-        assert!(tab.keep_split_places(360.0, 240.0));
-        assert_eq!(tab.pending_edit_target, None);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    /// A tab on a document of `paragraphs` numbered paragraphs, its preview
-    /// measured whole in a window `size` wide and a few points into the
-    /// paragraph holding `reading` (devlog 230).
-    fn measured_tab_reading(
-        ctx: &egui::Context,
-        document: &Path,
-        reading: usize,
-        size: egui::Vec2,
-    ) -> Tab {
-        let mut tab = Tab::new(document.to_path_buf()).unwrap();
-        // An offset past the end measures the whole document at once.
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(ctx, &mut tab, size);
-        }
-        scroll_preview_to(ctx, &mut tab, reading, size);
-        tab
-    }
-
-    /// Scroll the preview a few points into the unit holding `reading`.
-    fn scroll_preview_to(ctx: &egui::Context, tab: &mut Tab, reading: usize, size: egui::Vec2) {
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("the reading place is measured");
-        tab.reload_anchor = None;
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass_sized(ctx, tab, size);
-        }
-    }
-
-    /// Whether the preview's layout is measured to the end.
-    fn preview_measured_whole(tab: &Tab) -> bool {
-        tab.cache.measured_source_end(tab.id).is_none()
-            && !tab
-                .cache
-                .measured_units(tab.id, 0.0..f32::INFINITY)
-                .is_empty()
-    }
-
-    /// The editor's galley for the tab's text.
-    fn editor_galley(ctx: &egui::Context, tab: &Tab) -> std::sync::Arc<egui::Galley> {
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        ctx.fonts_mut(|fonts| fonts.layout_job(job))
-    }
-
-    /// The editor's first frames after a switch to Edit or Split: placed at
-    /// its target, its top recorded. Returns the byte at its top.
-    fn place_editor(ctx: &egui::Context, tab: &mut Tab) -> usize {
-        let galley = editor_galley(ctx, tab);
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        tab.edit_top.expect("the editor's top").0
-    }
-
-    #[test]
-    fn leaving_edit_mode_keeps_the_measured_preview() {
-        // Devlog 230: the column has the same width before and after Edit
-        // mode, so the preview shows the place at once, measuring nothing.
-        let document = reload_test_folder("keep-layout-edit");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-        let top_before = tab.preview_top().expect("a unit at the top");
-
-        tab.set_view_mode(ViewMode::Edit);
-        let top = place_editor(&ctx, &mut tab);
-        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(
-            preview_measured_whole(&tab),
-            "the layout outlived Edit mode"
-        );
-        for pass in 0..2 {
-            preview_pass_sized(&ctx, &mut tab, wide);
-            assert!(preview_measured_whole(&tab), "pass {pass} measured anew");
-        }
-        let (source, delta) = tab.preview_top().expect("a unit at the top");
-        assert_eq!(source, top_before.0, "back at Paragraph 400");
-        assert!(
-            (delta - top_before.1).abs() <= 1.0,
-            "{delta:.1} into the row, was {:.1}",
-            top_before.1
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn each_preview_width_keeps_its_layout_across_split_mode() {
-        // Devlog 230: Split's preview pane is narrower than the Preview
-        // column. Its first entry measures the narrow layout; from then on
-        // each switch takes back the layout of its width.
-        let document = reload_test_folder("keep-layout-split");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        // Narrow enough that a paragraph wraps onto more rows than in the
-        // wide column, so each place is at another height in each layout.
-        let narrow = egui::vec2(300.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-        let wide_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
-
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        assert!(tab.sync_split_panes(true), "the preview follows");
-        preview_pass_sized(&ctx, &mut tab, narrow);
-        assert!(
-            !preview_measured_whole(&tab),
-            "the first entry measures the narrow pane"
-        );
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-        }
-        scroll_preview_to(&ctx, &mut tab, reading, narrow);
-        let narrow_units = tab.cache.measured_units(tab.id, 0.0..f32::INFINITY);
-        assert_ne!(narrow_units, wide_units, "the narrow pane wraps anew");
-
-        for (to, size, want) in [
-            (ViewMode::Preview, wide, &wide_units),
-            (ViewMode::Split, narrow, &narrow_units),
-            (ViewMode::Preview, wide, &wide_units),
-        ] {
-            tab.set_view_mode(to);
-            if to == ViewMode::Split {
-                // The editor opens at the preview's top and leads.
-                place_editor(&ctx, &mut tab);
-                assert!(tab.sync_split_panes(true), "the preview follows");
-            }
-            preview_pass_sized(&ctx, &mut tab, size);
-            assert!(preview_measured_whole(&tab), "{to:?}: measured anew");
-            assert_eq!(
-                &tab.cache.measured_units(tab.id, 0.0..f32::INFINITY),
-                want,
-                "{to:?}: the layout of its width"
-            );
-            for _ in 0..2 {
-                preview_pass_sized(&ctx, &mut tab, size);
-            }
-            let (source, _) = tab.preview_top().expect("a unit at the top");
-            assert!(
-                tab.content[source..].starts_with("Paragraph 400 has"),
-                "{to:?}: the preview shows Paragraph 400"
-            );
-        }
-
-        // The reader scrolls the editor in Split; the preview follows. Back
-        // in Preview the anchor is the one the sync gave Split's preview,
-        // yet it moves the Preview column there: it starts afresh.
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        assert!(tab.sync_split_panes(true));
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-        }
-        let galley = editor_galley(&ctx, &tab);
-        let earlier = text.find("Paragraph 100 has").unwrap();
-        let [narrow_top, wide_top] = [&narrow_units, &wide_units].map(|units| {
-            units
-                .iter()
-                .find(|unit| unit.source.contains(&earlier))
-                .expect("Paragraph 100 is measured")
-                .top
-        });
-        assert!(
-            narrow_top - wide_top > 400.0,
-            "Paragraph 100 is more than a screen lower in the narrow layout, \
-             so the Preview column shows it only if it moves there"
-        );
-        let earlier_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                earlier,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + earlier_top);
-        assert!(tab.sync_split_panes(true), "the preview follows the editor");
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow);
-            tab.sync_split_panes(true);
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(tab.content[source..].starts_with("Paragraph 100 has"));
-        tab.set_view_mode(ViewMode::Preview);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, wide);
-        }
-        assert!(preview_measured_whole(&tab));
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            tab.content[source..].starts_with("Paragraph 100 has"),
-            "Preview shows Paragraph 100: {:?}",
-            &tab.content[source..source + 16]
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
     /// A document of `sections` sections under a title, each a heading and
     /// four numbered paragraphs.
     fn sectioned_document(sections: usize) -> String {
@@ -23658,61 +23329,6 @@ mod tests {
     fn active_title(tab: &Tab) -> Option<&str> {
         tab.active_header
             .map(|index| tab.outline_headers[index].title.as_str())
-    }
-
-    #[test]
-    fn entering_split_shows_the_place_at_once() {
-        // Devlog 231: the first entry into Split lays the narrow pane out
-        // anew. The preview shows the editor's text within two passes, laid
-        // out ahead of the measurement from the top, which goes on behind
-        // it and takes over with the text where it was.
-        let document = reload_test_folder("place-split-entry");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let after = text.find("Paragraph 401 has").unwrap();
-        let ctx = egui::Context::default();
-        let (wide, narrow) = (egui::vec2(640.0, 400.0), egui::vec2(300.0, 400.0));
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-
-        tab.set_view_mode(ViewMode::Split);
-        let top = place_editor(&ctx, &mut tab);
-        assert!(tab.content[top..].starts_with("Paragraph 400 has"));
-        assert!(tab.sync_split_panes(true), "the preview follows");
-        for _ in 0..2 {
-            preview_pass_measuring(&ctx, &mut tab, narrow, Some(1));
-        }
-        assert!(tab.cache.shows_place_ahead(tab.id), "the place shows");
-        let measured = tab.cache.measured_source_end(tab.id).expect("measuring");
-        // The bootstrap pass measures 8 ms at least, two screens or more.
-        assert!(measured < reading / 4, "measured to {measured} only");
-        let (source, delta) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            (reading..after).contains(&source),
-            "the preview shows Paragraph 400: {:?}",
-            &tab.content[source..source + 16]
-        );
-
-        // The measurement catches up; the text stays at the top.
-        let mut passes = 0;
-        while tab.cache.shows_place_ahead(tab.id) {
-            passes += 1;
-            assert!(passes < 200, "the measurement never took over");
-            preview_pass_measuring(&ctx, &mut tab, narrow, Some(32));
-            let (now, now_delta) = tab.preview_top().expect("a unit at the top");
-            assert_eq!(now, source, "pass {passes}: the top unit stays");
-            assert!(
-                (now_delta - delta).abs() <= 1.0,
-                "pass {passes}: {now_delta:.1} into it, was {delta:.1}"
-            );
-        }
-        assert!(
-            tab.cache
-                .measured_source_end(tab.id)
-                .is_none_or(|end| end > after),
-            "measured past the place"
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]
@@ -23893,388 +23509,14 @@ mod tests {
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
+    /// An edited text is parsed on a thread (devlog 227). What it gives
+    /// belongs to the text it copied.
     #[test]
-    fn a_divider_drag_keeps_the_preview_layout_kept_for_preview() {
-        // Devlog 230: dragging the divider gives Split's preview another
-        // width, which measures anew; the Preview column's layout, kept
-        // aside at the switch, stays kept. A width that rounds to the same
-        // pixel keeps the Split layout too.
-        let document = reload_test_folder("keep-layout-divider");
-        let text = format!("# Report\n\n{}", numbered_paragraphs("Paragraph", 600));
-        fs::write(&document, &text).unwrap();
-        let reading = text.find("Paragraph 400 has").unwrap();
-        let ctx = egui::Context::default();
-        let wide = egui::vec2(640.0, 400.0);
-        let mut tab = measured_tab_reading(&ctx, &document, reading, wide);
-
-        tab.set_view_mode(ViewMode::Split);
-        place_editor(&ctx, &mut tab);
-        let narrow = |width: f32| egui::vec2(width, 400.0);
-        assert!(!tab.keep_split_places(300.0, 360.0), "the first widths");
-        tab.pending_scroll_offset = Some(1.0e7);
-        for _ in 0..3 {
-            preview_pass_sized(&ctx, &mut tab, narrow(360.0));
-        }
-        scroll_preview_to(&ctx, &mut tab, reading, narrow(360.0));
-        assert!(preview_measured_whole(&tab));
-
-        // Less than a pixel: the same layout, at the same text.
-        assert!(tab.keep_split_places(300.0, 360.2));
-        preview_pass_sized(&ctx, &mut tab, narrow(360.2));
-        assert!(
-            preview_measured_whole(&tab),
-            "a sub-pixel width kept the layout"
-        );
-
-        // The divider dragged: the pane measures its new width.
-        assert!(tab.keep_split_places(260.0, 400.0));
-        preview_pass_sized(&ctx, &mut tab, narrow(400.0));
-        assert!(!preview_measured_whole(&tab), "a new width measures anew");
-
-        place_editor(&ctx, &mut tab);
-        tab.set_view_mode(ViewMode::Preview);
-        preview_pass_sized(&ctx, &mut tab, wide);
-        assert!(
-            preview_measured_whole(&tab),
-            "the Preview column's layout outlived the drag"
-        );
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_mode_keeps_the_sidebars_from_squeezing_both_panes() {
-        let window = 2400.0;
-        assert_eq!(sidebar_cap_for(window, 2, false), sidebar_cap(window, 2));
-        let split = sidebar_cap_for(window, 2, true);
-        assert_eq!(
-            window - 2.0 * split,
-            2.0 * CONTENT_OPTIMAL_WIDTH + SPLIT_PANE_GAP,
-            "two reading columns and the gap"
-        );
-        // A smaller window still keeps 60 % for the document.
-        assert_eq!(sidebar_cap_for(1280.0, 1, true), 1280.0 - 0.6 * 1280.0);
-        assert!(sidebar_cap_for(f32::NAN, 1, true).is_infinite());
-    }
-
-    #[test]
-    fn split_mode_opens_at_the_text_being_read_and_the_preview_follows_the_editor() {
-        let document = reload_test_folder("split-position");
-        let old = format!(
-            "# Report\n\n{}## Later\n\n{}",
-            numbered_paragraphs("Paragraph", 20),
-            numbered_paragraphs("Later", 40)
-        );
-        fs::write(&document, &old).unwrap();
-        let ctx = egui::Context::default();
-        let mut tab = tab_at(&ctx, &document, 0.0);
-        let reading = old.find("Paragraph 11 has").unwrap();
-        let unit = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&reading))
-            .expect("Paragraph 11 is measured");
-        tab.pending_scroll_offset = Some(unit.top + 3.0);
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        let into = tab.scroll_offset - unit.top;
-
-        // Preview -> Split: the editor opens at the unit the pane showed,
-        // as Preview -> Edit does, and the preview stays shown.
-        let version = tab.content_version;
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.view_mode, ViewMode::Split);
-        assert!(tab.is_editing() && tab.shows_preview());
-        assert_eq!(tab.pending_edit_target, Some((unit.source.start, into)));
-        assert_eq!(tab.pending_edit_scroll, None, "no ratio");
-        assert_eq!(tab.split_sync, SplitSync::default(), "the editor leads");
-        assert_ne!(tab.content_version, version, "the preview lays out anew");
-
-        let job = egui::text::LayoutJob::simple(
-            tab.content.clone(),
-            egui::FontId::monospace(13.0),
-            egui::Color32::WHITE,
-            300.0,
-        );
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-        // The editor's first frame places it; nothing syncs meanwhile.
-        assert!(tab.editor_frame(&galley, 2.0, 0.0), "a placement waits");
-        assert!(!tab.sync_split_panes(false));
-        assert_eq!(tab.reload_anchor, None);
-        let offset = tab.pending_edit_offset.take().expect("an offset");
-        assert!(!tab.editor_frame(&galley, 2.0, offset));
-        let (top, _) = tab.edit_top.expect("the editor's top");
-        assert!(tab.content[top..].starts_with("Paragraph 11 has"));
-
-        // Placed: the preview is anchored at the editor's top, once.
-        assert!(tab.sync_split_panes(true));
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == top
-        ));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-            assert!(!tab.sync_split_panes(true), "no feedback from the preview");
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(
-            tab.content[source..].starts_with("Paragraph 11 has"),
-            "the preview shows Paragraph 11"
-        );
-
-        // The reader scrolls the editor down: the preview follows.
-        let later = old.find("Paragraph 15 has").unwrap();
-        let later_top = galley
-            .pos_from_cursor(egui::text::CCursor::new(byte_to_char_index(
-                &tab.content,
-                later,
-            )))
-            .top();
-        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
-        assert!(tab.sync_split_panes(true));
-        for _ in 0..4 {
-            preview_pass(&ctx, &mut tab, 400.0);
-            tab.sync_split_panes(true);
-        }
-        let (source, _) = tab.preview_top().expect("a unit at the top");
-        assert!(tab.content[source..].starts_with("Paragraph 15 has"));
-
-        // The reader scrolls the preview: the editor follows.
-        tab.split_sync.leader = SplitPane::Preview;
-        assert!(!tab.sync_split_panes(true), "the lead alone moves nothing");
-        let target = tab
-            .cache
-            .measured_units(tab.id, 0.0..f32::INFINITY)
-            .into_iter()
-            .find(|unit| unit.source.contains(&old.find("Paragraph 18 has").unwrap()))
-            .expect("Paragraph 18 is measured");
-        tab.pending_scroll_offset = Some(target.top);
-        tab.reload_anchor = None;
-        for _ in 0..3 {
-            preview_pass(&ctx, &mut tab, 400.0);
-        }
-        assert!(tab.sync_split_panes(true));
-        assert_eq!(
-            tab.pending_edit_target.map(|(s, _)| s),
-            Some(target.source.start)
-        );
-
-        // Split -> Edit: the editor keeps its text; Edit -> Split too.
-        tab.editor_frame(&galley, 2.0, 2.0 + later_top);
-        tab.set_view_mode(ViewMode::Edit);
-        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
-        assert!(tab.is_editing() && !tab.shows_preview());
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.pending_edit_target.map(|(s, _)| s), Some(later));
-
-        // Split -> Preview: anchored at the editor's top, as leaving Edit.
-        tab.pending_edit_target = None;
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(matches!(
-            tab.reload_anchor.as_ref().map(|held| held.anchor),
-            Some(ScrollAnchor::Source { source, .. }) if source == later
-        ));
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn split_mode_parses_edits_for_the_outline_and_the_preview() {
-        let document = reload_test_folder("split-edits");
+    fn an_edit_parse_applies_to_the_text_it_read() {
+        let document = reload_test_folder("edit-parse");
         fs::write(&document, "# One\n\nText.\n").unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
         let ctx = egui::Context::default();
-        // Outside Split mode nothing is parsed again.
-        tab.outline_stale = true;
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert!(tab.pending_split_parse.is_none());
-        tab.outline_stale = false;
-
-        tab.set_view_mode(ViewMode::Split);
-        let version = tab.content_version;
-        tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
-        tab.outline_stale = true;
-        tab.words_dirty = true;
-        tab.split_edited(10.0);
-        assert_ne!(tab.content_version, version, "the preview parses the edit");
-        assert!(tab.search_matches.is_empty());
-        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
-
-        // The parse runs on the `split-parse` thread (devlog 227).
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert_eq!(tab.outline_headers.len(), 1, "not landed yet");
-        assert!(tab.wait_split_parse());
-        let titles: Vec<&str> = tab
-            .outline_headers
-            .iter()
-            .map(|h| h.title.as_str())
-            .collect();
-        assert_eq!(titles, ["One", "Two"]);
-        assert!(!tab.outline_stale && !tab.words_dirty);
-        assert!(tab.local_links.contains(&"guide.md".to_owned()));
-        assert_eq!(tab.cache.get_link_hook("guide.md"), Some(false), "hooked");
-
-        // Another edit waits out the interval.
-        tab.content.push_str("\n## Three\n");
-        tab.outline_stale = true;
-        let wait = tab.refresh_split_parse(&ctx, 10.1).unwrap_err();
-        assert!((wait - (WORD_RECOUNT_INTERVAL - 0.1)).abs() < 1e-9);
-        assert_eq!(
-            tab.refresh_split_parse(&ctx, 10.0 + WORD_RECOUNT_INTERVAL),
-            Ok(false)
-        );
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 3);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn a_slow_split_preview_keeps_its_text_until_typing_pauses() {
-        // Devlog 215: a preview whose pass on a new text is slower than
-        // SPLIT_LIVE_BUDGET keeps its text while the reader types.
-        assert_eq!(split_pause(0.01), 0.15);
-        assert!((split_pause(0.2) - 0.4).abs() < 1e-9);
-        assert_eq!(split_pause(3.0), 1.0);
-
-        let document = reload_test_folder("split-pause");
-        let shown = "# One\n\nText.\n";
-        fs::write(&document, shown).unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        // The load's first pass took 0.2 s; later passes are not timed.
-        tab.preview_pass_timed(0.2);
-        tab.preview_pass_timed(0.001);
-        assert!(tab.split_preview_slow());
-        assert!(
-            tab.split_preview.is_none(),
-            "Preview mode shows the content"
-        );
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.split_preview.as_deref(), Some(shown));
-        // A mode switch lays the same text out again without parsing it.
-        tab.preview_pass_timed(0.001);
-        assert!(tab.split_preview.is_some());
-
-        let version = tab.content_version;
-        for (typed, now) in [("x", 10.0), ("x", 10.1), ("\n## Two\n", 10.2)] {
-            tab.content.push_str(typed);
-            tab.outline_stale = true;
-            tab.words_dirty = true;
-            tab.split_edited(now);
-            assert_eq!(tab.content_version, version, "no parse while typing");
-            assert_eq!(tab.preview_text(), shown);
-        }
-        assert_eq!(tab.split_sync.leader, SplitPane::Editor);
-        assert!(!tab.sync_split_panes(true), "the panes' bytes differ");
-        // The find bar's matches are the preview's text's.
-        tab.rebuild_search("Two", SearchOptions::default());
-        assert!(tab.search_matches.is_empty());
-        // The outline and the word count wait for the pause as well.
-        assert_eq!(tab.refresh_word_count(10.3), None);
-        assert!(tab.words_dirty);
-        let ctx = egui::Context::default();
-        let wait = tab.refresh_split_parse(&ctx, 10.3).unwrap_err();
-        assert!((wait - 0.3).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.outline_headers.len(), 1);
-        assert!(tab.pending_split_parse.is_none());
-
-        // Typing paused: the preview takes the text, and so does the
-        // outline, once the `split-parse` thread lands (devlog 227).
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
-        assert_ne!(tab.content_version, version);
-        assert_eq!(tab.preview_text(), tab.content);
-        assert!(tab.split_edited_at.is_none() && tab.time_next_pass);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 2);
-        assert!(!tab.words_dirty);
-        tab.rebuild_search("Two", SearchOptions::default());
-        assert_eq!(tab.search_matches.len(), 1);
-
-        // That pass was fast: the preview follows each keystroke again.
-        tab.preview_pass_timed(0.01);
-        assert!(tab.split_preview.is_none());
-        let version = tab.content_version;
-        tab.content.push('y');
-        tab.split_edited(11.0);
-        assert_ne!(
-            tab.content_version, version,
-            "a live preview parses the edit"
-        );
-        // A slow pass on it: the preview keeps the text it just showed.
-        tab.preview_pass_timed(0.1);
-        assert_eq!(tab.split_preview.as_deref(), Some(tab.content.as_str()));
-
-        // An edit, then Preview mode: the preview shows the content again.
-        tab.content.push('z');
-        tab.split_edited(12.0);
-        tab.set_view_mode(ViewMode::Preview);
-        assert!(tab.split_preview.is_none() && tab.split_edited_at.is_none());
-        assert_eq!(tab.preview_text(), tab.content);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    /// Devlog 227: Split's parse of the edited text runs on a `split-parse`
-    /// thread. What it gives belongs to the text it copied.
-    #[test]
-    fn a_split_parse_applies_to_the_text_it_read() {
-        let document = reload_test_folder("split-thread");
-        fs::write(&document, "# One\n\nText.\n").unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
-        let edit = |tab: &mut Tab, typed: &str, now: f64| {
-            tab.content.push_str(typed);
-            tab.outline_stale = true;
-            tab.words_edited(now);
-            tab.split_edited(now);
-        };
-        edit(&mut tab, "\n## Two\n", 10.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        assert!(tab.pending_split_parse.is_some());
-        // Typed into while it runs.
-        edit(&mut tab, "\n## Three\n", 10.1);
-        // The interval passed, but a live preview's next parse waits for
-        // the running one (not polled here, so it is still pending).
-        assert_eq!(tab.start_split_parse_when_due(&ctx, 10.5), Ok(false));
-        assert_eq!(tab.split_parsed_at, 10.0, "no second parse");
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 2, "the text it read");
-        assert!(tab.outline_stale && tab.words_dirty, "an older text's");
-        // The next refresh parses the current text.
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.6), Ok(false));
-        assert_eq!(tab.split_parsed_at, 10.6);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 3);
-        assert!(!tab.outline_stale && !tab.words_dirty);
-
-        // A slow preview: the pause gives the preview a new text, and its
-        // parse replaces one still running on an older text.
-        tab.preview_pass_timed(0.2);
-        assert!(tab.split_preview_slow());
-        edit(&mut tab, "\n## Four\n", 20.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 21.0), Ok(false));
-        assert_eq!(tab.split_parsed_at, 21.0);
-        edit(&mut tab, "\n## Five\n", 21.1);
-        assert_eq!(tab.start_split_parse_when_due(&ctx, 22.0), Ok(false));
-        assert_eq!(tab.split_parsed_at, 22.0, "the pause parses at once");
-        assert_eq!(tab.preview_text(), tab.content);
-        assert!(tab.wait_split_parse());
-        assert_eq!(tab.outline_headers.len(), 5, "the preview's text");
-        assert!(!tab.outline_stale);
-        tab.rebuild_search("Five", SearchOptions::default());
-        assert_eq!(tab.search_matches.len(), 1);
-        fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn a_split_parse_lands_after_split_mode_and_asks_for_a_frame() {
-        let document = reload_test_folder("split-thread-mode");
-        fs::write(&document, "# One\n\nText.\n").unwrap();
-        let mut tab = Tab::new(document.clone()).unwrap();
-        let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
-        tab.content.push_str("\n## Two\n");
-        tab.outline_stale = true;
-        tab.split_edited(10.0);
         // A new context asks for its first frames; run them.
         for _ in 0..5 {
             if !ctx.has_requested_repaint() {
@@ -24285,40 +23527,45 @@ mod tests {
                 .clear();
         }
         assert!(!ctx.has_requested_repaint());
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
-        // Back to Preview before it lands: it still applies, being the
-        // outline of the text the preview now shows.
-        tab.set_view_mode(ViewMode::Preview);
+        tab.content.push_str("\n## Two\n\nSee [guide](guide.md).\n");
+        tab.outline_stale = true;
+        tab.start_edit_parse(&ctx);
+        // Changed again while it runs.
+        tab.content.push_str("\n## Three\n");
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while tab.refresh_split_parse(&ctx, 10.1) != Ok(true) {
+        while !tab.poll_edit_parse() {
             assert!(Instant::now() < deadline, "the parse never landed");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(tab.outline_headers.len(), 2);
-        assert!(!tab.outline_stale);
+        assert_eq!(tab.outline_headers.len(), 2, "the text it read");
+        assert!(tab.outline_stale, "an older text's");
+        assert!(tab.local_links.contains(&"guide.md".to_owned()));
+        assert_eq!(tab.cache.get_link_hook("guide.md"), Some(false), "hooked");
         // The thread asked for the frame that applies it, after sending.
         while !ctx.has_requested_repaint() {
             assert!(Instant::now() < deadline, "no repaint was asked for");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        tab.start_edit_parse(&ctx);
+        assert!(tab.wait_edit_parse());
+        assert_eq!(tab.outline_headers.len(), 3);
+        assert!(!tab.outline_stale);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
     #[test]
-    fn a_load_drops_a_split_parse_of_the_text_it_replaced() {
+    fn a_load_drops_an_edit_parse_of_the_text_it_replaced() {
         let document = reload_test_folder("split-thread-load");
         let other = document.with_file_name("other.md");
         fs::write(&document, "# One\n\nText.\n").unwrap();
         fs::write(&other, "# Other\n").unwrap();
         let mut tab = Tab::new(document.clone()).unwrap();
         let ctx = egui::Context::default();
-        tab.set_view_mode(ViewMode::Split);
         tab.content.push_str("\n## Two\n\n## Three\n");
         tab.outline_stale = true;
-        tab.split_edited(10.0);
-        assert_eq!(tab.refresh_split_parse(&ctx, 10.0), Ok(false));
+        tab.start_edit_parse(&ctx);
         tab.load_file(&other).unwrap();
-        assert!(!tab.wait_split_parse(), "nothing left to land");
+        assert!(!tab.wait_edit_parse(), "nothing left to land");
         let titles: Vec<&str> = tab
             .outline_headers
             .iter()
@@ -24326,17 +23573,6 @@ mod tests {
             .collect();
         assert_eq!(titles, ["Other"]);
         fs::remove_dir_all(document.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn standard_input_has_no_split_mode() {
-        let root = std::env::temp_dir().join(format!("mdv-split-stdin-{}", std::process::id()));
-        let mut tab = Tab::from_stdin("# Piped\n", &root);
-        tab.set_view_mode(ViewMode::Split);
-        assert_eq!(tab.view_mode, ViewMode::Preview);
-        assert!(!tab.is_editing());
-        tab.set_view_mode(ViewMode::Edit);
-        assert_eq!(tab.view_mode, ViewMode::Preview);
     }
 
     #[test]
@@ -24414,46 +23650,6 @@ mod tests {
         );
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1_000_000), "1,000,000");
-    }
-
-    #[test]
-    fn edit_mode_counts_the_words_once_typing_pauses() {
-        // Devlog 221: a count of a long document stalls a frame, so Edit
-        // mode waits for a pause in the typing, longer the more it costs.
-        assert_eq!(word_count_pause(0.0), 0.15);
-        assert!((word_count_pause(0.048) - 0.48).abs() < 1e-9);
-        assert_eq!(word_count_pause(0.5), 1.0);
-
-        let mut tab = Tab::with_content(PathBuf::from("/tmp/doc.md"), "one two".to_owned());
-        assert_eq!(tab.word_count, 2);
-        assert_eq!(tab.refresh_word_count(10.0), None);
-        // Words typed 0.1 s apart: nothing is counted while they come.
-        for (i, word) in [" three", " four", " five"].into_iter().enumerate() {
-            let now = 10.0 + 0.1 * i as f64;
-            tab.content.push_str(word);
-            tab.words_edited(now);
-            let wait = tab.refresh_word_count(now).expect("typing");
-            assert!((wait - 0.15).abs() < 1e-9, "{wait}");
-            assert_eq!(tab.word_count, 2);
-        }
-        let wait = tab
-            .refresh_word_count(10.3)
-            .expect("not paused long enough");
-        assert!((wait - 0.05).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.refresh_word_count(10.36), None);
-        assert_eq!(tab.word_count, 5);
-        assert!(!tab.words_dirty);
-
-        // A count that took 48 ms waits for a pause of 0.48 s.
-        tab.word_count_cost = 0.048;
-        tab.content.push_str(" six");
-        tab.words_edited(20.0);
-        let wait = tab.refresh_word_count(20.3).expect("a short pause");
-        assert!((wait - 0.18).abs() < 1e-9, "{wait}");
-        assert_eq!(tab.word_count, 5);
-        assert_eq!(tab.refresh_word_count(20.5), None);
-        assert_eq!(tab.word_count, 6);
-        assert!(tab.word_count_cost < 0.048, "the count's own time is kept");
     }
 
     #[test]
@@ -24547,7 +23743,7 @@ mod tests {
     }
 
     /// One frame of the whole app in a 1200 × 800 window, as eframe runs it.
-    fn app_frame(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
+    pub(crate) fn app_frame(ctx: &egui::Context, app: &mut MarkdownApp, events: Vec<egui::Event>) {
         let mut input = egui::RawInput {
             // The window's size in points at the zoom of the moment, as
             // egui-winit gives it.
@@ -24583,205 +23779,6 @@ mod tests {
                 ]
             })
             .collect()
-    }
-
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture editor_typing_cost"]
-    fn editor_typing_cost_on_a_large_document() {
-        // Devlog 221: what a frame costs while typing in a 3 MB document,
-        // with the cursor at the top and at the end, one key or five per
-        // frame (a busy window takes the keys that queued up together).
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        let document = reload_test_folder("editor-typing-cost");
-        let text = large_document(3_000_000);
-        let start = Instant::now();
-        let words = count_words(&text);
-        eprintln!("count_words: {:.1} ms ({words} words)", ms(start));
-        for mode in [ViewMode::Edit, ViewMode::Split] {
-            fs::write(&document, &text).unwrap();
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
-            app.tabs[app.active_tab].set_view_mode(mode);
-            for _ in 0..10 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            let at = egui::pos2(
-                app.document_rect.left() + 120.0,
-                app.document_rect.top() + 60.0,
-            );
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            app_frame(
-                &ctx,
-                &mut app,
-                vec![egui::Event::PointerMoved(at), button(true)],
-            );
-            app_frame(&ctx, &mut app, vec![button(false)]);
-            assert!(ctx.text_edit_focused(), "the editor has the keyboard");
-            // `joined`: through `raw_input_hook`, as eframe runs a frame;
-            // otherwise the keys reach egui as winit sent them (main).
-            let timed = |app: &mut MarkdownApp, events: Vec<egui::Event>, joined: bool| {
-                let start = Instant::now();
-                if joined {
-                    app_frame(&ctx, app, events);
-                } else {
-                    app_frame_unhooked(&ctx, app, events);
-                }
-                ms(start)
-            };
-            let median = |mut v: Vec<f64>| {
-                v.sort_by(f64::total_cmp);
-                v[v.len() / 2]
-            };
-            for place in ["top", "end"] {
-                if place == "end" {
-                    let end = |pressed| egui::Event::Key {
-                        key: egui::Key::End,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::CTRL,
-                    };
-                    timed(&mut app, vec![end(true), end(false)], true);
-                }
-                for _ in 0..90 {
-                    timed(&mut app, vec![], true);
-                }
-                let idle: Vec<f64> = (0..10).map(|_| timed(&mut app, vec![], true)).collect();
-                let worst = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
-                let mut line = format!(
-                    "{mode:?}, cursor at the {place}: idle frame {:.1} ms",
-                    median(idle)
-                );
-                for joined in [false, true] {
-                    let mut one = Vec::new();
-                    let mut five = Vec::new();
-                    for _ in 0..8 {
-                        one.push(timed(&mut app, typed_keys("x"), joined));
-                        timed(&mut app, vec![], true);
-                        five.push(timed(&mut app, typed_keys("abcde"), joined));
-                        timed(&mut app, vec![], true);
-                    }
-                    line += &format!(
-                        "; {}: 1 key {:.1} ms (worst {:.1}), 5 keys {:.1} ms (worst {:.1})",
-                        if joined { "joined" } else { "as sent" },
-                        median(one.clone()),
-                        worst(&one),
-                        median(five.clone()),
-                        worst(&five),
-                    );
-                }
-                eprintln!("{line}");
-            }
-            let tab = &app.tabs[app.active_tab];
-            assert_eq!(tab.content.matches("abcde").count(), 32, "every key typed");
-        }
-        let _ = fs::remove_dir_all(document.parent().unwrap());
-    }
-
-    #[test]
-    #[ignore = "timing: cargo test --profile release-dev -- --ignored --nocapture mode_switch_cost"]
-    fn mode_switch_cost_on_a_large_document() {
-        // Devlog 230: how long each switch between Preview, Split and Edit
-        // takes to show the reader's place again in a 3 MB document, read
-        // at 80 % of its height in the whole app's 1200 × 800 window. A
-        // switch is done when the pane it opens has the place at its top:
-        // the preview's top unit (`preview_top`), or the editor's top line
-        // (`edit_top`), within a few sections of the byte read before.
-        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
-        let median = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        const NEAR: usize = 2_000;
-        const MAX_FRAMES: usize = 2_000;
-        let document = reload_test_folder("mode-switch-cost");
-        fs::write(&document, large_document(3_000_000)).unwrap();
-        let steps = [
-            ViewMode::Split,
-            ViewMode::Preview,
-            ViewMode::Split,
-            ViewMode::Edit,
-            ViewMode::Preview,
-        ];
-        // Per step: the switch frame, the frames until the place shows,
-        // and their time.
-        let mut first = vec![Vec::new(); steps.len()];
-        let mut frames = vec![Vec::new(); steps.len()];
-        let mut total = vec![Vec::new(); steps.len()];
-        let place_of = |tab: &Tab| match tab.view_mode {
-            ViewMode::Edit => tab.edit_top.map(|(byte, _)| byte),
-            _ => tab.preview_top().map(|(byte, _)| byte),
-        };
-        for run in 0..5 {
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
-            // An offset past the end measures the whole document at once.
-            app.tabs[app.active_tab].pending_scroll_offset = Some(1.0e9);
-            for _ in 0..MAX_FRAMES {
-                app_frame(&ctx, &mut app, vec![]);
-                let tab = &app.tabs[app.active_tab];
-                if tab.cache.measured_source_end(tab.id).is_none() {
-                    break;
-                }
-            }
-            let tab = &mut app.tabs[app.active_tab];
-            assert!(
-                tab.cache.measured_source_end(tab.id).is_none(),
-                "measured whole"
-            );
-            tab.pending_scroll_offset = Some(tab.last_content_height * 0.8);
-            for _ in 0..5 {
-                app_frame(&ctx, &mut app, vec![]);
-            }
-            for (step, &mode) in steps.iter().enumerate() {
-                let tab = &mut app.tabs[app.active_tab];
-                let from = tab.view_mode;
-                let target = place_of(tab).expect("a place before the switch");
-                tab.set_view_mode(mode);
-                let start = Instant::now();
-                let mut reached = None;
-                for frame in 1..=MAX_FRAMES {
-                    app_frame(&ctx, &mut app, vec![]);
-                    if frame == 1 {
-                        first[step].push(ms(start));
-                    }
-                    let tab = &app.tabs[app.active_tab];
-                    if place_of(tab).is_some_and(|byte| byte.abs_diff(target) < NEAR) {
-                        reached = Some(frame);
-                        break;
-                    }
-                }
-                let reached = reached.unwrap_or_else(|| {
-                    panic!("run {run}: {from:?}→{mode:?} never showed byte {target}")
-                });
-                frames[step].push(reached as f64);
-                total[step].push(ms(start));
-                // Let the follower settle before the next switch.
-                for _ in 0..5 {
-                    app_frame(&ctx, &mut app, vec![]);
-                }
-            }
-        }
-        let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
-        eprintln!("load: {}", load.trim());
-        let mut from = ViewMode::Preview;
-        for (step, &mode) in steps.iter().enumerate() {
-            eprintln!(
-                "{from:?}→{mode:?}: first frame {:.0} ms; place shown after {} frames, {:.0} ms (median of 5)",
-                median(first[step].clone()),
-                median(frames[step].clone()),
-                median(total[step].clone()),
-            );
-            from = mode;
-        }
-        let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
     fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
@@ -25011,6 +24008,1336 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// An app showing `text` from a file in Preview, laid out.
+    pub(crate) fn in_place_app(name: &str, text: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        // As the tab holds it: Windows has a longer form of the same path.
+        let document = document.canonicalize().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.show_outline = false;
+        app.show_explorer = false;
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        // Past the window's own first frames, whose clicks do not count.
+        for _ in 0..30 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        (document, ctx, app)
+    }
+
+    /// Where the unit holding byte `at` of the preview's text is, at its
+    /// column's left edge or its far right.
+    fn in_place_spot(app: &MarkdownApp, at: usize, right: bool) -> egui::Pos2 {
+        let tab = &app.tabs[app.active_tab];
+        let view = tab.scroll_offset..tab.scroll_offset + tab.last_viewport_height;
+        let unit = tab
+            .cache
+            .measured_units(tab.id, view)
+            .into_iter()
+            .find(|unit| unit.source.contains(&at))
+            .expect("the byte is on screen");
+        let rect = app.document_rect;
+        let y = rect.top() + unit.top + 10.0 - tab.scroll_offset;
+        let x = if right {
+            rect.right() - 60.0
+        } else {
+            rect.left() + 20.0
+        };
+        egui::pos2(x, y)
+    }
+
+    fn in_place_click(ctx: &egui::Context, app: &mut MarkdownApp, at: egui::Pos2) {
+        for pressed in [true, false] {
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            app_frame(ctx, app, events);
+        }
+        app_frame(ctx, app, vec![]);
+    }
+
+    fn in_place_key(ctx: &egui::Context, app: &mut MarkdownApp, key: egui::Key, ctrl: bool) {
+        let modifiers = if ctrl {
+            egui::Modifiers::COMMAND | egui::Modifiers::CTRL
+        } else {
+            egui::Modifiers::NONE
+        };
+        for pressed in [true, false] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            app_frame(ctx, app, vec![event]);
+        }
+    }
+
+    const IN_PLACE: &str = "# Title\n\nFirst one.  \n\n\nSecond one.\n\n- [ ] task\n- b\n\nEnd.\n";
+
+    #[test]
+    fn a_click_edits_a_block_in_place_and_leaves_the_rest_alone() {
+        let (document, ctx, mut app) = in_place_app("in-place", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        // The draft is the tab's text, not yet the file's.
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(app.tabs[0].content, edited);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].content, edited);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.tabs[0].preview_text(), edited);
+
+        // Ctrl+Z takes it back, in the file too, and Ctrl+Y redoes it.
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        in_place_key(&ctx, &mut app, egui::Key::Y, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.error_message, None);
+    }
+
+    /// Where byte `at` of the page's text is on screen.
+    fn page_spot(app: &MarkdownApp, at: usize) -> egui::Pos2 {
+        let tab = &app.tabs[app.active_tab];
+        let next = at + tab.content[at..].chars().next().map_or(1, char::len_utf8);
+        let mark = tab
+            .cache
+            .text_rows()
+            .iter()
+            .flat_map(|row| row.marked(&(at..next)))
+            .next()
+            .expect("the byte is on screen");
+        egui::pos2(mark.left() + 0.5, mark.center().y)
+    }
+
+    pub(crate) fn page_button(pos: egui::Pos2, pressed: bool, shift: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: if shift {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            },
+        ]
+    }
+
+    fn page_drag(ctx: &egui::Context, app: &mut MarkdownApp, from: egui::Pos2, to: egui::Pos2) {
+        app_frame(ctx, app, page_button(from, true, false));
+        for part in [0.3, 0.6, 1.0] {
+            let at = from + (to - from) * part;
+            app_frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        }
+        app_frame(ctx, app, vec![egui::Event::PointerMoved(to)]);
+        app_frame(ctx, app, page_button(to, false, false));
+        app_frame(ctx, app, vec![]);
+    }
+
+    /// An app with a document so long that its end shows long before the
+    /// measurement gets there.
+    fn long_in_place_app(name: &str) -> (PathBuf, String, egui::Context, MarkdownApp) {
+        let text: String = (0..9000)
+            .map(|i| {
+                format!("## Section {i}\n\nParagraph {i} of a long text.\n\n- one\n- two\n\n> A quote.\n\n")
+            })
+            .collect();
+        let document = reload_test_folder(name);
+        fs::write(&document, &text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        (document, text, ctx, app)
+    }
+
+    /// An edit that changes a block's height takes several passes in a long
+    /// document that is still being measured: the frame waits for all of them
+    /// and never shows an empty page (devlog 278).
+    #[test]
+    fn editing_at_the_end_of_a_long_document_never_blanks_the_page() {
+        use egui::{Key, Modifiers};
+        let (document, text, ctx, mut app) = long_in_place_app("edit-at-end");
+        let steps = [
+            press(Key::E, Modifiers::CTRL),
+            press(Key::End, Modifiers::NONE),
+            press(Key::F2, Modifiers::NONE),
+            press(Key::Enter, Modifiers::NONE),
+            press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND),
+            typed_keys("typed"),
+        ];
+        for (step, events) in steps.into_iter().enumerate() {
+            app_frame(&ctx, &mut app, events);
+            let tab = &app.tabs[0];
+            assert!(!tab.cache.text_rows().is_empty(), "blank after step {step}");
+            assert_eq!(tab.edits_block(), step >= 2, "step {step}");
+            assert!(
+                step == 0 || tab.cache.shows_place_ahead(tab.id),
+                "too short"
+            );
+        }
+        let edited = &app.tabs[0].content;
+        assert!(edited.contains("typed"), "it was lost");
+        assert!(edited.replacen("typed", "", 1) == text, "more changed");
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    /// Where the frame's passes do not suffice, the open block is out of view
+    /// for some frames: the keys of that time are its own, Ctrl+Z included,
+    /// which on the page would close it (devlog 278).
+    #[test]
+    fn a_block_out_of_view_for_a_moment_keeps_its_keys() {
+        use egui::{Key, Modifiers};
+        let (document, text, ctx, mut app) = long_in_place_app("edit-one-pass");
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        app_frame(&ctx, &mut app, press(Key::E, Modifiers::CTRL));
+        app_frame(&ctx, &mut app, press(Key::End, Modifiers::NONE));
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        app_frame(&ctx, &mut app, press(Key::F2, Modifiers::NONE));
+        for _ in 0..10 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(!app.tabs[0].block_seeks());
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        app_frame(&ctx, &mut app, vec![]);
+        let tab = &app.tabs[0];
+        assert!(tab.cache.shows_place_ahead(tab.id), "too short");
+        assert!(tab.block_seeks(), "it stayed in view: nothing is tested");
+        let undo = press(Key::Z, Modifiers::CTRL | Modifiers::COMMAND);
+        app_frame(&ctx, &mut app, undo);
+        for c in ["a", "b", "c"] {
+            app_frame(&ctx, &mut app, typed_keys(c));
+        }
+        for _ in 0..10 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let tab = &app.tabs[0];
+        assert!(tab.edits_block(), "it closed");
+        assert!(tab.content.contains("abc"), "it was lost");
+        assert!(tab.content.replacen("abc", "", 1) == text, "more changed");
+        fs::remove_dir_all(document.parent().unwrap()).ok();
+    }
+
+    const ACROSS: &str =
+        "# Title\n\nSome **bold** text here.\n\nSecond one.\n\n- item\n- more\n\nThe end.\n";
+
+    /// A busy computer hands over several keys in one frame.
+    #[test]
+    fn keys_for_the_selection_count_in_their_order() {
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let esc = key(egui::Key::Escape, egui::Modifiers::NONE);
+        let all = key(
+            egui::Key::A,
+            egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+        );
+        let whole = Some(0..ACROSS.len());
+        for block in [false, true] {
+            let (document, ctx, mut app) = in_place_app("across-order", ACROSS);
+            if block {
+                let at = page_spot(&app, ACROSS.find("one.").unwrap());
+                in_place_click(&ctx, &mut app, at);
+                assert!(app.tabs[0].edits_block());
+            } else {
+                in_place_key(&ctx, &mut app, egui::Key::A, true);
+            }
+            app_frame(&ctx, &mut app, vec![esc.clone(), all.clone()]);
+            assert!(!app.tabs[0].edits_block());
+            assert_eq!(app.tabs[0].page_selection(), whole, "block {block}");
+            app_frame(&ctx, &mut app, vec![]);
+            app_frame(&ctx, &mut app, vec![all.clone(), esc.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), None);
+            assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+            // With nothing to leave the Esc does nothing.
+            app_frame(&ctx, &mut app, vec![esc.clone(), all.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), whole);
+            // Undone in the block a deletion leaves, then all selected.
+            in_place_key(&ctx, &mut app, egui::Key::A, true);
+            in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert!(app.tabs[0].edits_block());
+            let undo = key(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+            );
+            app_frame(&ctx, &mut app, vec![undo, esc.clone(), all.clone()]);
+            assert_eq!(app.tabs[0].page_selection(), whole);
+            // Copied, then gone.
+            app_frame(
+                &ctx,
+                &mut app,
+                vec![all.clone(), egui::Event::Copy, esc.clone()],
+            );
+            assert_eq!(app.tabs[0].page_selection(), None);
+        }
+    }
+
+    #[test]
+    fn text_selected_over_blocks_is_deleted_and_comes_back() {
+        let (document, ctx, mut app) = in_place_app("across-delete", ACROSS);
+        let from = page_spot(&app, ACROSS.find("ld**").unwrap());
+        let to = page_spot(&app, ACROSS.find("one.").unwrap());
+        page_drag(&ctx, &mut app, from, to);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&ACROSS[range], "ld** text here.\n\nSecond ");
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let cut = "# Title\n\nSome **bo**one.\n\n- item\n- more\n\nThe end.\n";
+        assert_eq!(app.tabs[0].content, cut);
+        assert_eq!(fs::read_to_string(&document).unwrap(), cut);
+        // The caret is where the text was, and the keys go there.
+        assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, cut.replace("bo**one", "bo**xone"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        }
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+        assert_eq!(app.error_message, None);
+    }
+
+    /// Cut lower down, the text stays where it was on screen.
+    #[test]
+    fn a_deletion_does_not_move_the_page() {
+        let text: String = (0..60).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (_, ctx, mut app) = in_place_app("across-still", &text);
+        app.tabs[0].pending_scroll_offset = Some(300.0);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let offset = app.tabs[0].scroll_offset;
+        let spot = |n: usize| text.find(&format!("number {n}.")).unwrap();
+        let from = page_spot(&app, spot(15));
+        let to = page_spot(&app, spot(17));
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        for _ in 0..5 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].scroll_offset, offset);
+    }
+
+    #[test]
+    fn ctrl_z_right_after_a_deletion_takes_it_back() {
+        let (document, ctx, mut app) = in_place_app("across-undo", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "# Title\n\nSome **bold** text here.\n\nend.\n"
+        );
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+        assert!(!app.tabs[0].edits_block());
+    }
+
+    #[test]
+    fn typing_replaces_what_is_selected_and_loses_no_key() {
+        let (document, ctx, mut app) = in_place_app("across-type", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("more").unwrap() + 2);
+        page_drag(&ctx, &mut app, from, to);
+        // The keys come faster than the frames, a space among them.
+        app_frame(&ctx, &mut app, typed_keys("new te"));
+        app_frame(&ctx, &mut app, typed_keys("xt"));
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "# Title\n\nSome **bold** text here.\n\nnew textre\n\nThe end.\n"
+        );
+        assert_eq!(app.tabs[0].scroll_offset, 0.0, "the space does not scroll");
+    }
+
+    #[test]
+    fn a_drag_out_of_the_open_block_goes_on_over_the_page() {
+        let (document, ctx, mut app) = in_place_app("across-block", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        let gap = app.tabs[0].cache.block_gap_rect().unwrap();
+        let to = page_spot(&app, ACROSS.find("more").unwrap() + 2);
+        page_drag(&ctx, &mut app, gap.left_center() + egui::vec2(1.0, 0.0), to);
+        assert!(!app.tabs[0].edits_block());
+        // What was typed is saved, and the selection is on the new text.
+        let edited = ACROSS.replace("Second", "abcSecond");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&edited[range], "abcSecond one.\n\n- item\n- mo");
+    }
+
+    #[test]
+    fn a_drag_elsewhere_closes_the_open_block_and_keeps_its_text() {
+        let (document, ctx, mut app) = in_place_app("across-other", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Some").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        let edited = ACROSS.replace("Some", "abcSome");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert!(!app.tabs[0].edits_block());
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&edited[range], "Second one.\n\n- item\n- more\n\nThe ");
+    }
+
+    #[test]
+    fn ctrl_a_takes_the_block_and_then_the_document() {
+        let (document, ctx, mut app) = in_place_app("across-all", ACROSS);
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert!(!app.tabs[0].edits_block());
+        assert_eq!(app.tabs[0].page_selection(), Some(0..ACROSS.len()));
+        assert_eq!(app.tabs[0].page_selection_text().as_deref(), Some(ACROSS));
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content.trim(), "");
+        assert!(
+            ctx.text_edit_focused(),
+            "an empty page is typed into at once"
+        );
+        app_frame(&ctx, &mut app, typed_keys("new"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap().trim(), "new");
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        }
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+    }
+
+    #[test]
+    fn shift_extends_a_selection_by_mouse_and_by_block() {
+        let (_, ctx, mut app) = in_place_app("across-shift", ACROSS);
+        let selected = |app: &MarkdownApp| {
+            let tab = &app.tabs[0];
+            tab.page_selection()
+                .map(|range| tab.content[range].to_owned())
+        };
+        let at = page_spot(&app, ACROSS.find("Second").unwrap());
+        in_place_click(&ctx, &mut app, at);
+        let down = || press(egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        let up = || press(egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+        for events in [down(), vec![], vec![]] {
+            app_frame(&ctx, &mut app, events);
+        }
+        assert!(!app.tabs[0].edits_block());
+        let one = "Second one.";
+        assert_eq!(selected(&app).as_deref(), Some(one));
+        app_frame(&ctx, &mut app, down());
+        assert_eq!(
+            selected(&app).as_deref(),
+            Some("Second one.\n\n- item\n- more")
+        );
+        app_frame(&ctx, &mut app, up());
+        app_frame(&ctx, &mut app, up());
+        assert!(!selected(&app).unwrap_or_default().contains("item"));
+        // Shift and a click take it there.
+        let to = page_spot(&app, ACROSS.find("The end").unwrap() + 4);
+        app_frame(&ctx, &mut app, page_button(to, true, true));
+        app_frame(&ctx, &mut app, page_button(to, false, true));
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            selected(&app).as_deref(),
+            Some("Second one.\n\n- item\n- more\n\nThe ")
+        );
+        assert_eq!(app.tabs[0].content, ACROSS);
+    }
+
+    #[test]
+    fn bold_on_a_selection_in_one_block_makes_it_bold() {
+        let (document, ctx, mut app) = in_place_app("across-bold", ACROSS);
+        let from = page_spot(&app, ACROSS.find("Second").unwrap());
+        let to = page_spot(&app, ACROSS.find("one.").unwrap() + 3);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            ACROSS.replace("Second one", "**Second one**")
+        );
+        // Over several blocks it does nothing, a bookmark neither.
+        let from = page_spot(&app, app.tabs[0].content.find("Second").unwrap());
+        let to = page_spot(&app, app.tabs[0].content.find("The end").unwrap() + 4);
+        page_drag(&ctx, &mut app, from, to);
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        assert!(app.tabs[0].page_selection().is_some());
+        assert!(!app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.tabs[0].page_selection(), None);
+    }
+
+    #[test]
+    fn keys_leave_the_text_alone_once_the_reader_is_elsewhere() {
+        let (document, ctx, mut app) = in_place_app("across-elsewhere", ACROSS);
+        let select = |app: &mut MarkdownApp| {
+            let from = page_spot(app, ACROSS.find("Second").unwrap());
+            let to = page_spot(app, ACROSS.find("The end").unwrap() + 4);
+            page_drag(&ctx, app, from, to);
+            assert!(app.tabs[0].page_selection().is_some());
+        };
+        // A click outside the page.
+        select(&mut app);
+        in_place_click(&ctx, &mut app, egui::pos2(700.0, 6.0));
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        // The find bar.
+        select(&mut app);
+        in_place_key(&ctx, &mut app, egui::Key::F, true);
+        app_frame(&ctx, &mut app, typed_keys("one"));
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        // Preview.
+        in_place_key(&ctx, &mut app, egui::Key::E, true);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        assert_eq!(app.tabs[0].content, ACROSS);
+        assert_eq!(fs::read_to_string(&document).unwrap(), ACROSS);
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_scrolls_and_keeps_the_start() {
+        let text: String = (0..120).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("across-scroll", &text);
+        let from = page_spot(&app, text.find("number 3.").unwrap());
+        app_frame(&ctx, &mut app, page_button(from, true, false));
+        let below = egui::pos2(from.x, 795.0);
+        for _ in 0..90 {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
+        }
+        app_frame(&ctx, &mut app, page_button(below, false, false));
+        app_frame(&ctx, &mut app, vec![]);
+        let (offset, pane) = (app.tabs[0].scroll_offset, app.document_rect);
+        assert!(
+            offset > 200.0,
+            "{offset} {pane:?} {:?}",
+            app.tabs[0].page_selection()
+        );
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(range.start, text.find("number 3.").unwrap());
+        assert!(
+            range.end > text.find("Line number 20.").unwrap(),
+            "{range:?}"
+        );
+        let kept = format!("{}{}", &text[..range.start], &text[range.end..]);
+        in_place_key(&ctx, &mut app, egui::Key::Delete, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), kept);
+    }
+
+    /// [`app_frame`] in Preview, and what it puts on the clipboard.
+    fn copied(ctx: &egui::Context, app: &mut MarkdownApp) -> Option<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0) / ctx.zoom_factor(),
+            )),
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out.platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+    }
+
+    /// Where bytes of the page are, found in Edit, and then Preview.
+    fn preview_spots<const N: usize>(
+        ctx: &egui::Context,
+        app: &mut MarkdownApp,
+        at: [usize; N],
+    ) -> [egui::Pos2; N] {
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        app_frame(ctx, app, vec![]);
+        let spots = at.map(|at| page_spot(app, at));
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        app_frame(ctx, app, vec![]);
+        spots
+    }
+
+    /// Text selected in Preview stays selected when it leaves the screen, and
+    /// all of it is copied (devlog 276).
+    #[test]
+    fn a_selection_in_preview_outlives_scrolling_and_copies_every_screen() {
+        let text: String = (0..120).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("preview-scroll", &text);
+        let [from] = preview_spots(&ctx, &mut app, [text.find("number 3.").unwrap()]);
+        app_frame(&ctx, &mut app, page_button(from, true, false));
+        let below = egui::pos2(from.x, 795.0);
+        for _ in 0..90 {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
+        }
+        app_frame(&ctx, &mut app, page_button(below, false, false));
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(range.start, text.find("number 3.").unwrap());
+        assert!(range.end > text.find("Line number 20.").unwrap());
+        // Neither end on screen, and none of it.
+        for offset in [500.0, 3000.0, 0.0, 3000.0] {
+            app.tabs[0].pending_scroll_offset = Some(offset);
+            for _ in 0..4 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(app.tabs[0].page_selection(), Some(range.clone()));
+        }
+        let expected = text[range.clone()].trim_end_matches('\n');
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+        // Shift and a click take it on to there.
+        let further = app.document_rect.center();
+        app_frame(&ctx, &mut app, page_button(further, true, true));
+        app_frame(&ctx, &mut app, page_button(further, false, true));
+        let longer = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(longer.start, range.start);
+        assert!(longer.end > range.end + 200, "{longer:?}");
+        // Only read: no key changes anything.
+        for key in [egui::Key::Delete, egui::Key::Backspace, egui::Key::Enter] {
+            in_place_key(&ctx, &mut app, key, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::B, true);
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![egui::Event::Cut]);
+        app_frame(&ctx, &mut app, vec![egui::Event::Paste("x".to_owned())]);
+        assert_eq!(app.tabs[0].content, text);
+        assert_eq!(fs::read_to_string(&document).unwrap(), text);
+        assert_eq!(app.tabs[0].page_selection(), Some(longer));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.tabs[0].page_selection(), None);
+        assert_eq!(copied(&ctx, &mut app), None);
+    }
+
+    #[test]
+    fn preview_copies_the_text_it_shows() {
+        let text = "# Title here\n\nSome **bold** and [a link](https://a.b) with `code` &amp; \
+            :rocket: and $x^2$ math[^1]\nsoft next.  \nhard next.\n\n- item one\n- item two\n  \
+            - nested\n- [ ] task\n\n1. first\n\n2. second\n\n   more\n\n> quoted text\n\n\
+            ```rust\nfn main() {\n\n    x();\n}\n```\n\n| A | B | C |\n|---|---|---|\n\
+            | one | two | |\n| | three | x |\n\n<table><tr><td>in</td><td>html</td></tr></table>\n\n\
+            <details><summary>Closed</summary>\n\nNot shown.\n\n</details>\n\n\
+            ```mermaid\ngraph TD; A-->B\n```\n\nThe end.\n\n[^1]: The note.\n";
+        let (_, ctx, mut app) = in_place_app("preview-copy", text);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert_eq!(app.tabs[0].page_selection(), Some(0..text.len()));
+        let shown = "Title here\n\nSome bold and a link with code & \u{1f680} and $x^2$ math[1] \
+            soft next.\nhard next.\n\nitem one\nitem two\nnested\ntask\n\nfirst\nsecond\n\nmore\n\n\
+            quoted text\n\nfn main() {\n\n    x();\n}\n\nA\tB\tC\none\ttwo\n\tthree\tx\n\n\
+            in\thtml\n\nClosed\n\nThe end.\n\nThe note.";
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(shown));
+        // Edit copies the Markdown.
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn a_part_of_a_block_is_copied_as_marked_in_preview() {
+        let text = "Some **bold** text &amp; [a link](https://a.b) here.\n\n\
+            ```\none line\ntwo line\n```\n\n| Ab | Cd |\n|---|---|\n| ef | gh |\n";
+        let (_, ctx, mut app) = in_place_app("preview-part", text);
+        for (from, to, expected) in [
+            ("ld**", "link](", "ld text & a "),
+            ("text &", "ne line", "text & a link here.\n\no"),
+            ("line\ntwo", "ine\n```", "line\ntwo l"),
+            ("wo line", "d |", "wo line\n\nAb\tC"),
+            ("b |", "h |", "b\tCd\nef\tg"),
+        ] {
+            let at = [text.find(from).unwrap(), text.find(to).unwrap()];
+            let [from, to] = preview_spots(&ctx, &mut app, at);
+            for (from, to) in [(from, to), (to, from)] {
+                page_drag(&ctx, &mut app, from, to);
+                assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+            }
+        }
+        assert_eq!(app.tabs[0].content, text);
+    }
+
+    #[test]
+    fn a_double_click_in_preview_takes_a_word_and_a_triple_click_the_text() {
+        let text = "Some **bo**ld text, and a [link here](x.md).\n\n\
+            ```\none line\ntwo lines\n```\n\nLast words here.\n";
+        let (_, ctx, mut app) = in_place_app("preview-clicks", text);
+        let selected = |app: &MarkdownApp| {
+            let tab = &app.tabs[0];
+            tab.page_selection()
+                .map(|range| tab.content[range].to_owned())
+        };
+        let click = |app: &mut MarkdownApp, at: egui::Pos2, times: usize| {
+            // Long after the last one.
+            for _ in 0..40 {
+                app_frame(&ctx, app, vec![]);
+            }
+            for _ in 0..times {
+                app_frame(&ctx, app, page_button(at, true, false));
+                app_frame(&ctx, app, page_button(at, false, false));
+            }
+        };
+        let at = ["o**ld", "ne line", "wo lines", "words"].map(|part| text.find(part).unwrap());
+        let [bold, one, two, last] = preview_spots(&ctx, &mut app, at);
+        click(&mut app, bold, 1);
+        assert_eq!(selected(&app), None);
+        click(&mut app, bold, 2);
+        assert_eq!(selected(&app).as_deref(), Some("bo**ld"));
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("bold"));
+        click(&mut app, bold, 3);
+        assert_eq!(
+            copied(&ctx, &mut app).as_deref(),
+            Some("Some bold text, and a link here.")
+        );
+        click(&mut app, one, 3);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("one line"));
+        // Held at the second press, it grows by words, either way.
+        click(&mut app, two, 1);
+        app_frame(&ctx, &mut app, page_button(two, true, false));
+        for (to, expected) in [
+            (last, "two lines\n\nLast words"),
+            (one, "one line\ntwo"),
+            (two, "two"),
+        ] {
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(copied(&ctx, &mut app).as_deref(), Some(expected));
+        }
+        app_frame(&ctx, &mut app, page_button(two, false, false));
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("two"));
+        // A click beside the text ends it.
+        let beside = egui::pos2(app.document_rect.right() - 60.0, last.y + 40.0);
+        click(&mut app, beside, 1);
+        assert_eq!(selected(&app), None);
+    }
+
+    /// egui's own selection is left for text whose source is not known: one
+    /// of the two at a time.
+    #[test]
+    fn text_in_an_html_table_is_still_selected_by_egui() {
+        let text = "Above it.\n\n<table><tr><td>inside html</td></tr></table>\n\nBelow it.\n";
+        let (_, ctx, mut app) = in_place_app("preview-html", text);
+        let at = [text.find("Above").unwrap(), text.find("Below").unwrap()];
+        let [above, below] = preview_spots(&ctx, &mut app, at);
+        let inside = egui::pos2(above.x + 12.0, (above.y + below.y) / 2.0);
+        let to = inside + egui::vec2(300.0, 0.0);
+        page_drag(&ctx, &mut app, inside, inside + egui::vec2(30.0, 0.0));
+        let part = copied(&ctx, &mut app).expect("a selection of egui's");
+        assert!("inside html".contains(&part) && !part.is_empty(), "{part}");
+        assert_eq!(app.tabs[0].page_selection(), None);
+        page_drag(&ctx, &mut app, above, above + egui::vec2(25.0, 0.0));
+        let ours = app.tabs[0].page_selection().expect("the page's");
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(&text[ours]));
+        page_drag(&ctx, &mut app, inside, to);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].page_selection(), None);
+        // One that spans the table copies its text.
+        page_drag(&ctx, &mut app, above, below);
+        assert_eq!(
+            copied(&ctx, &mut app).as_deref(),
+            Some("Above it.\n\ninside html")
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_selection_if_it_left_the_text_alone() {
+        let text: String = (0..30).map(|n| format!("Line number {n}.\n\n")).collect();
+        let (document, ctx, mut app) = in_place_app("preview-reload", &text);
+        let at = ["number 3.", "number 6."].map(|part| text.find(part).unwrap());
+        let [from, to] = preview_spots(&ctx, &mut app, at);
+        page_drag(&ctx, &mut app, from, to);
+        let before = copied(&ctx, &mut app).expect("a selection");
+        let grown = format!("New first.\n\n{text}New last.\n");
+        fs::write(&document, &grown).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, grown);
+        assert_eq!(copied(&ctx, &mut app), Some(before));
+        fs::write(&document, grown.replace("number 5", "number five")).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].page_selection(), None);
+    }
+
+    /// Esc that ends editing does nothing else.
+    #[test]
+    fn esc_closes_only_the_block() {
+        let (_, ctx, mut app) = in_place_app("in-place-esc", IN_PLACE);
+        app.reading = true;
+        app_frame(&ctx, &mut app, vec![]);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block() && app.reading);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.reading);
+    }
+
+    #[test]
+    fn a_click_on_another_block_closes_one_and_opens_the_other() {
+        let (document, ctx, mut app) = in_place_app("in-place-next", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        let at = in_place_spot(&app, IN_PLACE.find("End").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("xy"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let edited = edited.replace("End.", "End.xy");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    #[test]
+    fn f2_and_the_arrows_go_from_block_to_block() {
+        let (document, ctx, mut app) = in_place_app("in-place-arrows", IN_PLACE);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        for _ in 0..2 {
+            in_place_key(&ctx, &mut app, egui::Key::ArrowDown, false);
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, typed_keys("y"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            IN_PLACE
+                .replace("Second", "xSecond")
+                .replace("First one.", "First one.y")
+        );
+        assert_eq!(app.tabs[0].scroll_offset, 0.0, "the keys do not scroll");
+    }
+
+    #[test]
+    fn a_checkbox_clicked_while_a_block_is_edited_ticks_its_own_task() {
+        let (document, ctx, mut app) = in_place_app("in-place-task", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        // As a click on the box reports it, in the text the preview shows.
+        let marker = IN_PLACE.find("[ ]").unwrap();
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        app.tabs[0].cache.click_task(marker);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let edited = IN_PLACE
+            .replace("First one.", "First one.abc")
+            .replace("[ ]", "[x]");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_file_changed_on_disk_meanwhile_is_not_overwritten() {
+        let (document, ctx, mut app) = in_place_app("in-place-disk", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        app_frame(&ctx, &mut app, typed_keys("abc"));
+        app_frame(&ctx, &mut app, vec![]);
+        fs::write(&document, "Someone else's.\n").unwrap();
+        // The watcher's event leaves the draft alone.
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert!(app.error_message.as_deref().unwrap().contains("Ctrl+S"));
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        assert!(app.tabs[0].content.contains("First one.abc"));
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_click_in_preview_edits_nothing_and_one_in_edit_ends_a_selection() {
+        let (_, ctx, mut app) = in_place_app("in-place-off", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        in_place_click(&ctx, &mut app, at);
+        assert!(!app.tabs[0].edits_block());
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        app_frame(&ctx, &mut app, vec![]);
+        // A drag over the text selects it, and the click after puts the caret
+        // where it lands.
+        let from = page_spot(&app, IN_PLACE.find("First").unwrap());
+        let to = page_spot(&app, IN_PLACE.find("one.").unwrap());
+        page_drag(&ctx, &mut app, from, to);
+        let range = app.tabs[0].page_selection().expect("a selection");
+        assert_eq!(&IN_PLACE[range], "First ");
+        assert!(!app.tabs[0].edits_block());
+        in_place_click(&ctx, &mut app, at);
+        assert_eq!(app.tabs[0].page_selection(), None);
+        assert!(app.tabs[0].edits_block());
+        // Back to Preview, and nothing typed: nothing to save.
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        assert!(!app.tabs[0].edits_block());
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn keys_after_an_arrow_in_the_same_frame_go_to_the_next_block() {
+        let text = "First.\n\nSecond.\n\nThird.\n";
+        let (document, ctx, mut app) = in_place_app("in-place-fast", text);
+        assert!(app.tabs[0].open_block(
+            0,
+            egui_commonmark_extended::BlockPick::At,
+            block_edit::Caret::Start
+        ));
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        let down = |pressed| egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = typed_keys("a");
+        for word in ["b", "c"] {
+            events.extend([down(true), down(false)]);
+            events.extend(typed_keys(word));
+        }
+        // On the last block the arrow leads nowhere, the keys stay in it.
+        events.extend([down(true), down(false)]);
+        events.extend(typed_keys("d"));
+        app_frame(&ctx, &mut app, events);
+        for _ in 0..8 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let saved = fs::read_to_string(&document).unwrap();
+        assert_eq!(saved, "aFirst.\n\nbSecond.\n\ncThird.d\n");
+    }
+
+    /// Links' addresses, long lines of code and the spaces before a nested
+    /// item take no room of their own in an open block (devlog 279).
+    #[test]
+    fn a_block_is_as_high_open_as_closed() {
+        let address = "https://example.com/a/long/address".repeat(6);
+        let code = "let long = first + second;".repeat(9);
+        let lead = "Before.\n\n";
+        for block in [
+            "```rust\nfn main() {\n    let a = 1;\n}\n```".to_owned(),
+            format!("```rust\n{code}\n```"),
+            format!("Words and [a link]({address}) and [one]({address}) more."),
+            format!("- a [link]({address}) here\n  - below\n    1. deeper\n- last"),
+        ] {
+            let text = format!("{lead}{block}\n\nAfter.\n");
+            let (document, ctx, mut app) = in_place_app("in-place-height", &text);
+            let after = text.rfind("After").unwrap();
+            let top =
+                |app: &MarkdownApp| app.tabs[0].cache.measured_block_top(app.tabs[0].id, after);
+            let before = top(&app).unwrap();
+            assert!(app.tabs[0].open_block(
+                lead.len(),
+                egui_commonmark_extended::BlockPick::At,
+                block_edit::Caret::Start
+            ));
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let now = top(&app).unwrap();
+            assert!((now - before).abs() < 1.0, "{before} -> {now}: {block}");
+            fs::remove_dir_all(document.parent().unwrap()).ok();
+        }
+    }
+
+    /// The first click opens the block, and what shows in it moves the words
+    /// on: the second one is still for the word that was clicked.
+    #[test]
+    fn a_double_click_selects_the_word_it_was_on() {
+        let bold = "**a** ".repeat(8);
+        let text = format!("{bold}seven eight nine\n\n| a | b |\n|---|---|\n| one | two |\n");
+        let (_, ctx, mut app) = in_place_app("in-place-double", &text);
+        let words = ["eight", "two"];
+        let at = words.map(|word| text.find(word).unwrap() + 1);
+        let spots = preview_spots(&ctx, &mut app, at);
+        app.tabs[0].set_view_mode(ViewMode::Edit);
+        let selected = |app: &MarkdownApp| {
+            let block = app.tabs[0].in_place.block.as_ref().expect("open");
+            let state = egui::TextEdit::load_state(&ctx, block.id()).unwrap();
+            let [from, to] = state.cursor.char_range().unwrap().sorted_cursors();
+            block.draft_part(usize::from(from.index)..usize::from(to.index))
+        };
+        for (spot, word) in spots.into_iter().zip(words) {
+            for _ in 0..40 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            for click in 0..2 {
+                app_frame(&ctx, &mut app, page_button(spot, true, false));
+                if click == 1 {
+                    assert_eq!(selected(&app), word, "from the press on");
+                }
+                app_frame(&ctx, &mut app, page_button(spot, false, false));
+            }
+            assert_eq!(selected(&app), word);
+            app_frame(&ctx, &mut app, typed_keys("X"));
+            app_frame(&ctx, &mut app, typed_keys("Y"));
+            assert!(app.tabs[0].content.contains("XY"), "typed over it");
+            assert!(!app.tabs[0].content.contains(word));
+            let content = app.tabs[0].content.replacen("XY", word, 1);
+            assert_eq!(content, text, "nothing else changed");
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            in_place_key(&ctx, &mut app, egui::Key::Z, true);
+            assert_eq!(app.tabs[0].content, text);
+        }
+    }
+
+    #[test]
+    fn a_narrow_window_draws_the_sidebar_opened_last() {
+        let (_, _, mut app) = in_place_app("one-sidebar", IN_PLACE);
+        app.toggle_explorer();
+        app.toggle_outline();
+        let drawn = |app: &MarkdownApp| {
+            (
+                app.show_explorer && !app.explorer_covered(),
+                app.outline_shown() && !app.outline_covered(),
+            )
+        };
+        assert_eq!(drawn(&app), (true, true), "room for both");
+        app.one_sidebar = true;
+        assert_eq!(drawn(&app), (false, true));
+        app.toggle_explorer();
+        assert_eq!(drawn(&app), (true, false), "comes to the front");
+        app.toggle_explorer();
+        assert_eq!(drawn(&app), (false, true), "closed: the other shows");
+        app.toggle_outline();
+        assert_eq!(drawn(&app), (false, false));
+        app.toggle_outline();
+        app.toggle_explorer();
+        app.size_up_window(1000.0);
+        assert_eq!(drawn(&app), (true, true));
+        app.size_up_window(420.0);
+        assert_eq!(drawn(&app), (false, false), "the document comes first");
+        app.toggle_outline();
+        app.size_up_window(420.0);
+        assert_eq!(drawn(&app), (false, true), "opened there");
+        app.toggle_outline();
+        app.size_up_window(420.0);
+        assert_eq!(drawn(&app), (false, false));
+    }
+
+    /// Open the block holding `what`, type `keys` at its end.
+    fn in_place_type(ctx: &egui::Context, app: &mut MarkdownApp, what: &str, keys: &str) {
+        let at = app.tabs[0].content.find(what).unwrap();
+        let at = in_place_spot(app, at, true);
+        in_place_click(ctx, app, at);
+        assert!(app.tabs[0].edits_block(), "{what}");
+        app_frame(ctx, app, typed_keys(keys));
+        app_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn ctrl_z_does_not_touch_a_text_edited_elsewhere_since() {
+        let (document, ctx, mut app) = in_place_app("in-place-undo", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let without = IN_PLACE.replace("First one.  \n\n\n", "");
+        assert_eq!(fs::read_to_string(&document).unwrap(), without);
+        // Edited in Edit mode and saved.
+        let edited = format!("Hello {without}");
+        app.tabs[0].content = edited.clone();
+        app.tabs[0].save_to_disk().unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        assert_eq!(app.tabs[0].content, edited);
+    }
+
+    #[test]
+    fn a_block_closed_after_ctrl_s_still_writes_what_changed() {
+        let (document, ctx, mut app) = in_place_app("in-place-save", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(fs::read_to_string(&document).unwrap().contains("abc"));
+        for _ in 0..3 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        assert!(!app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn a_reload_skipped_for_a_draft_is_made_up_for() {
+        let (document, ctx, mut app) = in_place_app("in-place-missed", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "a");
+        fs::write(&document, "Someone else's.\n").unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].content, "Someone else's.\n");
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_not_edited_in_place() {
+        let (document, ctx, mut app) = in_place_app("in-place-latin", IN_PLACE);
+        let bytes = b"Caf\xe9 one.\n\nTwo.\n";
+        fs::write(&document, bytes).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(!app.tabs[0].edits_block());
+        assert!(app.error_message.as_deref().unwrap().contains("UTF-8"));
+        assert_eq!(fs::read(&document).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_find_bar_leaves_a_blocks_keys_alone() {
+        let (document, ctx, mut app) = in_place_app("in-place-find", IN_PLACE);
+        app.search.is_open = true;
+        app.search.query = "one".to_owned();
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        let active = app.search.active_match_index;
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.search.active_match_index, active);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.tabs[0].edits_block());
+        assert!(app.search.is_open);
+        assert!(fs::read_to_string(&document).unwrap().contains("abc"));
+    }
+
+    #[test]
+    fn a_neighbour_merged_by_the_edit_still_opens() {
+        let text = "Para\n\n- x\n";
+        let (document, ctx, mut app) = in_place_app("in-place-merged", text);
+        let at = in_place_spot(&app, 0, true);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::A, true);
+        app_frame(&ctx, &mut app, typed_keys("- p"));
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::ArrowDown, false);
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        app_frame(&ctx, &mut app, typed_keys("z"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "- p\n\nz- x\n");
+    }
+
+    /// A paragraph, item or quote wrapped in the file opens with the rows
+    /// the page gave it, is edited as if it had no breaks, and keeps them in
+    /// the file (devlog 285).
+    #[test]
+    fn a_block_wrapped_in_the_file_opens_as_tall_as_it_was() {
+        use egui::Key;
+        let wrapped = "one two\nthree four\nfive six.";
+        let item = wrapped.replace('\n', "\n  ");
+        let quote = wrapped.replace('\n', "\n> ");
+        let text = format!("{wrapped}\n\n- {item}\n- b\n\n> {quote}\n\nEnd.\n");
+        for (nth, start) in [(0, 0), (1, 2), (2, 2)] {
+            let name = format!("in-place-wrapped-{nth}");
+            let (document, ctx, mut app) = in_place_app(&name, &text);
+            let end = text.find("End").unwrap();
+            let top = |app: &MarkdownApp| {
+                let tab = &app.tabs[0];
+                tab.cache.measured_block_top(tab.id, end).unwrap()
+            };
+            let before = top(&app);
+            let word = |what: &str| text.match_indices(what).nth(nth).unwrap().0;
+            let at = page_spot(&app, word("three"));
+            in_place_click(&ctx, &mut app, at);
+            assert!(app.tabs[0].edits_block(), "{nth}");
+            assert!(
+                (top(&app) - before).abs() < 1.0,
+                "{nth}: {before} {}",
+                top(&app)
+            );
+            let block = app.tabs[0].in_place.block.as_ref().unwrap();
+            let row = if nth == 1 { 60.0 } else { 40.0 };
+            assert!(block.text_height() < row, "{nth}: {}", block.text_height());
+
+            // Left and Right cross the break in one step each, and Backspace
+            // takes it away.
+            let id = block.id();
+            let caret = |ctx: &egui::Context, app: &MarkdownApp| {
+                let state = egui::TextEdit::load_state(ctx, id).unwrap();
+                let range = state.cursor.char_range().unwrap();
+                assert!(range.is_empty());
+                let from = word("one") - start * usize::from(nth > 0);
+                let chars: String = app.tabs[0].content[from..]
+                    .chars()
+                    .take(range.primary.index.into())
+                    .collect();
+                chars.chars().rev().take(3).collect::<String>()
+            };
+            in_place_key(&ctx, &mut app, Key::Home, false);
+            for _ in 0..start + "one two".len() {
+                in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            }
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            app_frame(&ctx, &mut app, typed_keys("X"));
+            assert_eq!(caret(&ctx, &app).chars().next(), Some('X'), "{nth}");
+            in_place_key(&ctx, &mut app, Key::Backspace, false);
+            in_place_key(&ctx, &mut app, Key::ArrowLeft, false);
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::ArrowRight, false);
+            in_place_key(&ctx, &mut app, Key::Backspace, false);
+            app_frame(&ctx, &mut app, vec![]);
+            assert_eq!(caret(&ctx, &app), "owt", "{nth}");
+            in_place_key(&ctx, &mut app, Key::Escape, false);
+            let mut wanted = text.clone();
+            let from = word("one") + "one two".len();
+            wanted.replace_range(from..word("three"), "");
+            assert_eq!(fs::read_to_string(&document).unwrap(), wanted, "{nth}");
+        }
+    }
+
+    /// Enter in such a paragraph shows, though the page has a space there.
+    #[test]
+    fn a_break_typed_in_an_open_paragraph_shows() {
+        let text = "one two\nthree four\n\nEnd.\n";
+        let (document, ctx, mut app) = in_place_app("in-place-typed-break", text);
+        let at = page_spot(&app, 0);
+        in_place_click(&ctx, &mut app, at);
+        let height = |app: &MarkdownApp| app.tabs[0].in_place.block.as_ref().unwrap().text_height();
+        let before = height(&app);
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        app_frame(&ctx, &mut app, typed_keys("X"));
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(height(&app) > 1.8 * before, "{before} {}", height(&app));
+        // Another word at the end of a line of the file, key by key.
+        in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+        in_place_key(&ctx, &mut app, egui::Key::Home, false);
+        for _ in 0.."one two".len() {
+            in_place_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        }
+        for key in [" ", "Y", "Z"] {
+            app_frame(&ctx, &mut app, typed_keys(key));
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let wanted = "one two YZ\nthree four\nX\n\nEnd.\n";
+        assert_eq!(fs::read_to_string(&document).unwrap(), wanted);
+    }
+
+    #[test]
+    fn opening_a_quote_or_a_table_moves_nothing_below() {
+        let text = "Top.\n\n> Quote.\n\n| a | b |\n| - | - |\n| c | d |\n\nEnd.\n";
+        let (_, ctx, mut app) = in_place_app("in-place-height", text);
+        let end = text.find("End").unwrap();
+        let was = in_place_spot(&app, end, false).y;
+        for what in ["Quote", "c |", "Top"] {
+            let at = in_place_spot(&app, text.find(what).unwrap(), true);
+            in_place_click(&ctx, &mut app, at);
+            assert!(app.tabs[0].edits_block(), "{what}");
+            app_frame(&ctx, &mut app, vec![]);
+            let is = in_place_spot(&app, end, false).y;
+            assert!((is - was).abs() < 1.5, "{what}: {was} {is}");
+        }
+    }
+
+    /// What typing in a block of a 3 MB document costs. Run in release:
+    /// `cargo test --release in_place_typing_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn in_place_typing_cost() {
+        let mut text = String::from("# Big\n\n");
+        for i in 0..30_000 {
+            text.push_str(&format!(
+                "Paragraph {i} has some **bold** words and a [link](a{}.md) and goes on.\n\n",
+                i % 20
+            ));
+        }
+        let (_, ctx, mut app) = in_place_app("in-place-cost", &text);
+        for _ in 0..400 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        for _ in 0..3 {
+            let started = Instant::now();
+            app_frame(&ctx, &mut app, vec![]);
+            eprintln!("idle {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut worst = 0.0_f64;
+        for letter in ["a", "b", "c", "d", "e"] {
+            let started = Instant::now();
+            app_frame(&ctx, &mut app, typed_keys(letter));
+            worst = worst.max(started.elapsed().as_secs_f64());
+            eprintln!("letter {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        }
+        let started = Instant::now();
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let enter = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        eprintln!(
+            "{} MB: a letter {:.1} ms at most, Enter {:.1} ms, closing {:.1} ms",
+            text.len() / 1_000_000,
+            worst * 1e3,
+            enter * 1e3,
+            started.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
     #[test]
     fn ctrl_s_saves_the_keys_typed_in_the_same_frame() {
         let document = reload_test_folder("save-typed-keys");
@@ -25058,6 +25385,788 @@ mod tests {
         assert_eq!(tab.content, saved);
         assert_eq!(tab.saved_content, saved);
         assert!(matches!(tab.save_flash, Some((true, _))));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The app on `text` in Edit mode, the caret at its end.
+    fn editing_app(name: &str, text: &str) -> (egui::Context, MarkdownApp, PathBuf) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
+        app.tabs[app.active_tab].set_view_mode(ViewMode::Edit);
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        // Far below the text.
+        let at = egui::pos2(600.0, 760.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        app_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(at), button(true)],
+        );
+        app_frame(&ctx, &mut app, vec![button(false)]);
+        assert!(ctx.text_edit_focused(), "the editor has the keyboard");
+        app_frame(
+            &ctx,
+            &mut app,
+            press(egui::Key::End, egui::Modifiers::COMMAND),
+        );
+        (ctx, app, document)
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn the_editor_continues_lists_and_undoes_a_command_in_one_step() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, document) = editing_app("editor-lists", "- [x] one");
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let text = |app: &MarkdownApp| app.tabs[app.active_tab].content.clone();
+
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "- [x] one\n- [ ] ");
+        // A slow frame takes typing, Enter and more typing together.
+        let mut burst = typed_keys("two");
+        burst.extend(press(Key::Enter, Modifiers::NONE));
+        burst.extend(typed_keys("three"));
+        app_frame(&ctx, &mut app, burst);
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+        app_frame(&ctx, &mut app, press(Key::Tab, Modifiers::NONE));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n  - [ ] three");
+        app_frame(&ctx, &mut app, press(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+        assert!(ctx.text_edit_focused(), "Tab kept the focus");
+
+        app_frame(&ctx, &mut app, press(Key::B, ctrl));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] **three**");
+        assert!(app.bookmarks.get(&document).is_empty(), "no bookmark");
+        app_frame(&ctx, &mut app, press(Key::Z, ctrl));
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three");
+
+        // Enter twice ends the list.
+        for _ in 0..2 {
+            app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        }
+        assert_eq!(text(&app), "- [x] one\n- [ ] two\n- [ ] three\n");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn esc_closes_the_settings_and_ctrl_comma_opens_them() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, _) = editing_app("esc-dialogs", "Text\n");
+        app_frame(&ctx, &mut app, press(Key::Comma, Modifiers::CTRL));
+        assert!(app.settings_open);
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(!app.settings_open);
+    }
+
+    /// The page around the text, for the sheet.
+    #[test]
+    fn a_page_leaves_no_thin_strips() {
+        let area = egui::Rangef::new(100.0, 1164.0);
+        let page = |left: f32, right: f32| {
+            let x = egui::Rangef::new(left, right);
+            let page = TextColumn { x }.page(area);
+            (page.min, page.max)
+        };
+        assert_eq!(page(300.0, 964.0), (268.0, 996.0));
+        assert_eq!(page(150.0, 1114.0), (100.0, 1164.0));
+    }
+
+    /// A sidebar has one line to drag by, always in sight; the text has none
+    /// (devlogs 277, 281).
+    #[test]
+    fn each_sidebar_has_one_line() {
+        let (_, ctx, mut app) = in_place_app("one-line", "Text\n");
+        let lines = |app: &mut MarkdownApp, x: f32| {
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let at = egui::Event::PointerMoved(egui::pos2(x, 400.0));
+            let mut found = Vec::new();
+            for events in [vec![at], vec![], vec![]] {
+                let mut out = ctx.run_ui(input(events), |ui| eframe::App::ui(app, ui, &mut frame));
+                out.textures_delta.clear();
+                let shapes = out.shapes.iter().map(|clipped| &clipped.shape);
+                found = shapes
+                    .filter(|shape| matches!(shape, egui::Shape::Mesh(_)))
+                    .map(egui::Shape::visual_bounding_rect)
+                    .filter(|rect| (rect.width() - 3.0).abs() < 0.1 && rect.height() == 80.0)
+                    .map(|rect| rect.center().x)
+                    .collect();
+            }
+            found
+        };
+        app.show_explorer = true;
+        app_frame(&ctx, &mut app, Vec::new());
+        let edge = app.document_rect.left();
+        for x in [edge, edge + 20.0, edge + 400.0, 1190.0] {
+            let found = lines(&mut app, x);
+            assert_eq!(found.len(), 1, "{x}: {found:?}");
+            assert!((found[0] - edge).abs() < 1.0);
+        }
+        app.show_explorer = false;
+        assert!(lines(&mut app, 20.0).is_empty());
+    }
+
+    #[test]
+    fn a_new_page_width_keeps_the_text_at_its_top() {
+        let text: String = (0..200)
+            .map(|i| format!("Paragraph {i} {}\n\n", "with some more words ".repeat(12)))
+            .collect();
+        let (_, ctx, mut app) = in_place_app("page-dragged", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        app.tabs[0].jump_to_source(text.find("Paragraph 90 ").unwrap());
+        settle(&mut app);
+        let top = |app: &MarkdownApp| {
+            let source = app.tabs[0].preview_top().unwrap().0;
+            text[..source].matches("Paragraph").count()
+        };
+        let before = top(&app);
+        assert!(before > 80);
+        let column = app.text_column.unwrap().x;
+        app.page_width = PageWidth::Wide;
+        settle(&mut app);
+        let now = app.text_column.unwrap().x;
+        assert!(now.span() > column.span() + 100.0);
+        assert!((now.center() - column.center()).abs() < 1.0);
+        assert_eq!(top(&app), before);
+    }
+
+    /// No frame of a drag shows the text away from its place, and its letters
+    /// stay on whole pixels (devlog 277).
+    #[test]
+    fn nothing_jumps_while_a_sidebar_is_dragged() {
+        let text: String = (0..100)
+            .map(|i| {
+                let words = "with some more words ".repeat(12);
+                let table = "| Key | What it does |\n|---|---|\n| One | Some more words here |\n";
+                format!("Paragraph {i} {words}\n\n{table}\n")
+            })
+            .collect();
+        let (_, ctx, mut app) = in_place_app("page-steady", &text);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        app.show_explorer = true;
+        settle(&mut app);
+        app.tabs[0].jump_to_source(text.find("Paragraph 60 ").unwrap());
+        settle(&mut app);
+        let first_row = |app: &MarkdownApp| {
+            let rows = app.tabs[0].cache.text_rows().iter();
+            assert!(rows.len() > 15, "a full page: {} rows", rows.len());
+            let row = rows.clone().find(|row| row.rect.top() > 100.0).unwrap();
+            (row.source().start, row.rect.top())
+        };
+        let sidebar_edge = app.document_rect.left();
+        // Past the text's edge, which then moves and gets narrower.
+        for (from, by) in [(sidebar_edge, 10.0)] {
+            let widths = (app.text_column.unwrap().x.span(), app.explorer_width);
+            let at = egui::pos2(from, 400.0);
+            // Scrolled there, not jumped: nothing holds the text yet.
+            app.tabs[0].pending_scroll_offset = Some(app.tabs[0].scroll_offset - 700.0);
+            settle(&mut app);
+            assert!(app.tabs[0].reload_anchor.is_none());
+            app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+            app_frame(&ctx, &mut app, page_button(at, true, false));
+            let (mut source, mut top) = first_row(&app);
+            let to = at + egui::vec2(by * 30.0, 0.0);
+            for step in 1..=30 {
+                let to = at + egui::vec2(by * step as f32, 0.0);
+                app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+                let now = first_row(&app);
+                // The sidebar's too, though the text stays as wide.
+                assert!(
+                    step < 3 || app.tabs[0].reload_anchor.is_some(),
+                    "it is held"
+                );
+                if now.0 == source {
+                    assert!((now.1 - top).abs() < 1.0, "{step}: {top} {now:?}");
+                }
+                (source, top) = now;
+                assert_eq!(app.text_column.unwrap().x.min.fract(), 0.0);
+                let rows = app.tabs[0].cache.text_rows();
+                let left = app.text_column.unwrap().x.min;
+                assert!(rows.iter().any(|row| row.rect.left() == left));
+            }
+            app_frame(&ctx, &mut app, page_button(to, false, false));
+            settle(&mut app);
+            let after = (app.text_column.unwrap().x.span(), app.explorer_width);
+            assert_ne!(after, widths, "it was dragged");
+        }
+    }
+
+    /// Footnotes stand beside the text from the first frame that shows it, give
+    /// way where there is no room, and can be turned off (devlog 261).
+    #[test]
+    fn footnotes_beside_the_text() {
+        let mut text = String::from("# Notes\n\nSome words[^1] here.\n\n");
+        for i in 0..40 {
+            text.push_str(&format!(
+                "Paragraph {i} {}\n\n",
+                "and more words ".repeat(12)
+            ));
+        }
+        text.push_str("Last words[^2].\n\n[^1]: The first.\n[^2]: The second.\n");
+        let (_, ctx, mut app) = in_place_app("footnotes-beside", &text);
+        let settle = |app: &mut MarkdownApp| {
+            for _ in 0..30 {
+                app_frame(&ctx, app, Vec::new());
+            }
+        };
+        settle(&mut app);
+        assert!(app.footnotes.beside.is_some());
+        assert!(app.tabs[0].wide[0] == 0.0 && app.tabs[0].wide[1] > 200.0);
+        let column = app.text_column.unwrap().x;
+
+        app.side_notes = false;
+        settle(&mut app);
+        assert!(app.footnotes.beside.is_none());
+        assert!(app.tabs[0].wide[0] > 0.0);
+        assert_ne!(app.text_column.unwrap().x, column);
+        app.side_notes = true;
+        settle(&mut app);
+        assert_eq!(app.text_column.unwrap().x, column);
+
+        // Nothing moves when editing goes on or off.
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        settle(&mut app);
+        assert!(app.footnotes.beside.is_some());
+        assert_eq!(app.text_column.unwrap().x, column);
+    }
+
+    /// An open tooltip goes when something covers the page, and comes back
+    /// (devlog 255).
+    #[test]
+    fn a_covered_page_shows_no_tooltip() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let mut time = 0.0;
+        let mut open = |covered: bool| {
+            let mut open = false;
+            for _ in 0..4 {
+                time += 0.5;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 15.0))],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+                    let picture = ui.allocate_rect(rect, egui::Sense::click());
+                    open = false;
+                    picture.on_hover_ui_at_pointer(|ui| {
+                        open = true;
+                        ui.label("A picture");
+                    });
+                    if covered {
+                        close_page_tooltips(ui.ctx());
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            open
+        };
+        assert!(open(false));
+        assert!(!open(true));
+        assert!(open(false));
+    }
+
+    /// F1, a few letters and Enter run a command (devlog 254).
+    #[test]
+    fn f1_finds_and_runs_a_command() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, _) = editing_app("commands", "# One\n\nText\n");
+        let run = |app: &mut MarkdownApp, query: &str| {
+            app_frame(&ctx, app, press(Key::F1, Modifiers::NONE));
+            app_frame(&ctx, app, Vec::new());
+            app_frame(&ctx, app, typed_keys(query));
+            app_frame(&ctx, app, press(Key::Enter, Modifiers::NONE));
+            assert!(!app.quick_open.is_open, "{query}");
+        };
+        app.follow_system_theme = true;
+        app.dark_mode = false;
+        run(&mut app, "dunkel");
+        assert!(app.dark_mode && !app.follow_system_theme);
+        run(&mut app, "folio");
+        assert_eq!(app.look, theme::Look::Folio);
+        run(&mut app, "settings code");
+        assert!(app.settings_open);
+        assert_eq!(app.settings_page, settings::Page::Code);
+
+        // The one used last comes first, and F1 again closes the list.
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        assert_eq!(app.quick_open.row_text(0), Some(("Settings: Code", "")));
+        assert_eq!(app.quick_open.rows(), app.commands().len());
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        assert!(!app.quick_open.is_open);
+
+        // Without the sign it is Quick Open again.
+        app_frame(&ctx, &mut app, press(Key::F1, Modifiers::NONE));
+        app_frame(&ctx, &mut app, Vec::new());
+        app_frame(&ctx, &mut app, press(Key::Backspace, Modifiers::NONE));
+        app_frame(&ctx, &mut app, Vec::new());
+        assert!(app.quick_open.is_open && !app.quick_open.command_mode);
+
+        // Nothing for a document when none is open.
+        app.tabs.clear();
+        let there = |command| app.commands().iter().any(|row| row.command == command);
+        assert!(!there(commands::Command::ExportPdf));
+        assert!(there(commands::Command::OpenFiles));
+    }
+
+    #[test]
+    fn the_slash_menu_takes_the_keys_while_it_is_open() {
+        use egui::{Key, Modifiers};
+        let (ctx, mut app, document) = editing_app("slash-menu", "Text");
+        let text = |app: &MarkdownApp| app.tabs[app.active_tab].content.clone();
+        let slash = || vec![egui::Event::Text("/".to_owned())];
+
+        for _ in 0..2 {
+            app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        }
+        app_frame(&ctx, &mut app, slash());
+        app_frame(&ctx, &mut app, press(Key::ArrowDown, Modifiers::NONE));
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## ");
+        app_frame(&ctx, &mut app, typed_keys("title"));
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## title\n");
+
+        // Esc closes it and leaves the text and the focus; Enter is Enter.
+        app_frame(&ctx, &mut app, slash());
+        app_frame(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(ctx.text_edit_focused(), "Esc closed only the menu");
+        app_frame(&ctx, &mut app, press(Key::Enter, Modifiers::NONE));
+        assert_eq!(text(&app), "Text\n\n## title\n/\n");
+
+        // Typed and chosen within one slow frame.
+        let mut burst = slash();
+        burst.extend(typed_keys("todo"));
+        burst.extend(press(Key::Enter, Modifiers::NONE));
+        app_frame(&ctx, &mut app, burst);
+        assert_eq!(text(&app), "Text\n\n## title\n/\n- [ ] ");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A table's rows stay whole while it is open, and the caret is followed
+    /// to their ends (devlog 274).
+    #[test]
+    fn an_open_table_keeps_each_row_on_one_line() {
+        let cell = "some longer words in a cell";
+        let row = format!("| {} |\n", [cell; 12].join(" | "));
+        let rule = format!("|{}\n", "---|".repeat(12));
+        let text = format!("Before.\n\n{row}{rule}{row}{row}\nAfter.\n");
+        let (document, ctx, mut app) = in_place_app("in-place-wide-table", &text);
+        // The last row's first cell: with wide letters the last one is out of view.
+        let at = page_spot(&app, text.rfind(&row).unwrap() + 2);
+        in_place_click(&ctx, &mut app, at);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block());
+        let height = app.tabs[0].in_place.block.as_ref().unwrap().text_height();
+        assert!(height < 5.0 * 30.0, "four rows: {height}");
+        // End, then typing: at the row's end, in sight.
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        app_frame(&ctx, &mut app, typed_keys("x"));
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let caret = ctx.output(|o| o.ime).map(|ime| ime.cursor_rect);
+        if let Some(caret) = caret {
+            assert!(
+                app.document_rect.x_range().contains(caret.center().x),
+                "{caret:?}"
+            );
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let edited = text.replacen(
+            &format!("{row}\nAfter"),
+            &format!("{}x\n\nAfter", row.trim_end()),
+            1,
+        );
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+    }
+
+    /// Cells past the header's columns show, and their text belongs to its
+    /// place in the file (devlog 279).
+    #[test]
+    fn cells_past_the_columns_of_a_table_are_drawn() {
+        let text = "| a | b |\n|---|---|\n| one | two | three | four |\n| five | six |\n\nEnd.\n";
+        let (_, ctx, mut app) = in_place_app("table-extra", text);
+        let [two, three, four] = preview_spots(
+            &ctx,
+            &mut app,
+            ["two", "three", "four"].map(|word| text.find(word).unwrap()),
+        );
+        assert!(two.x < three.x && three.x < four.x, "{two} {three} {four}");
+        assert!((two.y - four.y).abs() < 1.0);
+    }
+
+    /// A table that gains a column while it shows, as a file being written
+    /// does, is not drawn with the widths of the columns it had: egui_extras
+    /// asserts that in a debug build.
+    #[test]
+    fn a_table_can_gain_and_lose_a_column() {
+        let table = |columns: usize| {
+            let row = "| cell ".repeat(columns);
+            let rule = "|---".repeat(columns);
+            let html = "<td>cell</td>".repeat(columns);
+            format!(
+                "{row}|\n{rule}|\n{row}|\n\n<table><tr>{html}</tr><tr>{html}</tr></table>\n\nEnd.\n"
+            )
+        };
+        let (document, ctx, mut app) = in_place_app("table-columns", &table(2));
+        for columns in [4, 3] {
+            fs::write(&document, table(columns)).unwrap();
+            app.tabs[0].reload().unwrap();
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            let shown = app.tabs[0].cache.text_rows();
+            let cells = shown
+                .iter()
+                .filter(|row| app.tabs[0].content[row.source()].contains("cell"));
+            assert!(cells.count() >= 2 * columns, "{columns}");
+        }
+    }
+
+    /// In a window too low for all its entries the `/` menu is as high as the
+    /// room beside the line and scrolls (devlog 274).
+    #[test]
+    fn the_slash_menu_never_covers_the_line_typed_in() {
+        for zoom in [1.0, 2.0, 2.8] {
+            for above in [0, 3, 9] {
+                let text = format!("{}Last.\n", "Line.\n\n".repeat(above));
+                let name = format!("slash-menu-low-{zoom}-{above}");
+                let (_, ctx, mut app) = in_place_app(&name, &text);
+                app.set_zoom(zoom);
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                app.tabs[0].jump_to_source(text.find("Last").unwrap());
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                let at = page_spot(&app, text.find("Last").unwrap());
+                in_place_click(&ctx, &mut app, at);
+                in_place_key(&ctx, &mut app, egui::Key::End, false);
+                in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+                app_frame(&ctx, &mut app, typed_keys("/"));
+                in_place_key(&ctx, &mut app, egui::Key::ArrowUp, false);
+                for _ in 0..5 {
+                    app_frame(&ctx, &mut app, vec![]);
+                }
+                let block = app.tabs[0].in_place.block.as_ref().unwrap();
+                let menu = ctx
+                    .memory(|m| m.area_rect(block.id().with("slash-menu")))
+                    .expect("the menu");
+                let line = block.frame().bottom() - 5.0 - 20.0;
+                let line = egui::Rangef::new(line, line + 16.0);
+                let window = ctx.content_rect();
+                assert!(
+                    menu.bottom() <= line.min || line.max <= menu.top(),
+                    "{zoom} {above}: {menu:?} over {line:?}"
+                );
+                assert!(
+                    window.expand(1.0).contains_rect(menu),
+                    "{menu:?} in {window:?}"
+                );
+                assert!(menu.height() > 30.0, "{menu:?}");
+            }
+        }
+    }
+
+    /// The `/` menu that a longer query made short is as high as before once
+    /// the query is taken back, or typed anew in another line.
+    #[test]
+    fn the_slash_menu_grows_back() {
+        let (_, ctx, mut app) = in_place_app("slash-menu-grows", "First.\n\nLast.\n");
+        let at = page_spot(&app, 2);
+        in_place_click(&ctx, &mut app, at);
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let height = |app: &mut MarkdownApp| {
+            for _ in 0..3 {
+                app_frame(&ctx, app, vec![]);
+            }
+            let block = app.tabs[0].in_place.block.as_ref().unwrap();
+            ctx.memory(|m| m.area_rect(block.id().with("slash-menu")))
+                .expect("the menu")
+                .height()
+        };
+        app_frame(&ctx, &mut app, typed_keys("/"));
+        let whole = height(&mut app);
+        app_frame(&ctx, &mut app, typed_keys("tab"));
+        let one = height(&mut app);
+        assert!(one < whole / 3.0, "{one} of {whole}");
+        for _ in 0..3 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        assert_eq!(height(&mut app), whole);
+
+        app_frame(&ctx, &mut app, typed_keys("tab"));
+        assert_eq!(height(&mut app), one);
+        for _ in 0..4 {
+            in_place_key(&ctx, &mut app, egui::Key::Backspace, false);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        app_frame(&ctx, &mut app, typed_keys("/"));
+        assert_eq!(height(&mut app), whole);
+    }
+
+    /// What each frame costs while the wheel turns fast, down a document and
+    /// up again: `MDV_SCROLL_DOC=<file> cargo test --profile release-dev
+    /// scroll_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn scroll_cost() {
+        let document = std::env::var("MDV_SCROLL_DOC").unwrap_or("README.md".to_owned());
+        let document = fs::canonicalize(document).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MarkdownApp::new(&cc, StartupTarget::File(document), false);
+        app.show_outline = true;
+        app.show_explorer = true;
+        let wheel = |points: f32| {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(575.0, 700.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, points),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // How long this thread ran, and how long it stood in line for a
+        // processor other programs had (Linux only).
+        let on_processor = || {
+            let stat = fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+            let mut fields = stat
+                .split(' ')
+                .map(|n| n.parse::<f64>().unwrap_or(0.0) * 1e-6);
+            [fields.next().unwrap_or(0.0), fields.next().unwrap_or(0.0)]
+        };
+        let mut run = |what: &str, frames: usize, points: f32| {
+            let mut costs = Vec::new();
+            for index in 0..frames {
+                let events = if points == 0.0 { vec![] } else { wheel(points) };
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1151.0, 1348.0),
+                    )),
+                    events,
+                    max_texture_side: Some(16384),
+                    ..Default::default()
+                };
+                let before = app.tabs[0].cache.layout_revision();
+                let [ran, in_line] = on_processor();
+                let started = Instant::now();
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+                let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+                let laid_out = started.elapsed().as_secs_f64() * 1e3;
+                let shapes = std::mem::take(&mut out.shapes);
+                let meshes = ctx.tessellate(shapes, 1.0);
+                let whole = started.elapsed().as_secs_f64() * 1e3;
+                let [ran_after, in_line_after] = on_processor();
+                let (ran, in_line) = (ran_after - ran, in_line_after - in_line);
+                // What the app is to blame for: its work and its waiting.
+                let cost = whole - in_line;
+                let pixels: usize = (out.textures_delta.set.values())
+                    .flat_map(|deltas| deltas.iter())
+                    .map(|delta| delta.image.width() * delta.image.height())
+                    .sum();
+                out.textures_delta.clear();
+                drop(meshes);
+                let after = app.tabs[0].cache.layout_revision();
+                if cost > 8.0 || pixels > 1_000_000 || after != before {
+                    eprintln!(
+                        "  {what} {index}: {cost:.1} ms ({ran:.1} at work, and {in_line:.1} in line; {laid_out:.1} laid out), at {:.0} of {:.0}, {:.1} MB of pictures, layout {before}->{after}",
+                        app.tabs[0].scroll_offset,
+                        app.tabs[0].last_content_height,
+                        pixels as f64 * 4e-6,
+                    );
+                }
+                costs.push(cost);
+                let rest = 16.0 - whole;
+                if rest > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(rest * 1e-3));
+                }
+            }
+            costs.sort_by(f64::total_cmp);
+            eprintln!(
+                "{what}: middle {:.1} ms, 95 % {:.1} ms, worst {:.1} ms, over 16 ms: {}",
+                costs[frames / 2],
+                costs[frames * 95 / 100],
+                costs[frames - 1],
+                costs.iter().filter(|cost| **cost > 16.0).count(),
+            );
+        };
+        run("opening", 20, 0.0);
+        run("down", 120, -300.0);
+        run("up", 120, 300.0);
+        run("down again", 120, -300.0);
+        run("resting", 60, 0.0);
+    }
+
+    /// Nothing to click in an empty document: Edit opens it at once.
+    #[test]
+    fn an_empty_document_is_typed_into() {
+        for text in ["", "\n\n"] {
+            let (document, ctx, mut app) = in_place_app("in-place-empty", text);
+            assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+            // Closed with nothing typed, a click opens it again.
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            app_frame(&ctx, &mut app, vec![]);
+            assert!(!app.tabs[0].edits_block());
+            assert_eq!(app.tabs[0].content, text);
+            let middle = app.document_rect.center();
+            in_place_click(&ctx, &mut app, middle);
+            assert!(app.tabs[0].edits_block() && ctx.text_edit_focused());
+            app_frame(&ctx, &mut app, typed_keys("Hello"));
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            app_frame(&ctx, &mut app, vec![]);
+            let saved = fs::read_to_string(&document).unwrap();
+            assert_eq!(saved.trim_end(), "Hello");
+            assert_eq!(app.tabs[0].preview_text(), saved);
+        }
+    }
+
+    /// A block opened at the end of a long document, `wait` frames after End,
+    /// stays open and takes every key while the text above it is measured in
+    /// the background (devlog 272).
+    fn typing_while_measuring(wait: usize) {
+        let folder = format!("in-place-measured-{wait}");
+        let (_, ctx, mut app) = in_place_app(&folder, &large_document(300_000));
+        in_place_key(&ctx, &mut app, egui::Key::End, false);
+        for _ in 0..wait {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(app.tabs[0].edits_block(), "F2 opens a block");
+        let typed: String = ('a'..='z').chain('A'..='Z').collect();
+        for letter in typed.chars() {
+            app_frame(&ctx, &mut app, typed_keys(&letter.to_string()));
+            assert!(app.tabs[0].edits_block(), "closed at {letter}");
+        }
+        for _ in 0..5 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].content.contains(&typed), "every key arrived");
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_26() {
+        typing_while_measuring(26);
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_40() {
+        typing_while_measuring(40);
+    }
+
+    #[test]
+    fn a_block_stays_open_while_measuring_55() {
+        typing_while_measuring(55);
+    }
+
+    /// F2 reads and edits: it switches Edit on.
+    #[test]
+    fn f2_in_preview_starts_editing() {
+        let (_, ctx, mut app) = in_place_app("in-place-f2", IN_PLACE);
+        app.tabs[0].set_view_mode(ViewMode::Preview);
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(app.tabs[0].is_editing() && app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::E, true);
+        assert!(!app.tabs[0].is_editing() && !app.tabs[0].edits_block());
+    }
+
+    #[test]
+    fn a_checkbox_click_writes_the_file_only_when_that_is_safe() {
+        let document = reload_test_folder("task-click");
+        let text = "# List\n\n- [ ] one\n- [x] two\n";
+        fs::write(&document, text).unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        let one = text.find("[ ]").unwrap();
+        tab.toggle_task(one).unwrap();
+        let ticked = text.replace("[ ] one", "[x] one");
+        assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
+        assert!(!tab.has_unsaved_edits());
+        assert!(matches!(tab.save_flash, Some((true, _))));
+
+        // With edits not saved yet it is one more.
+        tab.content.push_str("More.\n");
+        tab.toggle_task(one).unwrap();
+        assert_eq!(tab.content, format!("{text}More.\n"));
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
+
+        // Someone else's change is not overwritten.
+        tab.content.clone_from(&tab.saved_content);
+        fs::write(&document, "other\n").unwrap();
+        assert!(tab.toggle_task(one).is_err());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "other\n");
+        assert!(!tab.has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_symbolic_link_and_the_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let document = reload_test_folder("save-link");
+        fs::write(&document, "a\n").unwrap();
+        fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = document.with_file_name("link.md");
+        std::os::unix::fs::symlink(&document, &link).unwrap();
+        let mut tab = Tab::new(link.clone()).unwrap();
+        tab.content.push_str("b\n");
+        tab.save_to_disk().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "a\nb\n");
+        let mode = fs::metadata(&document).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -25451,9 +26560,9 @@ mod tests {
         assert!(tab.reload().unwrap().is_some());
         assert_eq!(marked(&tab), ["Paragraph 20"]);
 
-        // Edit mode, and another document, clear them.
-        tab.set_edit_mode(true);
-        assert!(tab.change_marks.is_empty() && tab.cache.change_marks().is_empty());
+        // Edit mode shows the same page, marks and all.
+        tab.set_view_mode(ViewMode::Edit);
+        assert_eq!(marked(&tab), ["Paragraph 20"]);
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
@@ -25484,12 +26593,6 @@ mod tests {
         preview_pass(&ctx, &mut tab, 400.0);
         assert!(!tab.has_unseen_changes(), "shown: the mark goes");
         assert!(!tab.change_marks.is_empty(), "the change bars stay");
-
-        // In Edit mode the reloaded text is not shown as a preview.
-        tab.set_edit_mode(true);
-        fs::write(&document, &old).unwrap();
-        assert!(tab.reload().unwrap().is_some());
-        assert!(!tab.has_unseen_changes());
         fs::remove_dir_all(document.parent().unwrap()).ok();
     }
 
@@ -25629,139 +26732,6 @@ mod tests {
         assert!((chosen - drawn).abs() < 0.5, "chosen {chosen}");
         let (drawn, _) = sidebar_frame(&ctx, 2000.0, &mut chosen, vec![]);
         assert!((drawn - (200.0 + step)).abs() < 0.5, "kept: drawn {drawn}");
-    }
-
-    #[test]
-    fn edge_autoscroll_speed_is_zero_inside_and_signed_at_the_edges() {
-        let (top, bottom) = (100.0, 700.0);
-        assert_eq!(edge_autoscroll_speed(400.0, top, bottom), 0.0);
-        assert_eq!(
-            edge_autoscroll_speed(top + EDGE_AUTOSCROLL_ZONE + 1.0, top, bottom),
-            0.0
-        );
-        let near_bottom = edge_autoscroll_speed(bottom - 1.0, top, bottom);
-        let past_bottom = edge_autoscroll_speed(bottom + 100.0, top, bottom);
-        assert!(near_bottom > 0.0, "inside the bottom band scrolls down");
-        assert!(past_bottom > near_bottom, "speed grows past the edge");
-        assert!(
-            edge_autoscroll_speed(top - 50.0, top, bottom) < 0.0,
-            "above scrolls up"
-        );
-        assert_eq!(
-            edge_autoscroll_speed(bottom + 1.0e6, top, bottom),
-            3000.0,
-            "capped"
-        );
-        // A very short area keeps a usable middle instead of being all edge.
-        assert_eq!(edge_autoscroll_speed(110.0, 100.0, 120.0), 0.0);
-    }
-
-    /// Drives one frame of an editor laid out like md-viewer's: a vertical
-    /// ScrollArea holding a multiline TextEdit, followed by the focus keeper.
-    fn editor_frame(
-        ctx: &egui::Context,
-        text: &mut String,
-        focus: &mut EditorFocus,
-        events: Vec<egui::Event>,
-    ) -> (egui::Id, egui::Rect) {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 600.0),
-            )),
-            events,
-            ..Default::default()
-        };
-        let mut ids = None;
-        let mut out = ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    let out = egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| ui.add(egui::TextEdit::multiline(text)));
-                    focus.keep_through_scrollbar_press(ui, out.inner.id, out.inner_rect);
-                    ids = Some((out.inner.id, out.inner_rect));
-                });
-            });
-        });
-        out.textures_delta.clear();
-        ids.expect("editor shown")
-    }
-
-    #[test]
-    fn a_click_on_the_editor_scrollbar_keeps_focus_and_selection() {
-        let ctx = egui::Context::default();
-        let mut text: String = (0..300).map(|i| format!("line {i:03}\n")).collect();
-        let mut focus = EditorFocus::default();
-        let (id, inner) = editor_frame(&ctx, &mut text, &mut focus, vec![]);
-
-        let selection = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(9),
-            egui::text::CCursor::new(45),
-        );
-        ctx.memory_mut(|m| m.request_focus(id));
-        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(selection));
-        state.store(&ctx, id);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(ctx.memory(|m| m.has_focus(id)), "setup: editor focused");
-
-        // A quick click on the scrollbar track: press and release in one frame.
-        let pos = egui::pos2(inner.right() - 3.0, inner.bottom() - 40.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        editor_frame(
-            &ctx,
-            &mut text,
-            &mut focus,
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-        );
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-
-        assert!(
-            ctx.memory(|m| m.has_focus(id)),
-            "editor lost focus to its scrollbar"
-        );
-        let kept = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
-        assert_eq!(kept, Some(selection), "selection collapsed");
-    }
-
-    #[test]
-    fn a_click_outside_the_scrollbar_still_takes_the_focus() {
-        let ctx = egui::Context::default();
-        let mut text: String = (0..300).map(|i| format!("line {i:03}\n")).collect();
-        let mut focus = EditorFocus::default();
-        let (id, _inner) = editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        ctx.memory_mut(|m| m.request_focus(id));
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(ctx.memory(|m| m.has_focus(id)), "setup: editor focused");
-        // The editor fills the panel, so press on the panel's margin, outside
-        // both the TextEdit and the scrollbar strip.
-        let pos = egui::pos2(2.0, 2.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        editor_frame(
-            &ctx,
-            &mut text,
-            &mut focus,
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-        );
-        editor_frame(&ctx, &mut text, &mut focus, vec![]);
-        assert!(
-            !ctx.memory(|m| m.has_focus(id)),
-            "a click elsewhere must still unfocus"
-        );
     }
 
     /// #266: on compositors without server-side decorations (GNOME/mutter on

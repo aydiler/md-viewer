@@ -15,8 +15,9 @@
 # did not have. Only typing into a real window showed it. This script does
 # that typing.
 #
-# What it does, four times (Edit and Split mode, cursor near the top and near
-# the end), each in a freshly started app on its own copy of a generated
+# What it does twice (a block near the top of the document and one near its
+# end, opened in Edit mode; the editor of the whole file is gone since devlog
+# 272), each in a freshly started app on its own copy of a generated
 # document:
 #   - types "QWERTYUIOPASDFGHJKLZXCVBNM1234 " 30 ms apart (capitals and
 #     digits, so most keys come with Shift and its own events);
@@ -159,12 +160,12 @@ export DISPLAY=":$DISPLAY_NUM" WINIT_UNIX_BACKEND=x11 WAYLAND_DISPLAY=
 export XDG_DATA_HOME="$FIXTURE_DIR/data" XDG_CONFIG_HOME="$FIXTURE_DIR/config"
 
 echo "== starting Xvfb on :$DISPLAY_NUM =="
-# Kill only an Xvfb on *our* display, never every Xvfb on the machine (see
-# scroll-regression.sh). `pgrep -f` is safe: the pattern cannot match this
-# script's own command line.
-for pid in $(pgrep -f "Xvfb :$DISPLAY_NUM " 2>/dev/null); do
-    kill -9 "$pid" 2>/dev/null
-done
+# Never take over a display that is in use: other programs run on virtual
+# displays too, and this one kills its server and types into its windows.
+if xdpyinfo -display ":$DISPLAY_NUM" >/dev/null 2>&1; then
+    echo "error: display :$DISPLAY_NUM is in use; choose another with MDV_DISPLAY" >&2
+    exit 2
+fi
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
 # Redirected: a background process holding stdout would keep a pipe reading
 # this script's output open forever.
@@ -260,29 +261,52 @@ sys.exit(1)
 PY
 }
 
-# One scenario: mode key, cursor place. Prints the lag and sets LAG; returns
+# Open the first block in view (F2) and wait until it takes keys, leaving the file as it was.
+editor_ready() {
+    local changed=0
+    for _ in $(seq 1 6); do
+        xdotool key F2
+        sleep 1
+        xdotool key x
+        for _ in $(seq 1 20); do
+            xdotool key ctrl+s
+            sleep 0.25
+            cmp -s "$ORIG" "$DOC" || { changed=1; break; }
+        done
+        [ "$changed" -eq 1 ] && break
+    done
+    if [ "$changed" -eq 0 ]; then
+        echo "error: the editor takes no keys after F2" >&2
+        return 2
+    fi
+    xdotool key ctrl+z
+    for _ in $(seq 1 60); do
+        xdotool key ctrl+s
+        sleep 0.25
+        cmp -s "$ORIG" "$DOC" && return 0
+    done
+    echo "error: undoing the test letter did not restore the file" >&2
+    return 2
+}
+
+# One scenario: where in the document. Prints the lag and sets LAG; returns
 # 0 within the limit, 1 over it or never saved, 3 when the saved text is
 # wrong, 2 on a harness problem.
 LAG=""
 run_scenario() {
-    local mode_key=$1 place=$2
+    local place=$1
     LAG=""
     launch || return 2
-    xdotool key "$mode_key"
+    xdotool key ctrl+e
+    [ "$place" = end ] && xdotool key End
     sleep 4
-    # Into the editor: the left half of the content in both modes.
-    xdotool mousemove --sync 420 300 click 1
-    sleep 0.5
+    # Keys that reach the app in the same frame as F2 are lost, and on
+    # a busy machine a frame of a 3 MB document takes seconds. So type a
+    # letter until a save holds it, take it back, and only then measure.
+    editor_ready || return 2
     if [ "$place" = top ]; then
-        # Down moves by wrapped row: the fifth row is the first paragraph.
-        xdotool key ctrl+Home
-        sleep 1
-        xdotool key Down Down Down Down Home
-    else
-        # The text ends with a blank line: two rows up is the last quote.
-        xdotool key ctrl+End
-        sleep 1
-        xdotool key Up Up Home
+        # From the title over the first heading into the first paragraph.
+        xdotool key Down Down
     fi
     sleep 3
     local t0 t1 t2 saved=0
@@ -300,6 +324,8 @@ run_scenario() {
     t2=$(date +%s.%N)
     if [ "$saved" -ne 1 ]; then
         echo "    typed in $(elapsed "$t0" "$t1") s; no save held the typed text ${SAVE_TIMEOUT} s after the last key"
+        # Told apart: a lost key, or an app that took none.
+        content_ok | sed 's/^/    the file: /'
         kill_app
         return 1
     fi
@@ -327,20 +353,19 @@ run_scenario() {
     return 1
 }
 
-SCENARIOS=("edit ctrl+e top" "edit ctrl+e end" "split ctrl+alt+e top" "split ctrl+alt+e end")
+SCENARIOS=(top end)
 echo "== typing in ${#SCENARIOS[@]} scenarios (about 15 s each, a slow one runs twice) =="
 FAILED=()
 n=0
 for scenario in "${SCENARIOS[@]}"; do
     n=$((n + 1))
-    read -r mode key place <<<"$scenario"
-    name="$mode/$place"
+    name="$scenario"
     echo "[$n/${#SCENARIOS[@]}] $name"
-    run_scenario "$key" "$place"
+    run_scenario "$scenario"
     status=$?
     if [ "$status" -eq 1 ]; then
         echo "    over the limit: once more"
-        run_scenario "$key" "$place"
+        run_scenario "$scenario"
         status=$?
     fi
     case "$status" in

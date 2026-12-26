@@ -54,6 +54,8 @@ enum LineBox {
 
 struct Render {
     texts: Vec<PaintedText>,
+    /// Square outlines the size of a checkbox.
+    boxes: Vec<egui::Rect>,
     dots: Vec<PaintedDot>,
 }
 
@@ -69,12 +71,14 @@ fn render(markdown: &str, width: f32, body_size: f32, line_box: LineBox) -> Rend
     let mut out = Render {
         texts: Vec::new(),
         dots: Vec::new(),
+        boxes: Vec::new(),
     };
 
     // Two passes so font/layout caches settle; only final-pass geometry counts.
     for pass in 0..2 {
         out.texts.clear();
         out.dots.clear();
+        out.boxes.clear();
         let full = ctx.run_frame(Default::default(), |ctx| {
             egui::CentralPanel::default().show_ctx(ctx, |ui| {
                 ui.set_max_width(width);
@@ -91,6 +95,12 @@ fn render(markdown: &str, width: f32, body_size: f32, line_box: LineBox) -> Rend
         });
         if pass == 1 {
             for clipped in full.shapes {
+                if let Shape::Rect(rect) = &clipped.shape {
+                    let size = rect.rect.size();
+                    if size.x == size.y && size.x < 24.0 {
+                        out.boxes.push(rect.rect);
+                    }
+                }
                 collect(&clipped.shape, &mut out.texts, &mut out.dots);
             }
         }
@@ -197,16 +207,28 @@ fn ordered_number_stays_baseline_aligned_with_item_text() {
 }
 
 #[test]
-fn bullet_aligns_after_a_task_checkbox() {
-    // The checkbox joins the line between the marker slot and the text, so the
-    // marker may only be positioned once the text is about to be laid out.
+fn a_task_checkbox_takes_the_bullets_place() {
+    // The box is the item's marker (md-viewer devlog 237): no bullet beside
+    // it, and its centre is where the bullet's would be.
     let render = render(
         "Absatz.\n\n- [ ] xenial task\n",
         600.0,
         16.0,
         LineBox::Multiplier(1.5),
     );
-    assert_dot_on_optical_centre(&render, "xenial");
+    assert!(render.dots.is_empty(), "a bullet beside the checkbox");
+    let text = find_text(&render, "xenial");
+    let expected = optical_centre_y(text);
+    let task_box = render
+        .boxes
+        .iter()
+        .find(|rect| (rect.center().y - expected).abs() <= 1.0)
+        .unwrap_or_else(|| panic!("no box at {expected}: {:?}", render.boxes));
+    assert!(
+        task_box.right() < text.pos.x && task_box.right() > text.pos.x - 8.0,
+        "the box {task_box:?} is not right before the text at {}",
+        text.pos.x
+    );
 }
 
 #[test]

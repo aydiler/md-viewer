@@ -404,7 +404,7 @@ fn shifted(op: DiffOp, by: usize) -> DiffOp {
 
 /// How many bytes `old` and `new` start with in common, and how many they
 /// end with in common after that, each cut back to a character boundary.
-fn kept_ends(old: &str, new: &str) -> (usize, usize) {
+pub fn kept_ends(old: &str, new: &str) -> (usize, usize) {
     let (a, b) = (old.as_bytes(), new.as_bytes());
     let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     while !old.is_char_boundary(prefix) {
