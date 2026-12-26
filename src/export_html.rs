@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! File → Export as HTML (devlog 181): one self-contained page for a
 //! document, drawn as the viewer draws it where the viewer's renderer can
 //! provide it. Code blocks are highlighted with the viewer's syntaxes and

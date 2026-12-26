@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The command search (F1, or `>` in Quick Open; devlog 254): what the menus
 //! and the settings do, by name.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! A check of the window the way people use it (devlog 242), run by
 //! `cargo test ui_check` and `scripts/ui-check.sh`: contrast, cut-off and
 //! overlapping text, crowded buttons, small or nameless controls, and a walk

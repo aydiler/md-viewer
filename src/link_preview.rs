@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Hover preview of a linked note (devlog 194).
 //!
 //! Pointing at a link to a local Markdown note, or at a `[[wikilink]]`,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! md-viewer's colours and widget shapes (devlog 237).
 //!
 //! Three neutral layers: the page (`Visuals::panel_fill`, which the renderer

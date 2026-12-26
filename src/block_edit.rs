@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Editing one block in place (devlog 241), in Edit mode (devlog 272).
 //!
 //! A click on a paragraph, list or other top-level block opens it as its

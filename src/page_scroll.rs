@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The place in the document (devlog 281): the outline shows it as a band
 //! behind the headings on screen, which can be dragged like a scroll bar, and
 //! a click on a heading takes the page there in sight. Without an outline a

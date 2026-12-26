@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! File → Export as PDF… and File → Print… (devlog 196), both built on the
 //! HTML export: the page is written to the system's temp folder, then a
 //! headless Chromium-family browser prints it to PDF, or the default browser

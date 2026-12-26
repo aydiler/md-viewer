@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Opening a document in another program: a text editor (Open in Editor)
 //! or the file manager (Reveal in Folder), devlog 180.
 //!

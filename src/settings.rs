@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The Settings dialog (devlog 252): what is set once and then left alone.
 //! What changes from day to day stays in the View menu.
 

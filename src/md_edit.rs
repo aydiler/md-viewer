@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Editing Markdown (devlog 239): the text changes behind the editor's
 //! shortcuts, its `/` menu and the preview's checkboxes.
 //!

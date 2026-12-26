@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The line a sidebar is dragged by (devlogs 263, 271, 281): short and always
 //! in sight, faint in the middle of the edge while nobody needs it, and
 //! clearer and level with the pointer once that is near.

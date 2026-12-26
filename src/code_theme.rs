@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Code block colour themes (devlog 197): syntect's bundled themes and the
 //! `.tmTheme` files in md-viewer's themes folder, chosen per light and dark
 //! mode under Settings → Code.

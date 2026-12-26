@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Selecting text on the page, over several blocks (devlogs 274, 276).
 //!
 //! egui selects what labels show, on one screen, and does not know the source

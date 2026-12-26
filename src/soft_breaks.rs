@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Line breaks that are none on the page (devlog 285).
 //!
 //! Many files wrap their paragraphs at 80 columns. Markdown reads such a
