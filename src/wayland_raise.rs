@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Bringing the window to the front on Wayland (devlog 249): winit has no way
 //! to use a token another program was given, so this asks the compositor over
 //! winit's own connection.

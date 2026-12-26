@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Footnotes beside the text (devlog 261): each stands at the line that
 //! refers to it, so that the reader need not go to the end of the document
 //! and back.

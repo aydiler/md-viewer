@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Search in Folder (Ctrl+Shift+F, devlog 190): the find bar's matching run
 //! over every note of the open folder on a `folder-search` thread, the
 //! results grouped by file with a line number and an excerpt each.

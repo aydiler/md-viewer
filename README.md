@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/md-viewer.svg)](https://crates.io/crates/md-viewer)
 [![AUR](https://img.shields.io/aur/version/md-viewer-git)](https://aur.archlinux.org/packages/md-viewer-git)
 [![Snap](https://img.shields.io/badge/snap-md--viewer-blue?logo=snapcraft)](https://snapcraft.io/md-viewer)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: GPL v3 or later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/aydiler/md-viewer)](https://github.com/aydiler/md-viewer/stargazers)
 
 A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file the way it is meant to be read, with diagrams, formulas and highlighted code, and lets you change it right there on the page. A native program, written in Rust with egui.
@@ -254,6 +254,14 @@ It needs `md-viewer` on your `PATH` and Claude Code's fullscreen view. [What a c
 - [notify](https://github.com/notify-rs/notify) - File watching
 - [rfd](https://github.com/PolyMeilex/rfd) - Native file dialogs
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions need the short [contributor agreement](CLA.md).
+
 ## License
 
-MIT
+Copyright (C) 2024-2026 Ahmet Diler and contributors
+
+md-viewer is free software under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. It comes without any warranty.
+
+Versions up to 0.3.22, and the code published before this change, stay available under the MIT license. The libraries in `crates/` keep their own licenses (MIT or Apache-2.0). `THIRD_PARTY_NOTICES` has the notices of the earlier code and of the parts made by others.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Where the text stands (devlog 281): as wide as the page width allows, in the
 //! middle of what the sidebars leave. A sidebar's line changes only its
 //! sidebar. The text keeps still while it is dragged, unless the line reaches

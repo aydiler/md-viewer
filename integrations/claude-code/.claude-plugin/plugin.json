@@ -5,5 +5,5 @@
   "author": { "name": "aydiler", "url": "https://github.com/aydiler" },
   "homepage": "https://github.com/aydiler/md-viewer",
   "repository": "https://github.com/aydiler/md-viewer",
-  "license": "MIT"
+  "license": "GPL-3.0-or-later"
 }

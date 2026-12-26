@@ -5,6 +5,7 @@ All notable changes to markdown-viewer will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **md-viewer is now under the GPL, version 3 or later**, instead of the MIT license. It stays free to use, change and share; who passes on a changed version has to offer its source under the same terms. Versions up to 0.3.22 stay under MIT, and the libraries in `crates/` keep their licenses.
 - **Settings in one window** (View → Settings…, Ctrl+,): theme and colors, page width, fonts and formulas, code blocks, and how files open. The View menu keeps what changes from day to day. The Colors and Fonts dialogs are part of it.
 - "Linked from" shows only when a note links to the document, and leaves the outline its room otherwise.
 - **A new look, Folio, which md-viewer starts with** (View → Theme): neutral greys, blue links and the book face Literata, in light and dark. With Settings → Appearance → Page → Framed the page is a sheet with round corners. A font you picked yourself stays, and so does a theme chosen in the menu; the other three are there as before.

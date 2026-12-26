@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Bookmarks per document, kept across restarts (devlog 211).
 //!
 //! A bookmark is a line of a document: where the line started when it was

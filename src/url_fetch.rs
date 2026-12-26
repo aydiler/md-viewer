@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Open a web address as a document (devlog 212).
 //!
 //! File → Open URL…, `md-viewer https://…` and a Ctrl+Click on an

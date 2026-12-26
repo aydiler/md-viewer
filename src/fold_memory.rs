@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The reader's folds per document, kept across restarts (devlog 200).
 //!
 //! Each entry holds a document's heading sections and `<details>` blocks

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Heading anchors as GitHub makes them (devlog 188), shared by the HTML
 //! export's heading ids, the outline's "Copy Link to Heading" and `#fragment`
 //! navigation, so a link copied from md-viewer lands on the same heading

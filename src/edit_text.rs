@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The editor's Markdown colouring (devlog 240): larger headings, real bold
 //! and italic, dimmed signs, while the text stays the file's own.
 //!

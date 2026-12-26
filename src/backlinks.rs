@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! "Linked from" (devlog 193): the notes of the open folder that link to the
 //! current document, listed at the bottom of the outline sidebar.
 //!

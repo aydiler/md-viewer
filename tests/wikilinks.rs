@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `[[wikilinks]]` render as links that follow on click (devlog 149), in
 //! left-to-right and right-to-left text, while text that only spells the
 //! brackets does not.

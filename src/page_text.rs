@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The text a stretch of the document shows (devlog 276): what Preview copies,
 //! and the words and lines a double and a triple click take there. It is read
 //! from the parsed events, so it does not need the text to be on screen.

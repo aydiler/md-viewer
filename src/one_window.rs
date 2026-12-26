@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Files opened from outside go to the window that is open already (devlog
 //! 249).
 //!

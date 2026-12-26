@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! What a live reload changed, line by line (devlog 157): where a place in
 //! the old text lies in the new one, and which parts of the new text changed.
 //! A line ends at `\n`, `\r\n` or a lone `\r`, as in `similar`, and lines

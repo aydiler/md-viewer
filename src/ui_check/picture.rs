@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Draws a frame's shapes into a picture on the CPU, as the graphics card
 //! would, so the check needs no display.
 

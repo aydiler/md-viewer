@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The app's own icons and the widgets that show them (devlog 237).
 //!
 //! Every icon is strokes on one 16 pt grid drawn with the painter: one weight

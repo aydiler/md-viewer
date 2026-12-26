@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The states the window is checked in.
 
 use super::{key, keyboard_walk, picture::Painter, Kind, Problem, Window};
