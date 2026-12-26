@@ -16,7 +16,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
 use crate::{
     block_edit::{closing_change, take_typing, Caret, Change},
-    md_edit,
+    keys, md_edit,
     page_text::{self, Hidden},
     reload_diff::TextChange,
     Tab,
@@ -1387,7 +1387,7 @@ fn undo_or_redo(event: &egui::Event) -> Option<bool> {
             pressed: true,
             modifiers,
             ..
-        } if modifiers.ctrl && !modifiers.alt => match key {
+        } if keys::shortcut(*modifiers).ctrl && !modifiers.alt => match key {
             egui::Key::Z => Some(modifiers.shift),
             egui::Key::Y if !modifiers.shift => Some(true),
             _ => None,

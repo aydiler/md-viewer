@@ -383,6 +383,7 @@ pub fn default_pdf_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::Canonical;
     use std::collections::HashMap;
 
     /// A fresh folder for one test.
@@ -720,7 +721,7 @@ mod tests {
         let out = PathBuf::from(std::env::var_os("MDV_PDF_OUT").expect("MDV_PDF_OUT"));
         let doc = ExportInput {
             markdown: fs::read_to_string(&sample).unwrap(),
-            document_path: sample.canonicalize().unwrap(),
+            document_path: sample.canonical().unwrap(),
             title: "Sample".to_owned(),
             wikilinks: HashMap::new(),
             // `MDV_PDF_CODE_THEME` names a bundled theme to print code in.

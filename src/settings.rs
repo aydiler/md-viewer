@@ -2,6 +2,7 @@
 //! What changes from day to day stays in the View menu.
 
 use crate::egui;
+use crate::keys;
 use crate::{
     code_theme, desktop_launch, icons, main_button, outlined_field, side_dialog,
     spawn_font_family_scan, theme, FontPreset, MarkdownApp, PageWidth, RemoteImages, TextSizeClass,
@@ -32,7 +33,7 @@ impl Page {
 /// The name of a group of settings.
 fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
-    ui.label(egui::RichText::new(text).strong());
+    ui.label(egui::RichText::new(keys::named(text)).strong());
 }
 
 /// A switch with a line under it that says what it does.

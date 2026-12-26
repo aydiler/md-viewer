@@ -2532,3 +2532,13 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Context:** a line break shown as a space, signs that take no room.
 **Fix:** give the layouter a text of the same bytes and characters (one-byte stand-ins, drawn next to nothing wide). Caret, clicks and selection then need no mapping. `galley.text()` is that text, and egui's double and triple clicks go by it. (devlog 285)
+
+### `canonicalize` on Windows gives `\\?\C:\…`
+
+**Problem:** the path looks odd wherever it is shown, equals no path from `read_dir`, and makes a `file://` link nothing opens. No test on Linux sees it.
+**Fix:** `paths::Canonical::canonical` (the `dunce` crate) everywhere, in tests too. (devlog 286)
+
+### A Windows build of the app runs under Wine
+
+**Context:** Windows-only faults without a Windows machine.
+**Fix:** `rustup target add x86_64-pc-windows-gnu`, `cargo build --target x86_64-pc-windows-gnu`, and start the `.exe` with a `WINEPREFIX` of its own on a private X display. (devlog 286)

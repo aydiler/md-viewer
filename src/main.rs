@@ -23,6 +23,7 @@ use egui_commonmark_extended::{
 use icons::{Icon, SideRow, SideRowResponse};
 use notify::{PollWatcher, RecommendedWatcher};
 use notify_debouncer_mini::{new_debouncer, new_debouncer_opt, DebouncedEventKind, Debouncer};
+use paths::Canonical;
 use regex::Regex;
 use reload_diff::{merge_marks, TextChange};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ mod fold_memory;
 mod folder_search;
 mod heading_slug;
 mod icons;
+mod keys;
 mod link_preview;
 mod md_edit;
 mod one_window;
@@ -46,6 +48,7 @@ mod page_line;
 mod page_scroll;
 mod page_select;
 mod page_text;
+mod paths;
 mod print_pdf;
 mod reload_diff;
 mod settings;
@@ -1294,6 +1297,29 @@ struct PersistedState {
     bookmarks: Option<Vec<bookmarks::BookmarkEntry>>,
 }
 
+impl PersistedState {
+    /// On Windows, 0.3.22 and before saved paths in their long form, which
+    /// no longer equals the one a document is opened at (devlog 286).
+    fn with_plain_paths(mut self) -> Self {
+        let lists = [
+            &mut self.open_tabs,
+            &mut self.expanded_dirs,
+            &mut self.recent_folders,
+        ];
+        let lists = lists.into_iter().flatten().flatten();
+        let files = self.recent_files.iter_mut().flatten();
+        let folds = self.fold_states.iter_mut().flatten();
+        let bookmarks = self.bookmarks.iter_mut().flatten();
+        lists
+            .chain(&mut self.explorer_root)
+            .chain(files.map(|entry| &mut entry.path))
+            .chain(folds.map(|entry| &mut entry.path))
+            .chain(bookmarks.map(|entry| &mut entry.path))
+            .for_each(paths::make_plain);
+        self
+    }
+}
+
 fn restored_sidebar_width(width: Option<f32>, default: f32) -> f32 {
     width
         .filter(|width| width.is_finite())
@@ -1919,7 +1945,7 @@ fn key_presses(events: &[egui::Event]) -> Vec<(egui::Key, egui::Modifiers)> {
                 pressed: true,
                 modifiers,
                 ..
-            } => Some((*key, *modifiers)),
+            } => Some((*key, keys::shortcut(*modifiers))),
             _ => None,
         })
         .collect()
@@ -2836,11 +2862,11 @@ impl QuickOpenState {
     }
 
     /// The keys of the command in row `row`.
-    fn row_keys(&self, row: usize) -> &'static str {
+    fn row_keys(&self, row: usize) -> std::borrow::Cow<'static, str> {
         let command = self.ranked.get(row).filter(|_| self.command_mode);
         command
             .and_then(|&index| self.commands.get(index))
-            .map_or("", |command| command.keys)
+            .map_or_else(Default::default, |command| keys::named(command.keys))
     }
 
     /// Where row `row` leads.
@@ -4213,7 +4239,7 @@ impl Tab {
 
     fn new(path: PathBuf) -> io::Result<Self> {
         // Canonicalize path for consistent comparison with watcher events
-        let path = path.canonicalize().unwrap_or(path);
+        let path = path.canonical().unwrap_or(path);
         let content = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
         Ok(Self::with_content(path, content))
     }
@@ -5552,7 +5578,7 @@ impl Tab {
     }
 
     fn navigate_to_path(&mut self, target_path: &Path) -> io::Result<bool> {
-        let Ok(target_path) = target_path.canonicalize() else {
+        let Ok(target_path) = target_path.canonical() else {
             return Ok(false);
         };
         if target_path == self.path || !target_path.is_file() {
@@ -5606,7 +5632,7 @@ impl Tab {
             .root
             .as_deref()
             .filter(|root| {
-                root.canonicalize()
+                root.canonical()
                     .is_ok_and(|root| self.path.starts_with(root))
             })
             .map(|root| NoteIndex::new(root, &explorer.tree, explorer.folder_notes()));
@@ -5758,7 +5784,7 @@ impl Tab {
         let Some(target_path) = resolve_local_link_path(link, current_dir)? else {
             return Ok(None);
         };
-        target_path.canonicalize().map(Some)
+        target_path.canonical().map(Some)
     }
 }
 
@@ -5869,7 +5895,7 @@ fn apply_fragment_navigation(tab: &mut Tab, fragment: &str) -> bool {
 /// After a quick-open heading row opened its file (devlog 166): jump to
 /// the heading if `tab` shows that file. Returns whether it jumped.
 fn jump_to_named_heading(tab: &mut Tab, path: &Path, index: usize, title: &str) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = path.canonical().unwrap_or_else(|_| path.to_path_buf());
     if tab.path != path {
         return false;
     }
@@ -6116,7 +6142,7 @@ fn resolve_wikilink(
         for candidate in &candidates {
             let path = folder.join(candidate);
             if path.is_file() {
-                return path.canonicalize().ok();
+                return path.canonical().ok();
             }
         }
     }
@@ -6126,7 +6152,7 @@ fn resolve_wikilink(
     candidates
         .iter()
         .flat_map(|candidate| index.find(candidate))
-        .find_map(|path| path.canonicalize().ok())
+        .find_map(|path| path.canonical().ok())
 }
 
 /// Parse explicit links plus bare local Markdown file references, skipping code blocks.
@@ -7305,7 +7331,7 @@ fn startup_target(path: Option<&Path>, stdin_markdown: Option<String>) -> Startu
             StartupTarget::Url(path.to_string_lossy().trim().to_owned())
         }
         Some(path) if path.is_dir() => {
-            StartupTarget::Folder(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+            StartupTarget::Folder(path.canonical().unwrap_or_else(|_| path.to_path_buf()))
         }
         Some(path) => StartupTarget::File(path.to_path_buf()),
     }
@@ -7337,7 +7363,7 @@ fn folder_readme(folder: &Path) -> Option<PathBuf> {
 /// input resolve against: the current one.
 fn stdin_base_dir() -> PathBuf {
     std::env::current_dir()
-        .map(|dir| dir.canonicalize().unwrap_or(dir))
+        .map(|dir| dir.canonical().unwrap_or(dir))
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
@@ -7491,7 +7517,32 @@ fn main() -> eframe::Result<()> {
     }
 
     fall_back_to_x11_if_wayland_socket_is_dead();
-    run_native_once(&args, stdin_markdown)
+    let ended = run_native_once(&args, stdin_markdown);
+    // A program without a console has nowhere else to say it.
+    #[cfg(windows)]
+    if let Err(error) = &ended {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Markdown Viewer")
+            .set_description(no_window_text(error))
+            .show();
+    }
+    ended
+}
+
+/// Why no window opened, for the reader (devlog 286).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn no_window_text(error: &eframe::Error) -> String {
+    use eframe::Error::{Glutin, NoGlutinConfigs, OpenGL};
+    let why = match error {
+        Glutin(_) | NoGlutinConfigs(..) | OpenGL(_) => {
+            "It needs OpenGL 2.0 or newer, and the graphics driver of this computer \
+             does not offer it. That is common in a virtual machine or over Remote \
+             Desktop. A current driver from the maker of the graphics card usually helps.\n\n"
+        }
+        _ => "",
+    };
+    format!("Markdown Viewer could not open its window.\n\n{why}Details: {error}")
 }
 
 /// Build the native options and hand the app to eframe. Called once per
@@ -8083,6 +8134,7 @@ impl MarkdownApp {
             .storage
             .and_then(|s| eframe::get_value(s, APP_KEY))
             .unwrap_or_default();
+        let persisted = persisted.with_plain_paths();
         let selected_font_family = persisted.selected_font_family;
         let font_preset = persisted.font_preset.unwrap_or_default();
         let text_size_class = persisted.text_size_class.unwrap_or_default();
@@ -8474,7 +8526,7 @@ impl MarkdownApp {
         // tabs are not treated as explicit opens, so they are not recorded here.
         match &target {
             StartupTarget::File(f) => {
-                let f = f.canonicalize().unwrap_or_else(|_| f.clone());
+                let f = f.canonical().unwrap_or_else(|_| f.clone());
                 app.record_recent(&f);
             }
             // As File → Open Folder… records it, and an Explorer click its README.
@@ -9038,7 +9090,7 @@ impl MarkdownApp {
     /// `#fragment` names. An already-open document is focused *and* scrolled
     /// to the fragment — the tab-switch must not silently drop the anchor.
     fn open_in_new_tab_with_fragment(&mut self, path: PathBuf, fragment: Option<String>) {
-        let path = path.canonicalize().unwrap_or(path);
+        let path = path.canonical().unwrap_or(path);
         // Check if already open
         if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
             self.active_tab = idx;
@@ -9784,13 +9836,10 @@ impl MarkdownApp {
             self.file_explorer.watched_path_changed(&path);
             // Trigger flash effect for the changed file (use canonical path for consistent lookup),
             // but not for a save of ours: the top bar says "Saved" already.
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let canonical = path.canonical().unwrap_or_else(|_| path.clone());
             let ours = self.tabs.iter().any(|tab| {
                 matches!(tab.save_flash, Some((true, _)))
-                    && tab
-                        .path
-                        .canonicalize()
-                        .is_ok_and(|shown| shown == canonical)
+                    && tab.path.canonical().is_ok_and(|shown| shown == canonical)
             });
             if !ours {
                 self.flashing_paths.insert(canonical, now);
@@ -9809,9 +9858,7 @@ impl MarkdownApp {
                 while let Some(parent) = current {
                     if parent.starts_with(root) || parent == root {
                         self.flashing_paths.insert(
-                            parent
-                                .canonicalize()
-                                .unwrap_or_else(|_| parent.to_path_buf()),
+                            parent.canonical().unwrap_or_else(|_| parent.to_path_buf()),
                             now,
                         );
                     }
@@ -10251,7 +10298,7 @@ impl MarkdownApp {
                         } else if active {
                             button = button.fill(theme::raised_fill(ui.visuals()));
                         }
-                        let response = ui.add(button).on_hover_text(hint);
+                        let response = ui.add(button).on_hover_text(keys::named(hint));
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, label)
                         });
@@ -10280,7 +10327,7 @@ impl MarkdownApp {
                     .small()
                     .color(ui.visuals().warn_fg_color),
             )
-            .on_hover_text("Unsaved changes — press Ctrl+S to save");
+            .on_hover_text(keys::named("Unsaved changes — press Ctrl+S to save"));
         }
         if let Some((ok, at)) = tab.save_flash {
             if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
@@ -10461,8 +10508,8 @@ impl MarkdownApp {
             }
 
             // Opening a file is what creates a new tab; there is no empty-tab state.
-            let new_tab_btn =
-                icons::button(ui, Icon::Plus, "New tab").on_hover_text("New tab (Ctrl+T)");
+            let new_tab_btn = icons::button(ui, Icon::Plus, "New tab")
+                .on_hover_text(keys::named("New tab (Ctrl+T)"));
 
             // Collect the open-file action for MCP.
             #[cfg(feature = "mcp")]
@@ -11600,9 +11647,9 @@ impl MarkdownApp {
                 if load.clicked() {
                     tab.remote_images_allowed = true;
                 }
-                let always = ui
-                    .small_button("Always load")
-                    .on_hover_text("Settings (Ctrl+,) → General → Load automatically");
+                let always = ui.small_button("Always load").on_hover_text(keys::named(
+                    "Settings (Ctrl+,) → General → Load automatically",
+                ));
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge.register_widget(
                     "Remote Images: Always Load",
@@ -12423,7 +12470,8 @@ impl MarkdownApp {
                 // Context menu for file actions
                 response.context_menu(|ui| {
                     menu_rows(ui);
-                    let new_tab = egui::Button::new("Open in New Tab").shortcut_text("Ctrl+Click");
+                    let new_tab = egui::Button::new("Open in New Tab")
+                        .shortcut_text(keys::named("Ctrl+Click"));
                     if ui.add(new_tab).clicked() {
                         action.file_for_new_tab = Some(path.clone());
                         ui.close();
@@ -12988,7 +13036,7 @@ impl MarkdownApp {
                     state.scroll_to_selected = false;
                     if lines > 0 {
                         ui.separator();
-                        ui.weak(PALETTE_HINT);
+                        ui.weak(keys::named(PALETTE_HINT));
                     }
                     if let Some((path, occurrence)) = clicked {
                         action = Some(FolderSearchAction::Open {
@@ -13393,7 +13441,10 @@ impl MarkdownApp {
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui
-                                .add(egui::Button::new("Browse Files…").shortcut_text("Ctrl+O"))
+                                .add(
+                                    egui::Button::new("Browse Files…")
+                                        .shortcut_text(keys::named("Ctrl+O")),
+                                )
                                 .clicked()
                             {
                                 action = Some(QuickOpenAction::Browse);
@@ -13404,7 +13455,7 @@ impl MarkdownApp {
                         });
                     } else if rows > 0 {
                         ui.separator();
-                        hint(ui, PALETTE_HINT);
+                        hint(ui, &keys::named(PALETTE_HINT));
                     }
                 });
             });
@@ -15037,7 +15088,7 @@ impl eframe::App for MarkdownApp {
         menu_bar.map(|bar| bar.show(ui, |ui| {
             egui::MenuBar::new().style(top_bar_style).ui(ui, |ui| {
                 let explorer_btn = icons::button(ui, Icon::Explorer, "Toggle file explorer")
-                    .on_hover_text("File explorer (Ctrl+Shift+E)");
+                    .on_hover_text(keys::named("File explorer (Ctrl+Shift+E)"));
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge.register_widget(
                     "Toggle: Explorer",
@@ -15050,7 +15101,7 @@ impl eframe::App for MarkdownApp {
                 }
                 top_menu(ui, "File", |ui| {
                                         if ui
-                        .add(egui::Button::new("New Tab...").shortcut_text("Ctrl+T"))
+                        .add(egui::Button::new("New Tab...").shortcut_text(keys::named("Ctrl+T")))
                         .clicked()
                     {
                         self.open_new_tab_palette();
@@ -15058,7 +15109,7 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add(egui::Button::new("Open Files...").shortcut_text("Ctrl+O"))
+                        .add(egui::Button::new("Open Files...").shortcut_text(keys::named("Ctrl+O")))
                         .clicked()
                     {
                         self.open_file_dialog();
@@ -15066,7 +15117,7 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add(egui::Button::new("Quick Open...").shortcut_text("Ctrl+P"))
+                        .add(egui::Button::new("Quick Open...").shortcut_text(keys::named("Ctrl+P")))
                         .clicked()
                     {
                         self.open_quick_open();
@@ -15093,7 +15144,7 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add(egui::Button::new("Close Tab").shortcut_text("Ctrl+W"))
+                        .add(egui::Button::new("Close Tab").shortcut_text(keys::named("Ctrl+W")))
                         .clicked()
                     {
                         self.close_active_tab();
@@ -15104,7 +15155,7 @@ impl eframe::App for MarkdownApp {
                     if ui
                         .add_enabled(
                             active_file.is_some(),
-                            egui::Button::new("Open in Editor").shortcut_text("Ctrl+Shift+Enter"),
+                            egui::Button::new("Open in Editor").shortcut_text(keys::named("Ctrl+Shift+Enter")),
                         )
                         .clicked()
                     {
@@ -15149,7 +15200,7 @@ impl eframe::App for MarkdownApp {
                     if ui
                         .add_enabled(
                             self.can_export(),
-                            egui::Button::new("Print...").shortcut_text("Ctrl+Shift+P"),
+                            egui::Button::new("Print...").shortcut_text(keys::named("Ctrl+Shift+P")),
                         )
                         .clicked()
                     {
@@ -15160,7 +15211,7 @@ impl eframe::App for MarkdownApp {
                     ui.separator();
 
                     if ui
-                        .add(egui::Button::new("Find...").shortcut_text("Ctrl+F"))
+                        .add(egui::Button::new("Find...").shortcut_text(keys::named("Ctrl+F")))
                         .clicked()
                     {
                         self.search.is_open = true;
@@ -15169,7 +15220,7 @@ impl eframe::App for MarkdownApp {
                     }
 
                     if ui
-                        .add(egui::Button::new("Search in Folder...").shortcut_text("Ctrl+Shift+F"))
+                        .add(egui::Button::new("Search in Folder...").shortcut_text(keys::named("Ctrl+Shift+F")))
                         .clicked()
                     {
                         self.open_folder_search();
@@ -15195,7 +15246,7 @@ impl eframe::App for MarkdownApp {
                     ui.separator();
 
                     if ui
-                        .add(egui::Button::new("Quit").shortcut_text("Ctrl+Q"))
+                        .add(egui::Button::new("Quit").shortcut_text(keys::named("Ctrl+Q")))
                         .clicked()
                     {
                         self.request_quit();
@@ -15210,7 +15261,7 @@ impl eframe::App for MarkdownApp {
                         .map(|t| t.can_go_back())
                         .unwrap_or(false);
                     if ui
-                        .add_enabled(can_back, egui::Button::new("Back").shortcut_text("Alt+←"))
+                        .add_enabled(can_back, egui::Button::new("Back").shortcut_text(keys::named("Alt+←")))
                         .clicked()
                     {
                         self.navigate_active_history(true);
@@ -15225,7 +15276,7 @@ impl eframe::App for MarkdownApp {
                     if ui
                         .add_enabled(
                             can_forward,
-                            egui::Button::new("Forward").shortcut_text("Alt+→"),
+                            egui::Button::new("Forward").shortcut_text(keys::named("Alt+→")),
                         )
                         .clicked()
                     {
@@ -15278,7 +15329,7 @@ impl eframe::App for MarkdownApp {
                         .is_some_and(|tab| !tab.outline_headers.is_empty());
                     let next_heading = ui.add_enabled(
                         has_headings,
-                        egui::Button::new("Next Heading").shortcut_text("Ctrl+↓"),
+                        egui::Button::new("Next Heading").shortcut_text(keys::named("Ctrl+↓")),
                     );
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
@@ -15293,7 +15344,7 @@ impl eframe::App for MarkdownApp {
                     }
                     let previous_heading = ui.add_enabled(
                         has_headings,
-                        egui::Button::new("Previous Heading").shortcut_text("Ctrl+↑"),
+                        egui::Button::new("Previous Heading").shortcut_text(keys::named("Ctrl+↑")),
                     );
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
@@ -15344,7 +15395,7 @@ impl eframe::App for MarkdownApp {
                         });
                     let add = ui.add_enabled(
                         can_bookmark,
-                        egui::Button::new("Add Bookmark").shortcut_text("Ctrl+B"),
+                        egui::Button::new("Add Bookmark").shortcut_text(keys::named("Ctrl+B")),
                     );
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
@@ -15394,6 +15445,7 @@ impl eframe::App for MarkdownApp {
                         } else {
                             format!("Ctrl+D switches to {target_label} mode.")
                         };
+                        let shortcut_hint = keys::named(&shortcut_hint);
                         for (label, value) in [
                             ("Light", Some(false)),
                             ("Dark", Some(true)),
@@ -15402,9 +15454,9 @@ impl eframe::App for MarkdownApp {
                             let text = menu_check(ui, preference == value, label);
                             let mut button = egui::Button::new(text);
                             if value == Some(!self.dark_mode) {
-                                button = button.shortcut_text("Ctrl+D");
+                                button = button.shortcut_text(keys::named("Ctrl+D"));
                             }
-                            let response = ui.add(button).on_hover_text(&shortcut_hint);
+                            let response = ui.add(button).on_hover_text(shortcut_hint.as_ref());
                             #[cfg(feature = "mcp")]
                             self.mcp_bridge.register_widget(
                                 &format!("Menu: View → Theme → {label}"),
@@ -15444,7 +15496,7 @@ impl eframe::App for MarkdownApp {
 
                     let explorer_text = menu_check(ui, self.show_explorer && !self.explorer_covered(), "Show Explorer");
                     let explorer_btn =
-                        ui.add(egui::Button::new(explorer_text).shortcut_text("Ctrl+Shift+E"));
+                        ui.add(egui::Button::new(explorer_text).shortcut_text(keys::named("Ctrl+Shift+E")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Show Explorer",
@@ -15459,7 +15511,7 @@ impl eframe::App for MarkdownApp {
 
                     let outline_text = menu_check(ui, self.show_outline && !self.outline_covered(), "Show Outline");
                     let outline_btn =
-                        ui.add(egui::Button::new(outline_text).shortcut_text("Ctrl+Shift+O"));
+                        ui.add(egui::Button::new(outline_text).shortcut_text(keys::named("Ctrl+Shift+O")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Show Outline",
@@ -15492,7 +15544,7 @@ impl eframe::App for MarkdownApp {
                     let on = editing == Some(true);
                     let text = menu_check(ui, on, "Edit Mode");
                     let button = ui
-                        .add_enabled(can_edit, egui::Button::new(text).shortcut_text("Ctrl+E"));
+                        .add_enabled(can_edit, egui::Button::new(text).shortcut_text(keys::named("Ctrl+E")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Edit Mode",
@@ -15525,7 +15577,7 @@ impl eframe::App for MarkdownApp {
                     }
                     ui.separator();
 
-                    let zoom_in_btn = ui.add(egui::Button::new(menu_check(ui, false, "Zoom In")).shortcut_text("Ctrl++"));
+                    let zoom_in_btn = ui.add(egui::Button::new(menu_check(ui, false, "Zoom In")).shortcut_text(keys::named("Ctrl++")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Zoom In",
@@ -15538,7 +15590,7 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
                     let zoom_out_btn =
-                        ui.add(egui::Button::new(menu_check(ui, false, "Zoom Out")).shortcut_text("Ctrl+-"));
+                        ui.add(egui::Button::new(menu_check(ui, false, "Zoom Out")).shortcut_text(keys::named("Ctrl+-")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Zoom Out",
@@ -15551,7 +15603,7 @@ impl eframe::App for MarkdownApp {
                         ui.close();
                     }
                     let reset_zoom_btn =
-                        ui.add(egui::Button::new(menu_check(ui, false, "Reset Zoom")).shortcut_text("Ctrl+0"));
+                        ui.add(egui::Button::new(menu_check(ui, false, "Reset Zoom")).shortcut_text(keys::named("Ctrl+0")));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Menu: View → Reset Zoom",
@@ -15567,7 +15619,7 @@ impl eframe::App for MarkdownApp {
                     ui.separator();
                     let settings = menu_check(ui, self.settings_open, "Settings…");
                     if ui
-                        .add(egui::Button::new(settings).shortcut_text("Ctrl+,"))
+                        .add(egui::Button::new(settings).shortcut_text(keys::named("Ctrl+,")))
                         .clicked()
                     {
                         self.settings_open = true;
@@ -15591,7 +15643,7 @@ impl eframe::App for MarkdownApp {
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Back", "button", &back_btn, None);
-                if back_btn.on_hover_text("Back (Alt+←)").clicked() {
+                if back_btn.on_hover_text(keys::named("Back (Alt+←)")).clicked() {
                     go_back = true;
                 }
 
@@ -15606,7 +15658,7 @@ impl eframe::App for MarkdownApp {
                 #[cfg(feature = "mcp")]
                 self.mcp_bridge
                     .register_widget("Navigate Forward", "button", &forward_btn, None);
-                if forward_btn.on_hover_text("Forward (Alt+→)").clicked() {
+                if forward_btn.on_hover_text(keys::named("Forward (Alt+→)")).clicked() {
                     go_forward = true;
                 }
 
@@ -15614,7 +15666,7 @@ impl eframe::App for MarkdownApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let outline_btn = icons::button(ui, Icon::Outline, "Toggle outline")
-                        .on_hover_text("Outline (Ctrl+Shift+O)");
+                        .on_hover_text(keys::named("Outline (Ctrl+Shift+O)"));
                     #[cfg(feature = "mcp")]
                     self.mcp_bridge.register_widget(
                         "Toggle: Outline",
@@ -16672,7 +16724,7 @@ mod tests {
             StartupTarget::Stdin(String::new())
         );
         // A folder is canonical, however it was written.
-        let canonical_docs = docs.canonicalize().unwrap();
+        let canonical_docs = docs.canonical().unwrap();
         assert_eq!(
             startup_target(Some(&docs), None),
             StartupTarget::Folder(canonical_docs.clone())
@@ -17155,7 +17207,7 @@ mod tests {
         assert_eq!(tab.local_links, vec!["guide.md".to_owned()]);
         assert_eq!(
             tab.resolve_link("guide.md").unwrap(),
-            Some(guide.canonicalize().unwrap())
+            Some(guide.canonical().unwrap())
         );
 
         // Read-only: no Edit mode, nothing saved or reloaded from disk.
@@ -17177,7 +17229,7 @@ mod tests {
         assert_eq!(tab.content, markdown);
         assert_eq!(tab.title(), "stdin");
         assert!(tab.navigate_forward().unwrap());
-        assert_eq!(tab.path, guide.canonicalize().unwrap());
+        assert_eq!(tab.path, guide.canonical().unwrap());
 
         fs::remove_dir_all(&root).ok();
     }
@@ -17878,13 +17930,13 @@ mod tests {
 
         let abs_link = abs.to_string_lossy().to_string();
         assert!(tab.navigate_to_link(&abs_link).unwrap(), "absolute path");
-        assert_eq!(tab.path, abs.canonicalize().unwrap());
+        assert_eq!(tab.path, abs.canonical().unwrap());
 
         assert!(
             tab.navigate_to_link("100%done.md").unwrap(),
             "literal percent"
         );
-        assert_eq!(tab.path, literal.canonicalize().unwrap());
+        assert_eq!(tab.path, literal.canonical().unwrap());
 
         // an anchor-only destination is still not a path
         assert!(!tab.navigate_to_link("#section").unwrap());
@@ -17916,7 +17968,7 @@ mod tests {
         // ctrl+click path: decodes, resolves
         assert_eq!(
             tab.resolve_link(encoded).unwrap(),
-            Some(guide.canonicalize().unwrap()),
+            Some(guide.canonical().unwrap()),
             "resolve_link should decode percent escapes"
         );
 
@@ -17925,7 +17977,7 @@ mod tests {
             tab.navigate_to_link(encoded).unwrap(),
             "navigate_to_link must decode percent escapes too"
         );
-        assert_eq!(tab.path, guide.canonicalize().unwrap());
+        assert_eq!(tab.path, guide.canonical().unwrap());
         assert!(tab.navigate_to_path(&home).unwrap());
 
         // same divergence for file:// destinations
@@ -17933,19 +17985,19 @@ mod tests {
         // on Windows `canonicalize` returns a verbatim `\\?\C:\…` path and the
         // space stays unencoded, so a pasted string is not a valid file URI
         // there (it failed the first time this test ran on windows-latest).
-        let uri = url::Url::from_file_path(guide.canonicalize().unwrap())
+        let uri = url::Url::from_file_path(guide.canonical().unwrap())
             .unwrap()
             .to_string();
         assert_eq!(
             tab.resolve_link(&uri).unwrap(),
-            Some(guide.canonicalize().unwrap()),
+            Some(guide.canonical().unwrap()),
             "resolve_link should accept file:// URIs"
         );
         assert!(
             tab.navigate_to_link(&uri).unwrap(),
             "navigate_to_link must accept file:// URIs too"
         );
-        assert_eq!(tab.path, guide.canonicalize().unwrap());
+        assert_eq!(tab.path, guide.canonical().unwrap());
 
         fs::remove_dir_all(&root).ok();
     }
@@ -18634,7 +18686,7 @@ mod tests {
 
         let mut tab = Tab::new(home.clone()).unwrap();
         assert!(tab.navigate_to_link("guide.md#setup").unwrap());
-        assert_eq!(tab.path, guide.canonicalize().unwrap());
+        assert_eq!(tab.path, guide.canonical().unwrap());
         assert!(
             tab.pending_header_jump.is_some(),
             "a fresh document has no cached heading positions, so the \
@@ -18645,7 +18697,7 @@ mod tests {
         let (new_tab, error_message) = handle_local_link_click(&mut tab, "guide.md#setup", true);
         assert!(error_message.is_none());
         let (path, fragment) = new_tab.expect("ctrl+click resolves to a path");
-        assert_eq!(path, guide.canonicalize().unwrap());
+        assert_eq!(path, guide.canonical().unwrap());
         assert_eq!(fragment.as_deref(), Some("setup"));
 
         fs::remove_dir_all(&root).ok();
@@ -18714,7 +18766,7 @@ mod tests {
     fn wikilinks_resolve_next_to_the_document_then_in_the_explorer() {
         let (root, explorer) = wikilink_vault("resolve");
         let index = NoteIndex::new(&root, &explorer.tree, None);
-        let canonical_root = root.canonicalize().unwrap();
+        let canonical_root = root.canonical().unwrap();
         let found = |note: &str, folder: &str| {
             resolve_wikilink(note, &root.join(folder), Some(&index))
                 .map(|path| path.strip_prefix(&canonical_root).unwrap().to_owned())
@@ -18751,7 +18803,7 @@ mod tests {
         explorer.tree = FileExplorer::scan_directory_shallow(&root, explorer.sort_order);
         let home = root.join("home.md");
         fs::write(&home, "[[Alpha]] and [[notes/Alpha]]\n").unwrap();
-        let alpha = root.join("notes/Alpha.md").canonicalize().unwrap();
+        let alpha = root.join("notes/Alpha.md").canonical().unwrap();
         let mut tab = Tab::new(home).unwrap();
 
         // Until the folder's notes are walked, a name alone is looked for in
@@ -18782,8 +18834,8 @@ mod tests {
         .unwrap();
         let mut tab = Tab::new(home.clone()).unwrap();
         tab.resolve_wikilinks(&explorer);
-        let home = home.canonicalize().unwrap();
-        let file = |rel: &str| root.join(rel).canonicalize().unwrap();
+        let home = home.canonical().unwrap();
+        let file = |rel: &str| root.join(rel).canonical().unwrap();
         let note = |path: PathBuf, fragment: Option<&str>| LinkTarget::Note {
             path,
             fragment: fragment.map(str::to_owned),
@@ -18940,9 +18992,9 @@ mod tests {
         .unwrap();
         let mut tab = Tab::new(home.clone()).unwrap();
         tab.resolve_wikilinks(&explorer);
-        let home = home.canonicalize().unwrap();
-        let alpha = root.join("notes/Alpha.md").canonicalize().unwrap();
-        let gamma = root.join("notes/deep/Gamma.md").canonicalize().unwrap();
+        let home = home.canonical().unwrap();
+        let alpha = root.join("notes/Alpha.md").canonical().unwrap();
+        let gamma = root.join("notes/deep/Gamma.md").canonical().unwrap();
         // A label leaves the hook alone: it is the target's.
         assert!(
             tab.local_links.contains(&"[[Alpha]]".to_owned()),
@@ -19507,7 +19559,7 @@ mod tests {
             ]
         );
         // Same order and indices as the tab's outline.
-        let tab = Tab::new(a.canonicalize().unwrap()).unwrap();
+        let tab = Tab::new(a.canonical().unwrap()).unwrap();
         let outline: Vec<&str> = tab
             .outline_headers
             .iter()
@@ -19599,7 +19651,7 @@ mod tests {
             "# B\n\n## Usage\n\none\n\n## Usage\n\ntwo\n\n## Notes\n",
         )
         .unwrap();
-        let mut tab = Tab::new(a.canonicalize().unwrap()).unwrap();
+        let mut tab = Tab::new(a.canonical().unwrap()).unwrap();
         // Another file than the tab shows: nothing.
         assert!(!jump_to_named_heading(&mut tab, &b, 2, "Usage"));
         assert!(tab.jumped_header.is_none());
@@ -19657,7 +19709,7 @@ mod tests {
             "[[Gamma#Far Away]], [[Dup]], [[b/Dup]], [[Missing]]\n",
         )
         .unwrap();
-        let canonical = |inside: &str| root.join(inside).canonicalize().unwrap();
+        let canonical = |inside: &str| root.join(inside).canonical().unwrap();
         let mut tab = Tab::new(home).unwrap();
 
         assert!(tab.resolve_wikilinks(&explorer));
@@ -19906,7 +19958,7 @@ mod tests {
         assert!(!tab.resolve_wikilinks(&explorer));
         assert_eq!(
             tab.wikilink_paths.get("[[Delta]]"),
-            Some(&root.join("inbox/Delta.md").canonicalize().unwrap())
+            Some(&root.join("inbox/Delta.md").canonical().unwrap())
         );
 
         fs::remove_dir_all(&root).ok();
@@ -19958,12 +20010,12 @@ mod tests {
 
         let mut tab = Tab::new(first.clone()).unwrap();
         assert!(tab.navigate_to_link("second.md").unwrap());
-        assert_eq!(tab.path, second.canonicalize().unwrap());
+        assert_eq!(tab.path, second.canonical().unwrap());
         assert!(tab.can_go_back());
 
         fs::remove_file(&first).unwrap();
         assert!(tab.navigate_back().is_err());
-        assert_eq!(tab.path, second.canonicalize().unwrap());
+        assert_eq!(tab.path, second.canonical().unwrap());
         assert!(tab.can_go_back());
         assert!(!tab.can_go_forward());
 
@@ -20501,7 +20553,7 @@ mod tests {
 
         let mut tab = Tab::new(document.clone()).unwrap();
         let original_path = tab.path.clone();
-        let canonicalize_error = root.join("missing.md").canonicalize().unwrap_err();
+        let canonicalize_error = root.join("missing.md").canonical().unwrap_err();
         let expected_error = format!("Unable to open missing.md: {canonicalize_error}");
 
         // Ctrl+click resolves before asking the app to create a new tab. This
@@ -20666,18 +20718,18 @@ mod tests {
         fs::write(&first, "# First").unwrap();
         fs::write(&second, "# Second").unwrap();
 
-        let mut tab = Tab::new(first.canonicalize().unwrap()).unwrap();
+        let mut tab = Tab::new(first.canonical().unwrap()).unwrap();
         assert!(tab.navigate_to_path(&second).unwrap());
-        assert_eq!(tab.path, second.canonicalize().unwrap());
+        assert_eq!(tab.path, second.canonical().unwrap());
         assert!(tab.can_go_back());
         assert!(!tab.can_go_forward());
 
         tab.navigate_back().unwrap();
-        assert_eq!(tab.path, first.canonicalize().unwrap());
+        assert_eq!(tab.path, first.canonical().unwrap());
         assert!(tab.can_go_forward());
 
         tab.navigate_forward().unwrap();
-        assert_eq!(tab.path, second.canonicalize().unwrap());
+        assert_eq!(tab.path, second.canonical().unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -22186,7 +22238,7 @@ mod tests {
         for _ in 0..4 {
             preview_pass(&ctx, &mut tab, 400.0);
         }
-        assert_eq!(tab.path, other.canonicalize().unwrap());
+        assert_eq!(tab.path, other.canonical().unwrap());
         assert!(tab.scroll_offset < 1.0);
     }
 
@@ -24013,7 +24065,7 @@ mod tests {
         let document = reload_test_folder(name);
         fs::write(&document, text).unwrap();
         // As the tab holds it: Windows has a longer form of the same path.
-        let document = document.canonicalize().unwrap();
+        let document = document.canonical().unwrap();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = MarkdownApp::new(&cc, StartupTarget::File(document.clone()), false);
@@ -25491,46 +25543,102 @@ mod tests {
         assert_eq!(page(150.0, 1114.0), (100.0, 1164.0));
     }
 
-    /// A sidebar has one line to drag by, always in sight; the text has none
-    /// (devlogs 277, 281).
+    /// A sidebar has one line to drag by, there once the pointer has rested on
+    /// its edge; the text has none (devlogs 277, 281, 286).
     #[test]
-    fn each_sidebar_has_one_line() {
+    fn a_sidebars_line_comes_to_a_resting_pointer() {
         let (_, ctx, mut app) = in_place_app("one-line", "Text\n");
-        let lines = |app: &mut MarkdownApp, x: f32| {
-            let input = |events| egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 800.0),
-                )),
-                events,
-                ..Default::default()
-            };
+        let clock = std::cell::Cell::new(0.0);
+        // The lines after `events` and frames for `seconds`.
+        let lines = |app: &mut MarkdownApp, events: Vec<egui::Event>, seconds: f64| {
+            let mut events = Some(events);
             let mut frame = eframe::Frame::_new_kittest();
-            let at = egui::Event::PointerMoved(egui::pos2(x, 400.0));
             let mut found = Vec::new();
-            for events in [vec![at], vec![], vec![]] {
-                let mut out = ctx.run_ui(input(events), |ui| eframe::App::ui(app, ui, &mut frame));
+            for _ in 0..(seconds * 60.0) as usize {
+                clock.set(clock.get() + 1.0 / 60.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    time: Some(clock.get()),
+                    events: events.take().unwrap_or_default(),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
                 out.textures_delta.clear();
                 let shapes = out.shapes.iter().map(|clipped| &clipped.shape);
                 found = shapes
                     .filter(|shape| matches!(shape, egui::Shape::Mesh(_)))
                     .map(egui::Shape::visual_bounding_rect)
                     .filter(|rect| (rect.width() - 3.0).abs() < 0.1 && rect.height() == 80.0)
-                    .map(|rect| rect.center().x)
-                    .collect();
+                    .map(|rect| rect.center())
+                    .collect::<Vec<_>>();
             }
             found
         };
+        let to = |x: f32, y: f32| vec![egui::Event::PointerMoved(egui::pos2(x, y))];
         app.show_explorer = true;
-        app_frame(&ctx, &mut app, Vec::new());
+        assert!(lines(&mut app, Vec::new(), 0.5).is_empty(), "nobody asked");
         let edge = app.document_rect.left();
-        for x in [edge, edge + 20.0, edge + 400.0, 1190.0] {
-            let found = lines(&mut app, x);
-            assert_eq!(found.len(), 1, "{x}: {found:?}");
-            assert!((found[0] - edge).abs() < 1.0);
+        assert!(lines(&mut app, to(edge, 300.0), 0.2).is_empty(), "too soon");
+        for x in [edge + 20.0, edge + 400.0] {
+            assert!(lines(&mut app, to(x, 300.0), 0.6).is_empty(), "beside it");
         }
-        app.show_explorer = false;
-        assert!(lines(&mut app, 20.0).is_empty());
+        let found = lines(&mut app, to(edge, 300.0), 0.6);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - edge).abs() < 1.0 && (found[0].y - 300.0).abs() < 1.0);
+        // It follows along the edge, and stays while it drags.
+        let found = lines(&mut app, to(edge, 500.0), 0.1);
+        assert!((found[0].y - 500.0).abs() < 1.0, "{found:?}");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(edge, 500.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        lines(&mut app, vec![button(true)], 0.1);
+        let found = lines(&mut app, to(edge + 60.0, 500.0), 0.5);
+        assert_eq!(found.len(), 1, "gone in a drag");
+        assert!((found[0].x - edge - 60.0).abs() < 1.5, "{found:?}");
+        lines(&mut app, vec![button(false)], 0.1);
+        assert!(lines(&mut app, to(edge + 400.0, 500.0), 0.5).is_empty());
+    }
+
+    /// A Mac's Cmd works the app's shortcuts, as Ctrl does (devlog 286).
+    #[test]
+    fn cmd_works_the_shortcuts_on_a_mac() {
+        let (_, ctx, mut app) = in_place_app("mac-cmd", "Text\n");
+        let cmd = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    mac_cmd: true,
+                    command: true,
+                    ..egui::Modifiers::NONE
+                },
+            }]
+        };
+        let before = app.tabs[0].view_mode;
+        app_frame(&ctx, &mut app, cmd(egui::Key::E));
+        assert!(app.tabs[0].view_mode != before, "Cmd+E");
+        app_frame(&ctx, &mut app, cmd(egui::Key::F));
+        assert!(app.search.is_open, "Cmd+F");
+        app_frame(&ctx, &mut app, cmd(egui::Key::P));
+        assert!(app.quick_open.is_open, "Cmd+P");
+    }
+
+    #[test]
+    fn a_missing_graphics_driver_is_named() {
+        let error = eframe::Error::AppCreation("no disk".into());
+        let text = no_window_text(&error);
+        assert!(
+            text.contains("no disk") && !text.contains("OpenGL"),
+            "{text}"
+        );
     }
 
     #[test]

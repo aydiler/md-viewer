@@ -26,6 +26,7 @@ use pulldown_cmark::{Event, LinkType, Tag};
 use regex::Regex;
 
 use crate::folder_search::{excerpt_with, shown_path};
+use crate::paths::Canonical;
 use crate::{
     resolve_local_link_path, resolve_wikilink, split_wikilink, FolderNotes, NoteIndex,
     HEADING_SCAN_MAX_BYTES,
@@ -138,7 +139,7 @@ fn link_target(destination: &str, note_dir: &Path, index: &NoteIndex<'_>) -> Opt
     resolve_local_link_path(destination, note_dir)
         .ok()
         .flatten()?
-        .canonicalize()
+        .canonical()
         .ok()
 }
 
@@ -245,7 +246,7 @@ pub(crate) fn find_backlinks(
     cancel: &AtomicBool,
 ) -> Option<BacklinkResults> {
     let mut results = BacklinkResults::default();
-    let Ok(document) = document.canonicalize() else {
+    let Ok(document) = document.canonical() else {
         return Some(results);
     };
     let stem = document
@@ -273,7 +274,7 @@ pub(crate) fn find_backlinks(
             results.skipped_large += 1;
             continue;
         }
-        let Ok(canonical) = path.canonicalize() else {
+        let Ok(canonical) = path.canonical() else {
             continue;
         };
         if canonical == document {
@@ -1011,9 +1012,9 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             paths.push(path);
         }
-        let root = root.canonicalize().unwrap();
+        let root = root.canonical().unwrap();
         // Sorted, as `FileExplorer::note_paths` gives them.
-        let mut paths: Vec<PathBuf> = paths.iter().map(|p| p.canonicalize().unwrap()).collect();
+        let mut paths: Vec<PathBuf> = paths.iter().map(|p| p.canonical().unwrap()).collect();
         paths.sort();
         (root, paths)
     }
