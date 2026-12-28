@@ -127,6 +127,14 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 
+# For trying a change out: a rebuild takes about 11 s instead of 93, but the app
+# scrolls more slowly. Measure speed with release-dev (devlog 298).
+[profile.quick]
+inherits = "release-dev"
+lto = "off"
+codegen-units = 256
+incremental = true
+
 [patch.crates-io]
 # Vendored epaint 0.37.0 plus a small patch: font fallback honors emoji/text
 # presentation (U+FE0F / U+FE0E). See crates/epaint/PATCH.md.
