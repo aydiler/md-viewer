@@ -18,17 +18,34 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 /// Put `text` in the place of the file at `path`, with the file's
 /// permissions. It is written beside the file and renamed over it: the file
 /// holds the old text or the new one, never a part, and after a failure
-/// nothing else is left in the folder.
+/// nothing else is left in the folder. A read-only file is refused.
 pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     // Through a symbolic link, or the rename would put a file in its place.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let permissions = fs::metadata(&path).ok().map(|found| found.permissions());
+    if permissions.as_ref().is_some_and(|it| refuses(&path, it)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
     let temp = temp_path(&path);
     let written = write_new(&temp, text, permissions).and_then(|()| fs::rename(&temp, &path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+/// Whether the file at `path` may not be written. The rename does not care:
+/// it only needs the folder's permission.
+fn refuses(path: &Path, permissions: &fs::Permissions) -> bool {
+    permissions.readonly()
+        // Someone else's file, or a list of rights beyond the plain ones.
+        || fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Write `text` to `temp` with `permissions`. Nobody may read it there who

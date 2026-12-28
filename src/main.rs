@@ -26239,6 +26239,27 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// A rename would replace it: that only needs the folder's permission.
+    #[test]
+    fn a_read_only_file_is_not_overwritten() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-read-only");
+        let writable = fs::metadata(&document).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&document, read_only).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.error_message.as_deref().unwrap().contains("read-only"));
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        assert_eq!(names_beside(&document), ["doc.md"]);
+
+        // Made writable again, it is saved.
+        fs::set_permissions(&document, writable).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     /// A rename works only within one drive, so the text must be written on
     /// the document's first, not in the system's temp folder.
     #[cfg(target_os = "linux")]
