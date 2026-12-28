@@ -20391,6 +20391,19 @@ mod tests {
         let error = save_unsaved_tabs(&mut tabs, &[1]).unwrap_err();
         assert!(error.contains("note.md"), "{error}");
         assert!(tabs[1].has_unsaved_edits());
+
+        // Save is for all of them.
+        let others = ["a.md", "b.md"].map(|name| folder.join(name));
+        let mut tabs = others.clone().map(|path| {
+            fs::write(&path, "old\n").unwrap();
+            let mut tab = Tab::new(path).unwrap();
+            tab.content = "new\n".to_owned();
+            tab
+        });
+        assert_eq!(save_unsaved_tabs(&mut tabs, &[0, 1]), Ok(()));
+        for path in others {
+            assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        }
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -26168,6 +26181,210 @@ mod tests {
         assert_eq!(fs::read_to_string(&document).unwrap(), "a\nb\n");
         let mode = fs::metadata(&document).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The names in `document`'s folder: nothing may stay behind there.
+    fn names_beside(document: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(document.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A tab on a new file that holds `text`.
+    fn tab_on_file(name: &str, text: &str) -> (PathBuf, Tab) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        let document = document.canonicalize().unwrap();
+        let tab = Tab::new(document.clone()).unwrap();
+        (document, tab)
+    }
+
+    /// Where a save writes first, before that takes the document's place.
+    fn save_temp(document: &Path) -> PathBuf {
+        PathBuf::from(format!(
+            "{}.mdv-tmp-{}",
+            document.display(),
+            std::process::id()
+        ))
+    }
+
+    /// The new text takes the file's place whole: who has the old file open
+    /// reads the old text to its end, and a crash cannot leave half of one.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_replaces_the_file_and_does_not_write_into_it() {
+        use std::io::Read as _;
+        let (document, mut tab) = tab_on_file("save-whole", "old\n");
+        let mut open = fs::File::open(&document).unwrap();
+        tab.content = "new\n".to_owned();
+        tab.save_to_disk().unwrap();
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old\n");
+        assert_eq!(fs::read_to_string(&document).unwrap(), "new\n");
+        assert_eq!(names_beside(&document), ["doc.md"]);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_that_cannot_replace_the_file_fails_and_leaves_nothing_behind() {
+        let (document, mut tab) = tab_on_file("save-no-rename", "old\n");
+        // A file cannot take a folder's place.
+        fs::remove_file(&document).unwrap();
+        fs::create_dir(&document).unwrap();
+        tab.content = "new\n".to_owned();
+        assert!(tab.save_to_disk().is_err());
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(names_beside(&document), ["doc.md"]);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// `/dev/full` stands for the full disk: every write to it fails so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_keeps_the_old_file() {
+        let (document, mut tab) = tab_on_file("save-full", "old\n");
+        std::os::unix::fs::symlink("/dev/full", save_temp(&document)).unwrap();
+        tab.content = "new\n".to_owned();
+        let error = tab.save_to_disk().expect_err("nothing was written");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "old\n");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A rename works only within one drive, so the text must be written on
+    /// the document's first, not in the system's temp folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_document_on_another_drive_than_the_temp_folder_is_saved() {
+        use std::os::unix::fs::MetadataExt as _;
+        let drive = |path: &Path| fs::metadata(path).map(|found| found.dev()).ok();
+        let shared = Path::new("/dev/shm");
+        if drive(shared).is_none() || drive(shared) == drive(&std::env::temp_dir()) {
+            eprintln!("skipped: /dev/shm is no drive of its own here");
+            return;
+        }
+        let folder = shared.join(format!("md-viewer-drive-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let document = folder.join("doc.md");
+        fs::write(&document, "old\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.content = "new\n".to_owned();
+        let result = tab.save_to_disk();
+        let saved = fs::read_to_string(&document).unwrap();
+        let _ = fs::remove_dir_all(&folder);
+        result.unwrap();
+        assert_eq!(saved, "new\n");
+    }
+
+    #[test]
+    fn saving_keeps_windows_line_endings() {
+        let (document, mut tab) = tab_on_file("save-crlf", "a\r\nb\r\n");
+        tab.content.push_str("c\r\n");
+        tab.save_to_disk().unwrap();
+        assert_eq!(fs::read(&document).unwrap(), b"a\r\nb\r\nc\r\n");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_checkbox_that_cannot_be_saved_goes_back() {
+        let text = "- [ ] one\n";
+        let (document, mut tab) = tab_on_file("task-unsaved", text);
+        // Nothing can be written where a folder is in the way.
+        fs::create_dir(save_temp(&document)).unwrap();
+        assert!(tab.toggle_task(text.find("[ ]").unwrap()).is_err());
+        assert_eq!(tab.content, text);
+        assert!(!tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), text);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// An app with one document whose text was edited and not saved.
+    fn app_with_unsaved_edit(name: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let (document, ctx, mut app) = in_place_app(name, IN_PLACE);
+        app.tabs[0].content.push_str("Edited.\n");
+        (document, ctx, app)
+    }
+
+    #[test]
+    fn a_failed_ctrl_s_says_so() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-fails");
+        fs::remove_dir_all(document.parent().unwrap()).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(matches!(app.tabs[0].save_flash, Some((false, _))));
+        assert!(app.error_message.as_deref().unwrap().contains("doc.md"));
+        assert!(app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn closing_a_tab_with_unsaved_edits_asks_and_esc_keeps_it() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("close-esc");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        assert_eq!(app.tabs.len(), 1, "it waits for the answer");
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.unsaved_prompt, None, "answered");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_tab_that_cannot_be_saved_stays_open() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("close-fails");
+        fs::remove_dir_all(document.parent().unwrap()).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        // Save.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.unsaved_prompt, None, "answered");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert!(app.error_message.is_some());
+    }
+
+    /// One frame in which the window's close button was pressed. Returns
+    /// whether the app kept the window open.
+    fn window_close_is_stopped(ctx: &egui::Context, app: &mut MarkdownApp) -> bool {
+        let window = egui::vec2(1200.0, 800.0);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn the_window_close_button_asks_about_unsaved_edits() {
+        let (document, ctx, mut app) = in_place_app("close-window", IN_PLACE);
+        assert!(!window_close_is_stopped(&ctx, &mut app), "nothing to lose");
+        app.tabs[0].content.push_str("Edited.\n");
+        assert!(window_close_is_stopped(&ctx, &mut app));
+        assert_eq!(app.unsaved_prompt, Some(AfterPrompt::Quit));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_block_still_open_is_saved_when_its_tab_is_closed() {
+        let (document, ctx, mut app) = in_place_app("close-draft", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.tabs.is_empty(), "nothing left to ask about");
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
