@@ -49,6 +49,7 @@ mod page_select;
 mod page_text;
 mod print_pdf;
 mod reload_diff;
+mod save_file;
 mod settings;
 mod side_notes;
 mod soft_breaks;
@@ -4991,8 +4992,7 @@ impl Tab {
         }
     }
 
-    /// Atomic save: write a temp file next to the target, then rename over
-    /// it (mirrors the dsh-better-sidebar editor's tmp+rename save path).
+    /// Save the text whole or not at all (`save_file::replace_file`).
     /// On success `saved_content` is refreshed so the buffer is no longer
     /// dirty.
     fn save_to_disk(&mut self) -> io::Result<()> {
@@ -5009,17 +5009,7 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        // Through a symbolic link, or the rename would put a file in its place.
-        let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
-        fs::write(&tmp, &self.content)?;
-        if let Ok(metadata) = fs::metadata(&path) {
-            let _ = fs::set_permissions(&tmp, metadata.permissions());
-        }
-        if let Err(error) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
-        }
+        save_file::replace_file(&self.path, &self.content)?;
         self.saved_content = self.content.clone();
         Ok(())
     }
@@ -26203,15 +26193,6 @@ mod tests {
         (document, tab)
     }
 
-    /// Where a save writes first, before that takes the document's place.
-    fn save_temp(document: &Path) -> PathBuf {
-        PathBuf::from(format!(
-            "{}.mdv-tmp-{}",
-            document.display(),
-            std::process::id()
-        ))
-    }
-
     /// The new text takes the file's place whole: who has the old file open
     /// reads the old text to its end, and a crash cannot leave half of one.
     #[cfg(unix)]
@@ -26246,14 +26227,15 @@ mod tests {
     /// `/dev/full` stands for the full disk: every write to it fails so.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_full_disk_keeps_the_old_file() {
+    fn a_full_disk_keeps_the_old_file_and_nothing_else() {
         let (document, mut tab) = tab_on_file("save-full", "old\n");
-        std::os::unix::fs::symlink("/dev/full", save_temp(&document)).unwrap();
+        std::os::unix::fs::symlink("/dev/full", save_file::temp_path(&document)).unwrap();
         tab.content = "new\n".to_owned();
         let error = tab.save_to_disk().expect_err("nothing was written");
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(tab.has_unsaved_edits());
         assert_eq!(fs::read_to_string(&document).unwrap(), "old\n");
+        assert_eq!(names_beside(&document), ["doc.md"]);
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -26296,7 +26278,7 @@ mod tests {
         let text = "- [ ] one\n";
         let (document, mut tab) = tab_on_file("task-unsaved", text);
         // Nothing can be written where a folder is in the way.
-        fs::create_dir(save_temp(&document)).unwrap();
+        fs::create_dir(save_file::temp_path(&document)).unwrap();
         assert!(tab.toggle_task(text.find("[ ]").unwrap()).is_err());
         assert_eq!(tab.content, text);
         assert!(!tab.has_unsaved_edits());
