@@ -466,6 +466,24 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         let id = b.tab().id;
         b.app.request_unsaved_action(AfterPrompt::CloseTab(id));
     }),
+    ("changed on disk question", true, |b| {
+        b.edit_block("We open");
+        b.press(Key::Home, Modifiers::NONE);
+        b.type_text("Soon: ");
+        let path = b.tab_path();
+        fs::write(path, "# Spring launch\n\nBy someone else.\n").unwrap();
+        b.press(Key::S, Modifiers::CTRL);
+        b.spot("Load Other Version");
+    }),
+    ("changed on disk closing", false, |b| {
+        let tab = &mut b.app.tabs[1];
+        tab.content.push_str("more\n");
+        fs::write(&tab.path, "By someone else.\n").unwrap();
+        let id = tab.id;
+        b.app.request_unsaved_action(AfterPrompt::CloseTab(id));
+        b.settle();
+        b.spot("Keep Other Version");
+    }),
     ("error", true, |b| {
         b.edit_block("We open");
         b.app.error_message = Some(format!(

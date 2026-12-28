@@ -4027,17 +4027,57 @@ fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
     }
 }
 
-/// Save the tabs at `indices` (the Save answer). The first that fails
-/// stops it, with the message for the error bar; the action then does not
-/// run, so nothing is lost.
-fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
+/// A tab with unsaved edits whose file changed on disk: neither version is
+/// lost before the reader says which one stays (devlog 299).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskConflict {
+    tab: egui::Id,
+    /// The action held until then; `None` for Ctrl+S.
+    then: Option<AfterPrompt>,
+}
+
+/// The reader's answer to the question about a file changed on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictChoice {
+    Overwrite,
+    /// The file stays as it is, and the unsaved edits are dropped.
+    TakeOther,
+    Cancel,
+}
+
+/// The question about `name`, changed on disk, what each of its two answers
+/// loses, and the label of the one for the other version: a tab about to
+/// close loads nothing.
+fn conflict_text(name: &str, then: Option<AfterPrompt>) -> ([String; 3], &'static str) {
+    let other = match then {
+        None => "Load Other Version",
+        Some(_) => "Keep Other Version",
+    };
+    let text = [
+        format!("{name} has changed on disk. Which version do you want to keep?"),
+        "Overwrite: the version on disk is lost.".to_owned(),
+        format!("{other}: what you typed since the last save is lost."),
+    ];
+    (text, other)
+}
+
+/// Save the tabs at `indices` (the Save answer), but none over a file that
+/// changed on disk: returns the first of those, to ask about. The first
+/// that fails stops it, with the message for the error bar; the action then
+/// does not run, so nothing is lost.
+fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<Option<egui::Id>, String> {
+    let mut conflict = None;
     for &index in indices {
         let tab = &mut tabs[index];
+        if tab.changed_on_disk() {
+            conflict = conflict.or(Some(tab.id));
+            continue;
+        }
         if let Err(error) = tab.save_to_disk() {
             return Err(format!("Unable to save {}: {error}", tab.path.display()));
         }
     }
-    Ok(())
+    Ok(conflict)
 }
 
 /// Whether a tab's document can be changed (devlog 272). It looks the same
@@ -4366,6 +4406,16 @@ impl Tab {
     /// Standard input and web documents have nothing to save to.
     fn has_unsaved_edits(&self) -> bool {
         !self.is_virtual() && self.content != self.saved_content
+    }
+
+    /// Whether saving the unsaved edits would overwrite what another program
+    /// wrote to the file since it was read or saved here. A file that is
+    /// gone holds nothing to lose. Reads the file.
+    fn changed_on_disk(&self) -> bool {
+        self.has_unsaved_edits()
+            && fs::read(&self.path).is_ok_and(|on_disk| {
+                on_disk != self.saved_content.as_bytes() && on_disk != self.content.as_bytes()
+            })
     }
 
     /// Whether Back (`back`) or Forward would load another document, which
@@ -7941,6 +7991,9 @@ struct MarkdownApp {
     /// An action that would lose unsaved edits, waiting for the reader's
     /// Save / Don't Save / Cancel (devlog 214).
     unsaved_prompt: Option<AfterPrompt>,
+    /// The tab whose file changed on disk, while the reader is asked which
+    /// version stays. Never together with `unsaved_prompt`.
+    disk_conflict: Option<DiskConflict>,
     /// The reader answered the quit question: the next close request goes
     /// through.
     quit_confirmed: bool,
@@ -8389,6 +8442,7 @@ impl MarkdownApp {
             watch_enabled: watch,
             error_message: startup_error,
             unsaved_prompt: None,
+            disk_conflict: None,
             quit_confirmed: false,
             launch_errors: mpsc::channel(),
             export_rx: None,
@@ -9201,15 +9255,40 @@ impl MarkdownApp {
     }
 
     /// Run `action` now when it loses no unsaved edits, else hold it behind
-    /// the Save / Don't Save / Cancel question (devlog 214).
+    /// the Save / Don't Save / Cancel question (devlog 214), or for a single
+    /// document that changed on disk the question which version stays.
     fn request_unsaved_action(&mut self, action: AfterPrompt) {
         self.tabs.iter_mut().for_each(Tab::close_block);
-        if unsaved_tabs_for(&self.tabs, action).is_empty() {
-            self.perform_unsaved_action(action);
-        } else {
-            self.unsaved_prompt = Some(action);
-            self.egui_ctx.request_repaint();
+        self.unsaved_prompt = None;
+        self.disk_conflict = None;
+        match unsaved_tabs_for(&self.tabs, action)[..] {
+            [] => self.perform_unsaved_action(action),
+            [index] if self.tabs[index].changed_on_disk() => {
+                self.disk_conflict = Some(DiskConflict {
+                    tab: self.tabs[index].id,
+                    then: Some(action),
+                });
+            }
+            _ => self.unsaved_prompt = Some(action),
         }
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Save what `action` would lose, then run it. A file that changed on
+    /// disk is asked about first, one after the other.
+    fn save_then(&mut self, action: AfterPrompt) {
+        let indices = unsaved_tabs_for(&self.tabs, action);
+        match save_unsaved_tabs(&mut self.tabs, &indices) {
+            Ok(None) => self.perform_unsaved_action(action),
+            Ok(Some(tab)) => {
+                self.disk_conflict = Some(DiskConflict {
+                    tab,
+                    then: Some(action),
+                });
+            }
+            Err(message) => self.error_message = Some(message),
+        }
+        self.egui_ctx.request_repaint();
     }
 
     /// Run `action`, whatever unsaved edits it loses: the reader answered,
@@ -9313,16 +9392,124 @@ impl MarkdownApp {
             Some(PromptChoice::Cancel) => self.unsaved_prompt = None,
             Some(PromptChoice::Save) => {
                 self.unsaved_prompt = None;
-                match save_unsaved_tabs(&mut self.tabs, &indices) {
-                    Ok(()) => self.perform_unsaved_action(action),
-                    Err(message) => self.error_message = Some(message),
-                }
+                self.save_then(action);
             }
             Some(PromptChoice::DontSave) => {
                 self.unsaved_prompt = None;
                 self.perform_unsaved_action(action);
             }
         }
+    }
+
+    /// The question which version stays of a file that changed on disk under
+    /// unsaved edits (devlog 299). Either answer loses somebody's text, so
+    /// Enter alone gives none: a button must be chosen.
+    fn render_disk_conflict(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = self.disk_conflict else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == conflict.tab) else {
+            self.disk_conflict = None;
+            return;
+        };
+        // Ctrl+S leaves it open. The keyboard is the question's now.
+        if tab.edits_block() {
+            tab.close_block();
+            ctx.request_repaint();
+        }
+        // Closing it tried to save. That has not failed: it waits.
+        tab.save_flash = None;
+        if !tab.has_unsaved_edits() {
+            // Taken back meanwhile: nothing to choose any more.
+            self.disk_conflict = None;
+            if let Some(action) = conflict.then {
+                self.save_then(action);
+            }
+            return;
+        }
+        let ([question, loses @ ..], other) = conflict_text(&tab.title(), conflict.then);
+        let mut choice = None;
+        close_page_tooltips(ctx);
+        // An id per document: on the next one's question the keyboard would
+        // still be on the button that answered this one.
+        let modal = egui::Modal::new(conflict.tab.with("disk-conflict"));
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(14.0);
+        let modal = modal.frame(frame).show(ctx, |ui| {
+            // Its margins fit into the smallest window too.
+            ui.set_max_width(420.0_f32.min(ctx.content_rect().width() - 48.0));
+            ui.label(egui::RichText::new(&question).strong());
+            ui.add_space(6.0);
+            for line in &loses {
+                ui.label(line);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for (label, answer) in [
+                    ("Overwrite", ConflictChoice::Overwrite),
+                    (other, ConflictChoice::TakeOther),
+                    ("Cancel", ConflictChoice::Cancel),
+                ] {
+                    if answer == ConflictChoice::Cancel {
+                        // Apart from the two that lose something.
+                        ui.add_space(16.0);
+                    }
+                    let button = ui.button(label);
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        &format!("Changed on disk: {label}"),
+                        "button",
+                        &button,
+                        None,
+                    );
+                    if button.clicked() {
+                        choice = Some(answer);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(ConflictChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.answer_disk_conflict(conflict, choice);
+        }
+    }
+
+    fn answer_disk_conflict(&mut self, conflict: DiskConflict, choice: ConflictChoice) {
+        self.disk_conflict = None;
+        self.egui_ctx.request_repaint();
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == conflict.tab) else {
+            return;
+        };
+        let done = match choice {
+            ConflictChoice::Overwrite => self.write_tab_edits(index),
+            ConflictChoice::TakeOther => self.take_version_on_disk(index),
+            ConflictChoice::Cancel => false,
+        };
+        if !done {
+            return;
+        }
+        let told = block_edit::changed_on_disk_message(&self.tabs[index].path);
+        if self.error_message.as_ref() == Some(&told) {
+            self.error_message = None;
+        }
+        if let Some(action) = conflict.then {
+            self.save_then(action);
+        }
+    }
+
+    /// Show the file as it is on disk and drop the tab's unsaved edits.
+    /// Returns whether it could be read.
+    fn take_version_on_disk(&mut self, index: usize) -> bool {
+        let searched = self.search.is_open && index == self.active_tab;
+        let tab = &mut self.tabs[index];
+        let failed = reload_tab(tab, searched, &mut self.search);
+        if failed.is_none() {
+            tab.saved_content.clone_from(&tab.content);
+            return true;
+        }
+        self.error_message = failed;
+        false
     }
 
     /// Close tab `idx`, asking first when it has unsaved edits (devlog 214).
@@ -9389,29 +9576,47 @@ impl MarkdownApp {
     }
 
     /// Ctrl+S: writes the text of the tab `id` when it has unsaved changes.
-    /// The label beside the mode toggle reports the outcome; it is drawn
-    /// before the document, so the next frame is asked for.
+    /// A file that changed on disk meanwhile is asked about first.
     fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        if !tab.has_unsaved_edits() {
+        if !self.tabs[index].has_unsaved_edits() {
             return;
         }
+        if !self.tabs[index].changed_on_disk() {
+            self.write_tab_edits(index);
+        } else if self.unsaved_prompt.is_none() && self.disk_conflict.is_none() {
+            // Else the question of a Ctrl+W in the same frame comes first.
+            self.disk_conflict = Some(DiskConflict {
+                tab: id,
+                then: None,
+            });
+        }
+        ctx.request_repaint();
+    }
+
+    /// Write the tab's text over its file, whatever that holds. The label
+    /// beside the mode toggle reports the outcome; it is drawn before the
+    /// document, so the next frame must be asked for. Returns whether it is
+    /// saved.
+    fn write_tab_edits(&mut self, index: usize) -> bool {
+        let tab = &mut self.tabs[index];
         match tab.save_to_disk() {
             Ok(()) => {
                 log::info!("Saved tab edits: {:?}", tab.path);
                 tab.saved_in_place();
                 tab.save_flash = Some((true, Instant::now()));
+                true
             }
             Err(error) => {
                 log::error!("Failed to save {:?}: {error}", tab.path);
                 self.error_message =
                     Some(format!("Unable to save {}: {error}", tab.path.display()));
                 tab.save_flash = Some((false, Instant::now()));
+                false
             }
         }
-        ctx.request_repaint();
     }
 
     fn next_tab(&mut self) {
@@ -11523,7 +11728,10 @@ impl MarkdownApp {
                 missed.push(tab.path.clone());
             }
             if let Some(error) = tab.settle_in_place(ui.ctx()) {
-                self.error_message = Some(error);
+                // The question about the file says it already.
+                if self.disk_conflict.is_none_or(|asked| asked.tab != tab.id) {
+                    self.error_message = Some(error);
+                }
             }
         }
         for path in missed {
@@ -14049,27 +14257,34 @@ fn reload_tabs_showing(
             continue;
         }
         let searched = search.is_open && index == active_tab;
-        let active_start = searched
-            .then(|| tab.search_matches.get(search.active_match_index))
-            .flatten()
-            .map(|found| found.byte_start);
-        match tab.reload() {
-            Err(error) => failed = Some(format!("Unable to reload {}: {error}", path.display())),
-            Ok(None) => {}
-            Ok(Some(change)) => {
-                log::info!("Reloaded tab: {:?}", path);
-                if searched {
-                    search.active_match_index = tab.rebuild_search_after_reload(
-                        &search.query,
-                        search.options(),
-                        active_start,
-                        &change,
-                    );
-                }
+        failed = reload_tab(tab, searched, search).or(failed);
+    }
+    failed
+}
+
+/// Reload `tab` from its file, and with it the find bar's matches when it is
+/// `searched`. Returns the error of a reload that failed.
+fn reload_tab(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Option<String> {
+    let active_start = searched
+        .then(|| tab.search_matches.get(search.active_match_index))
+        .flatten()
+        .map(|found| found.byte_start);
+    match tab.reload() {
+        Err(error) => return Some(format!("Unable to reload {}: {error}", tab.path.display())),
+        Ok(None) => {}
+        Ok(Some(change)) => {
+            log::info!("Reloaded tab: {:?}", tab.path);
+            if searched {
+                search.active_match_index = tab.rebuild_search_after_reload(
+                    &search.query,
+                    search.options(),
+                    active_start,
+                    &change,
+                );
             }
         }
     }
-    failed
+    None
 }
 
 impl eframe::App for MarkdownApp {
@@ -14233,7 +14448,7 @@ impl eframe::App for MarkdownApp {
         }
         if closing && !self.quit_confirmed && self.tabs.iter().any(Tab::has_unsaved_edits) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.unsaved_prompt = Some(AfterPrompt::Quit);
+            self.request_quit();
         }
 
         // Check for file changes and reload affected tabs
@@ -14467,6 +14682,7 @@ impl eframe::App for MarkdownApp {
             && !self.quick_open.is_open
             && !self.folder_search.is_open
             && self.unsaved_prompt.is_none()
+            && self.disk_conflict.is_none()
             && !self.settings_open
         {
             let typing = ctx.text_edit_focused();
@@ -16022,6 +16238,7 @@ impl eframe::App for MarkdownApp {
         // Lightbox overlay for enlarged diagrams or images
         self.render_lightbox(ctx);
         self.render_unsaved_prompt(ctx);
+        self.render_disk_conflict(ctx);
 
         // Highlight color picker window
         self.render_settings(ctx);
@@ -20365,7 +20582,7 @@ mod tests {
         fs::write(&path, "# Doc\n").unwrap();
         let mut tabs = vec![Tab::new(path.clone()).unwrap()];
         tabs[0].content = "# Doc\n\nNew text.\n".to_owned();
-        assert_eq!(save_unsaved_tabs(&mut tabs, &[0]), Ok(()));
+        assert_eq!(save_unsaved_tabs(&mut tabs, &[0]), Ok(None));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# Doc\n\nNew text.\n");
         assert!(!tabs[0].has_unsaved_edits());
 
@@ -20390,7 +20607,7 @@ mod tests {
             tab.content = "new\n".to_owned();
             tab
         });
-        assert_eq!(save_unsaved_tabs(&mut tabs, &[0, 1]), Ok(()));
+        assert_eq!(save_unsaved_tabs(&mut tabs, &[0, 1]), Ok(None));
         for path in others {
             assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
         }
@@ -24906,8 +25123,13 @@ mod tests {
         assert!(app.error_message.as_deref().unwrap().contains("Ctrl+S"));
         reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
         assert!(app.tabs[0].content.contains("First one.abc"));
+        // Ctrl+S asks first, and the message goes once that is answered.
         in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+        assert!(app.error_message.is_some());
+        answer_conflict(&ctx, &mut app, ConflictChoice::Overwrite);
         assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None);
     }
 
     #[test]
@@ -26389,6 +26611,250 @@ mod tests {
         let edited = IN_PLACE.replace("First one.", "First one.abc");
         assert_eq!(fs::read_to_string(&document).unwrap(), edited);
         let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    const THEIRS: &str = "Someone else's.\n";
+
+    /// A document whose open block holds "abc" and whose file another
+    /// program changed meanwhile, as the watcher reported.
+    fn app_with_disk_conflict(name: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let (document, ctx, mut app) = in_place_app(name, IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        fs::write(&document, THEIRS).unwrap();
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        (document, ctx, app)
+    }
+
+    /// Answer the question about the file changed on disk by keyboard.
+    fn answer_conflict(ctx: &egui::Context, app: &mut MarkdownApp, choice: ConflictChoice) {
+        assert!(app.disk_conflict.is_some(), "nothing was asked");
+        app_frame(ctx, app, vec![]);
+        for _ in 0..=choice as usize {
+            in_place_key(ctx, app, egui::Key::Tab, false);
+        }
+        in_place_key(ctx, app, egui::Key::Enter, false);
+        app_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn ctrl_s_asks_before_it_overwrites_a_file_changed_on_disk() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-save");
+        let mine = IN_PLACE.replace("First one.", "First one.abc");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        app_frame(&ctx, &mut app, vec![]);
+        let asked = DiskConflict {
+            tab: app.tabs[0].id,
+            then: None,
+        };
+        assert_eq!(app.disk_conflict, Some(asked));
+        assert_eq!(app.error_message, None, "the question says it");
+        assert!(app.tabs[0].save_flash.is_none(), "nothing failed yet");
+        // Enter alone loses nobody's text, and Esc is Cancel.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.disk_conflict, Some(asked));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(app.tabs[0].content, mine);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Cancel);
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        assert_eq!(app.tabs[0].content, mine);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Overwrite);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(fs::read_to_string(&document).unwrap(), mine);
+        assert_eq!(app.tabs[0].content, mine);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_version_on_disk_can_be_loaded_over_the_unsaved_edits() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-load");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::TakeOther);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(app.tabs[0].content, THEIRS);
+        assert_eq!(app.tabs[0].preview_text(), THEIRS);
+        assert!(!app.tabs[0].has_unsaved_edits() && !app.tabs[0].edits_block());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+
+        // Deleted while the question is open: the edits are all there is.
+        app.tabs[0].content.push_str("Mine.\n");
+        fs::write(&document, "Again.\n").unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        fs::remove_file(&document).unwrap();
+        answer_conflict(&ctx, &mut app, ConflictChoice::TakeOther);
+        assert!(app.error_message.is_some());
+        assert!(app.tabs[0].content.ends_with("Mine.\n"));
+        assert!(app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn closing_a_tab_asks_which_version_stays() {
+        let mine = IN_PLACE.replace("First one.", "First one.abc");
+        for (choice, open, on_disk) in [
+            (ConflictChoice::Overwrite, 0, mine.as_str()),
+            (ConflictChoice::TakeOther, 0, THEIRS),
+            (ConflictChoice::Cancel, 1, THEIRS),
+        ] {
+            let name = format!("conflict-close-{}", choice as usize);
+            let (document, ctx, mut app) = app_with_disk_conflict(&name);
+            in_place_key(&ctx, &mut app, egui::Key::W, true);
+            // At once, not after Save / Don't Save.
+            assert_eq!(app.unsaved_prompt, None);
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+            answer_conflict(&ctx, &mut app, choice);
+            assert_eq!(app.disk_conflict, None, "{choice:?}");
+            assert_eq!(app.tabs.len(), open, "{choice:?}");
+            assert_eq!(fs::read_to_string(&document).unwrap(), on_disk);
+            assert!(app.tabs.iter().all(|tab| tab.content == mine));
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// Quit and Close Others: Save writes what it may and asks about each
+    /// file that changed on disk, one after the other.
+    #[test]
+    fn saving_several_documents_asks_about_each_that_changed_on_disk() {
+        for quit in [true, false] {
+            let name = format!("conflict-several-{quit}");
+            let (document, ctx, mut app) = in_place_app(&name, IN_PLACE);
+            let others = ["a.md", "b.md", "c.md"].map(|name| document.with_file_name(name));
+            for path in &others {
+                fs::write(path, "old\n").unwrap();
+                app.open_in_new_tab(path.clone());
+            }
+            for tab in &mut app.tabs[1..] {
+                tab.content = "mine\n".to_owned();
+            }
+            fs::write(&others[0], THEIRS).unwrap();
+            fs::write(&others[2], THEIRS).unwrap();
+            let action = if quit {
+                AfterPrompt::Quit
+            } else {
+                AfterPrompt::CloseOthers(app.tabs[0].id)
+            };
+            app.request_unsaved_action(action);
+            assert_eq!(app.unsaved_prompt, Some(action));
+            app_frame(&ctx, &mut app, vec![]);
+            // Save.
+            in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+            let texts = || others.clone().map(|path| fs::read_to_string(path).unwrap());
+            assert_eq!(texts(), [THEIRS, "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict.unwrap().tab, app.tabs[1].id);
+            answer_conflict(&ctx, &mut app, ConflictChoice::Overwrite);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict.unwrap().tab, app.tabs[3].id);
+            assert!(!app.quit_confirmed && app.tabs.len() == 4, "not yet");
+            in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS], "Enter again");
+            answer_conflict(&ctx, &mut app, ConflictChoice::TakeOther);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict, None);
+            assert_eq!(app.quit_confirmed, quit);
+            assert_eq!(app.tabs.len(), if quit { 4 } else { 1 });
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_step_back_and_the_window_close_button_ask_which_version_stays() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-back");
+        assert!(window_close_is_stopped(&ctx, &mut app));
+        let asked = app.disk_conflict.expect("a question");
+        assert_eq!(asked.then, Some(AfterPrompt::Quit));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.quit_confirmed);
+
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "# Other\n").unwrap();
+        app.tabs[0].history_back.push(HistoryEntry {
+            path: other.clone(),
+            place: None,
+        });
+        app.navigate_active_history(true);
+        assert_eq!(app.tabs[0].path, document, "it waits for the answer");
+        answer_conflict(&ctx, &mut app, ConflictChoice::TakeOther);
+        assert_eq!(app.tabs[0].path, other);
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The file is looked at when Save is chosen, not only when the question
+    /// about unsaved edits is asked.
+    #[test]
+    fn a_file_changed_while_the_unsaved_question_is_open_is_asked_about() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("conflict-late");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        fs::write(&document, THEIRS).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert!(app.disk_conflict.is_some());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The keys typed right before Ctrl+S are kept, and the question of a
+    /// Ctrl+W right after it still closes the tab.
+    #[test]
+    fn keys_in_the_frame_of_the_disk_question_are_not_lost() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-frame");
+        let chord = |key| key_event(key, true, egui::Modifiers::CTRL);
+        let mut events = typed_keys("de");
+        events.push(chord(egui::Key::S));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.disk_conflict.is_some());
+        assert!(app.tabs[0].content.contains("First one.abcde"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+
+        let events = vec![chord(egui::Key::S), chord(egui::Key::W)];
+        app_frame(&ctx, &mut app, events);
+        let then = app.disk_conflict.and_then(|asked| asked.then);
+        assert_eq!(then, Some(AfterPrompt::CloseTab(app.tabs[0].id)));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_version_that_would_be_lost_counts_as_changed_on_disk() {
+        let (document, mut tab) = tab_on_file("conflict-none", "old\n");
+        fs::write(&document, THEIRS).unwrap();
+        assert!(!tab.changed_on_disk(), "no edits: it is reloaded");
+        tab.content = "new\n".to_owned();
+        assert!(tab.changed_on_disk());
+        fs::write(&document, "new\n").unwrap();
+        assert!(!tab.changed_on_disk(), "the same text");
+        fs::write(&document, "old\n").unwrap();
+        assert!(!tab.changed_on_disk(), "changed back");
+        fs::remove_file(&document).unwrap();
+        assert!(!tab.changed_on_disk(), "nothing there to lose");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_disk_question_says_what_each_answer_loses() {
+        let (text, other) = conflict_text("notes.md", None);
+        assert_eq!(
+            text,
+            [
+                "notes.md has changed on disk. Which version do you want to keep?",
+                "Overwrite: the version on disk is lost.",
+                "Load Other Version: what you typed since the last save is lost.",
+            ]
+        );
+        assert_eq!(other, "Load Other Version");
+        // Nothing is loaded into a tab that closes.
+        let (text, other) = conflict_text("notes.md", Some(AfterPrompt::Quit));
+        assert_eq!(other, "Keep Other Version");
+        assert!(text[2].starts_with(other), "{text:?}");
     }
 
     #[test]

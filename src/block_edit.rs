@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::time::Instant;
 
 use eframe::egui::{self, text_selection::LabelSelectionState};
@@ -401,6 +402,15 @@ pub(crate) fn take_typing(events: &mut Vec<egui::Event>, from: usize) -> Vec<egu
     typing
 }
 
+/// The error bar's text when an edit was not written because the file
+/// changed. It goes away once the reader said which version stays.
+pub(crate) fn changed_on_disk_message(path: &Path) -> String {
+    format!(
+        "{} changed on disk; your edit is not saved (Ctrl+S asks which version to keep)",
+        path.display()
+    )
+}
+
 /// Take every key from the frame's events, shortcuts too: for a block that is
 /// out of view for a moment. The app's own shortcuts have had them by then.
 fn take_keys(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
@@ -755,9 +765,9 @@ impl Tab {
         }
         let path = self.path.display().to_string();
         let failed = match fs::read(&self.path) {
-            Ok(on_disk) if on_disk != self.saved_content.as_bytes() => Some(format!(
-                "{path} changed on disk; your edit is not saved (Ctrl+S overwrites the file)"
-            )),
+            Ok(on_disk) if on_disk != self.saved_content.as_bytes() => {
+                Some(changed_on_disk_message(&self.path))
+            }
             Ok(_) => self
                 .save_to_disk()
                 .err()
