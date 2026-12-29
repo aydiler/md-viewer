@@ -2532,3 +2532,17 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Context:** a line break shown as a space, signs that take no room.
 **Fix:** give the layouter a text of the same bytes and characters (one-byte stand-ins, drawn next to nothing wide). Caret, clicks and selection then need no mapping. `galley.text()` is that text, and egui's double and triple clicks go by it. (devlog 285)
+
+### The keyboard stays on a dialog's button when the next dialog has the same id
+
+**Context:** quitting with several files that changed on disk asks about one after the other. After Enter on "Overwrite", the next question opened with the keyboard still on "Overwrite": a second Enter would have overwritten that file too.
+**Fix:** give each question's `egui::Modal` an id of its own (`tab.with("disk-conflict")`), so its buttons are new ones without the focus. (devlog 299)
+
+### A full disk in a test without one
+
+**Fix:** on Linux every write to `/dev/full` fails with "No space left on device". A symbolic link to it, placed where the code writes its temporary file, makes `File::create` open it: no small disk, no root. Never rename or read such a link: reading `/dev/full` does not end. (devlog 299)
+
+### An id made from the path is not the tab's
+
+**Context:** `Tab::id` was a hash of the path. With one file in two tabs, a search by id always found the first: Ctrl+S looked at the wrong one, Close Others dropped the twin's edits, and a "find the tab, ask about it" loop never ended.
+**Fix:** hash a number of the tab with the path (`document_id`). It still changes with the document and comes back on Back, which egui's state per document relies on. (devlog 299)
