@@ -27505,13 +27505,20 @@ mod tests {
         app_frame(&ctx, &mut app, events);
         let merged = theirs.replace("First one.", "First one.abcde");
         assert_eq!(saved_text(&document, &app), merged);
-        app_frame(&ctx, &mut app, typed_keys("fg"));
+        // A space right after is typed, not a scroll of the page.
+        let top = app.tabs[0].scroll_offset;
+        let mut events = typed_keys("f");
+        events.push(key_event(egui::Key::Space, true, egui::Modifiers::NONE));
+        events.push(egui::Event::Text(" ".to_owned()));
+        events.extend(typed_keys("g"));
+        app_frame(&ctx, &mut app, events);
         app_frame(&ctx, &mut app, typed_keys("hi"));
         assert!(app.tabs[0].edits_block());
         in_place_key(&ctx, &mut app, egui::Key::Escape, false);
         app_frame(&ctx, &mut app, vec![]);
-        let typed = theirs.replace("First one.", "First one.abcdefghi");
+        let typed = theirs.replace("First one.", "First one.abcdef ghi");
         assert_eq!(saved_text(&document, &app), typed);
+        assert_eq!(app.tabs[0].scroll_offset, top, "the page did not scroll");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
