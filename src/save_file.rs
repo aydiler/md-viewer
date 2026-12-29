@@ -20,6 +20,17 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 /// holds the old text or the new one, never a part, and after a failure
 /// nothing else is left in the folder. A read-only file is refused.
 pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    replace(path, text, None).map(|_| ())
+}
+
+/// [`replace_file`], unless the file holds anything but `seen` by now: a
+/// program may write to it at any time (devlog 300). Returns whether it was
+/// replaced.
+pub(crate) fn replace_unless_changed(path: &Path, text: &str, seen: &str) -> io::Result<bool> {
+    replace(path, text, Some(seen))
+}
+
+fn replace(path: &Path, text: &str, seen: Option<&str>) -> io::Result<bool> {
     // Through a symbolic link, or the rename would put a file in its place.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let file = fs::metadata(&path).ok();
@@ -30,8 +41,18 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         ));
     }
     let temp = temp_path(&path);
-    let written = write_new(&temp, text, file.as_ref()).and_then(|()| fs::rename(&temp, &path));
-    if written.is_err() {
+    let written = write_new(&temp, text, file.as_ref()).and_then(|()| {
+        // Last thing before the rename.
+        let same = match seen {
+            Some(seen) => fs::read(&path)? == seen.as_bytes(),
+            None => true,
+        };
+        if same {
+            fs::rename(&temp, &path)?;
+        }
+        Ok(same)
+    });
+    if !matches!(written, Ok(true)) {
         let _ = fs::remove_file(&temp);
     }
     written
@@ -97,6 +118,17 @@ mod tests {
         let note = folder.join("note.md");
         fs::write(&note, "old\n").unwrap();
         note
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_read_is_left_alone() {
+        let note = note("changed");
+        assert!(!replace_unless_changed(&note, "mine\n", "older\n").unwrap());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "old\n");
+        assert!(!temp_path(&note).exists(), "left behind");
+        assert!(replace_unless_changed(&note, "mine\n", "old\n").unwrap());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "mine\n");
+        let _ = fs::remove_dir_all(note.parent().unwrap());
     }
 
     /// More than a new file gets, and less.
