@@ -676,11 +676,15 @@ impl Tab {
 
     /// Whether the open block is out of view for a moment and has no keyboard:
     /// the keys are still meant for it, not for the page (devlog 278).
+    /// So is one about to open.
     pub(crate) fn block_seeks(&self) -> bool {
-        self.in_place
-            .block
-            .as_ref()
-            .is_some_and(|block| !block.had_focus && block.seen_at.is_some())
+        let opens = self.in_place.open_next.is_some() || !self.in_place.held.is_empty();
+        opens
+            || self
+                .in_place
+                .block
+                .as_ref()
+                .is_some_and(|block| !block.had_focus && block.seen_at.is_some())
     }
 
     pub(crate) fn can_undo_in_place(&self) -> bool {
@@ -822,13 +826,19 @@ impl Tab {
                 return;
             }
             Ok(OnDisk::Gone) => Some(format!("Unable to read {path}: it is gone")),
-            Ok(OnDisk::Same) => self
-                .save_to_disk()
-                .err()
-                .map(|error| format!("Unable to save {path}: {error}")),
+            Ok(OnDisk::Same(seen)) => match self.save_over(&seen) {
+                Ok(true) => None,
+                // Written to by another program this very moment.
+                Ok(false) => {
+                    self.in_place.save_wanted.get_or_insert(SaveWanted::Quietly);
+                    return;
+                }
+                Err(error) => Some(format!("Unable to save {path}: {error}")),
+            },
             Err(error) => Some(error),
         };
         self.in_place.save_wanted = None;
+        self.in_place.writing_since = None;
         let flash = if failed.is_none() {
             SaveFlash::Saved
         } else {
@@ -923,10 +933,24 @@ impl Tab {
         self.in_place.steps_fit = egui::util::hash(&self.content);
     }
 
-    /// Where the caret of the open block is in the document.
-    pub(crate) fn block_caret(&self, ctx: &egui::Context) -> Option<usize> {
+    /// Where the caret of the open block will be in the document once the
+    /// block is closed, and the spaces and blank lines before it which
+    /// closing drops. `None` for an empty block, of which nothing is left.
+    pub(crate) fn block_caret(&self, ctx: &egui::Context) -> Option<(usize, String)> {
         let block = self.in_place.block.as_ref()?;
-        Some(block.range.start + block.caret_byte(ctx)?)
+        let caret = block.caret_byte(ctx)?;
+        let end = block.draft.trim_end().len();
+        let dropped = block.draft.get(end..caret).unwrap_or_default();
+        (end > 0).then(|| (block.range.start + caret.min(end), dropped.to_owned()))
+    }
+
+    /// Open the block at `at` in the next pass, with `typed` in it first.
+    pub(crate) fn go_on_typing(&mut self, at: usize, typed: String) {
+        self.in_place.open_next = Some(at);
+        self.in_place.held.clear();
+        if !typed.is_empty() {
+            self.in_place.held.push(egui::Event::Paste(typed));
+        }
     }
 
     /// Start the parse a change made in place waits for, and take a save's

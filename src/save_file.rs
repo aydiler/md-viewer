@@ -26,11 +26,11 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
 /// [`replace_file`], unless the file holds anything but `seen` by now: a
 /// program may write to it at any time (devlog 300). Returns whether it was
 /// replaced.
-pub(crate) fn replace_unless_changed(path: &Path, text: &str, seen: &str) -> io::Result<bool> {
+pub(crate) fn replace_unless_changed(path: &Path, text: &str, seen: &[u8]) -> io::Result<bool> {
     replace(path, text, Some(seen))
 }
 
-fn replace(path: &Path, text: &str, seen: Option<&str>) -> io::Result<bool> {
+fn replace(path: &Path, text: &str, seen: Option<&[u8]>) -> io::Result<bool> {
     // Through a symbolic link, or the rename would put a file in its place.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let file = fs::metadata(&path).ok();
@@ -44,7 +44,7 @@ fn replace(path: &Path, text: &str, seen: Option<&str>) -> io::Result<bool> {
     let written = write_new(&temp, text, file.as_ref()).and_then(|()| {
         // Last thing before the rename.
         let same = match seen {
-            Some(seen) => fs::read(&path)? == seen.as_bytes(),
+            Some(seen) => fs::read(&path)? == seen,
             None => true,
         };
         if same {
@@ -123,10 +123,10 @@ mod tests {
     #[test]
     fn a_file_changed_since_it_was_read_is_left_alone() {
         let note = note("changed");
-        assert!(!replace_unless_changed(&note, "mine\n", "older\n").unwrap());
+        assert!(!replace_unless_changed(&note, "mine\n", b"older\n").unwrap());
         assert_eq!(fs::read_to_string(&note).unwrap(), "old\n");
         assert!(!temp_path(&note).exists(), "left behind");
-        assert!(replace_unless_changed(&note, "mine\n", "old\n").unwrap());
+        assert!(replace_unless_changed(&note, "mine\n", b"old\n").unwrap());
         assert_eq!(fs::read_to_string(&note).unwrap(), "mine\n");
         let _ = fs::remove_dir_all(note.parent().unwrap());
     }

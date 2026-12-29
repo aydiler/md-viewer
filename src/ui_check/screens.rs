@@ -483,7 +483,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         let text = text.replace("We open the **new shop**", "Ana opens the **big shop**");
         b.write_and_rest(&path, &text.replace("- Ask Ana", "- Ask Ben"));
         b.press(Key::S, Modifiers::CTRL);
-        b.spot("Keep Other");
+        b.spot("Keep File's Version");
     }),
     ("changed on disk closing", false, |b| {
         // Both a whole document, longer than there is room for.
@@ -493,7 +493,7 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.write_and_rest(&path, &"By someone else.\n\n".repeat(60));
         b.app.request_unsaved_action(AfterPrompt::CloseTab(id));
         b.settle();
-        b.spot("Keep Other");
+        b.spot("Keep File's Version");
     }),
     ("error", true, |b| {
         b.edit_block("We open");

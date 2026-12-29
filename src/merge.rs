@@ -213,17 +213,22 @@ impl<'a> Side<'a> {
 
 /// Where the byte `at` of `old` is in `new`, into which changes were merged:
 /// in the same sentence, cell or line, the one closest to `near`. `near`
-/// itself if that one is gone.
+/// itself if that one is gone. A space `at` is behind may be gone.
 pub(crate) fn follow(at: usize, old: &str, new: &str, near: usize) -> usize {
     let mut start = 0;
     for place in places(old) {
         if at <= start + place.len() {
-            let text = place.trim_end();
-            let found = new.match_indices(text).map(|(found, _)| found);
-            return match found.min_by_key(|found| found.abs_diff(near)) {
-                Some(found) if !text.is_empty() => found + (at - start).min(text.len()),
-                _ => near,
-            };
+            let from = near.saturating_sub(at - start);
+            for text in [place.trim_end_matches(['\r', '\n']), place.trim_end()] {
+                let found = new.match_indices(text).map(|(found, _)| found);
+                match found.min_by_key(|found| found.abs_diff(from)) {
+                    Some(found) if !text.is_empty() => {
+                        return found + (at - start).min(text.len());
+                    }
+                    _ => {}
+                }
+            }
+            return near;
         }
         start += place.len();
     }
@@ -386,6 +391,15 @@ mod tests {
         assert!(caret("goes. End", 12).starts_with("goes. Fin"));
         assert!(caret("comes", 9).starts_with("na stays"), "gone: near");
         assert!(caret("goes.\n", new.len()).starts_with("goes.\n"));
+
+        // At the end of a line another one starts with.
+        let old = "- Buy\n- Buy milk\n";
+        let new = format!("# List\n\n{old}");
+        assert_eq!(follow(5, old, &new, 13), 13);
+        assert_eq!(follow(16, old, &new, 24), 24);
+        // Between two sentences.
+        assert_eq!(follow(5, "One. Two.\n", "Hi. One. Two.\n", 9), 9);
+        assert_eq!(follow(5, "One. Two.\n", "Hi.\n\nOne.\n", 6), 9);
     }
 
     #[test]
