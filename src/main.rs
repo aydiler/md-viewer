@@ -4041,9 +4041,9 @@ struct DiskConflict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConflictChoice {
     Overwrite,
+    Cancel,
     /// The file stays as it is, and the unsaved edits are dropped.
     TakeOther,
-    Cancel,
 }
 
 /// The question about `name`, changed on disk, what each of its two answers
@@ -4056,7 +4056,7 @@ fn conflict_text(name: &str, then: Option<AfterPrompt>) -> ([String; 3], &'stati
     };
     let text = [
         format!("{name} has changed on disk. Which version do you want to keep?"),
-        "Overwrite: the version on disk is lost.".to_owned(),
+        "Overwrite: the other version is lost.".to_owned(),
         format!("{other}: what you typed since the last save is lost."),
     ];
     (text, other)
@@ -4070,7 +4070,10 @@ fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<Option<egui:
     let mut conflict = None;
     for &index in indices {
         let tab = &mut tabs[index];
-        if tab.changed_on_disk() {
+        let changed = tab
+            .changed_on_disk()
+            .map_err(|error| format!("Unable to read {}: {error}", tab.path.display()))?;
+        if changed {
             conflict = conflict.or(Some(tab.id));
             continue;
         }
@@ -4420,12 +4423,19 @@ impl Tab {
 
     /// Whether saving the unsaved edits would overwrite what another program
     /// wrote to the file since it was read or saved here. A file that is
-    /// gone holds nothing to lose. Reads the file.
-    fn changed_on_disk(&self) -> bool {
-        self.has_unsaved_edits()
-            && fs::read(&self.path).is_ok_and(|on_disk| {
-                on_disk != self.saved_content.as_bytes() && on_disk != self.content.as_bytes()
-            })
+    /// gone holds nothing to lose; one that cannot be read may. Reads the
+    /// file.
+    fn changed_on_disk(&self) -> io::Result<bool> {
+        if !self.has_unsaved_edits() {
+            return Ok(false);
+        }
+        match fs::read(&self.path) {
+            Ok(on_disk) => {
+                Ok(on_disk != self.saved_content.as_bytes() && on_disk != self.content.as_bytes())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether Back (`back`) or Forward would load another document, which
@@ -9276,7 +9286,7 @@ impl MarkdownApp {
         self.disk_conflict = None;
         match unsaved_tabs_for(&self.tabs, action)[..] {
             [] => self.perform_unsaved_action(action),
-            [index] if self.tabs[index].changed_on_disk() => {
+            [index] if matches!(self.tabs[index].changed_on_disk(), Ok(true)) => {
                 self.disk_conflict = Some(DiskConflict {
                     tab: self.tabs[index].id,
                     then: Some(action),
@@ -9459,11 +9469,12 @@ impl MarkdownApp {
             ui.horizontal(|ui| {
                 for (label, answer) in [
                     ("Overwrite", ConflictChoice::Overwrite),
-                    (other, ConflictChoice::TakeOther),
                     ("Cancel", ConflictChoice::Cancel),
+                    (other, ConflictChoice::TakeOther),
                 ] {
-                    if answer == ConflictChoice::Cancel {
-                        // Apart from the two that lose something.
+                    if answer == ConflictChoice::TakeOther {
+                        // Where "Don't Save" is in the question about
+                        // unsaved edits, which loses the same.
                         ui.add_space(16.0);
                     }
                     let button = ui.button(label);
@@ -9502,12 +9513,23 @@ impl MarkdownApp {
         if !done {
             return;
         }
-        let told = block_edit::changed_on_disk_message(&self.tabs[index].path);
-        if self.error_message.as_ref() == Some(&told) {
-            self.error_message = None;
-        }
         if let Some(action) = conflict.then {
             self.save_then(action);
+        }
+    }
+
+    /// Nothing of the tab is unsaved any more: take the message away that
+    /// says so.
+    fn forget_save_error(&mut self, index: usize) {
+        let path = &self.tabs[index].path;
+        let told = [
+            block_edit::changed_on_disk_message(path),
+            format!("Unable to save {}: ", path.display()),
+            format!("Unable to read {}: ", path.display()),
+        ];
+        let settled = |message: &String| told.iter().any(|told| message.starts_with(told));
+        if self.error_message.as_ref().is_some_and(settled) {
+            self.error_message = None;
         }
     }
 
@@ -9519,6 +9541,7 @@ impl MarkdownApp {
         let failed = reload_tab(tab, searched, &mut self.search);
         if failed.is_none() {
             tab.saved_content.clone_from(&tab.content);
+            self.forget_save_error(index);
             return true;
         }
         self.error_message = failed;
@@ -9597,14 +9620,24 @@ impl MarkdownApp {
         if !self.tabs[index].has_unsaved_edits() {
             return;
         }
-        if !self.tabs[index].changed_on_disk() {
-            self.write_tab_edits(index);
-        } else if self.unsaved_prompt.is_none() && self.disk_conflict.is_none() {
-            // Else the question of a Ctrl+W in the same frame comes first.
-            self.disk_conflict = Some(DiskConflict {
-                tab: id,
-                then: None,
-            });
+        match self.tabs[index].changed_on_disk() {
+            Ok(false) => {
+                self.write_tab_edits(index);
+            }
+            // The question of a Ctrl+W in the same frame comes first.
+            Ok(true) if self.unsaved_prompt.is_some() || self.disk_conflict.is_some() => {}
+            Ok(true) => {
+                self.disk_conflict = Some(DiskConflict {
+                    tab: id,
+                    then: None,
+                });
+            }
+            Err(error) => {
+                let tab = &mut self.tabs[index];
+                self.error_message =
+                    Some(format!("Unable to read {}: {error}", tab.path.display()));
+                tab.save_flash = Some((false, Instant::now()));
+            }
         }
         ctx.request_repaint();
     }
@@ -9620,6 +9653,7 @@ impl MarkdownApp {
                 log::info!("Saved tab edits: {:?}", tab.path);
                 tab.saved_in_place();
                 tab.save_flash = Some((true, Instant::now()));
+                self.forget_save_error(index);
                 true
             }
             Err(error) => {
@@ -14784,6 +14818,11 @@ impl eframe::App for MarkdownApp {
                 let chord = |key: egui::Key, want: fn(egui::Modifiers) -> bool| {
                     presses.iter().any(|&(k, m)| k == key && want(m))
                 };
+                // The question about a file changed on disk has the keyboard:
+                // an undo or a tab switch under it would answer it.
+                if self.disk_conflict.is_some() {
+                    return;
+                }
                 // The quick-open palette takes the keyboard while it is open:
                 // its keys only, no document shortcuts or scrolling (devlog
                 // 158).
@@ -26492,6 +26531,7 @@ mod tests {
         fs::set_permissions(&document, writable).unwrap();
         in_place_key(&ctx, &mut app, egui::Key::S, true);
         assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None, "no longer true");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -26865,18 +26905,54 @@ mod tests {
     }
 
     #[test]
+    fn the_page_shortcuts_do_not_answer_the_disk_question() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-keys");
+        in_place_key(&ctx, &mut app, egui::Key::Q, true);
+        let asked = app.disk_conflict;
+        assert!(asked.is_some());
+        let edited = app.tabs[0].content.clone();
+        for key in [egui::Key::Z, egui::Key::W, egui::Key::S] {
+            in_place_key(&ctx, &mut app, key, true);
+            assert_eq!(app.disk_conflict, asked, "{key:?}");
+        }
+        assert_eq!(app.tabs[0].content, edited);
+        assert!(!app.quit_confirmed);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// What cannot be read may be somebody's text.
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_overwritten() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-unreadable");
+        fs::remove_file(&document).unwrap();
+        fs::create_dir(&document).unwrap();
+        assert!(app.tabs[0].changed_on_disk().is_err());
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        let told = app.error_message.take().unwrap();
+        assert!(told.contains("Unable to read"), "{told}");
+        assert!(matches!(app.tabs[0].save_flash, Some((false, _))));
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        // Save.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let told = app.error_message.unwrap();
+        assert!(told.contains("Unable to read"), "{told}");
+        assert!(app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
     fn only_a_version_that_would_be_lost_counts_as_changed_on_disk() {
         let (document, mut tab) = tab_on_file("conflict-none", "old\n");
         fs::write(&document, THEIRS).unwrap();
-        assert!(!tab.changed_on_disk(), "no edits: it is reloaded");
+        assert!(!tab.changed_on_disk().unwrap(), "no edits: it is reloaded");
         tab.content = "new\n".to_owned();
-        assert!(tab.changed_on_disk());
+        assert!(tab.changed_on_disk().unwrap());
         fs::write(&document, "new\n").unwrap();
-        assert!(!tab.changed_on_disk(), "the same text");
+        assert!(!tab.changed_on_disk().unwrap(), "the same text");
         fs::write(&document, "old\n").unwrap();
-        assert!(!tab.changed_on_disk(), "changed back");
+        assert!(!tab.changed_on_disk().unwrap(), "changed back");
         fs::remove_file(&document).unwrap();
-        assert!(!tab.changed_on_disk(), "nothing there to lose");
+        assert!(!tab.changed_on_disk().unwrap(), "nothing there to lose");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -26887,7 +26963,7 @@ mod tests {
             text,
             [
                 "notes.md has changed on disk. Which version do you want to keep?",
-                "Overwrite: the version on disk is lost.",
+                "Overwrite: the other version is lost.",
                 "Load Other Version: what you typed since the last save is lost.",
             ]
         );

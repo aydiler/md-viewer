@@ -22,15 +22,15 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     // Through a symbolic link, or the rename would put a file in its place.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let permissions = fs::metadata(&path).ok().map(|found| found.permissions());
-    if permissions.as_ref().is_some_and(|it| refuses(&path, it)) {
+    let file = fs::metadata(&path).ok();
+    if file.as_ref().is_some_and(|file| refuses(&path, file)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the file is read-only",
         ));
     }
     let temp = temp_path(&path);
-    let written = write_new(&temp, text, permissions).and_then(|()| fs::rename(&temp, &path));
+    let written = write_new(&temp, text, file.as_ref()).and_then(|()| fs::rename(&temp, &path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -39,8 +39,8 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
 
 /// Whether the file at `path` may not be written. The rename does not care:
 /// it only needs the folder's permission.
-fn refuses(path: &Path, permissions: &fs::Permissions) -> bool {
-    permissions.readonly()
+fn refuses(path: &Path, file: &fs::Metadata) -> bool {
+    file.permissions().readonly()
         // Someone else's file, or a list of rights beyond the plain ones.
         || fs::OpenOptions::new()
             .write(true)
@@ -48,20 +48,91 @@ fn refuses(path: &Path, permissions: &fs::Permissions) -> bool {
             .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// Write `text` to `temp` with `permissions`. Nobody may read it there who
-/// may not read the file itself, so it has them before it has the text.
-fn write_new(temp: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
+/// Write `text` to `temp` with the permissions of `file`, which it is to
+/// replace. Nobody may read it there who may not read the file itself, so it
+/// is its owner's alone until then.
+fn write_new(temp: &Path, text: &str, file: Option<&fs::Metadata>) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    if let Some(permissions) = &permissions {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        options.mode(permissions.mode());
+    if file.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
     options.open(temp)?.write_all(text.as_bytes())?;
-    if let Some(permissions) = permissions {
-        // Those the umask took away. A drive without permissions refuses.
-        let _ = fs::set_permissions(temp, permissions);
+    if let Some(file) = file {
+        // A drive without permissions refuses.
+        let _ = fs::set_permissions(temp, permissions_for(temp, file));
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn permissions_for(_: &Path, file: &fs::Metadata) -> fs::Permissions {
+    file.permissions()
+}
+
+/// `file`'s permissions, once `temp` is of its group. If it cannot be, the
+/// group it has instead may do no more than everyone may.
+#[cfg(unix)]
+fn permissions_for(temp: &Path, file: &fs::Metadata) -> fs::Permissions {
+    use std::os::unix::fs::{chown, MetadataExt as _, PermissionsExt as _};
+    let group = file.gid();
+    let mut permissions = file.permissions();
+    let has_it = fs::metadata(temp).is_ok_and(|temp| temp.gid() == group);
+    if !has_it && chown(temp, None, Some(group)).is_err() {
+        let mode = permissions.mode();
+        permissions.set_mode(mode & !0o070 | (mode & 0o007) << 3 & mode);
+    }
+    permissions
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{chown, MetadataExt as _, PermissionsExt as _};
+
+    fn note(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("mdv-{name}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let note = folder.join("note.md");
+        fs::write(&note, "old\n").unwrap();
+        note
+    }
+
+    #[test]
+    fn a_note_stays_with_its_group() {
+        let note = note("group");
+        let own = fs::metadata(&note).unwrap().gid();
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        let groups = String::from_utf8(groups.stdout).unwrap();
+        let mut groups = groups.split_whitespace().map(|id| id.parse().unwrap());
+        match groups.find(|&id: &u32| id != own) {
+            None => eprintln!("skipped: the user is in one group only"),
+            Some(team) => {
+                chown(&note, None, Some(team)).unwrap();
+                fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
+                replace_file(&note, "new\n").unwrap();
+                let saved = fs::metadata(&note).unwrap();
+                assert_eq!((saved.gid(), saved.mode() & 0o777), (team, 0o640));
+            }
+        }
+        let _ = fs::remove_dir_all(note.parent().unwrap());
+    }
+
+    /// A file of someone else's is read-only here although its owner may
+    /// write to it.
+    #[test]
+    fn a_file_of_someone_else_is_refused() {
+        if fs::metadata("/proc/self").unwrap().uid() == 0 {
+            eprintln!("skipped: root may write everything");
+            return;
+        }
+        let theirs = Path::new("/etc/passwd");
+        let file = fs::metadata(theirs).unwrap();
+        assert!(!file.permissions().readonly());
+        assert!(refuses(theirs, &file));
+        let own = note("own");
+        assert!(!refuses(&own, &fs::metadata(&own).unwrap()));
+        let _ = fs::remove_dir_all(own.parent().unwrap());
+    }
 }
