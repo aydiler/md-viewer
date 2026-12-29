@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -4098,9 +4099,18 @@ fn leaves_document(link: &str) -> bool {
     !split_wikilink(link).is_some_and(|(note, _)| note.is_empty())
 }
 
+/// The id of the document at `path` in the tab `serial`: Back to it gives the
+/// same one, and another tab on the same file has its own (devlog 299).
+fn document_id(serial: u64, path: &Path) -> egui::Id {
+    egui::Id::unique((serial, path))
+}
+
 /// Per-tab state for a document
 struct Tab {
+    /// The document shown in this tab (`document_id`).
     id: egui::Id,
+    /// Tells this tab from another one on the same file.
+    serial: u64,
     path: PathBuf,
     content: String,
     cache: CommonMarkCache,
@@ -4450,8 +4460,11 @@ impl Tab {
         }
 
         let saved_content = content.clone();
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let serial = OPENED.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: egui::Id::unique(&path),
+            id: document_id(serial, &path),
+            serial,
             path,
             content,
             cache,
@@ -5282,7 +5295,7 @@ impl Tab {
         self.forget_in_place();
         self.shown_text = None;
         self.path = path;
-        self.id = egui::Id::unique(&self.path);
+        self.id = document_id(self.serial, &self.path);
         if reset_scroll {
             self.cache = CommonMarkCache::default();
         } else {
@@ -26820,6 +26833,34 @@ mod tests {
         app_frame(&ctx, &mut app, events);
         let then = app.disk_conflict.and_then(|asked| asked.then);
         assert_eq!(then, Some(AfterPrompt::CloseTab(app.tabs[0].id)));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Each tab is asked about as itself (devlog 299): with one id for both,
+    /// the clean one was looked at, and quitting never ended.
+    #[test]
+    fn two_tabs_on_one_file_are_told_apart() {
+        let (document, ctx, mut app) = in_place_app("conflict-twice", IN_PLACE);
+        app.tabs.push(Tab::new(document.clone()).unwrap());
+        assert_ne!(app.tabs[0].id, app.tabs[1].id);
+        app.active_tab = 1;
+        app.tabs[1].content = "mine\n".to_owned();
+        let others = unsaved_tabs_for(&app.tabs, AfterPrompt::CloseOthers(app.tabs[0].id));
+        assert_eq!(others, [1], "its edits would be lost");
+
+        fs::write(&document, THEIRS).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::Q, true);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.disk_conflict.unwrap().tab, app.tabs[1].id);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.quit_confirmed);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Overwrite);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "mine\n");
+        assert!(!app.tabs[1].has_unsaved_edits());
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
