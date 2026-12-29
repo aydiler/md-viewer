@@ -99,6 +99,18 @@ mod tests {
         note
     }
 
+    /// More than a new file gets, and less.
+    #[test]
+    fn a_note_keeps_its_permissions() {
+        let note = note("mode");
+        for mode in [0o666, 0o600] {
+            fs::set_permissions(&note, fs::Permissions::from_mode(mode)).unwrap();
+            replace_file(&note, "new\n").unwrap();
+            assert_eq!(fs::metadata(&note).unwrap().mode() & 0o777, mode);
+        }
+        let _ = fs::remove_dir_all(note.parent().unwrap());
+    }
+
     #[test]
     fn a_note_stays_with_its_group() {
         let note = note("group");
@@ -108,8 +120,11 @@ mod tests {
         let mut groups = groups.split_whitespace().map(|id| id.parse().unwrap());
         match groups.find(|&id: &u32| id != own) {
             None => eprintln!("skipped: the user is in one group only"),
+            // In a container `id` also lists groups that cannot be given.
+            Some(team) if chown(&note, None, Some(team)).is_err() => {
+                eprintln!("skipped: no file may have the group {team}");
+            }
             Some(team) => {
-                chown(&note, None, Some(team)).unwrap();
                 fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
                 replace_file(&note, "new\n").unwrap();
                 let saved = fs::metadata(&note).unwrap();

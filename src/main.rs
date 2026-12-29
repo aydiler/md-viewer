@@ -9526,6 +9526,7 @@ impl MarkdownApp {
             block_edit::changed_on_disk_message(path),
             format!("Unable to save {}: ", path.display()),
             format!("Unable to read {}: ", path.display()),
+            format!("Unable to reload {}: ", path.display()),
         ];
         let settled = |message: &String| told.iter().any(|told| message.starts_with(told));
         if self.error_message.as_ref().is_some_and(settled) {
@@ -26747,6 +26748,9 @@ mod tests {
         assert!(app.error_message.is_some());
         assert!(app.tabs[0].content.ends_with("Mine.\n"));
         assert!(app.tabs[0].has_unsaved_edits());
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None, "no longer true");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
