@@ -28121,8 +28121,15 @@ mod tests {
         app.tabs[1].content = "One, mine.\n\nTwo.\n".to_owned();
         write_by_other(&other, "One.\n\nTwo, theirs.\n");
         write_all_the_time(&other);
+        // Its edit was left in the block while the file was written to: it
+        // waits for the other program, and does not ask.
+        app.tabs[1].in_place.save_wanted = Some(SaveWanted::Quietly);
         in_place_key(&ctx, &mut app, egui::Key::W, true);
         assert_eq!(app.tabs.len(), 2, "it waits");
+        assert!(matches!(
+            app.held_action,
+            Some(HeldAction { save: false, .. })
+        ));
         app.active_tab = 0;
         app_frame(&ctx, &mut app, vec![]);
         in_place_type(&ctx, &mut app, "First", "abc");
