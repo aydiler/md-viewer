@@ -27763,6 +27763,33 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// Keys on their way into a block that is about to open are not merged
+    /// past: it would open on text that changed under it.
+    #[test]
+    fn a_block_about_to_open_is_not_merged_past() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-open-next", &theirs);
+        let at = app.tabs[0].content.find("First one.").unwrap();
+        app.tabs[0].go_on_typing(at, String::new());
+        app.tabs[0].in_place.save_wanted = Some(SaveWanted::Quietly);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs, "not yet");
+        assert!(app.tabs[0].in_place.save_wanted.is_some());
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block(), "open now");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs,
+            "not under it"
+        );
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), both);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     /// Keys typed over a selection are still on their way into the block
     /// when Ctrl+S, Ctrl+W or Ctrl+Q comes in the same frame: they are saved
     /// too.
