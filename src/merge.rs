@@ -228,11 +228,57 @@ pub(crate) fn follow(at: usize, old: &str, new: &str, near: usize) -> usize {
                     _ => {}
                 }
             }
-            return near;
+            // Rewritten by the other side: the sentence in its place.
+            return replaced(place, at - start, &old[..start], new, near);
         }
         start += place.len();
     }
     near
+}
+
+/// Where the caret is when its place was rewritten: as many sentences into
+/// the line that starts nearest `near` as it was into its old one, after as
+/// much of it as is still there. At the end of a sentence, at the end of the
+/// one in its place.
+fn replaced(old: &str, into: usize, before: &str, new: &str, near: usize) -> usize {
+    let line = |text: &str, end: usize| {
+        text[..end.min(text.len())]
+            .rfind('\n')
+            .map_or(0, |at| at + 1)
+    };
+    let old_line = line(before, before.len());
+    let count = places(&before[old_line..]).len();
+    let new_line = line(new, near);
+    let end = new[new_line..]
+        .find('\n')
+        .map_or(new.len(), |at| new_line + at);
+    let mut at = new_line;
+    for (n, place) in places(&new[new_line..]).into_iter().enumerate() {
+        if n == count {
+            if into >= old.trim_end_matches(['\r', '\n']).len() {
+                // At the end of a sentence: at the end of the one in its place.
+                return at + place.trim_end_matches(['\r', '\n']).len();
+            }
+            // After as much of it as is still there.
+            let old = old.trim_end_matches(['\r', '\n']);
+            let kept = old
+                .chars()
+                .zip(place.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let into = old[..into].chars().count().min(kept);
+            return at
+                + place
+                    .char_indices()
+                    .nth(into)
+                    .map_or(place.len(), |(at, _)| at);
+        }
+        at += place.len();
+        if at >= end {
+            break;
+        }
+    }
+    near.max(new_line).min(end)
 }
 
 /// How the first line of `text` ends.
@@ -389,7 +435,8 @@ mod tests {
             &new[at..]
         };
         assert!(caret("goes. End", 12).starts_with("goes. Fin"));
-        assert!(caret("comes", 9).starts_with("na stays"), "gone: near");
+        // Its own sentence rewritten: after what is still there of it.
+        assert!(caret("comes", 8).starts_with("stays. Ben"));
         assert!(caret("goes.\n", new.len()).starts_with("goes.\n"));
 
         // At the end of a line another one starts with.
@@ -400,6 +447,22 @@ mod tests {
         // Between two sentences.
         assert_eq!(follow(5, "One. Two.\n", "Hi. One. Two.\n", 9), 9);
         assert_eq!(follow(5, "One. Two.\n", "Hi.\n\nOne.\n", 6), 9);
+
+        // Its own sentence rewritten: the one in its place.
+        let old = "We open on Monday. Ana brings the keys.\n";
+        let new = "## New\n\nWe open on Tuesday. Ben brings nothing.\n";
+        let near = new.find("We open").unwrap();
+        let ben = new.find("Ben brings").unwrap();
+        let caret = old.find("brings").unwrap();
+        assert_eq!(follow(caret, old, new, near), ben);
+        let caret = old.find("keys.").unwrap() + "keys.".len();
+        assert_eq!(
+            follow(caret, old, new, near),
+            ben + "Ben brings nothing.".len()
+        );
+        // At the end of the sentence before: there.
+        let caret = old.find("Ana brings").unwrap();
+        assert_eq!(follow(caret, old, new, near), ben);
     }
 
     #[test]
