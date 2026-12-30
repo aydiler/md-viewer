@@ -27253,6 +27253,32 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// After a Ctrl+S merge the block opens again in a later frame, with
+    /// keys held for it. The window's close button, pressed before that, is
+    /// not answered with a close over it, although nothing is unsaved yet:
+    /// the block opens first, and quitting goes on after it.
+    #[test]
+    fn the_window_close_button_waits_for_a_block_about_to_open() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("close-reopen", &theirs);
+        let mut events = typed_keys("de");
+        events.push(key_event(egui::Key::S, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.tabs[0].keys_pending(), "about to open");
+        assert!(!app.tabs[0].has_unsaved_edits());
+        assert!(window_close_is_stopped(&ctx, &mut app), "kept open");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits after it");
+        assert_eq!(app.unsaved_prompt, None);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abcde")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     #[test]
     fn a_block_still_open_is_saved_when_its_tab_is_closed() {
         let (document, ctx, mut app) = in_place_app("close-draft", IN_PLACE);
