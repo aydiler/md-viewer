@@ -9648,10 +9648,11 @@ impl MarkdownApp {
         self.disk_conflict = None;
         self.held_action = None;
         // Only the tab shown can take them.
-        if self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(Tab::keys_pending)
+        if self.typing_in_frame()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::keys_pending)
         {
             return self.hold_for_keys(action);
         }
@@ -9709,6 +9710,13 @@ impl MarkdownApp {
             waiting: Waiting::File,
         });
         self.egui_ctx.request_repaint_after(WRITING_POLL);
+    }
+
+    /// Whether keys typed in this frame still wait for the document's pass,
+    /// which takes them: a block is not closed before they are in it.
+    fn typing_in_frame(&self) -> bool {
+        self.egui_ctx
+            .input(|i| i.events.iter().any(block_edit::types))
     }
 
     /// Try `action` again once the keys typed are in their block: a block is
@@ -15072,10 +15080,11 @@ impl eframe::App for MarkdownApp {
         // unsaved edits it waits for the reader's answer (devlog 214).
         let closing = ctx.input(|i| i.viewport().close_requested());
         // Keys typed are saved with their block: it is not closed over them.
-        let settling = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(Tab::keys_pending);
+        let settling = self.typing_in_frame()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::keys_pending);
         if closing && !settling {
             self.tabs.iter_mut().for_each(Tab::close_block);
         }
@@ -27229,9 +27238,19 @@ mod tests {
     /// One frame in which the window's close button was pressed. Returns
     /// whether the app kept the window open.
     fn window_close_is_stopped(ctx: &egui::Context, app: &mut MarkdownApp) -> bool {
+        window_close_with(ctx, app, vec![])
+    }
+
+    /// The same, with `events` typed in that frame before.
+    fn window_close_with(
+        ctx: &egui::Context,
+        app: &mut MarkdownApp,
+        events: Vec<egui::Event>,
+    ) -> bool {
         let window = egui::vec2(1200.0, 800.0);
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+            events,
             ..Default::default()
         };
         let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
@@ -27276,6 +27295,31 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&document).unwrap(),
             theirs.replace("First one.", "First one.abcde")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed in the frame the window's close button is pressed reach
+    /// the text only in the document's pass: the window stays until they are
+    /// saved with it.
+    #[test]
+    fn the_window_close_button_waits_for_keys_typed_in_the_same_frame() {
+        let (document, ctx, mut app) = in_place_app("close-same-frame", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        assert!(
+            window_close_with(&ctx, &mut app, typed_keys("abc")),
+            "kept open"
+        );
+        assert!(app.held_action.is_some(), "waits for the pass");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits once they are in");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            IN_PLACE.replace("First one.", "First one.abc")
         );
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
@@ -27763,6 +27807,63 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// Keys typed into an open block reach it in the document's pass, after
+    /// the keys of the frame are read. A Ctrl+Q in the same frame waits for
+    /// that pass: it does not close the block over them.
+    #[test]
+    fn a_quit_waits_for_keys_typed_in_the_same_frame() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = in_place_app("merge-same-frame", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        write_by_other(&document, &theirs);
+        let mut events = typed_keys("abc");
+        events.push(key_event(egui::Key::Q, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.held_action.is_some(), "quitting waits");
+        assert!(app.tabs[0].edits_block(), "not closed over them");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits once they are in");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abc")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed right after a Ctrl+S merge are held for the block that
+    /// opens again in a later frame. A step back within the document in such
+    /// a frame waits for them too.
+    #[test]
+    fn a_step_back_waits_for_keys_held_for_a_block_about_to_open() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-back-keys", &theirs);
+        let mut events = typed_keys("de");
+        events.push(key_event(egui::Key::S, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.tabs[0].keys_pending(), "about to open");
+        app.tabs[0].history_back.push(HistoryEntry {
+            path: document.clone(),
+            place: None,
+        });
+        let mut events = typed_keys("f");
+        events.push(key_event(egui::Key::ArrowLeft, true, egui::Modifiers::ALT));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.held_action.is_some(), "the step waits for the keys");
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.held_action.is_none(), "gone");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abcdef")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     /// Keys on their way into a block that is about to open are not merged
     /// past: it would open on text that changed under it.
     #[test]
@@ -27812,17 +27913,8 @@ mod tests {
             for _ in 0..4 {
                 app_frame(&ctx, &mut app, vec![]);
             }
-            // "First " typed over is "Hel", before "one.". Typed after Ctrl+W
-            // or Ctrl+Q is not saved, as after any close; Ctrl+S opens the
-            // block again, and "lo again" goes into it.
-            let typed = theirs.replace(
-                "First one.",
-                if key == egui::Key::S {
-                    "Hello againone."
-                } else {
-                    "Helone."
-                },
-            );
+            // "First " typed over is "Hel", then "lo again", before "one.".
+            let typed = theirs.replace("First one.", "Hello againone.");
             if key == egui::Key::S {
                 // Saved once the keys were in. Typed after that is an edit of
                 // the block opened again, saved when it is left.

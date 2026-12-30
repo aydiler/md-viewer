@@ -442,13 +442,23 @@ pub(crate) fn take_typing(events: &mut Vec<egui::Event>, from: usize) -> Vec<egu
     let (typing, others): (Vec<_>, Vec<_>) = events
         .split_off(from.min(events.len()))
         .into_iter()
-        .partition(|event| match event {
-            egui::Event::Key { modifiers, .. } => !modifiers.any() || modifiers.shift_only(),
-            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
-            _ => false,
-        });
+        .partition(types);
     events.extend(others);
     typing
+}
+
+/// Whether `event` types text: a key pressed without Ctrl, Alt or Command
+/// (Shift alone may be held), pasted text, or text from an input method.
+pub(crate) fn types(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Key {
+            modifiers,
+            pressed: true,
+            ..
+        } => !modifiers.any() || modifiers.shift_only(),
+        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
+        _ => false,
+    }
 }
 
 /// The error bar's text when an edit was not written because another program
