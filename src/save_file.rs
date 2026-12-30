@@ -20,17 +20,28 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 /// holds the old text or the new one, never a part, and after a failure
 /// nothing else is left in the folder. A read-only file is refused.
 pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
-    replace(path, text, None).map(|_| ())
+    replace(path, text, Holds::Whatever).map(|_| ())
 }
 
 /// [`replace_file`], unless the file holds anything but `seen` by now: a
 /// program may write to it at any time (devlog 300). Returns whether it was
 /// replaced.
 pub(crate) fn replace_unless_changed(path: &Path, text: &str, seen: &[u8]) -> io::Result<bool> {
-    replace(path, text, Some(seen))
+    replace(path, text, Holds::Bytes(seen))
 }
 
-fn replace(path: &Path, text: &str, seen: Option<&[u8]>) -> io::Result<bool> {
+/// What the file must still hold right before it is replaced.
+#[derive(Clone, Copy)]
+pub(crate) enum Holds<'a> {
+    /// Anything: it is not being written to.
+    Whatever,
+    /// These bytes, read from it before.
+    Bytes(&'a [u8]),
+    /// No file at all.
+    Nothing,
+}
+
+pub(crate) fn replace(path: &Path, text: &str, holds: Holds<'_>) -> io::Result<bool> {
     // Through a symbolic link, or the rename would put a file in its place.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let file = fs::metadata(&path).ok();
@@ -43,9 +54,10 @@ fn replace(path: &Path, text: &str, seen: Option<&[u8]>) -> io::Result<bool> {
     let temp = temp_path(&path);
     let written = write_new(&temp, text, file.as_ref()).and_then(|()| {
         // Last thing before the rename.
-        let same = match seen {
-            Some(seen) => fs::read(&path)? == seen,
-            None => true,
+        let same = match holds {
+            Holds::Whatever => true,
+            Holds::Bytes(seen) => fs::read(&path)? == seen,
+            Holds::Nothing => !path.exists(),
         };
         if same {
             fs::rename(&temp, &path)?;

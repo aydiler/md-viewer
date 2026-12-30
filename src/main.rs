@@ -4149,16 +4149,15 @@ fn save_edits(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Result
     let theirs = match tab.on_disk()? {
         OnDisk::Other(theirs) => theirs,
         same_or_gone => {
-            let saved = match same_or_gone {
-                OnDisk::Same(seen) => tab.save_over(&seen),
-                _ => tab.save_to_disk().map(|()| true),
-            };
-            tab.in_place.writing_since = None;
-            if !saved.map_err(|error| format!("Unable to save {}: {error}", tab.path.display()))? {
+            let saved = tab
+                .save_as_found(same_or_gone)
+                .map_err(|error| format!("Unable to save {}: {error}", tab.path.display()))?;
+            if !saved {
                 // Written to by another program this very moment.
                 tab.in_place.save_wanted = wanted;
                 return Ok(SaveStep::Wait);
             }
+            tab.in_place.writing_since = None;
             tab.saved_in_place();
             return Ok(SaveStep::Saved);
         }
@@ -4167,6 +4166,8 @@ fn save_edits(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Result
         tab.in_place.save_wanted = wanted;
         return Ok(SaveStep::Wait);
     }
+    // The wait is over: the next one starts anew.
+    tab.in_place.writing_since = None;
     let merge = merge::Merge::new(&tab.saved_content, &tab.content, &theirs);
     match merge.text() {
         Some(text) => {
@@ -4707,19 +4708,21 @@ impl Tab {
     }
 
     /// Whether another program, which changed the file, may not be done with
-    /// it: it was written to a moment ago.
+    /// it: it was written to a moment ago. Waited for at most `WRITING_MOST`
+    /// from the first look; past that the time stays, so that the later looks
+    /// of the same save do not wait each anew, until the file rests.
     fn is_written_to(&mut self) -> bool {
         let rested = fs::metadata(&self.path)
             .and_then(|file| file.modified())
             // A time still to come, from another computer's clock, tells
             // nothing.
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= WRITING_REST));
-        let since = *self.in_place.writing_since.get_or_insert_with(Instant::now);
-        let waits = !rested && since.elapsed() < WRITING_MOST;
-        if !waits {
+        if rested {
             self.in_place.writing_since = None;
+            return false;
         }
-        waits
+        let since = *self.in_place.writing_since.get_or_insert_with(Instant::now);
+        since.elapsed() < WRITING_MOST
     }
 
     /// Whether Back (`back`) or Forward would load another document, which
@@ -5356,20 +5359,38 @@ impl Tab {
         }
     }
 
-    /// Save the text whole or not at all (`save_file::replace_file`).
-    /// On success `saved_content` is refreshed so the buffer is no longer
-    /// dirty.
+    /// Save the text whole or not at all, whatever the file holds now. The
+    /// app never does: it compares the file first (`save_as_found`).
+    #[cfg(test)]
     fn save_to_disk(&mut self) -> io::Result<()> {
-        self.write_to_disk(None).map(|_| ())
+        self.write_to_disk(save_file::Holds::Whatever).map(|_| ())
     }
 
-    /// The same, unless the file holds anything but `seen` by now. Returns
-    /// whether the text was saved.
+    /// Save the text whole or not at all, unless the file holds anything but
+    /// `seen` by now (`save_file::replace_unless_changed`). Returns whether
+    /// the text was saved; then `saved_content` is refreshed too.
     fn save_over(&mut self, seen: &[u8]) -> io::Result<bool> {
-        self.write_to_disk(Some(seen))
+        self.write_to_disk(save_file::Holds::Bytes(seen))
     }
 
-    fn write_to_disk(&mut self, seen: Option<&[u8]>) -> io::Result<bool> {
+    /// The same for a file that was missing, unless there is one by now.
+    fn save_missing(&mut self) -> io::Result<bool> {
+        self.write_to_disk(save_file::Holds::Nothing)
+    }
+
+    /// The same, unless the file is not as `on_disk` found it: another
+    /// program may have written to it since, or made it again.
+    fn save_as_found(&mut self, on_disk: OnDisk) -> io::Result<bool> {
+        match on_disk {
+            OnDisk::Same(seen) => self.save_over(&seen),
+            // Not made again over one that is back.
+            OnDisk::Gone => self.save_missing(),
+            // Another program's text is merged, not written over.
+            OnDisk::Other(_) => unreachable!("only what was known here is saved over"),
+        }
+    }
+
+    fn write_to_disk(&mut self, holds: save_file::Holds<'_>) -> io::Result<bool> {
         // Never create a `<stdin>` or `<url-…>` file next to the user's
         // documents.
         if self.is_virtual() {
@@ -5383,10 +5404,7 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        let saved = match seen {
-            Some(seen) => save_file::replace_unless_changed(&self.path, &self.content, seen)?,
-            None => save_file::replace_file(&self.path, &self.content).map(|()| true)?,
-        };
+        let saved = save_file::replace(&self.path, &self.content, holds)?;
         if saved {
             self.saved_content = self.content.clone();
         }
@@ -5397,6 +5415,18 @@ impl Tab {
     /// In Preview with nothing unsaved the file is written at once: there is
     /// no Save to press there. Otherwise it is one more unsaved edit.
     fn toggle_task(&mut self, source: usize) -> Result<(), String> {
+        let path = self.path.clone();
+        self.tick_task(source, || fs::read(&path))
+    }
+
+    /// `toggle_task`, with `read` giving the file's bytes when it is looked
+    /// at. It is looked at again right before it is written: a tick is not
+    /// made in a file another program wrote to in between.
+    fn tick_task(
+        &mut self,
+        source: usize,
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> Result<(), String> {
         // Not while a block is edited: the page shows the text from before.
         if self.shown_text.is_some() && self.preview_text() != self.content {
             return Ok(());
@@ -5404,24 +5434,33 @@ impl Tab {
         let Some((marker, text)) = md_edit::toggled_task(&self.content, source) else {
             return Ok(());
         };
-        let write = !self.has_unsaved_edits();
-        if write {
-            let on_disk = fs::read(&self.path)
+        let changed = format!(
+            "{} changed on disk; the checkbox was left as it was",
+            self.path.display()
+        );
+        let seen = if self.has_unsaved_edits() {
+            None
+        } else {
+            let seen = read()
                 .map_err(|error| format!("Unable to read {}: {error}", self.path.display()))?;
-            if on_disk != self.content.as_bytes() {
-                return Err(format!(
-                    "{} changed on disk; the checkbox was left as it was",
-                    self.path.display()
-                ));
+            if seen != self.content.as_bytes() {
+                return Err(changed);
             }
-        }
+            Some(seen)
+        };
         let before = self.content[marker.clone()].to_owned();
         let fits = egui::util::hash(&self.content);
         self.content.replace_range(marker.clone(), text);
-        if write {
-            if let Err(error) = self.save_to_disk() {
+        if let Some(seen) = seen {
+            let failed = match self.save_over(&seen) {
+                Ok(true) => None,
+                // Written to by another program this very moment.
+                Ok(false) => Some(changed.clone()),
+                Err(error) => Some(format!("Unable to save {}: {error}", self.path.display())),
+            };
+            if let Some(failed) = failed {
                 self.content.replace_range(marker, &before);
-                return Err(format!("Unable to save {}: {error}", self.path.display()));
+                return Err(failed);
             }
             self.save_flash = Some((SaveFlash::Saved, Instant::now()));
         }
@@ -27600,6 +27639,44 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// A tick is not written over a file that changes between the look at it
+    /// and the write.
+    #[test]
+    fn a_tick_is_not_written_over_a_file_that_changes_this_moment() {
+        let (document, mut tab) = tab_on_file("tick-moment", "- [ ] task\n");
+        let task = tab.content.find("[ ]").unwrap();
+        // What a look at the file gave, right before another program wrote.
+        let looked = || Ok::<_, io::Error>(b"- [ ] task\n".to_vec());
+        write_by_other(&document, "- [ ] task, theirs\n");
+        let told = tab.tick_task(task, looked).unwrap_err();
+        assert!(told.contains("changed on disk"), "{told}");
+        assert_eq!(tab.content, "- [ ] task\n", "the tick is taken back");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "- [ ] task, theirs\n"
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A file that was missing is written, unless another program made it
+    /// again in the meantime.
+    #[test]
+    fn a_missing_file_is_not_written_over_one_that_is_back() {
+        let (document, mut tab) = tab_on_file("merge-missing", "old\n");
+        tab.content = "mine\n".to_owned();
+        fs::remove_file(&document).unwrap();
+        assert!(tab.save_as_found(OnDisk::Gone).unwrap());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "mine\n");
+        assert!(!tab.has_unsaved_edits());
+        tab.content = "later\n".to_owned();
+        fs::remove_file(&document).unwrap();
+        write_by_other(&document, THEIRS);
+        assert!(!tab.save_as_found(OnDisk::Gone).unwrap());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        assert!(tab.has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     /// A wait begins when the block is left, not with a Ctrl+S long before.
     #[test]
     fn a_ctrl_s_while_typing_does_not_use_up_the_wait() {
@@ -27781,10 +27858,14 @@ mod tests {
         let (document, mut tab) = tab_on_file("merge-log", "old\n");
         assert!(tab.is_written_to(), "just written");
         tab.in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        // The later looks of the same save do not wait each anew.
         assert!(!tab.is_written_to());
-        assert!(tab.is_written_to(), "waited for anew");
+        assert!(!tab.is_written_to());
         rest(&document);
         assert!(!tab.is_written_to());
+        assert_eq!(tab.in_place.writing_since, None);
+        write_all_the_time(&document);
+        assert!(tab.is_written_to(), "the next write is waited for anew");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
