@@ -15330,9 +15330,12 @@ impl eframe::App for MarkdownApp {
                     add_bookmark = true;
                 }
                 // F2: edit the block at the top of the window in place, and
-                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241).
+                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241). Not
+                // under a question, which has the keyboard: the save it leads
+                // to would close the block under the reader.
                 if !typing {
-                    if chord(egui::Key::F2, |m| m.is_none()) {
+                    let asked = self.unsaved_prompt.is_some() || self.disk_conflict.is_some();
+                    if !asked && chord(egui::Key::F2, |m| m.is_none()) {
                         edit_block = true;
                     }
                     if chord(egui::Key::Z, |m| m.ctrl && !m.alt) {
@@ -27574,6 +27577,27 @@ mod tests {
         let file = fs::File::options().append(true).open(path).unwrap();
         let soon = std::time::SystemTime::now() + Duration::from_secs(60);
         file.set_modified(soon).unwrap();
+    }
+
+    /// A question has the keyboard: F2 opens no block under it, which the
+    /// save it leads to would close.
+    #[test]
+    fn f2_opens_no_block_under_a_question() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("question-f2-unsaved");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(!app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+
+        let (document, ctx, mut app) = app_with_disk_conflict("question-f2-disk");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert_eq!(app.tabs[0].in_place.writing_since, None);
+        assert!(app.disk_conflict.is_some());
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(!app.tabs[0].edits_block());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
     /// A wait begins when the block is left, not with a Ctrl+S long before.
