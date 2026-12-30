@@ -11,10 +11,12 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use block_edit::SaveWanted;
 use clap::Parser;
 use eframe::egui;
 use egui_commonmark_extended::{
@@ -42,6 +44,7 @@ mod heading_slug;
 mod icons;
 mod link_preview;
 mod md_edit;
+mod merge;
 mod one_window;
 mod page_line;
 mod page_scroll;
@@ -49,6 +52,7 @@ mod page_select;
 mod page_text;
 mod print_pdf;
 mod reload_diff;
+mod save_file;
 mod settings;
 mod side_notes;
 mod soft_breaks;
@@ -4026,17 +4030,329 @@ fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
     }
 }
 
-/// Save the tabs at `indices` (the Save answer). The first that fails
-/// stops it, with the message for the error bar; the action then does not
-/// run, so nothing is lost.
-fn save_unsaved_tabs(tabs: &mut [Tab], indices: &[usize]) -> Result<(), String> {
-    for &index in indices {
-        let tab = &mut tabs[index];
-        if let Err(error) = tab.save_to_disk() {
-            return Err(format!("Unable to save {}: {error}", tab.path.display()));
+/// What a held action waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    /// Another program is writing to a file.
+    File,
+    /// Typed keys are on their way into a block, since then.
+    Keys(Instant),
+}
+
+/// An action that waits until another program is done writing to a file, or
+/// the keys typed are in their block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldAction {
+    action: AfterPrompt,
+    /// The reader chose Save already.
+    save: bool,
+    waiting: Waiting,
+}
+
+/// A tab whose unsaved edits and what another program wrote to its file
+/// changed the same places: nothing is lost there before the reader says
+/// which version stays (devlogs 299, 300).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskConflict {
+    tab: egui::Id,
+    /// The action held until then; `None` for Ctrl+S.
+    then: Option<AfterPrompt>,
+    versions: Versions,
+}
+
+/// The two versions of a document, merged as far as they go together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Versions {
+    merge: merge::Merge,
+    /// What the file held.
+    theirs: String,
+    /// The hash of the edited text they were merged from.
+    edited: u64,
+    /// How many places the reader is asked about in all.
+    disputes: usize,
+    /// The reader's version of the first and the other one, as shown.
+    shown: [Shown; 2],
+    /// Tells this question from the ones before.
+    id: u64,
+}
+
+impl Versions {
+    fn new(merge: merge::Merge, mine: &str, theirs: String) -> Self {
+        let mut versions = Self {
+            disputes: merge.disputes(),
+            merge,
+            edited: egui::util::hash(mine),
+            id: egui::util::hash(&theirs),
+            theirs,
+            shown: Default::default(),
+        };
+        versions.show_first();
+        versions
+    }
+
+    /// Settle the place asked about.
+    fn answer(&mut self, mine: bool) {
+        self.merge.answer(mine);
+        self.id = self.id.wrapping_add(1);
+        self.show_first();
+    }
+
+    fn show_first(&mut self) {
+        if let Some(merge::Dispute { mine, theirs }) = self.merge.dispute() {
+            self.shown = [Shown::new(mine, theirs), Shown::new(theirs, mine)];
         }
     }
-    Ok(())
+}
+
+/// The reader's answer to the question about one such place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictChoice {
+    Mine,
+    Cancel,
+    Other,
+}
+
+/// What the file of a tab with unsaved edits holds.
+enum OnDisk {
+    /// What was read or saved here last, or the edited text itself: these
+    /// bytes.
+    Same(Vec<u8>),
+    /// There is no file, so nothing to lose.
+    Gone,
+    /// What another program wrote since.
+    Other(String),
+}
+
+/// What became of saving a tab's edits.
+enum SaveStep {
+    Saved,
+    /// Together with another program's changes, which the tab shows now. How
+    /// its text changed, if it did.
+    Merged(Option<TextChange>),
+    /// Another program may not be done writing: try again soon.
+    Wait,
+    Ask(Versions),
+}
+
+/// What the label beside the mode toggle says about the last save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveFlash {
+    Saved,
+    Merged,
+    Failed,
+}
+
+/// A file another program changed is left alone until it was not written to
+/// for this long: a program that writes in parts and finds its file replaced
+/// writes the rest to nowhere (devlog 300).
+const WRITING_REST: Duration = Duration::from_millis(500);
+/// A file written to without a rest is not waited for longer than this.
+const WRITING_MOST: Duration = Duration::from_secs(3);
+/// How soon to look again.
+const WRITING_POLL: Duration = Duration::from_millis(100);
+/// Keys typed reach their block within a few frames: not longer is waited.
+const KEYS_MOST: Duration = Duration::from_secs(1);
+
+/// Save the edits of `tab`. If another program changed the file meanwhile,
+/// both changes are merged and the tab shows them, unless the reader must be
+/// asked about a place both changed. `searched` and `search` are as in
+/// [`reload_tab`]. After an error nothing is written.
+fn save_edits(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Result<SaveStep, String> {
+    let wanted = tab.in_place.save_wanted.take();
+    let theirs = match tab.on_disk()? {
+        OnDisk::Other(theirs) => theirs,
+        same_or_gone => {
+            let saved = tab
+                .save_as_found(same_or_gone)
+                .map_err(|error| format!("Unable to save {}: {error}", tab.path.display()))?;
+            if !saved {
+                // Written to by another program this very moment.
+                tab.in_place.save_wanted = wanted;
+                return Ok(SaveStep::Wait);
+            }
+            tab.saved_in_place();
+            return Ok(SaveStep::Saved);
+        }
+    };
+    if tab.is_written_to() {
+        tab.in_place.save_wanted = wanted;
+        return Ok(SaveStep::Wait);
+    }
+    // The wait is over: the next one starts anew.
+    tab.in_place.writing_since = None;
+    let merge = merge::Merge::new(&tab.saved_content, &tab.content, &theirs);
+    match merge.text() {
+        Some(text) => {
+            let step = put_merged(tab, text, &theirs, searched, search)?;
+            if matches!(step, SaveStep::Wait) {
+                tab.in_place.save_wanted = wanted;
+            }
+            Ok(step)
+        }
+        None => Ok(SaveStep::Ask(Versions::new(merge, &tab.content, theirs))),
+    }
+}
+
+/// Write `text`, merged from the edits of `tab` and `theirs`, unless the file
+/// does not hold `theirs` any more, and show it.
+fn put_merged(
+    tab: &mut Tab,
+    text: String,
+    theirs: &str,
+    searched: bool,
+    search: &mut SearchState,
+) -> Result<SaveStep, String> {
+    let path = tab.path.display().to_string();
+    let same = if text == theirs {
+        let on_disk =
+            fs::read(&tab.path).map_err(|error| format!("Unable to read {path}: {error}"))?;
+        on_disk == theirs.as_bytes()
+    } else {
+        save_file::replace_unless_changed(&tab.path, &text, theirs.as_bytes())
+            .map_err(|error| format!("Unable to save {path}: {error}"))?
+    };
+    if !same {
+        return Ok(SaveStep::Wait);
+    }
+    let steps = tab.steps_after(&text);
+    let change = change_text(tab, searched, search, |tab| Ok(tab.show_changed(text)))
+        .map_err(|error| format!("Unable to show {path}: {error}"))?;
+    tab.saved_content.clone_from(&tab.content);
+    tab.take_steps(steps);
+    Ok(SaveStep::Merged(change))
+}
+
+/// What is left to do for the tabs `save_unsaved_tabs` was given.
+#[derive(Debug, PartialEq, Eq)]
+enum Unsaved {
+    Nothing,
+    /// Another program may not be done writing to one of the files.
+    Waits,
+    /// The first with a place to ask about.
+    Ask(egui::Id, Versions),
+}
+
+/// Save the tabs at `indices` (the Save answer), each merged with what
+/// another program wrote to its file. The first that fails stops it, with
+/// the message for the error bar; the action then does not run, so nothing
+/// is lost.
+fn save_unsaved_tabs(
+    tabs: &mut [Tab],
+    indices: &[usize],
+    active_tab: usize,
+    search: &mut SearchState,
+) -> Result<Unsaved, String> {
+    let mut left = Unsaved::Nothing;
+    for &index in indices {
+        let tab = &mut tabs[index];
+        match save_edits(tab, search.is_open && index == active_tab, search)? {
+            SaveStep::Saved | SaveStep::Merged(_) => {}
+            SaveStep::Wait if left == Unsaved::Nothing => left = Unsaved::Waits,
+            SaveStep::Ask(versions) if !matches!(left, Unsaved::Ask(..)) => {
+                left = Unsaved::Ask(tab.id, versions);
+            }
+            SaveStep::Wait | SaveStep::Ask(_) => {}
+        }
+    }
+    Ok(left)
+}
+
+/// The question about a place in the document `name`, asked before `then`.
+fn conflict_question(name: &str, then: Option<AfterPrompt>) -> String {
+    let when = match then {
+        None => "You",
+        Some(AfterPrompt::CloseTab(_) | AfterPrompt::CloseOthers(_)) => "Before closing: you",
+        Some(AfterPrompt::History { .. }) => "Before leaving it: you",
+        Some(AfterPrompt::Quit) => "Before quitting: you",
+    };
+    let name = short_name(name);
+    format!("{when} and another program changed the same place in {name}.")
+}
+
+/// `name` with its middle left out if it is so long that it would take room
+/// from what is asked.
+fn short_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let len = name.chars().count();
+    if len <= 40 {
+        return name.into();
+    }
+    let start: String = name.chars().take(24).collect();
+    let end: String = name.chars().skip(len - 15).collect();
+    format!("{start}…{end}").into()
+}
+
+/// The most of a version the question about it shows, and how much of what
+/// stands before the difference.
+const SHOWN_CHARS: usize = 1200;
+const SHOWN_BEFORE: usize = 200;
+
+/// One of two versions of a place, as the question shows it: a long one from
+/// shortly before the first difference on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Shown {
+    text: String,
+    /// What the other version has not.
+    differs: std::ops::Range<usize>,
+}
+
+impl Shown {
+    fn new(text: &str, other: &str) -> Self {
+        let (text, other) = (text.trim_end(), other.trim_end());
+        if text.is_empty() {
+            return Self {
+                text: "(deleted)".to_owned(),
+                differs: 0..0,
+            };
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let others: Vec<char> = other.chars().collect();
+        let least = chars.len().min(others.len());
+        let same = |(at, other): &(&(usize, char), &char)| at.1 == **other;
+        let mut start = chars.iter().zip(&others).take_while(same).count();
+        let back = chars.iter().rev().zip(others.iter().rev());
+        let mut kept = back.take(least - start).take_while(same).count();
+        // A word is shown whole.
+        let of_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let char_at = |at: usize| chars.get(at).map(|&(_, c)| c);
+        if of_word(char_at(start)) || of_word(others.get(start).copied()) {
+            while start > 0 && of_word(char_at(start - 1)) {
+                start -= 1;
+            }
+        }
+        let last = |len: usize| (len - kept).checked_sub(1);
+        let ends_in_word = of_word(last(chars.len()).and_then(char_at))
+            || of_word(last(others.len()).map(|at| others[at]));
+        if ends_in_word {
+            while kept > 0 && of_word(char_at(chars.len() - kept)) {
+                kept -= 1;
+            }
+        }
+        let end = chars.len() - kept;
+        let from = start.saturating_sub(SHOWN_BEFORE);
+        let to = chars.len().min(from + SHOWN_CHARS);
+        let byte = |at: usize| chars.get(at).map_or(text.len(), |&(byte, _)| byte);
+        let (start, end) = (byte(start.min(to)), byte(end.clamp(start.min(to), to)));
+        let lead = if from > 0 { "… " } else { "" };
+        let trail = if to < chars.len() { " …" } else { "" };
+        let (from, to) = (byte(from), byte(to));
+        Self {
+            text: format!("{lead}{}{trail}", &text[from..to]),
+            differs: lead.len() + start - from..lead.len() + end - from,
+        }
+    }
+
+    /// What both versions have in a weak colour.
+    fn job(&self, style: &egui::Style) -> egui::text::LayoutJob {
+        let font = egui::TextStyle::Body.resolve(style);
+        let weak = egui::TextFormat::simple(font.clone(), style.visuals.weak_text_color());
+        let strong = egui::TextFormat::simple(font, style.visuals.strong_text_color());
+        let mut job = egui::text::LayoutJob::default();
+        let std::ops::Range { start, end } = self.differs;
+        job.append(&self.text[..start], 0.0, weak.clone());
+        job.append(&self.text[start..end], 0.0, strong);
+        job.append(&self.text[end..], 0.0, weak);
+        job
+    }
 }
 
 /// Whether a tab's document can be changed (devlog 272). It looks the same
@@ -4057,9 +4373,18 @@ fn leaves_document(link: &str) -> bool {
     !split_wikilink(link).is_some_and(|(note, _)| note.is_empty())
 }
 
+/// The id of the document at `path` in the tab `serial`: Back to it gives the
+/// same one, and another tab on the same file has its own (devlog 299).
+fn document_id(serial: u64, path: &Path) -> egui::Id {
+    egui::Id::unique((serial, path))
+}
+
 /// Per-tab state for a document
 struct Tab {
+    /// The document shown in this tab (`document_id`).
     id: egui::Id,
+    /// Tells this tab from another one on the same file.
+    serial: u64,
     path: PathBuf,
     content: String,
     cache: CommonMarkCache,
@@ -4190,8 +4515,7 @@ struct Tab {
     /// dirty when `content != saved_content`.
     saved_content: String,
     /// "Saved ✓" / "Save failed" flash trigger for the edit toolbar
-    /// (true = success, false = failure).
-    save_flash: Option<(bool, Instant)>,
+    save_flash: Option<(SaveFlash, Instant)>,
     /// The editor's Markdown keys and `/` menu (devlog 239).
     edit_assist: md_edit::EditorAssist,
     /// The block edited in place in Preview (devlog 241).
@@ -4367,6 +4691,52 @@ impl Tab {
         !self.is_virtual() && self.content != self.saved_content
     }
 
+    /// What the file holds now, for saving the edits. One that cannot be
+    /// read, as text, may hold something to lose: an error for the error bar.
+    fn on_disk(&self) -> Result<OnDisk, String> {
+        if self.is_virtual() {
+            // Saving says why it cannot be.
+            return Ok(OnDisk::Gone);
+        }
+        let failed = |error: &dyn std::fmt::Display| {
+            Err(format!("Unable to read {}: {error}", self.path.display()))
+        };
+        let on_disk = match fs::read(&self.path) {
+            Ok(on_disk) => on_disk,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(OnDisk::Gone),
+            Err(error) => return failed(&error),
+        };
+        let known = [&self.saved_content, &self.content];
+        if known
+            .iter()
+            .any(|text| **text == String::from_utf8_lossy(&on_disk))
+        {
+            return Ok(OnDisk::Same(on_disk));
+        }
+        match String::from_utf8(on_disk) {
+            Ok(text) => Ok(OnDisk::Other(text)),
+            Err(_) => failed(&"it is no longer UTF-8 text"),
+        }
+    }
+
+    /// Whether another program, which changed the file, may not be done with
+    /// it: it was written to a moment ago. Waited for at most `WRITING_MOST`
+    /// from the first look; past that the time stays, so that the later looks
+    /// of the same save do not wait each anew, until the file rests.
+    fn is_written_to(&mut self) -> bool {
+        let rested = fs::metadata(&self.path)
+            .and_then(|file| file.modified())
+            // A time still to come, from another computer's clock, tells
+            // nothing.
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= WRITING_REST));
+        if rested {
+            self.in_place.writing_since = None;
+            return false;
+        }
+        let since = *self.in_place.writing_since.get_or_insert_with(Instant::now);
+        since.elapsed() < WRITING_MOST
+    }
+
     /// Whether Back (`back`) or Forward would load another document, which
     /// replaces the text; a step within this one keeps it.
     fn history_leaves_document(&self, back: bool) -> bool {
@@ -4399,8 +4769,11 @@ impl Tab {
         }
 
         let saved_content = content.clone();
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let serial = OPENED.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: egui::Id::unique(&path),
+            id: document_id(serial, &path),
+            serial,
             path,
             content,
             cache,
@@ -4738,8 +5111,15 @@ impl Tab {
             return Ok(None);
         }
         let content = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
+        Ok(self.show_changed(content))
+    }
+
+    /// Show `content`, the same document changed by another program, with the
+    /// view where the reader is and the changes marked. Returns the change,
+    /// if there was one.
+    fn show_changed(&mut self, content: String) -> Option<TextChange> {
         if content == self.content {
-            return Ok(None);
+            return None;
         }
         let change = TextChange::new(&self.content, &content);
         let held = self.reload_anchor.take();
@@ -4828,7 +5208,7 @@ impl Tab {
         if self.reload_anchor.is_some() {
             self.pending_scroll_offset = None;
         }
-        Ok(Some(change))
+        Some(change)
     }
 
     /// After a reload with the find bar open: the matches of `query` in the
@@ -4991,11 +5371,38 @@ impl Tab {
         }
     }
 
-    /// Atomic save: write a temp file next to the target, then rename over
-    /// it (mirrors the dsh-better-sidebar editor's tmp+rename save path).
-    /// On success `saved_content` is refreshed so the buffer is no longer
-    /// dirty.
+    /// Save the text whole or not at all, whatever the file holds now. The
+    /// app never does: it compares the file first (`save_as_found`).
+    #[cfg(test)]
     fn save_to_disk(&mut self) -> io::Result<()> {
+        self.write_to_disk(save_file::Holds::Whatever).map(|_| ())
+    }
+
+    /// Save the text whole or not at all, unless the file holds anything but
+    /// `seen` by now (`save_file::replace_unless_changed`). Returns whether
+    /// the text was saved; then `saved_content` is refreshed too.
+    fn save_over(&mut self, seen: &[u8]) -> io::Result<bool> {
+        self.write_to_disk(save_file::Holds::Bytes(seen))
+    }
+
+    /// The same for a file that was missing, unless there is one by now.
+    fn save_missing(&mut self) -> io::Result<bool> {
+        self.write_to_disk(save_file::Holds::Nothing)
+    }
+
+    /// The same, unless the file is not as `on_disk` found it: another
+    /// program may have written to it since, or made it again.
+    fn save_as_found(&mut self, on_disk: OnDisk) -> io::Result<bool> {
+        match on_disk {
+            OnDisk::Same(seen) => self.save_over(&seen),
+            // Not made again over one that is back.
+            OnDisk::Gone => self.save_missing(),
+            // Another program's text is merged, not written over.
+            OnDisk::Other(_) => unreachable!("only what was known here is saved over"),
+        }
+    }
+
+    fn write_to_disk(&mut self, holds: save_file::Holds<'_>) -> io::Result<bool> {
         // Never create a `<stdin>` or `<url-…>` file next to the user's
         // documents.
         if self.is_virtual() {
@@ -5009,25 +5416,31 @@ impl Tab {
                 format!("{what} has no file to save to"),
             ));
         }
-        // Through a symbolic link, or the rename would put a file in its place.
-        let path = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
-        fs::write(&tmp, &self.content)?;
-        if let Ok(metadata) = fs::metadata(&path) {
-            let _ = fs::set_permissions(&tmp, metadata.permissions());
+        let saved = save_file::replace(&self.path, &self.content, holds)?;
+        if saved {
+            self.saved_content = self.content.clone();
+            // The write went through: any wait for the file is over.
+            self.in_place.writing_since = None;
         }
-        if let Err(error) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
-        }
-        self.saved_content = self.content.clone();
-        Ok(())
+        Ok(saved)
     }
 
     /// Tick or clear the task whose marker starts at `source` (devlog 239).
     /// In Preview with nothing unsaved the file is written at once: there is
     /// no Save to press there. Otherwise it is one more unsaved edit.
     fn toggle_task(&mut self, source: usize) -> Result<(), String> {
+        let path = self.path.clone();
+        self.tick_task(source, || fs::read(&path))
+    }
+
+    /// `toggle_task`, with `read` giving the file's bytes when it is looked
+    /// at. It is looked at again right before it is written: a tick is not
+    /// made in a file another program wrote to in between.
+    fn tick_task(
+        &mut self,
+        source: usize,
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> Result<(), String> {
         // Not while a block is edited: the page shows the text from before.
         if self.shown_text.is_some() && self.preview_text() != self.content {
             return Ok(());
@@ -5035,26 +5448,35 @@ impl Tab {
         let Some((marker, text)) = md_edit::toggled_task(&self.content, source) else {
             return Ok(());
         };
-        let write = !self.has_unsaved_edits();
-        if write {
-            let on_disk = fs::read(&self.path)
+        let changed = format!(
+            "{} changed on disk; the checkbox was left as it was",
+            self.path.display()
+        );
+        let seen = if self.has_unsaved_edits() {
+            None
+        } else {
+            let seen = read()
                 .map_err(|error| format!("Unable to read {}: {error}", self.path.display()))?;
-            if on_disk != self.content.as_bytes() {
-                return Err(format!(
-                    "{} changed on disk; the checkbox was left as it was",
-                    self.path.display()
-                ));
+            if seen != self.content.as_bytes() {
+                return Err(changed);
             }
-        }
+            Some(seen)
+        };
         let before = self.content[marker.clone()].to_owned();
         let fits = egui::util::hash(&self.content);
         self.content.replace_range(marker.clone(), text);
-        if write {
-            if let Err(error) = self.save_to_disk() {
+        if let Some(seen) = seen {
+            let failed = match self.save_over(&seen) {
+                Ok(true) => None,
+                // Written to by another program this very moment.
+                Ok(false) => Some(changed.clone()),
+                Err(error) => Some(format!("Unable to save {}: {error}", self.path.display())),
+            };
+            if let Some(failed) = failed {
                 self.content.replace_range(marker, &before);
-                return Err(format!("Unable to save {}: {error}", self.path.display()));
+                return Err(failed);
             }
-            self.save_flash = Some((true, Instant::now()));
+            self.save_flash = Some((SaveFlash::Saved, Instant::now()));
         }
         // Ctrl+Z takes a tick back too.
         let change = block_edit::Change {
@@ -5242,7 +5664,7 @@ impl Tab {
         self.forget_in_place();
         self.shown_text = None;
         self.path = path;
-        self.id = egui::Id::unique(&self.path);
+        self.id = document_id(self.serial, &self.path);
         if reset_scroll {
             self.cache = CommonMarkCache::default();
         } else {
@@ -7951,6 +8373,10 @@ struct MarkdownApp {
     /// An action that would lose unsaved edits, waiting for the reader's
     /// Save / Don't Save / Cancel (devlog 214).
     unsaved_prompt: Option<AfterPrompt>,
+    /// The tab whose file changed on disk, while the reader is asked which
+    /// version stays. Never together with `unsaved_prompt`.
+    disk_conflict: Option<DiskConflict>,
+    held_action: Option<HeldAction>,
     /// The reader answered the quit question: the next close request goes
     /// through.
     quit_confirmed: bool,
@@ -8399,6 +8825,8 @@ impl MarkdownApp {
             watch_enabled: watch,
             error_message: startup_error,
             unsaved_prompt: None,
+            disk_conflict: None,
+            held_action: None,
             quit_confirmed: false,
             launch_errors: mpsc::channel(),
             export_rx: None,
@@ -9211,14 +9639,184 @@ impl MarkdownApp {
     }
 
     /// Run `action` now when it loses no unsaved edits, else hold it behind
-    /// the Save / Don't Save / Cancel question (devlog 214).
+    /// the Save / Don't Save / Cancel question (devlog 214), or for a single
+    /// document that changed on disk the question which version stays. Keys
+    /// still on their way into a block are saved with it: `action` waits for
+    /// them a few frames first.
     fn request_unsaved_action(&mut self, action: AfterPrompt) {
+        self.unsaved_prompt = None;
+        self.disk_conflict = None;
+        self.held_action = None;
+        // Only the tab shown can take them.
+        if self.typing_in_frame()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::keys_pending)
+        {
+            return self.hold_for_keys(action);
+        }
         self.tabs.iter_mut().for_each(Tab::close_block);
-        if unsaved_tabs_for(&self.tabs, action).is_empty() {
-            self.perform_unsaved_action(action);
-        } else {
-            self.unsaved_prompt = Some(action);
-            self.egui_ctx.request_repaint();
+        self.go_on_with(action);
+    }
+
+    /// Run `action`, once every block it is about is closed, or ask first.
+    fn go_on_with(&mut self, action: AfterPrompt) {
+        self.egui_ctx.request_repaint();
+        // An edit just made is saved without a question, if it can be.
+        let mut just_made = unsaved_tabs_for(&self.tabs, action);
+        just_made.retain(|&index| self.tabs[index].in_place.save_wanted.is_some());
+        match self.save_tabs(&just_made) {
+            Ok(Unsaved::Waits) => return self.hold(action, false),
+            Ok(Unsaved::Nothing | Unsaved::Ask(..)) => {}
+            Err(message) => self.error_message = Some(message),
+        }
+        match unsaved_tabs_for(&self.tabs, action)[..] {
+            [] => self.perform_unsaved_action(action),
+            [index] if matches!(self.tabs[index].on_disk(), Ok(OnDisk::Other(_))) => {
+                self.save_then(action);
+            }
+            _ => self.unsaved_prompt = Some(action),
+        }
+    }
+
+    /// Save what `action` would lose, then run it. The reader is asked about
+    /// the places another program changed too first, one after the other.
+    fn save_then(&mut self, action: AfterPrompt) {
+        self.egui_ctx.request_repaint();
+        match self.save_tabs(&unsaved_tabs_for(&self.tabs, action)) {
+            Ok(Unsaved::Nothing) => self.perform_unsaved_action(action),
+            Ok(Unsaved::Waits) => self.hold(action, true),
+            Ok(Unsaved::Ask(tab, versions)) => {
+                self.disk_conflict = Some(DiskConflict {
+                    tab,
+                    then: Some(action),
+                    versions,
+                });
+            }
+            Err(message) => self.error_message = Some(message),
+        }
+    }
+
+    fn save_tabs(&mut self, indices: &[usize]) -> Result<Unsaved, String> {
+        save_unsaved_tabs(&mut self.tabs, indices, self.active_tab, &mut self.search)
+    }
+
+    /// Try `action` again soon: another program may be writing to a file.
+    fn hold(&mut self, action: AfterPrompt, save: bool) {
+        self.held_action = Some(HeldAction {
+            action,
+            save,
+            waiting: Waiting::File,
+        });
+        self.egui_ctx.request_repaint_after(WRITING_POLL);
+    }
+
+    /// Whether keys typed in this frame still wait for the document's pass,
+    /// which takes them: a block is not closed before they are in it.
+    fn typing_in_frame(&self) -> bool {
+        self.egui_ctx
+            .input(|i| i.events.iter().any(block_edit::types))
+    }
+
+    /// Try `action` again once the keys typed are in their block: a block is
+    /// not closed over keys still on their way.
+    fn hold_for_keys(&mut self, action: AfterPrompt) {
+        self.held_action = Some(HeldAction {
+            action,
+            save: false,
+            waiting: Waiting::Keys(Instant::now()),
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Save the edits that waited for another program to be done writing,
+    /// or for the end of the pass they were made in, and go on with an action
+    /// that did. Not while a block is open: its text would change under the
+    /// reader's hands. A block Ctrl+S was pressed in is closed for the save
+    /// and opened again once the file is not written to.
+    fn finish_saves(&mut self) {
+        if self.disk_conflict.is_some() {
+            return;
+        }
+        if let Some(
+            held @ HeldAction {
+                action,
+                save,
+                waiting,
+            },
+        ) = self.held_action.take()
+        {
+            match waiting {
+                Waiting::Keys(since) => {
+                    // Only the tab shown can take them.
+                    if self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(Tab::keys_pending)
+                        && since.elapsed() < KEYS_MOST
+                    {
+                        self.held_action = Some(held);
+                        self.egui_ctx.request_repaint();
+                        return;
+                    }
+                    // In: it starts over, and the blocks are closed with them.
+                    return self.request_unsaved_action(action);
+                }
+                Waiting::File => {}
+            }
+            let unsaved = unsaved_tabs_for(&self.tabs, action);
+            let elsewhere = match action {
+                AfterPrompt::History { tab, .. } => {
+                    self.tabs.get(self.active_tab).map(|tab| tab.id) != Some(tab)
+                }
+                _ => false,
+            };
+            if !elsewhere && !unsaved.iter().any(|&index| self.tabs[index].edits_block()) {
+                // It saves the edits it would lose itself.
+                return if save {
+                    self.save_then(action)
+                } else {
+                    self.go_on_with(action)
+                };
+            }
+            // The reader went on meanwhile, to another tab or typing: only
+            // the edits are saved.
+            for index in unsaved {
+                let wanted = &mut self.tabs[index].in_place.save_wanted;
+                wanted.get_or_insert(SaveWanted::Quietly);
+            }
+        }
+        let ctx = self.egui_ctx.clone();
+        for index in 0..self.tabs.len() {
+            let tab = &mut self.tabs[index];
+            let Some(wanted) = tab.in_place.save_wanted else {
+                continue;
+            };
+            if !tab.has_unsaved_edits() {
+                tab.in_place.save_wanted = None;
+                tab.in_place.writing_since = None;
+                continue;
+            }
+            // Keys on their way into a block are not merged past.
+            if tab.keys_pending() {
+                continue;
+            }
+            if tab.edits_block() {
+                if wanted == SaveWanted::Asking {
+                    let id = tab.id;
+                    self.save_tab_edits(id, &ctx, true);
+                    if self.disk_conflict.is_some() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            self.save_tab(index, wanted);
+            if self.disk_conflict.is_some() {
+                // One question at a time.
+                return;
+            }
         }
     }
 
@@ -9323,15 +9921,159 @@ impl MarkdownApp {
             Some(PromptChoice::Cancel) => self.unsaved_prompt = None,
             Some(PromptChoice::Save) => {
                 self.unsaved_prompt = None;
-                match save_unsaved_tabs(&mut self.tabs, &indices) {
-                    Ok(()) => self.perform_unsaved_action(action),
-                    Err(message) => self.error_message = Some(message),
-                }
+                self.save_then(action);
             }
             Some(PromptChoice::DontSave) => {
                 self.unsaved_prompt = None;
                 self.perform_unsaved_action(action);
             }
+        }
+    }
+
+    /// The question which version stays of a place both the reader and
+    /// another program changed (devlogs 299, 300). Either answer loses
+    /// somebody's text, so Enter alone gives none: a button must be chosen.
+    fn render_disk_conflict(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = self.disk_conflict.take() else {
+            return;
+        };
+        let versions = &conflict.versions;
+        let tab = self.tabs.iter().find(|tab| tab.id == conflict.tab);
+        let Some(tab) = tab else {
+            return;
+        };
+        let question = conflict_question(&tab.title(), conflict.then);
+        let left = versions.merge.disputes();
+        let which = match versions.disputes {
+            1 => "Which version do you want to keep?".to_owned(),
+            all => format!(
+                "Which version do you want to keep? (Place {} of {all})",
+                all + 1 - left
+            ),
+        };
+        let mut choice = None;
+        close_page_tooltips(ctx);
+        // An id per question: on the next one the keyboard would still be on
+        // the button that answered this one.
+        let modal = egui::Modal::new(conflict.tab.with(("disk-conflict", versions.id)));
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(14.0);
+        let modal = modal.frame(frame).show(ctx, |ui| {
+            // Its margins fit into the smallest window too.
+            let window = ctx.content_rect().size();
+            ui.set_max_width(480.0_f32.min(window.x - 48.0));
+            ui.label(egui::RichText::new(&question).strong());
+            ui.label(&which);
+            let most = ((window.y - 330.0) / 2.0).clamp(44.0, 160.0);
+            for (title, version) in ["Your version", "The file's version"]
+                .into_iter()
+                .zip(&versions.shown)
+            {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(title).small().strong());
+                egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        // A bar that is there without the pointer: a text cut
+                        // off must not look like all of it.
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                        egui::ScrollArea::vertical()
+                            .id_salt(title)
+                            .max_height(most)
+                            .min_scrolled_height(most)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| ui.label(version.job(ui.style())));
+                    });
+            }
+            ui.add_space(8.0);
+            ui.label("The version you don't keep is lost. Everything else in the file stays.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for (label, answer) in [
+                    ("Keep My Version", ConflictChoice::Mine),
+                    ("Cancel", ConflictChoice::Cancel),
+                    ("Keep File's Version", ConflictChoice::Other),
+                ] {
+                    if answer == ConflictChoice::Other {
+                        // Where "Don't Save" is in the question about
+                        // unsaved edits, which loses the same.
+                        ui.add_space(16.0);
+                    }
+                    let button = ui.button(label);
+                    #[cfg(feature = "mcp")]
+                    self.mcp_bridge.register_widget(
+                        &format!("Changed on disk: {label}"),
+                        "button",
+                        &button,
+                        None,
+                    );
+                    if button.clicked() {
+                        choice = Some(answer);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(ConflictChoice::Cancel);
+        }
+        match choice {
+            None => self.disk_conflict = Some(conflict),
+            Some(choice) => self.answer_disk_conflict(conflict, choice),
+        }
+    }
+
+    /// Settle the place asked about and go on with the next one. After the
+    /// last the file is written and the held action goes on.
+    fn answer_disk_conflict(&mut self, mut conflict: DiskConflict, choice: ConflictChoice) {
+        self.egui_ctx.request_repaint();
+        if choice == ConflictChoice::Cancel {
+            return;
+        }
+        let versions = &mut conflict.versions;
+        versions.answer(choice == ConflictChoice::Mine);
+        let Some(text) = versions.merge.text() else {
+            self.disk_conflict = Some(conflict);
+            return;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == conflict.tab) else {
+            return;
+        };
+        let searched = self.search.is_open && index == self.active_tab;
+        let tab = &mut self.tabs[index];
+        let step = if egui::util::hash(&tab.content) == versions.edited {
+            put_merged(tab, text, &versions.theirs, searched, &mut self.search)
+        } else {
+            Ok(SaveStep::Wait)
+        };
+        if matches!(step, Ok(SaveStep::Wait)) {
+            // The file changed again under the question, or a key pressed
+            // just before it changed the text: from the start.
+            tab.in_place.save_wanted = Some(SaveWanted::Asking);
+        }
+        self.after_save(index, step, SaveWanted::Asking);
+        if let Some(action) = conflict.then {
+            if self.tabs[index].in_place.save_wanted.is_some() {
+                self.hold(action, true);
+            } else if !self.tabs[index].has_unsaved_edits() {
+                self.save_then(action);
+            }
+        }
+    }
+
+    /// Nothing of the tab is unsaved any more: take the message away that
+    /// says so.
+    fn forget_save_error(&mut self, index: usize) {
+        let path = &self.tabs[index].path;
+        let told = [
+            block_edit::changed_on_disk_message(path),
+            format!("Unable to save {}: ", path.display()),
+            format!("Unable to read {}: ", path.display()),
+            format!("Unable to reload {}: ", path.display()),
+        ];
+        let settled = |message: &String| told.iter().any(|told| message.starts_with(told));
+        if self.error_message.as_ref().is_some_and(settled) {
+            self.error_message = None;
         }
     }
 
@@ -9399,29 +10141,109 @@ impl MarkdownApp {
     }
 
     /// Ctrl+S: writes the text of the tab `id` when it has unsaved changes.
-    /// The label beside the mode toggle reports the outcome; it is drawn
-    /// before the document, so the next frame is asked for.
-    fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+    /// `last` in the frame, after the document took its keys: a block that
+    /// must be closed for the save is left alone before that, as are keys
+    /// still on their way into one. `finish_saves` does the rest later.
+    fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context, last: bool) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let tab = &mut self.tabs[index];
         if !tab.has_unsaved_edits() {
             return;
         }
-        match tab.save_to_disk() {
-            Ok(()) => {
-                log::info!("Saved tab edits: {:?}", tab.path);
-                tab.saved_in_place();
-                tab.save_flash = Some((true, Instant::now()));
+        // The question of a Ctrl+W in the same frame comes first.
+        let asked = self.unsaved_prompt.is_some()
+            || self.disk_conflict.is_some()
+            || self.held_action.is_some();
+        let mut before = None;
+        if matches!(tab.on_disk(), Ok(OnDisk::Other(_))) {
+            if asked || (!last && (tab.edits_block() || tab.keys_pending())) {
+                return;
             }
-            Err(error) => {
-                log::error!("Failed to save {:?}: {error}", tab.path);
-                self.error_message =
-                    Some(format!("Unable to save {}: {error}", tab.path.display()));
-                tab.save_flash = Some((false, Instant::now()));
+            if tab.keys_pending() {
+                // Once they are in the block.
+                tab.in_place.save_wanted = Some(SaveWanted::Asking);
+                return;
+            }
+            if tab.edits_block() {
+                if tab.is_written_to() {
+                    // Once the file is not written to it.
+                    tab.in_place.save_wanted = Some(SaveWanted::Asking);
+                    ctx.request_repaint_after(WRITING_POLL);
+                    return;
+                }
+                let caret = tab.block_caret(ctx);
+                tab.close_block();
+                before = caret.zip(Some(tab.content.clone()));
             }
         }
         ctx.request_repaint();
+        let change = self.save_tab(index, SaveWanted::Asking);
+        let tab = &mut self.tabs[index];
+        if let Some(((caret, dropped), text)) = before.filter(|_| !tab.has_unsaved_edits()) {
+            // The reader goes on typing where the caret was.
+            let near = change.map_or(caret, |change| change.map(caret).offset);
+            let caret = merge::follow(caret, &text, &tab.content, near);
+            tab.go_on_typing(caret, dropped);
+        }
+    }
+
+    /// Save the edits of the tab at `index`, merged with what another program
+    /// wrote to the file. Returns how the text shown changed by that.
+    fn save_tab(&mut self, index: usize, wanted: SaveWanted) -> Option<TextChange> {
+        let searched = self.search.is_open && index == self.active_tab;
+        let tab = &mut self.tabs[index];
+        tab.in_place.save_wanted = Some(wanted);
+        let step = save_edits(tab, searched, &mut self.search);
+        self.after_save(index, step, wanted)
+    }
+
+    /// Tell the reader what became of saving the tab at `index`. The label
+    /// beside the mode toggle is drawn before the document, so the next frame
+    /// must be asked for.
+    fn after_save(
+        &mut self,
+        index: usize,
+        step: Result<SaveStep, String>,
+        wanted: SaveWanted,
+    ) -> Option<TextChange> {
+        self.egui_ctx.request_repaint();
+        let tab = &mut self.tabs[index];
+        let mut flash = |flash| tab.save_flash = Some((flash, Instant::now()));
+        match step {
+            Ok(SaveStep::Saved) => {
+                flash(SaveFlash::Saved);
+                log::info!("Saved tab edits: {:?}", tab.path);
+                self.forget_save_error(index);
+            }
+            Ok(SaveStep::Merged(change)) => {
+                flash(SaveFlash::Merged);
+                log::info!("Saved tab edits, merged: {:?}", tab.path);
+                self.forget_save_error(index);
+                return change;
+            }
+            Ok(SaveStep::Wait) => self.egui_ctx.request_repaint_after(WRITING_POLL),
+            Ok(SaveStep::Ask(versions)) => match wanted {
+                SaveWanted::Asking => {
+                    self.disk_conflict = Some(DiskConflict {
+                        tab: tab.id,
+                        then: None,
+                        versions,
+                    });
+                }
+                SaveWanted::Quietly => {
+                    flash(SaveFlash::Failed);
+                    self.error_message = Some(block_edit::changed_on_disk_message(&tab.path));
+                }
+            },
+            Err(message) => {
+                flash(SaveFlash::Failed);
+                log::error!("{message}");
+                self.error_message = Some(message);
+            }
+        }
+        None
     }
 
     fn next_tab(&mut self) {
@@ -9787,7 +10609,7 @@ impl MarkdownApp {
             // but not for a save of ours: the top bar says "Saved" already.
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
             let ours = self.tabs.iter().any(|tab| {
-                matches!(tab.save_flash, Some((true, _)))
+                matches!(tab.save_flash, Some((SaveFlash::Saved, _)))
                     && tab
                         .path
                         .canonicalize()
@@ -10283,12 +11105,12 @@ impl MarkdownApp {
             )
             .on_hover_text("Unsaved changes — press Ctrl+S to save");
         }
-        if let Some((ok, at)) = tab.save_flash {
+        if let Some((flash, at)) = tab.save_flash {
             if (at.elapsed().as_millis() as u64) < FLASH_DURATION_MS * 3 {
-                let (label, color) = if ok {
-                    ("Saved ✓", change_dot_color(ui.visuals()))
-                } else {
-                    ("Save failed", ui.visuals().error_fg_color)
+                let (label, color) = match flash {
+                    SaveFlash::Saved => ("Saved ✓", change_dot_color(ui.visuals())),
+                    SaveFlash::Merged => ("Merged and saved ✓", change_dot_color(ui.visuals())),
+                    SaveFlash::Failed => ("Save failed", ui.visuals().error_fg_color),
                 };
                 ui.label(egui::RichText::new(label).small().color(color));
             } else {
@@ -11533,7 +12355,10 @@ impl MarkdownApp {
                 missed.push(tab.path.clone());
             }
             if let Some(error) = tab.settle_in_place(ui.ctx()) {
-                self.error_message = Some(error);
+                // The question about the file says it already.
+                if (self.disk_conflict.as_ref()).is_none_or(|asked| asked.tab != tab.id) {
+                    self.error_message = Some(error);
+                }
             }
         }
         for path in missed {
@@ -14059,27 +14884,43 @@ fn reload_tabs_showing(
             continue;
         }
         let searched = search.is_open && index == active_tab;
-        let active_start = searched
-            .then(|| tab.search_matches.get(search.active_match_index))
-            .flatten()
-            .map(|found| found.byte_start);
-        match tab.reload() {
-            Err(error) => failed = Some(format!("Unable to reload {}: {error}", path.display())),
-            Ok(None) => {}
-            Ok(Some(change)) => {
-                log::info!("Reloaded tab: {:?}", path);
-                if searched {
-                    search.active_match_index = tab.rebuild_search_after_reload(
-                        &search.query,
-                        search.options(),
-                        active_start,
-                        &change,
-                    );
-                }
-            }
-        }
+        failed = reload_tab(tab, searched, search).or(failed);
     }
     failed
+}
+
+/// Reload `tab` from its file, and with it the find bar's matches when it is
+/// `searched`. Returns the error of a reload that failed.
+fn reload_tab(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Option<String> {
+    match change_text(tab, searched, search, Tab::reload) {
+        Err(error) => Some(format!("Unable to reload {}: {error}", tab.path.display())),
+        Ok(change) => {
+            if change.is_some() {
+                log::info!("Reloaded tab: {:?}", tab.path);
+            }
+            None
+        }
+    }
+}
+
+/// Let `change` give `tab` another text, and the find bar's matches follow it
+/// when the tab is `searched`.
+fn change_text(
+    tab: &mut Tab,
+    searched: bool,
+    search: &mut SearchState,
+    change: impl FnOnce(&mut Tab) -> io::Result<Option<TextChange>>,
+) -> io::Result<Option<TextChange>> {
+    let active_start = searched
+        .then(|| tab.search_matches.get(search.active_match_index))
+        .flatten()
+        .map(|found| found.byte_start);
+    let change = change(tab)?;
+    if let Some(change) = change.as_ref().filter(|_| searched) {
+        search.active_match_index =
+            tab.rebuild_search_after_reload(&search.query, search.options(), active_start, change);
+    }
+    Ok(change)
 }
 
 impl eframe::App for MarkdownApp {
@@ -14238,12 +15079,21 @@ impl eframe::App for MarkdownApp {
         // The window's close button (and any other close request): with
         // unsaved edits it waits for the reader's answer (devlog 214).
         let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing {
+        // Keys typed are saved with their block: it is not closed over them.
+        let settling = self.typing_in_frame()
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(Tab::keys_pending);
+        if closing && !settling {
             self.tabs.iter_mut().for_each(Tab::close_block);
         }
-        if closing && !self.quit_confirmed && self.tabs.iter().any(Tab::has_unsaved_edits) {
+        if closing
+            && !self.quit_confirmed
+            && (settling || self.tabs.iter().any(Tab::has_unsaved_edits))
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.unsaved_prompt = Some(AfterPrompt::Quit);
+            self.request_quit();
         }
 
         // Check for file changes and reload affected tabs
@@ -14477,6 +15327,7 @@ impl eframe::App for MarkdownApp {
             && !self.quick_open.is_open
             && !self.folder_search.is_open
             && self.unsaved_prompt.is_none()
+            && self.disk_conflict.is_none()
             && !self.settings_open
         {
             let typing = ctx.text_edit_focused();
@@ -14565,6 +15416,11 @@ impl eframe::App for MarkdownApp {
                 let chord = |key: egui::Key, want: fn(egui::Modifiers) -> bool| {
                     presses.iter().any(|&(k, m)| k == key && want(m))
                 };
+                // The question about a file changed on disk has the keyboard:
+                // an undo or a tab switch under it would answer it.
+                if self.disk_conflict.is_some() {
+                    return;
+                }
                 // The quick-open palette takes the keyboard while it is open:
                 // its keys only, no document shortcuts or scrolling (devlog
                 // 158).
@@ -14613,9 +15469,12 @@ impl eframe::App for MarkdownApp {
                     add_bookmark = true;
                 }
                 // F2: edit the block at the top of the window in place, and
-                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241).
+                // Ctrl+Z / Ctrl+Shift+Z what was edited so (devlog 241). Not
+                // under a question, which has the keyboard: the save it leads
+                // to would close the block under the reader.
                 if !typing {
-                    if chord(egui::Key::F2, |m| m.is_none()) {
+                    let asked = self.unsaved_prompt.is_some() || self.disk_conflict.is_some();
+                    if !asked && chord(egui::Key::F2, |m| m.is_none()) {
                         edit_block = true;
                     }
                     if chord(egui::Key::Z, |m| m.ctrl && !m.alt) {
@@ -14921,13 +15780,14 @@ impl eframe::App for MarkdownApp {
         // in the same frame can drop its text, and again after the document
         // pass below if the editor took more keys there: the keys typed in
         // this frame reach the text only in that pass (devlog 219).
+        self.finish_saves();
         let save_tab = if save_request {
             self.tabs.get(self.active_tab).map(|tab| tab.id)
         } else {
             None
         };
         if let Some(id) = save_tab {
-            self.save_tab_edits(id, ctx);
+            self.save_tab_edits(id, ctx, false);
         }
         if close_tab {
             self.close_active_tab();
@@ -15961,7 +16821,7 @@ impl eframe::App for MarkdownApp {
         }
         if let Some(id) = save_tab {
             // Nothing to write unless the editor changed the text.
-            self.save_tab_edits(id, ctx);
+            self.save_tab_edits(id, ctx, true);
         }
         // Ctrl+Shift+P prints the text the editor holds after this frame's
         // keys too.
@@ -16032,6 +16892,7 @@ impl eframe::App for MarkdownApp {
         // Lightbox overlay for enlarged diagrams or images
         self.render_lightbox(ctx);
         self.render_unsaved_prompt(ctx);
+        self.render_disk_conflict(ctx);
 
         // Highlight color picker window
         self.render_settings(ctx);
@@ -20375,7 +21236,9 @@ mod tests {
         fs::write(&path, "# Doc\n").unwrap();
         let mut tabs = vec![Tab::new(path.clone()).unwrap()];
         tabs[0].content = "# Doc\n\nNew text.\n".to_owned();
-        assert_eq!(save_unsaved_tabs(&mut tabs, &[0]), Ok(()));
+        let mut search = SearchState::default();
+        let saved = save_unsaved_tabs(&mut tabs, &[0], 0, &mut search);
+        assert_eq!(saved, Ok(Unsaved::Nothing));
         assert_eq!(fs::read_to_string(&path).unwrap(), "# Doc\n\nNew text.\n");
         assert!(!tabs[0].has_unsaved_edits());
 
@@ -20388,9 +21251,23 @@ mod tests {
         tabs.push(Tab::new(lost_doc.clone()).unwrap());
         tabs[1].content = "new\n".to_owned();
         fs::remove_dir_all(&lost).unwrap();
-        let error = save_unsaved_tabs(&mut tabs, &[1]).unwrap_err();
+        let error = save_unsaved_tabs(&mut tabs, &[1], 0, &mut search).unwrap_err();
         assert!(error.contains("note.md"), "{error}");
         assert!(tabs[1].has_unsaved_edits());
+
+        // Save is for all of them.
+        let others = ["a.md", "b.md"].map(|name| folder.join(name));
+        let mut tabs = others.clone().map(|path| {
+            fs::write(&path, "old\n").unwrap();
+            let mut tab = Tab::new(path).unwrap();
+            tab.content = "new\n".to_owned();
+            tab
+        });
+        let saved = save_unsaved_tabs(&mut tabs, &[0, 1], 0, &mut search);
+        assert_eq!(saved, Ok(Unsaved::Nothing));
+        for path in others {
+            assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        }
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -24892,7 +25769,7 @@ mod tests {
         in_place_click(&ctx, &mut app, at);
         app_frame(&ctx, &mut app, typed_keys("abc"));
         app_frame(&ctx, &mut app, vec![]);
-        fs::write(&document, "Someone else's.\n").unwrap();
+        write_by_other(&document, "Someone else's.\n");
         // The watcher's event leaves the draft alone.
         reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
         assert!(app.tabs[0].edits_block());
@@ -24903,8 +25780,13 @@ mod tests {
         assert!(app.error_message.as_deref().unwrap().contains("Ctrl+S"));
         reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
         assert!(app.tabs[0].content.contains("First one.abc"));
+        // Ctrl+S asks first, and the message goes once that is answered.
         in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "Someone else's.\n");
+        assert!(app.error_message.is_some());
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
         assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None);
     }
 
     #[test]
@@ -25385,7 +26267,7 @@ mod tests {
         let tab = &app.tabs[app.active_tab];
         assert_eq!(tab.content, saved);
         assert_eq!(tab.saved_content, saved);
-        assert!(matches!(tab.save_flash, Some((true, _))));
+        assert!(matches!(tab.save_flash, Some((SaveFlash::Saved, _))));
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -26134,7 +27016,7 @@ mod tests {
         let ticked = text.replace("[ ] one", "[x] one");
         assert_eq!(fs::read_to_string(&document).unwrap(), ticked);
         assert!(!tab.has_unsaved_edits());
-        assert!(matches!(tab.save_flash, Some((true, _))));
+        assert!(matches!(tab.save_flash, Some((SaveFlash::Saved, _))));
 
         // With edits not saved yet it is one more.
         tab.content.push_str("More.\n");
@@ -26169,6 +27051,1411 @@ mod tests {
         let mode = fs::metadata(&document).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The names in `document`'s folder: nothing may stay behind there.
+    fn names_beside(document: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(document.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A tab on a new file that holds `text`.
+    fn tab_on_file(name: &str, text: &str) -> (PathBuf, Tab) {
+        let document = reload_test_folder(name);
+        fs::write(&document, text).unwrap();
+        let document = document.canonicalize().unwrap();
+        let tab = Tab::new(document.clone()).unwrap();
+        (document, tab)
+    }
+
+    /// The new text takes the file's place whole: who has the old file open
+    /// reads the old text to its end, and a crash cannot leave half of one.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_replaces_the_file_and_does_not_write_into_it() {
+        use std::io::Read as _;
+        let (document, mut tab) = tab_on_file("save-whole", "old\n");
+        let mut open = fs::File::open(&document).unwrap();
+        tab.content = "new\n".to_owned();
+        tab.save_to_disk().unwrap();
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old\n");
+        assert_eq!(fs::read_to_string(&document).unwrap(), "new\n");
+        assert_eq!(names_beside(&document), ["doc.md"]);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_that_cannot_replace_the_file_fails_and_leaves_nothing_behind() {
+        let (document, mut tab) = tab_on_file("save-no-rename", "old\n");
+        // A file cannot take a folder's place.
+        fs::remove_file(&document).unwrap();
+        fs::create_dir(&document).unwrap();
+        tab.content = "new\n".to_owned();
+        assert!(tab.save_to_disk().is_err());
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(names_beside(&document), ["doc.md"]);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// `/dev/full` stands for the full disk: every write to it fails so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_keeps_the_old_file_and_nothing_else() {
+        let (document, mut tab) = tab_on_file("save-full", "old\n");
+        std::os::unix::fs::symlink("/dev/full", save_file::temp_path(&document)).unwrap();
+        tab.content = "new\n".to_owned();
+        let error = tab.save_to_disk().expect_err("nothing was written");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "old\n");
+        assert_eq!(names_beside(&document), ["doc.md"]);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A rename would replace it: that only needs the folder's permission.
+    #[test]
+    fn a_read_only_file_is_not_overwritten() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-read-only");
+        let writable = fs::metadata(&document).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&document, read_only).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.error_message.as_deref().unwrap().contains("read-only"));
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        assert_eq!(names_beside(&document), ["doc.md"]);
+
+        // Made writable again, it is saved.
+        fs::set_permissions(&document, writable).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None, "no longer true");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A rename works only within one drive, so the text must be written on
+    /// the document's first, not in the system's temp folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_document_on_another_drive_than_the_temp_folder_is_saved() {
+        use std::os::unix::fs::MetadataExt as _;
+        let drive = |path: &Path| fs::metadata(path).map(|found| found.dev()).ok();
+        let shared = Path::new("/dev/shm");
+        if drive(shared).is_none() || drive(shared) == drive(&std::env::temp_dir()) {
+            eprintln!("skipped: /dev/shm is no drive of its own here");
+            return;
+        }
+        let folder = shared.join(format!("md-viewer-drive-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let document = folder.join("doc.md");
+        fs::write(&document, "old\n").unwrap();
+        let mut tab = Tab::new(document.clone()).unwrap();
+        tab.content = "new\n".to_owned();
+        let result = tab.save_to_disk();
+        let saved = fs::read_to_string(&document).unwrap();
+        let _ = fs::remove_dir_all(&folder);
+        result.unwrap();
+        assert_eq!(saved, "new\n");
+    }
+
+    #[test]
+    fn saving_keeps_windows_line_endings() {
+        let (document, mut tab) = tab_on_file("save-crlf", "a\r\nb\r\n");
+        tab.content.push_str("c\r\n");
+        tab.save_to_disk().unwrap();
+        assert_eq!(fs::read(&document).unwrap(), b"a\r\nb\r\nc\r\n");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_checkbox_that_cannot_be_saved_goes_back() {
+        let text = "- [ ] one\n";
+        let (document, mut tab) = tab_on_file("task-unsaved", text);
+        // Nothing can be written where a folder is in the way.
+        fs::create_dir(save_file::temp_path(&document)).unwrap();
+        assert!(tab.toggle_task(text.find("[ ]").unwrap()).is_err());
+        assert_eq!(tab.content, text);
+        assert!(!tab.has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), text);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// An app with one document whose text was edited and not saved.
+    fn app_with_unsaved_edit(name: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let (document, ctx, mut app) = in_place_app(name, IN_PLACE);
+        app.tabs[0].content.push_str("Edited.\n");
+        (document, ctx, app)
+    }
+
+    #[test]
+    fn a_failed_ctrl_s_says_so() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-fails");
+        fs::remove_dir_all(document.parent().unwrap()).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(matches!(
+            app.tabs[0].save_flash,
+            Some((SaveFlash::Failed, _))
+        ));
+        assert!(app.error_message.as_deref().unwrap().contains("doc.md"));
+        assert!(app.tabs[0].has_unsaved_edits());
+    }
+
+    #[test]
+    fn closing_a_tab_with_unsaved_edits_asks_and_esc_keeps_it() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("close-esc");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        assert_eq!(app.tabs.len(), 1, "it waits for the answer");
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.unsaved_prompt, None, "answered");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), IN_PLACE);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_tab_that_cannot_be_saved_stays_open() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("close-fails");
+        fs::remove_dir_all(document.parent().unwrap()).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        // Save.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.unsaved_prompt, None, "answered");
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert!(app.error_message.is_some());
+    }
+
+    /// One frame in which the window's close button was pressed. Returns
+    /// whether the app kept the window open.
+    fn window_close_is_stopped(ctx: &egui::Context, app: &mut MarkdownApp) -> bool {
+        window_close_with(ctx, app, vec![])
+    }
+
+    /// The same, with `events` typed in that frame before.
+    fn window_close_with(
+        ctx: &egui::Context,
+        app: &mut MarkdownApp,
+        events: Vec<egui::Event>,
+    ) -> bool {
+        let window = egui::vec2(1200.0, 800.0);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+            events,
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn the_window_close_button_asks_about_unsaved_edits() {
+        let (document, ctx, mut app) = in_place_app("close-window", IN_PLACE);
+        assert!(!window_close_is_stopped(&ctx, &mut app), "nothing to lose");
+        app.tabs[0].content.push_str("Edited.\n");
+        assert!(window_close_is_stopped(&ctx, &mut app));
+        assert_eq!(app.unsaved_prompt, Some(AfterPrompt::Quit));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// After a Ctrl+S merge the block opens again in a later frame, with
+    /// keys held for it. The window's close button, pressed before that, is
+    /// not answered with a close over it, although nothing is unsaved yet:
+    /// the block opens first, and quitting goes on after it.
+    #[test]
+    fn the_window_close_button_waits_for_a_block_about_to_open() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("close-reopen", &theirs);
+        let mut events = typed_keys("de");
+        events.push(key_event(egui::Key::S, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.tabs[0].keys_pending(), "about to open");
+        assert!(!app.tabs[0].has_unsaved_edits());
+        assert!(window_close_is_stopped(&ctx, &mut app), "kept open");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits after it");
+        assert_eq!(app.unsaved_prompt, None);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abcde")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed in the frame the window's close button is pressed reach
+    /// the text only in the document's pass: the window stays until they are
+    /// saved with it.
+    #[test]
+    fn the_window_close_button_waits_for_keys_typed_in_the_same_frame() {
+        let (document, ctx, mut app) = in_place_app("close-same-frame", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        assert!(
+            window_close_with(&ctx, &mut app, typed_keys("abc")),
+            "kept open"
+        );
+        assert!(app.held_action.is_some(), "waits for the pass");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits once they are in");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            IN_PLACE.replace("First one.", "First one.abc")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_block_still_open_is_saved_when_its_tab_is_closed() {
+        let (document, ctx, mut app) = in_place_app("close-draft", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.tabs.is_empty(), "nothing left to ask about");
+        let edited = IN_PLACE.replace("First one.", "First one.abc");
+        assert_eq!(fs::read_to_string(&document).unwrap(), edited);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    const THEIRS: &str = "Someone else's.\n";
+
+    /// Another program writes `text` to the file at `path`, and is done with
+    /// it for a while.
+    fn write_by_other(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        rest(path);
+    }
+
+    /// As if the file at `path` was written to a minute ago.
+    fn rest(path: &Path) {
+        let file = fs::File::options().append(true).open(path).unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(60);
+        file.set_modified(before).unwrap();
+    }
+
+    /// A document whose open block holds "abc" and whose file another
+    /// program changed meanwhile, as the watcher reported.
+    fn app_with_disk_conflict(name: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        app_changed_by_both(name, THEIRS)
+    }
+
+    /// The same with `theirs` in the file.
+    fn app_changed_by_both(name: &str, theirs: &str) -> (PathBuf, egui::Context, MarkdownApp) {
+        let (document, ctx, mut app) = in_place_app(name, IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        write_by_other(&document, theirs);
+        reload_tabs_showing(&mut app.tabs, 0, &mut app.search, &document);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        (document, ctx, app)
+    }
+
+    /// Answer the question about the file changed on disk by keyboard.
+    fn answer_conflict(ctx: &egui::Context, app: &mut MarkdownApp, choice: ConflictChoice) {
+        assert!(app.disk_conflict.is_some(), "nothing was asked");
+        app_frame(ctx, app, vec![]);
+        for _ in 0..=choice as usize {
+            in_place_key(ctx, app, egui::Key::Tab, false);
+        }
+        in_place_key(ctx, app, egui::Key::Enter, false);
+        app_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn ctrl_s_asks_before_it_overwrites_a_file_changed_on_disk() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-save");
+        let mine = IN_PLACE.replace("First one.", "First one.abc");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        app_frame(&ctx, &mut app, vec![]);
+        let asked = app.disk_conflict.clone().unwrap();
+        assert_eq!((asked.tab, asked.then), (app.tabs[0].id, None));
+        assert_eq!(app.error_message, None, "the question says it");
+        assert!(app.tabs[0].save_flash.is_none(), "nothing failed yet");
+        // Enter alone loses nobody's text, and Esc is Cancel.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert_eq!(app.disk_conflict, Some(asked));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(app.tabs[0].content, mine);
+        assert!(app.tabs[0].has_unsaved_edits());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Cancel);
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        assert_eq!(app.tabs[0].content, mine);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(fs::read_to_string(&document).unwrap(), mine);
+        assert_eq!(app.tabs[0].content, mine);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_version_on_disk_can_be_loaded_over_the_unsaved_edits() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-load");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Other);
+        assert_eq!(app.disk_conflict, None);
+        assert_eq!(app.tabs[0].content, THEIRS);
+        assert_eq!(app.tabs[0].preview_text(), THEIRS);
+        assert!(!app.tabs[0].has_unsaved_edits() && !app.tabs[0].edits_block());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+
+        // Deleted while the question is open: the edits are all there is.
+        app.tabs[0].content.push_str("Mine.\n");
+        write_by_other(&document, "Again.\n");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        fs::remove_file(&document).unwrap();
+        answer_conflict(&ctx, &mut app, ConflictChoice::Other);
+        assert!(app.error_message.is_some());
+        assert!(app.tabs[0].content.ends_with("Mine.\n"));
+        assert!(app.tabs[0].has_unsaved_edits());
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        assert_eq!(app.error_message, None, "no longer true");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn closing_a_tab_asks_which_version_stays() {
+        let mine = IN_PLACE.replace("First one.", "First one.abc");
+        for (choice, open, on_disk) in [
+            (ConflictChoice::Mine, 0, mine.as_str()),
+            (ConflictChoice::Other, 0, THEIRS),
+            (ConflictChoice::Cancel, 1, THEIRS),
+        ] {
+            let name = format!("conflict-close-{}", choice as usize);
+            let (document, ctx, mut app) = app_with_disk_conflict(&name);
+            in_place_key(&ctx, &mut app, egui::Key::W, true);
+            // At once, not after Save / Don't Save.
+            assert_eq!(app.unsaved_prompt, None);
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+            answer_conflict(&ctx, &mut app, choice);
+            assert_eq!(app.disk_conflict, None, "{choice:?}");
+            assert_eq!(app.tabs.len(), open, "{choice:?}");
+            assert_eq!(fs::read_to_string(&document).unwrap(), on_disk);
+            assert!(app.tabs.iter().all(|tab| tab.content == mine));
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// Quit and Close Others: Save writes what it may and asks about each
+    /// file that changed on disk, one after the other.
+    #[test]
+    fn saving_several_documents_asks_about_each_that_changed_on_disk() {
+        for quit in [true, false] {
+            let name = format!("conflict-several-{quit}");
+            let (document, ctx, mut app) = in_place_app(&name, IN_PLACE);
+            let others = ["a.md", "b.md", "c.md"].map(|name| document.with_file_name(name));
+            for path in &others {
+                fs::write(path, "old\n").unwrap();
+                app.open_in_new_tab(path.clone());
+            }
+            for tab in &mut app.tabs[1..] {
+                tab.content = "mine\n".to_owned();
+            }
+            write_by_other(&others[0], THEIRS);
+            write_by_other(&others[2], THEIRS);
+            let action = if quit {
+                AfterPrompt::Quit
+            } else {
+                AfterPrompt::CloseOthers(app.tabs[0].id)
+            };
+            app.request_unsaved_action(action);
+            assert_eq!(app.unsaved_prompt, Some(action));
+            app_frame(&ctx, &mut app, vec![]);
+            // Save.
+            in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+            let texts = || others.clone().map(|path| fs::read_to_string(path).unwrap());
+            assert_eq!(texts(), [THEIRS, "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict.as_ref().unwrap().tab, app.tabs[1].id);
+            answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict.as_ref().unwrap().tab, app.tabs[3].id);
+            assert!(!app.quit_confirmed && app.tabs.len() == 4, "not yet");
+            in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS], "Enter again");
+            answer_conflict(&ctx, &mut app, ConflictChoice::Other);
+            assert_eq!(texts(), ["mine\n", "mine\n", THEIRS]);
+            assert_eq!(app.disk_conflict, None);
+            assert_eq!(app.quit_confirmed, quit);
+            assert_eq!(app.tabs.len(), if quit { 4 } else { 1 });
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_step_back_and_the_window_close_button_ask_which_version_stays() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-back");
+        assert!(window_close_is_stopped(&ctx, &mut app));
+        let asked = app.disk_conflict.clone().expect("a question");
+        assert_eq!(asked.then, Some(AfterPrompt::Quit));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.quit_confirmed);
+
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "# Other\n").unwrap();
+        app.tabs[0].history_back.push(HistoryEntry {
+            path: other.clone(),
+            place: None,
+        });
+        app.navigate_active_history(true);
+        assert_eq!(app.tabs[0].path, document, "it waits for the answer");
+        answer_conflict(&ctx, &mut app, ConflictChoice::Other);
+        assert_eq!(app.tabs[0].path, other);
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The file is looked at when Save is chosen, not only when the question
+    /// about unsaved edits is asked.
+    #[test]
+    fn a_file_changed_while_the_unsaved_question_is_open_is_asked_about() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("conflict-late");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        write_by_other(&document, THEIRS);
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        assert!(app.disk_conflict.is_some());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The keys typed right before Ctrl+S are kept, and the question of a
+    /// Ctrl+W right after it still closes the tab.
+    #[test]
+    fn keys_in_the_frame_of_the_disk_question_are_not_lost() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-frame");
+        let chord = |key| key_event(key, true, egui::Modifiers::CTRL);
+        let mut events = typed_keys("de");
+        events.push(chord(egui::Key::S));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.disk_conflict.is_some());
+        assert!(app.tabs[0].content.contains("First one.abcde"));
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+
+        let events = vec![chord(egui::Key::S), chord(egui::Key::W)];
+        app_frame(&ctx, &mut app, events);
+        let then = app.disk_conflict.and_then(|asked| asked.then);
+        assert_eq!(then, Some(AfterPrompt::CloseTab(app.tabs[0].id)));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Each tab is asked about as itself (devlog 299): with one id for both,
+    /// the clean one was looked at, and quitting never ended.
+    #[test]
+    fn two_tabs_on_one_file_are_told_apart() {
+        let (document, ctx, mut app) = in_place_app("conflict-twice", IN_PLACE);
+        app.tabs.push(Tab::new(document.clone()).unwrap());
+        assert_ne!(app.tabs[0].id, app.tabs[1].id);
+        app.active_tab = 1;
+        app.tabs[1].content = "mine\n".to_owned();
+        let others = unsaved_tabs_for(&app.tabs, AfterPrompt::CloseOthers(app.tabs[0].id));
+        assert_eq!(others, [1], "its edits would be lost");
+
+        write_by_other(&document, THEIRS);
+        in_place_key(&ctx, &mut app, egui::Key::Q, true);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.disk_conflict.as_ref().unwrap().tab, app.tabs[1].id);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        assert!(!app.quit_confirmed);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+        assert_eq!(fs::read_to_string(&document).unwrap(), "mine\n");
+        assert!(!app.tabs[1].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_page_shortcuts_do_not_answer_the_disk_question() {
+        let (document, ctx, mut app) = app_with_disk_conflict("conflict-keys");
+        in_place_key(&ctx, &mut app, egui::Key::Q, true);
+        let asked = app.disk_conflict.clone();
+        assert!(asked.is_some());
+        let edited = app.tabs[0].content.clone();
+        for key in [egui::Key::Z, egui::Key::W, egui::Key::S] {
+            in_place_key(&ctx, &mut app, key, true);
+            assert_eq!(app.disk_conflict, asked, "{key:?}");
+        }
+        assert_eq!(app.tabs[0].content, edited);
+        assert!(!app.quit_confirmed);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// What cannot be read may be somebody's text.
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_overwritten() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("save-unreadable");
+        fs::remove_file(&document).unwrap();
+        fs::create_dir(&document).unwrap();
+        assert!(app.tabs[0].on_disk().is_err());
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        let told = app.error_message.take().unwrap();
+        assert!(told.contains("Unable to read"), "{told}");
+        assert!(matches!(
+            app.tabs[0].save_flash,
+            Some((SaveFlash::Failed, _))
+        ));
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        // Save.
+        in_place_key(&ctx, &mut app, egui::Key::Enter, false);
+        let told = app.error_message.unwrap();
+        assert!(told.contains("Unable to read"), "{told}");
+        assert!(app.tabs[0].has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_version_that_would_be_lost_counts_as_changed_on_disk() {
+        let (document, mut tab) = tab_on_file("conflict-none", "old\n");
+        tab.content = "new\n".to_owned();
+        fs::write(&document, THEIRS).unwrap();
+        assert!(matches!(tab.on_disk(), Ok(OnDisk::Other(text)) if text == THEIRS));
+        fs::write(&document, "new\n").unwrap();
+        assert!(
+            matches!(tab.on_disk(), Ok(OnDisk::Same(_))),
+            "the same text"
+        );
+        fs::write(&document, "old\n").unwrap();
+        assert!(matches!(tab.on_disk(), Ok(OnDisk::Same(_))), "changed back");
+        fs::write(&document, b"\xff\n").unwrap();
+        assert!(tab.on_disk().is_err(), "not text any more");
+        fs::remove_file(&document).unwrap();
+        assert!(matches!(tab.on_disk(), Ok(OnDisk::Gone)));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The text of `document` and of the first tab, which must be the same
+    /// and saved.
+    fn saved_text(document: &Path, app: &MarkdownApp) -> String {
+        let text = fs::read_to_string(document).unwrap();
+        assert_eq!(app.tabs[0].content, text);
+        assert!(!app.tabs[0].has_unsaved_edits());
+        text
+    }
+
+    /// `IN_PLACE` changed by another program in its last block, and with the
+    /// reader's "abc" too.
+    fn in_place_by_other() -> (String, String) {
+        let theirs = IN_PLACE.replace("End.", "New one.\n\nThe end.");
+        let both = theirs.replace("First one.", "First one.abc");
+        (theirs, both)
+    }
+
+    #[test]
+    fn leaving_a_block_merges_what_another_program_wrote() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-leave", &theirs);
+        assert!(!app.tabs[0].content.contains("New one"), "not while typing");
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), both);
+        let tab = &app.tabs[0];
+        assert!(matches!(tab.save_flash, Some((SaveFlash::Merged, _))));
+        assert_eq!((&app.error_message, &app.disk_conflict), (&None, &None));
+        // Marked as changed: theirs, not the reader's own.
+        let marked = |text: &str| {
+            let at = both.find(text).unwrap();
+            tab.change_marks.iter().any(|mark| mark.contains(&at))
+        };
+        assert!(marked("New one") && marked("The end") && !marked("First one"));
+
+        // Ctrl+Z takes back the reader's edit alone, and saves that.
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), theirs);
+        in_place_key(&ctx, &mut app, egui::Key::Y, true);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), both);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The caret stays in its sentence, and the keys typed around Ctrl+S
+    /// arrive.
+    #[test]
+    fn ctrl_s_merges_and_the_reader_goes_on_typing() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-ctrl-s", &theirs);
+        let mut events = typed_keys("de");
+        events.push(key_event(egui::Key::S, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        let merged = theirs.replace("First one.", "First one.abcde");
+        assert_eq!(saved_text(&document, &app), merged);
+        // A space right after is typed, not a scroll of the page.
+        let top = app.tabs[0].scroll_offset;
+        let mut events = typed_keys("f");
+        events.push(key_event(egui::Key::Space, true, egui::Modifiers::NONE));
+        events.push(egui::Event::Text(" ".to_owned()));
+        events.extend(typed_keys("g"));
+        app_frame(&ctx, &mut app, events);
+        app_frame(&ctx, &mut app, typed_keys("hi"));
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let typed = theirs.replace("First one.", "First one.abcdef ghi");
+        assert_eq!(saved_text(&document, &app), typed);
+        assert_eq!(app.tabs[0].scroll_offset, top, "the page did not scroll");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The undo step moves with the text when the other program's change is
+    /// above the reader's edit.
+    #[test]
+    fn ctrl_z_after_a_merge_above_the_edit_takes_the_edit_back() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-undo-above", &theirs);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let both = theirs.replace("First one.", "First one.abc");
+        assert_eq!(saved_text(&document, &app), both);
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), theirs);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn closing_and_quitting_merge_without_a_question() {
+        let (theirs, both) = in_place_by_other();
+        for key in [egui::Key::W, egui::Key::Q] {
+            let name = format!("merge-close-{key:?}");
+            let (document, ctx, mut app) = app_changed_by_both(&name, &theirs);
+            in_place_key(&ctx, &mut app, key, true);
+            app_frame(&ctx, &mut app, vec![]);
+            assert_eq!(fs::read_to_string(&document).unwrap(), both, "{key:?}");
+            assert_eq!((app.unsaved_prompt, &app.disk_conflict), (None, &None));
+            assert!(app.tabs.is_empty() || app.quit_confirmed, "{key:?}");
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// An agent may write the rest of the file yet: replacing it now would
+    /// lose that.
+    #[test]
+    fn a_file_just_written_to_is_waited_for() {
+        let (theirs, both) = in_place_by_other();
+        for key in [egui::Key::Escape, egui::Key::S, egui::Key::W, egui::Key::Q] {
+            let name = format!("merge-wait-{key:?}");
+            let (document, ctx, mut app) = app_changed_by_both(&name, "# Ti");
+            write_all_the_time(&document);
+            in_place_key(&ctx, &mut app, key, key != egui::Key::Escape);
+            if key == egui::Key::S {
+                assert!(app.tabs[0].edits_block(), "typing goes on");
+                in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            }
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(fs::read_to_string(&document).unwrap(), "# Ti", "{key:?}");
+            assert_eq!((app.tabs.len(), app.quit_confirmed), (1, false), "{key:?}");
+            assert_eq!((app.unsaved_prompt, &app.disk_conflict), (None, &None));
+            assert!(app.error_message.is_none(), "{:?}", app.error_message);
+
+            write_by_other(&document, &theirs);
+            app_frame(&ctx, &mut app, vec![]);
+            app_frame(&ctx, &mut app, vec![]);
+            assert_eq!(fs::read_to_string(&document).unwrap(), both, "{key:?}");
+            assert_eq!(app.tabs.is_empty(), key == egui::Key::W);
+            assert_eq!(app.quit_confirmed, key == egui::Key::Q);
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// As if the file at `path` was written to right now, for a whole test.
+    fn write_all_the_time(path: &Path) {
+        let file = fs::File::options().append(true).open(path).unwrap();
+        let soon = std::time::SystemTime::now() + Duration::from_secs(60);
+        file.set_modified(soon).unwrap();
+    }
+
+    /// Ctrl+S in an open block whose file is written to right now: the block
+    /// stays until the file rests, then is closed for the merge and opened
+    /// again. The wait has an end.
+    #[test]
+    fn ctrl_s_in_a_block_waits_for_the_file_and_then_merges() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-since", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].edits_block(), "typing goes on");
+        assert!(matches!(
+            app.tabs[0].in_place.save_wanted,
+            Some(SaveWanted::Asking)
+        ));
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs);
+        // A file written to for that long is not waited for longer.
+        app.tabs[0].in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block(), "opened again");
+        assert!(app.tabs[0].content.contains("First one.abc"));
+        assert_eq!(saved_text(&document, &app), both);
+        // The next wait begins anew.
+        assert_eq!(app.tabs[0].in_place.writing_since, None);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A close that waited goes on to the Save question when the save fails
+    /// after the wait, as a close does whose save fails at once.
+    #[test]
+    fn a_waiting_close_asks_when_the_save_fails_after_the_wait() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-fail", &theirs);
+        app.tabs[0].in_place.save_wanted = Some(SaveWanted::Quietly);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.held_action.is_some(), "it waits");
+        assert_eq!(app.unsaved_prompt, None);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.unsaved_prompt,
+            Some(AfterPrompt::CloseTab(app.tabs[0].id))
+        );
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    /// A wait that ends in the question is over: the next one starts anew.
+    #[test]
+    fn a_wait_that_ends_in_a_question_is_over() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-ask", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].in_place.writing_since.is_some());
+        app.tabs[0].in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.disk_conflict.is_some(), "asked");
+        assert_eq!(app.tabs[0].in_place.writing_since, None, "the wait is over");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A wait put off, because nothing is unsaved any more, is over.
+    #[test]
+    fn a_wait_put_off_is_over() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-off", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].in_place.writing_since.is_some());
+        // The edit is taken back meanwhile, as Ctrl+Z in the block does.
+        let saved = app.tabs[0].saved_content.clone();
+        app.tabs[0].content = saved;
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].in_place.save_wanted, None);
+        assert_eq!(app.tabs[0].in_place.writing_since, None, "the wait is over");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed into an open block reach it in the document's pass, after
+    /// the keys of the frame are read. A Ctrl+Q in the same frame waits for
+    /// that pass: it does not close the block over them.
+    #[test]
+    fn a_quit_waits_for_keys_typed_in_the_same_frame() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = in_place_app("merge-same-frame", IN_PLACE);
+        let at = in_place_spot(&app, IN_PLACE.find("First").unwrap(), true);
+        in_place_click(&ctx, &mut app, at);
+        assert!(app.tabs[0].edits_block());
+        write_by_other(&document, &theirs);
+        let mut events = typed_keys("abc");
+        events.push(key_event(egui::Key::Q, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.held_action.is_some(), "quitting waits");
+        assert!(app.tabs[0].edits_block(), "not closed over them");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.quit_confirmed, "quits once they are in");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abc")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed right after a Ctrl+S merge are held for the block that
+    /// opens again in a later frame. A step back within the document in such
+    /// a frame waits for them too.
+    #[test]
+    fn a_step_back_waits_for_keys_held_for_a_block_about_to_open() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-back-keys", &theirs);
+        let mut events = typed_keys("de");
+        events.push(key_event(egui::Key::S, true, egui::Modifiers::CTRL));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.tabs[0].keys_pending(), "about to open");
+        app.tabs[0].history_back.push(HistoryEntry {
+            path: document.clone(),
+            place: None,
+        });
+        let mut events = typed_keys("f");
+        events.push(key_event(egui::Key::ArrowLeft, true, egui::Modifiers::ALT));
+        app_frame(&ctx, &mut app, events);
+        assert!(app.held_action.is_some(), "the step waits for the keys");
+        for _ in 0..4 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.held_action.is_none(), "gone");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs.replace("First one.", "First one.abcdef")
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys on their way into a block that is about to open are not merged
+    /// past: it would open on text that changed under it.
+    #[test]
+    fn a_block_about_to_open_is_not_merged_past() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-open-next", &theirs);
+        let at = app.tabs[0].content.find("First one.").unwrap();
+        app.tabs[0].go_on_typing(at, String::new());
+        app.tabs[0].in_place.save_wanted = Some(SaveWanted::Quietly);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs, "not yet");
+        assert!(app.tabs[0].in_place.save_wanted.is_some());
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block(), "open now");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs,
+            "not under it"
+        );
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), both);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed over a selection are still on their way into the block
+    /// when Ctrl+S, Ctrl+W or Ctrl+Q comes in the same frame: they are saved
+    /// too.
+    #[test]
+    fn keys_on_their_way_into_a_block_are_saved_with_it() {
+        let (theirs, _) = in_place_by_other();
+        for key in [egui::Key::S, egui::Key::W, egui::Key::Q] {
+            let name = format!("merge-on-their-way-{key:?}");
+            let (document, ctx, mut app) = in_place_app(&name, IN_PLACE);
+            let from = page_spot(&app, IN_PLACE.find("First").unwrap());
+            let to = page_spot(&app, IN_PLACE.find("one.").unwrap());
+            page_drag(&ctx, &mut app, from, to);
+            assert!(app.tabs[0].page_selection().is_some());
+            // Not reloaded: the watcher is late.
+            write_by_other(&document, &theirs);
+            let mut events = typed_keys("Hel");
+            events.push(key_event(key, true, egui::Modifiers::CTRL));
+            app_frame(&ctx, &mut app, events);
+            app_frame(&ctx, &mut app, typed_keys("lo again"));
+            for _ in 0..4 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            // "First " typed over is "Hel", then "lo again", before "one.".
+            let typed = theirs.replace("First one.", "Hello againone.");
+            if key == egui::Key::S {
+                // Saved once the keys were in. Typed after that is an edit of
+                // the block opened again, saved when it is left.
+                assert!(
+                    app.tabs[0].edits_block(),
+                    "opened again where the caret was"
+                );
+                assert_eq!(
+                    fs::read_to_string(&document).unwrap(),
+                    theirs.replace("First one.", "Helone.")
+                );
+                in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(fs::read_to_string(&document).unwrap(), typed, "{key:?}");
+            assert_eq!(app.tabs.is_empty(), key == egui::Key::W, "{key:?}");
+            assert_eq!(app.quit_confirmed, key == egui::Key::Q, "{key:?}");
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// A question has the keyboard: F2 opens no block under it, which the
+    /// save it leads to would close.
+    #[test]
+    fn f2_opens_no_block_under_a_question() {
+        let (document, ctx, mut app) = app_with_unsaved_edit("question-f2-unsaved");
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.unsaved_prompt.is_some());
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(!app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+
+        let (document, ctx, mut app) = app_with_disk_conflict("question-f2-disk");
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.disk_conflict.is_some());
+        in_place_key(&ctx, &mut app, egui::Key::F2, false);
+        assert!(!app.tabs[0].edits_block());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A tick is not written over a file that changes between the look at it
+    /// and the write.
+    #[test]
+    fn a_tick_is_not_written_over_a_file_that_changes_this_moment() {
+        let (document, mut tab) = tab_on_file("tick-moment", "- [ ] task\n");
+        let task = tab.content.find("[ ]").unwrap();
+        // What a look at the file gave, right before another program wrote.
+        let looked = || Ok::<_, io::Error>(b"- [ ] task\n".to_vec());
+        write_by_other(&document, "- [ ] task, theirs\n");
+        let told = tab.tick_task(task, looked).unwrap_err();
+        assert!(told.contains("changed on disk"), "{told}");
+        assert_eq!(tab.content, "- [ ] task\n", "the tick is taken back");
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            "- [ ] task, theirs\n"
+        );
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A file that was missing is written, unless another program made it
+    /// again in the meantime.
+    #[test]
+    fn a_missing_file_is_not_written_over_one_that_is_back() {
+        let (document, mut tab) = tab_on_file("merge-missing", "old\n");
+        tab.content = "mine\n".to_owned();
+        fs::remove_file(&document).unwrap();
+        assert!(tab.save_as_found(OnDisk::Gone).unwrap());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "mine\n");
+        assert!(!tab.has_unsaved_edits());
+        tab.content = "later\n".to_owned();
+        fs::remove_file(&document).unwrap();
+        write_by_other(&document, THEIRS);
+        assert!(!tab.save_as_found(OnDisk::Gone).unwrap());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        assert!(tab.has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Whoever goes on typing, or to another tab, has let go of a close or a
+    /// step back that waits.
+    #[test]
+    fn a_waiting_action_is_dropped_when_the_reader_goes_on() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-drop", &theirs);
+        write_all_the_time(&document);
+        app.request_unsaved_action(AfterPrompt::CloseTab(app.tabs[0].id));
+        assert!(app.held_action.is_some());
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.held_action.is_some());
+        in_place_type(&ctx, &mut app, "Second", "def");
+        assert!(app.tabs[0].edits_block() && app.held_action.is_none());
+        rest(&document);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block(), "nothing changes under the hands");
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let typed = both.replace("Second one.", "Second one.def");
+        assert_eq!(saved_text(&document, &app), typed);
+
+        // Back, and then to another tab.
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "# Other\n").unwrap();
+        app.tabs[0].history_back.push(HistoryEntry {
+            path: other.clone(),
+            place: None,
+        });
+        app.tabs[0].content.push_str("Mine.\n");
+        write_by_other(&document, &typed.replace("# Title", "# Their title"));
+        write_all_the_time(&document);
+        let tab = app.tabs[0].id;
+        app.save_then(AfterPrompt::History { tab, back: true });
+        assert!(app.held_action.is_some());
+        app.open_in_new_tab(other);
+        rest(&document);
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.held_action.is_none());
+        assert_eq!(app.tabs[0].path, document);
+        assert!(saved_text(&document, &app).contains("Mine."));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A close that waits leaves the blocks of other tabs alone.
+    #[test]
+    fn a_waiting_close_does_not_close_other_blocks() {
+        let (document, ctx, mut app) = in_place_app("merge-blocks", IN_PLACE);
+        let other = document.with_file_name("other.md");
+        fs::write(&other, "One.\n\nTwo.\n").unwrap();
+        app.open_in_new_tab(other.clone());
+        app.tabs[1].content = "One, mine.\n\nTwo.\n".to_owned();
+        write_by_other(&other, "One.\n\nTwo, theirs.\n");
+        write_all_the_time(&other);
+        // Its edit was left in the block while the file was written to: it
+        // waits for the other program, and does not ask.
+        app.tabs[1].in_place.save_wanted = Some(SaveWanted::Quietly);
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert_eq!(app.tabs.len(), 2, "it waits");
+        assert!(matches!(
+            app.held_action,
+            Some(HeldAction { save: false, .. })
+        ));
+        app.active_tab = 0;
+        app_frame(&ctx, &mut app, vec![]);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.held_action.is_some());
+        assert!(app.tabs[0].edits_block());
+        rest(&other);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs.len(), 1, "it goes on once the file rests");
+        assert!(app.tabs[0].edits_block());
+        let both = "One, mine.\n\nTwo, theirs.\n";
+        assert_eq!(fs::read_to_string(&other).unwrap(), both);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_takes_only_the_messages_it_settles_away() {
+        let (document, _, mut app) = app_with_unsaved_edit("merge-told");
+        let path = document.display();
+        for message in [
+            block_edit::changed_on_disk_message(&document),
+            format!("Unable to save {path}: no room"),
+            format!("Unable to read {path}: no permission"),
+            format!("Unable to reload {path}: no permission"),
+        ] {
+            app.error_message = Some(message.clone());
+            app.tabs[0].content.push_str("More.\n");
+            app.save_tab(0, SaveWanted::Asking);
+            assert_eq!(app.error_message, None, "{message}");
+        }
+        app.error_message = Some("Unable to save other.md: no room".to_owned());
+        app.save_tab(0, SaveWanted::Asking);
+        assert!(app.error_message.is_some(), "about another file");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Typing over a selection deletes it and opens the block it was in, with
+    /// the rest of the keys: a merge waits for that.
+    #[test]
+    fn typing_over_a_selection_is_not_cut_short_by_a_merge() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = in_place_app("merge-select", IN_PLACE);
+        let from = page_spot(&app, IN_PLACE.find("First").unwrap());
+        let to = page_spot(&app, IN_PLACE.find("one.").unwrap());
+        page_drag(&ctx, &mut app, from, to);
+        assert!(app.tabs[0].page_selection().is_some());
+        // Not reloaded: the watcher is late.
+        write_by_other(&document, &theirs);
+        app_frame(&ctx, &mut app, typed_keys("Hello "));
+        app_frame(&ctx, &mut app, vec![]);
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.tabs[0].edits_block());
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let typed = theirs.replace("First one.", "Hello one.");
+        assert_eq!(saved_text(&document, &app), typed);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// The space or new line before the caret, which closing a block drops.
+    #[test]
+    fn ctrl_s_that_merges_keeps_the_space_just_typed() {
+        for (typed, more) in [("abc. ", "Then"), ("\n\n", "New"), ("\n", "next")] {
+            let name = format!("merge-space-{more}");
+            let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+            let (document, ctx, mut app) = app_changed_by_both(&name, &theirs);
+            app_frame(&ctx, &mut app, vec![egui::Event::Paste(typed.to_owned())]);
+            in_place_key(&ctx, &mut app, egui::Key::S, true);
+            assert!(app.tabs[0].content.contains("Intro."));
+            for _ in 0..3 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            app_frame(&ctx, &mut app, typed_keys(more));
+            in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+            app_frame(&ctx, &mut app, vec![]);
+            let text = saved_text(&document, &app);
+            assert!(
+                text.contains(&format!("First one.abc{typed}{more}")),
+                "{text}"
+            );
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// Written to between a look at the file and its replacement.
+    #[test]
+    fn a_file_that_changes_this_moment_is_not_replaced() {
+        let (document, mut tab) = tab_on_file("merge-moment", "old\n");
+        tab.content = "mine\n".to_owned();
+        fs::write(&document, THEIRS).unwrap();
+        assert!(!tab.save_over(b"old\n").unwrap());
+        assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
+        assert!(tab.has_unsaved_edits());
+        assert!(tab.save_over(THEIRS.as_bytes()).unwrap());
+        assert!(!tab.has_unsaved_edits());
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A log written to all the time is saved into after a while.
+    #[test]
+    fn a_file_written_to_without_a_rest_is_not_waited_for_forever() {
+        let (document, mut tab) = tab_on_file("merge-log", "old\n");
+        assert!(tab.is_written_to(), "just written");
+        tab.in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        // The later looks of the same save do not wait each anew.
+        assert!(!tab.is_written_to());
+        assert!(!tab.is_written_to());
+        rest(&document);
+        assert!(!tab.is_written_to());
+        assert_eq!(tab.in_place.writing_since, None);
+        write_all_the_time(&document);
+        assert!(tab.is_written_to(), "the next write is waited for anew");
+        // Past the limit a save goes through, and ends the wait.
+        tab.in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        assert!(!tab.is_written_to());
+        let same = OnDisk::Same(tab.content.as_bytes().to_vec());
+        assert!(tab.save_as_found(same).unwrap());
+        assert_eq!(tab.in_place.writing_since, None, "ended by the save");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Only what both changed is asked about, one place after the other, and
+    /// the rest is merged.
+    #[test]
+    fn the_question_is_about_the_places_both_changed() {
+        let theirs = IN_PLACE
+            .replace("First one.", "First, theirs.")
+            .replace("End.", "Theirs.");
+        for (first, second) in [(true, false), (false, true)] {
+            let name = format!("merge-ask-{first}");
+            let (document, ctx, mut app) = in_place_app(&name, IN_PLACE);
+            let mine = IN_PLACE
+                .replace("First one.", "First, mine.")
+                .replace("Second one.", "Second, mine.")
+                .replace("End.", "");
+            app.tabs[0].content = mine;
+            write_by_other(&document, &theirs);
+            in_place_key(&ctx, &mut app, egui::Key::S, true);
+            let theirs_before = theirs.as_str();
+            let mut answer = |mine: &str, theirs: &str, keep_mine: bool| {
+                let versions = &app.disk_conflict.as_ref().unwrap().versions;
+                let dispute = versions.merge.dispute().unwrap();
+                assert_eq!(dispute.mine.trim_end(), mine);
+                let shown = if mine.is_empty() { "(deleted)" } else { mine };
+                assert_eq!(versions.shown[0].text, shown);
+                assert_eq!(versions.shown[1].text, theirs);
+                assert_eq!(dispute.theirs.trim_end(), theirs);
+                assert_eq!(fs::read_to_string(&document).unwrap(), theirs_before);
+                let choice = if keep_mine {
+                    ConflictChoice::Mine
+                } else {
+                    ConflictChoice::Other
+                };
+                answer_conflict(&ctx, &mut app, choice);
+            };
+            answer("First, mine.", "First, theirs.", first);
+            answer("", "Theirs.", second);
+            assert_eq!(app.disk_conflict, None);
+            let text = saved_text(&document, &app);
+            assert!(text.contains("Second, mine."), "{text}");
+            assert_eq!(text.contains("First, mine."), first, "{text}");
+            assert_eq!(text.contains("First, theirs."), !first, "{text}");
+            assert_eq!(text.contains("Theirs."), !second, "{text}");
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
+    /// Leaving a block is no moment for a question: the error bar says what
+    /// happened, and both texts stay where they are.
+    #[test]
+    fn leaving_a_block_both_changed_says_so_and_keeps_both() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-quiet", &theirs);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.disk_conflict, None);
+        let told = app.error_message.clone().unwrap();
+        assert!(told.contains("in the same place"), "{told}");
+        assert!(matches!(
+            app.tabs[0].save_flash,
+            Some((SaveFlash::Failed, _))
+        ));
+        assert!(app.tabs[0].content.contains("First one.abc"));
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs);
+
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+        assert!(saved_text(&document, &app).contains("First one.abc"));
+        assert_eq!(app.error_message, None, "no longer true");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// What the file holds by the time of the answer is not lost either.
+    #[test]
+    fn a_file_changed_under_the_question_is_merged_anew() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        for choice in [ConflictChoice::Mine, ConflictChoice::Other] {
+            for closes in [false, true] {
+                let name = format!("merge-late-{choice:?}-{closes}");
+                let (document, ctx, mut app) = app_changed_by_both(&name, &theirs);
+                let key = if closes { egui::Key::W } else { egui::Key::S };
+                in_place_key(&ctx, &mut app, key, true);
+                assert!(app.disk_conflict.is_some());
+                let later = theirs.replace("End.", "Later.");
+                write_by_other(&document, &later);
+                answer_conflict(&ctx, &mut app, choice);
+                app_frame(&ctx, &mut app, vec![]);
+                assert_eq!(fs::read_to_string(&document).unwrap(), later);
+                let then = app.disk_conflict.as_ref().expect("asked again").then;
+                assert_eq!(then.is_some(), closes);
+                answer_conflict(&ctx, &mut app, choice);
+                let text = fs::read_to_string(&document).unwrap();
+                assert!(text.contains("Later."), "{text}");
+                assert_eq!(text.contains("one.abc"), choice == ConflictChoice::Mine);
+                assert_eq!(app.tabs.is_empty(), closes);
+                let _ = fs::remove_dir_all(document.parent().unwrap());
+            }
+        }
+    }
+
+    /// A key that changed the text just under the question makes its versions
+    /// stale: the answer writes none of them, and it is asked anew.
+    #[test]
+    fn an_answer_writes_nothing_over_text_changed_under_the_question() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-stale", &theirs);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.disk_conflict.is_some());
+        app.tabs[0].content.push_str("Typed just before.\n");
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs,
+            "not written"
+        );
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.disk_conflict.is_some(), "asked anew");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A deleted file is not made again by leaving a block.
+    #[test]
+    fn leaving_a_block_does_not_bring_a_deleted_file_back() {
+        let (document, ctx, mut app) = in_place_app("merge-gone", IN_PLACE);
+        in_place_type(&ctx, &mut app, "First", "abc");
+        fs::remove_file(&document).unwrap();
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.error_message.is_some() && !document.exists());
+        assert!(app.tabs[0].has_unsaved_edits());
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(saved_text(&document, &app).contains("First one.abc"));
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn the_matches_of_the_find_bar_follow_a_merge() {
+        let (document, ctx, mut app) = in_place_app("merge-find", IN_PLACE);
+        app.search.is_open = true;
+        app.search.query = "one".to_owned();
+        app_frame(&ctx, &mut app, vec![]);
+        app.search.active_match_index = 1;
+        app.tabs[0].content = IN_PLACE.replace("End.", "End, mine.");
+        write_by_other(&document, &IN_PLACE.replace("# Title", "# One\n\nAnd one."));
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        let text = saved_text(&document, &app);
+        assert!(text.contains("End, mine.") && text.contains("And one."));
+        app_frame(&ctx, &mut app, vec![]);
+        let found = &app.tabs[0].search_matches;
+        assert_eq!(found.len(), 4);
+        let active = found[app.search.active_match_index].byte_start;
+        assert!(text[..active].ends_with("Second "), "the same one");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    #[test]
+    fn a_long_file_name_leaves_room_for_the_question() {
+        assert_eq!(short_name("notes.md"), "notes.md");
+        let name = format!("{}é_2026.md", "long_".repeat(20));
+        let short = short_name(&name);
+        assert!(short.starts_with("long_long_") && short.ends_with("_é_2026.md"));
+        assert_eq!(short.chars().count(), 40);
+        assert_eq!(
+            conflict_question("notes.md", None),
+            "You and another program changed the same place in notes.md."
+        );
+        assert_eq!(
+            conflict_question("notes.md", Some(AfterPrompt::Quit)),
+            "Before quitting: you and another program changed the same place in notes.md."
+        );
+    }
+
+    #[test]
+    fn the_question_shows_where_the_versions_differ() {
+        let ctx = egui::Context::default();
+        let style = ctx.global_style();
+        let shown = |text: &str, other: &str| {
+            let job = Shown::new(text, other).job(&style);
+            let strong = style.visuals.strong_text_color();
+            let parts = job.sections.iter();
+            let strong: String = parts
+                .filter(|part| part.format.color == strong)
+                .map(|part| &job.text[part.byte_range.start.0..part.byte_range.end.0])
+                .collect();
+            (job.text.clone(), strong)
+        };
+        let (text, strong) = shown("We open on Tuesday.\n", "We open on Monday.\n");
+        assert_eq!((&*text, &*strong), ("We open on Tuesday.", "Tuesday"));
+        assert_eq!(shown("", "Gone.").0, "(deleted)");
+        assert_eq!(shown("Same same.", "Same.").1, " same");
+        assert_eq!(shown("Mon.", "Monday.").1, "Mon");
+        assert_eq!(shown("Monday.", "Mon.").1, "Monday");
+        assert_eq!(shown("A sunday.", "A monday.").1, "sunday");
+        assert_eq!(shown("a", "a a").1, "");
+        // A long one starts shortly before the difference.
+        let long = format!("{}ä1 {}", "ü ".repeat(3000), "ö ".repeat(3000));
+        let (text, strong) = shown(&long, &long.replace("ä1", "ä2"));
+        assert_eq!(strong, "ä1");
+        assert!(text.starts_with("… ü") && text.ends_with(" …"));
+        assert!(text.chars().count() < SHOWN_CHARS + 10);
     }
 
     #[test]

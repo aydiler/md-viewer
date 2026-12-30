@@ -200,6 +200,14 @@ impl Bench {
         self.tab().path.clone()
     }
 
+    /// Another program writes `text` to a file, a while ago.
+    fn write_and_rest(&mut self, path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        let file = fs::File::options().append(true).open(path).unwrap();
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        file.set_modified(before).unwrap();
+    }
+
     /// Another program changes the document shown.
     fn agent_writes(&mut self, change: impl Fn(&str) -> String) {
         let path = self.tab().path.clone();
@@ -465,6 +473,27 @@ const SCREENS: &[(&str, bool, Setup)] = &[
         b.tab().content.push_str("more\n");
         let id = b.tab().id;
         b.app.request_unsaved_action(AfterPrompt::CloseTab(id));
+    }),
+    ("changed on disk question", true, |b| {
+        b.edit_block("We open");
+        b.press(Key::Home, Modifiers::NONE);
+        b.type_text("Soon: ");
+        let path = b.tab_path();
+        let text = fs::read_to_string(&path).unwrap();
+        let text = text.replace("We open the **new shop**", "Ana opens the **big shop**");
+        b.write_and_rest(&path, &text.replace("- Ask Ana", "- Ask Ben"));
+        b.press(Key::S, Modifiers::CTRL);
+        b.spot("Keep File's Version");
+    }),
+    ("changed on disk closing", false, |b| {
+        // Both a whole document, longer than there is room for.
+        let tab = &mut b.app.tabs[1];
+        tab.content = "One of my own sentences.\n\n".repeat(60);
+        let (path, id) = (tab.path.clone(), tab.id);
+        b.write_and_rest(&path, &"By someone else.\n\n".repeat(60));
+        b.app.request_unsaved_action(AfterPrompt::CloseTab(id));
+        b.settle();
+        b.spot("Keep File's Version");
     }),
     ("error", true, |b| {
         b.edit_block("We open");

@@ -535,7 +535,7 @@ impl MarkdownApp {
             C::PreviousTab => self.prev_tab(),
             C::Save => {
                 if let Some(tab) = self.tabs.get(self.active_tab) {
-                    self.save_tab_edits(tab.id, ctx);
+                    self.save_tab_edits(tab.id, ctx, true);
                 }
             }
             C::OpenInEditor => {

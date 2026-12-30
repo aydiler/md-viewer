@@ -2532,3 +2532,47 @@ Testing what happens when the user closes the window (devlog 214): Xvfb has no w
 
 **Context:** a line break shown as a space, signs that take no room.
 **Fix:** give the layouter a text of the same bytes and characters (one-byte stand-ins, drawn next to nothing wide). Caret, clicks and selection then need no mapping. `galley.text()` is that text, and egui's double and triple clicks go by it. (devlog 285)
+
+### The keyboard stays on a dialog's button when the next dialog has the same id
+
+**Context:** quitting with several files that changed on disk asks about one after the other. After Enter on "Overwrite", the next question opened with the keyboard still on "Overwrite": a second Enter would have overwritten that file too.
+**Fix:** give each question's `egui::Modal` an id of its own, so its buttons are new ones without the focus: per tab (`devlog 299`), and per question when the same one is asked again after the file changed under it (`Versions::id`, devlog 300).
+
+### A full disk in a test without one
+
+**Fix:** on Linux every write to `/dev/full` fails with "No space left on device". A symbolic link to it, placed where the code writes its temporary file, makes `File::create` open it: no small disk, no root. Never rename or read such a link: reading `/dev/full` does not end. (devlog 299)
+
+### An id made from the path is not the tab's
+
+**Context:** `Tab::id` was a hash of the path. With one file in two tabs, a search by id always found the first: Ctrl+S looked at the wrong one, Close Others dropped the twin's edits, and a "find the tab, ask about it" loop never ended.
+**Fix:** hash a number of the tab with the path (`document_id`). It still changes with the document and comes back on Back, which egui's state per document relies on. (devlog 299)
+
+### Replacing a file somebody is still writing to loses the rest
+
+**Context:** a program writes a file in two parts through one open handle. A rename over the file between them leaves the second part in the old, nameless file.
+**Fix:** before replacing a file that changed since it was read, wait until its modification time is half a second old, and compare its bytes with those read right before the rename. In tests, set the time with `File::set_modified` instead of sleeping. (devlog 300)
+
+### A wait that starts a clock must also stop it
+
+**Context:** "wait at most 3 s" kept the time of its first check. A check that led to nothing (Ctrl+S while a block was open) left the clock running, and the next real wait was over before it began. Clearing the time at the limit instead restarted the clock at the next look of the same save, which waited another 3 s.
+**Fix:** start the clock where the wait is needed, clear it where the wait ends or is put off, and at the limit let the time stay until the file rests. (devlog 300)
+
+### A block about to open is not in the text yet
+
+**Context:** keys typed over a selection are held for the block that opens in the next pass (`InPlace::held`, `open_next`). A close, a quit or a Ctrl+S a frame later closed the block, or found none, and the keys were gone with it.
+**Fix:** `Tab::keys_pending` says so, and `MarkdownApp::typing_in_frame` says that the frame's typed keys still wait for the document's pass, which comes after the keys are read: `request_unsaved_action` holds the action for either (at most a second), Ctrl+S and `finish_saves` wait for them too, and the window's close button counts them as unsaved edits. Keys held in a tab that is not shown cannot arrive: it is not rendered. (devlog 300)
+
+### Ctrl+W in a block deletes the last word
+
+**Context:** egui's `TextEdit` binds Ctrl+W to deleting the previous word, as in Emacs. In an open block the app's Ctrl+W closes the tab and egui deletes the word typed just before, in the same frame; keys typed in the frame of a Ctrl+Q, a Back or the window's close button stay.
+**Fix:** none wanted; a test about keys typed in the frame of a close uses Ctrl+Q. (devlog 300)
+
+### A question has the keyboard, but keys still arrive
+
+**Context:** under the Save / Don't Save question F2 still opened a block, which the save the answer led to closed again.
+**Fix:** where a key opens something, check `unsaved_prompt` and `disk_conflict` first. (devlog 300)
+
+### A block closed and opened again loses the space just typed
+
+**Context:** closing a block trims its end. Merging on Ctrl+S closes the block and opens it again, and "Ana comes. " plus "Then" became "Ana comes.Then".
+**Fix:** `Tab::block_caret` returns what closing drops before the caret, and `go_on_typing` puts it back as a held `Paste` event (a `Text` event of a lone line break is ignored by egui). (devlog 300)

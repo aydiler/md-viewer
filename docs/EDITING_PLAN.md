@@ -13,7 +13,7 @@ Its technical design is not published, as far as a search on 2026-12-22 showed. 
 | Runs as | native Rust program (egui, glow) | web app |
 | The document is | a plain `.md` file on disk | blocks with ids on a server; Markdown for import and export |
 | Editing | the raw text in one `TextEdit`; since devlog 241 also a block in place | blocks, in place |
-| Several people | no; reloads when the file changes | live, with comments and suggestions |
+| Several people or programs | reloads when the file changes; an edit is merged with what another program wrote (devlog 300) | live, with comments and suggestions |
 | History | none | numbered revisions that can be restored |
 
 Live co-editing needs a server and is out of scope.

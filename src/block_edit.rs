@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::time::Instant;
 
 use eframe::egui::{self, text_selection::LabelSelectionState};
@@ -20,7 +21,8 @@ use crate::{
     edit_text::{block_indent, is_table, CodeStyle, EditorText},
     md_edit,
     page_select::{Clicks, PageSelection, Press},
-    ReloadAnchor, Tab,
+    reload_diff::TextChange,
+    OnDisk, ReloadAnchor, SaveFlash, Tab,
 };
 
 /// Undo steps kept per document.
@@ -247,6 +249,49 @@ impl Change {
     }
 }
 
+/// What to do when an edit waiting to be saved and the file's new text
+/// changed the same place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveWanted {
+    /// Say so in the error bar: the block was only left.
+    Quietly,
+    /// Ask which one to keep: Ctrl+S.
+    Asking,
+}
+
+/// Undo and redo steps on their way to another text.
+#[derive(Default)]
+pub(crate) struct Steps {
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+
+/// At most this much text is looked through to carry steps over: each takes
+/// a pass over the whole document.
+const CARRY_BYTES: usize = 20_000_000;
+
+/// `steps`, the last one first to be taken `back` (or made again), moved
+/// from the text `old` to `new`.
+fn carried(steps: &[Change], back: bool, old: &str, new: &str) -> Vec<Change> {
+    let mut texts = (old.to_owned(), new.to_owned());
+    let mut kept = Vec::new();
+    let most = (CARRY_BYTES / old.len().max(1)).max(1);
+    for step in steps.iter().rev().take(most) {
+        let step = if back { step.reversed() } else { step.clone() };
+        let place = TextChange::new(&texts.0, &texts.1).map(step.start);
+        let moved = Change {
+            start: place.offset,
+            ..step.clone()
+        };
+        if !place.exact || !step.apply(&mut texts.0) || !moved.apply(&mut texts.1) {
+            break;
+        }
+        kept.push(if back { moved.reversed() } else { moved });
+    }
+    kept.reverse();
+    kept
+}
+
 /// What a tab keeps for editing in place.
 #[derive(Default)]
 pub(crate) struct InPlace {
@@ -276,6 +321,11 @@ pub(crate) struct InPlace {
     opened: u64,
     /// What went wrong saving, for the error bar.
     error: Option<String>,
+    /// The edits wait to be merged with what another program wrote to the
+    /// file (devlog 300): until no block is open and it is done writing.
+    pub(crate) save_wanted: Option<SaveWanted>,
+    /// Since when that is waited for.
+    pub(crate) writing_since: Option<Instant>,
     /// Last frame showed an open menu.
     pub(crate) busy: bool,
     /// The press now down only dismissed something.
@@ -392,13 +442,33 @@ pub(crate) fn take_typing(events: &mut Vec<egui::Event>, from: usize) -> Vec<egu
     let (typing, others): (Vec<_>, Vec<_>) = events
         .split_off(from.min(events.len()))
         .into_iter()
-        .partition(|event| match event {
-            egui::Event::Key { modifiers, .. } => !modifiers.any() || modifiers.shift_only(),
-            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
-            _ => false,
-        });
+        .partition(types);
     events.extend(others);
     typing
+}
+
+/// Whether `event` types text: a key pressed without Ctrl, Alt or Command
+/// (Shift alone may be held), pasted text, or text from an input method.
+pub(crate) fn types(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Key {
+            modifiers,
+            pressed: true,
+            ..
+        } => !modifiers.any() || modifiers.shift_only(),
+        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
+        _ => false,
+    }
+}
+
+/// The error bar's text when an edit was not written because another program
+/// changed the same place in the file. It goes away once the reader said
+/// which version stays.
+pub(crate) fn changed_on_disk_message(path: &Path) -> String {
+    format!(
+        "{} changed on disk in the same place; your edit is not saved (Ctrl+S asks which version to keep)",
+        path.display()
+    )
 }
 
 /// Take every key from the frame's events, shortcuts too: for a block that is
@@ -614,13 +684,22 @@ impl Tab {
             .is_some_and(|block| ctx.memory(|m| m.has_focus(block.id)))
     }
 
+    /// Keys typed are on their way into a block: one is about to open, or the
+    /// open one has no keyboard yet.
+    pub(crate) fn keys_pending(&self) -> bool {
+        self.in_place.open_next.is_some() || !self.in_place.held.is_empty()
+    }
+
     /// Whether the open block is out of view for a moment and has no keyboard:
     /// the keys are still meant for it, not for the page (devlog 278).
+    /// So is one about to open.
     pub(crate) fn block_seeks(&self) -> bool {
-        self.in_place
-            .block
-            .as_ref()
-            .is_some_and(|block| !block.had_focus && block.seen_at.is_some())
+        self.keys_pending()
+            || self
+                .in_place
+                .block
+                .as_ref()
+                .is_some_and(|block| !block.had_focus && block.seen_at.is_some())
     }
 
     pub(crate) fn can_undo_in_place(&self) -> bool {
@@ -748,23 +827,39 @@ impl Tab {
     }
 
     /// Write the file after a change made in place, when `clean`: it held
-    /// the text from before, and still does.
+    /// the text from before. If it does not any more, the two are merged once
+    /// the app is not in the middle of this pass (`MarkdownApp::finish_saves`).
     fn write_in_place(&mut self, clean: bool) {
-        if !clean || !self.has_unsaved_edits() {
+        let waits = self.in_place.save_wanted.is_some();
+        if !(clean || waits) || !self.has_unsaved_edits() {
             return;
         }
         let path = self.path.display().to_string();
-        let failed = match fs::read(&self.path) {
-            Ok(on_disk) if on_disk != self.saved_content.as_bytes() => Some(format!(
-                "{path} changed on disk; your edit is not saved (Ctrl+S overwrites the file)"
-            )),
-            Ok(_) => self
-                .save_to_disk()
-                .err()
-                .map(|error| format!("Unable to save {path}: {error}")),
-            Err(error) => Some(format!("Unable to read {path}: {error}")),
+        let failed = match self.on_disk() {
+            Ok(OnDisk::Other(_)) => {
+                self.in_place.save_wanted.get_or_insert(SaveWanted::Quietly);
+                return;
+            }
+            Ok(OnDisk::Gone) => Some(format!("Unable to read {path}: it is gone")),
+            Ok(OnDisk::Same(seen)) => match self.save_over(&seen) {
+                Ok(true) => None,
+                // Written to by another program this very moment.
+                Ok(false) => {
+                    self.in_place.save_wanted.get_or_insert(SaveWanted::Quietly);
+                    return;
+                }
+                Err(error) => Some(format!("Unable to save {path}: {error}")),
+            },
+            Err(error) => Some(error),
         };
-        self.save_flash = Some((failed.is_none(), Instant::now()));
+        self.in_place.save_wanted = None;
+        self.in_place.writing_since = None;
+        let flash = if failed.is_none() {
+            SaveFlash::Saved
+        } else {
+            SaveFlash::Failed
+        };
+        self.save_flash = Some((flash, Instant::now()));
         if failed.is_some() {
             self.in_place.error = failed;
         }
@@ -829,6 +924,48 @@ impl Tab {
         self.clear_page_selection();
         self.in_place.undo.clear();
         self.in_place.redo.clear();
+        self.in_place.save_wanted = None;
+        self.in_place.writing_since = None;
+    }
+
+    /// The undo and redo steps for `new`, into which another program's
+    /// changes to the text shown were merged. Those whose place it changed,
+    /// and the ones before them, are dropped.
+    pub(crate) fn steps_after(&self, new: &str) -> Steps {
+        if self.in_place.steps_fit != egui::util::hash(&self.content) {
+            return Steps::default();
+        }
+        Steps {
+            undo: carried(&self.in_place.undo, true, &self.content, new),
+            redo: carried(&self.in_place.redo, false, &self.content, new),
+        }
+    }
+
+    /// Take the steps `steps_after` gave for the text shown now.
+    pub(crate) fn take_steps(&mut self, steps: Steps) {
+        self.in_place.undo = steps.undo;
+        self.in_place.redo = steps.redo;
+        self.in_place.steps_fit = egui::util::hash(&self.content);
+    }
+
+    /// Where the caret of the open block will be in the document once the
+    /// block is closed, and the spaces and blank lines before it which
+    /// closing drops. `None` for an empty block, of which nothing is left.
+    pub(crate) fn block_caret(&self, ctx: &egui::Context) -> Option<(usize, String)> {
+        let block = self.in_place.block.as_ref()?;
+        let caret = block.caret_byte(ctx)?;
+        let end = block.draft.trim_end().len();
+        let dropped = block.draft.get(end..caret).unwrap_or_default();
+        (end > 0).then(|| (block.range.start + caret.min(end), dropped.to_owned()))
+    }
+
+    /// Open the block at `at` in the next pass, with `typed` in it first.
+    pub(crate) fn go_on_typing(&mut self, at: usize, typed: String) {
+        self.in_place.open_next = Some(at);
+        self.in_place.held.clear();
+        if !typed.is_empty() {
+            self.in_place.held.push(egui::Event::Paste(typed));
+        }
     }
 
     /// Start the parse a change made in place waits for, and take a save's
@@ -837,6 +974,10 @@ impl Tab {
         if self.in_place.parse_wanted && self.pending_edit_parse.is_none() {
             self.in_place.parse_wanted = false;
             self.start_edit_parse(ctx);
+        }
+        if self.in_place.save_wanted.is_some() && !self.edits_block() {
+            // `MarkdownApp::finish_saves` comes before the page.
+            ctx.request_repaint_after(crate::WRITING_POLL);
         }
         self.in_place.error.take()
     }
@@ -854,7 +995,9 @@ impl Tab {
         let mut opened = false;
         if let Some(at) = self.in_place.open_next.take() {
             // The page shows what the removal left now.
-            let held = std::mem::take(&mut self.in_place.held);
+            let mut held = std::mem::take(&mut self.in_place.held);
+            // Typed before the block is there again.
+            held.extend(ui.input_mut(|i| take_typing(&mut i.events, 0)));
             if self.open_block(at, BlockPick::At, Caret::At(at)) {
                 self.in_place.held = held;
                 opened = true;

@@ -29,6 +29,7 @@ A fast Markdown viewer and editor for Linux, Windows and macOS. It shows a file 
 ### Follow a file while it changes
 - **Live reload** - When another program saves the file, the page updates and the text you are reading stays where it is
 - **Changes marked** - A bar stands beside what changed, dots show it in the outline and on tabs in the background, and F7 goes from change to change
+- **Merged with other programs** - A paragraph you edit while another program changes the file is merged with its version when you leave it; md-viewer asks only when both changed the same sentence
 
 *Another program saved the file: green bars mark what changed, green dots the headings above it, and a click on "3 changes" goes from one to the next*
 

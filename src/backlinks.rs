@@ -28,7 +28,7 @@ use regex::Regex;
 
 use crate::folder_search::{excerpt_with, shown_path};
 use crate::{
-    resolve_local_link_path, resolve_wikilink, split_wikilink, FolderNotes, NoteIndex,
+    resolve_local_link_path, resolve_wikilink, save_file, split_wikilink, FolderNotes, NoteIndex,
     HEADING_SCAN_MAX_BYTES,
 };
 
@@ -404,7 +404,7 @@ pub(crate) fn link_mentions(content: &str, links: &[MentionLink]) -> Option<Stri
 }
 
 /// Turn the mentions into wikilinks in the note at `path`, on disk: read,
-/// check, write a temporary file beside it and rename it over the note.
+/// check and replace it (`save_file::replace_file`).
 pub(crate) fn write_mention_link(path: &Path, links: &[MentionLink]) -> Result<(), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let content =
@@ -412,13 +412,8 @@ pub(crate) fn write_mention_link(path: &Path, links: &[MentionLink]) -> Result<(
     let linked = link_mentions(&content, links).ok_or_else(|| {
         format!("{name} changed since it was searched; its mentions are searched again")
     })?;
-    let tmp = PathBuf::from(format!("{}.mdv-tmp-{}", path.display(), std::process::id()));
-    std::fs::write(&tmp, linked).map_err(|error| format!("Unable to write {name}: {error}"))?;
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Unable to write {name}: {error}"));
-    }
-    Ok(())
+    save_file::replace_file(path, &linked)
+        .map_err(|error| format!("Unable to write {name}: {error}"))
 }
 
 /// The row for the link or mention at `range` of `content`, a note at
@@ -1237,6 +1232,36 @@ mod tests {
         let after = scan(&root, &paths, "plan.md");
         assert_eq!(rows(&after).len(), 3, "three links from log.md");
         assert!(after.mentions.is_empty());
+    }
+
+    /// A note only its owner may read stays so, and a note that cannot be
+    /// written stays as it is, alone in its folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linking_a_mention_keeps_the_permissions_and_survives_a_full_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let text = "The plan starts.\n";
+        let (root, paths) = folder("link-private", &[("log.md", text), ("plan.md", "# Plan\n")]);
+        let note = &paths[0];
+        std::fs::set_permissions(note, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mention = scan(&root, &paths, "plan.md").mentions[0].link.clone();
+        let mention = [mention.unwrap()];
+
+        // Every write to `/dev/full` fails as on a full disk.
+        let temp = save_file::temp_path(note);
+        std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
+        assert!(write_mention_link(note, &mention).is_err());
+        assert_eq!(std::fs::read_to_string(note).unwrap(), text);
+        assert!(temp.symlink_metadata().is_err(), "left behind");
+
+        write_mention_link(note, &mention).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(note).unwrap(),
+            "The [[plan]] starts.\n"
+        );
+        let mode = std::fs::metadata(note).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
