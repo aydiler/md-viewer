@@ -27725,6 +27725,22 @@ mod tests {
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
+    /// The undo step moves with the text when the other program's change is
+    /// above the reader's edit.
+    #[test]
+    fn ctrl_z_after_a_merge_above_the_edit_takes_the_edit_back() {
+        let theirs = IN_PLACE.replace("# Title", "# New title\n\nIntro.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-undo-above", &theirs);
+        in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+        app_frame(&ctx, &mut app, vec![]);
+        let both = theirs.replace("First one.", "First one.abc");
+        assert_eq!(saved_text(&document, &app), both);
+        in_place_key(&ctx, &mut app, egui::Key::Z, true);
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(saved_text(&document, &app), theirs);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
     #[test]
     fn closing_and_quitting_merge_without_a_question() {
         let (theirs, both) = in_place_by_other();
@@ -27804,6 +27820,60 @@ mod tests {
         assert_eq!(saved_text(&document, &app), both);
         // The next wait begins anew.
         assert_eq!(app.tabs[0].in_place.writing_since, None);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A close that waited goes on to the Save question when the save fails
+    /// after the wait, as a close does whose save fails at once.
+    #[test]
+    fn a_waiting_close_asks_when_the_save_fails_after_the_wait() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-fail", &theirs);
+        app.tabs[0].in_place.save_wanted = Some(SaveWanted::Quietly);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert!(app.held_action.is_some(), "it waits");
+        assert_eq!(app.unsaved_prompt, None);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.unsaved_prompt,
+            Some(AfterPrompt::CloseTab(app.tabs[0].id))
+        );
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    /// A wait that ends in the question is over: the next one starts anew.
+    #[test]
+    fn a_wait_that_ends_in_a_question_is_over() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-ask", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].in_place.writing_since.is_some());
+        app.tabs[0].in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.disk_conflict.is_some(), "asked");
+        assert_eq!(app.tabs[0].in_place.writing_since, None, "the wait is over");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// A wait put off, because nothing is unsaved any more, is over.
+    #[test]
+    fn a_wait_put_off_is_over() {
+        let (theirs, _) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-wait-off", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].in_place.writing_since.is_some());
+        // The edit is taken back meanwhile, as Ctrl+Z in the block does.
+        let saved = app.tabs[0].saved_content.clone();
+        app.tabs[0].content = saved;
+        app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.tabs[0].in_place.save_wanted, None);
+        assert_eq!(app.tabs[0].in_place.writing_since, None, "the wait is over");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
@@ -28051,7 +28121,8 @@ mod tests {
         app.tabs[1].content = "One, mine.\n\nTwo.\n".to_owned();
         write_by_other(&other, "One.\n\nTwo, theirs.\n");
         write_all_the_time(&other);
-        app.save_then(AfterPrompt::CloseTab(app.tabs[1].id));
+        in_place_key(&ctx, &mut app, egui::Key::W, true);
+        assert_eq!(app.tabs.len(), 2, "it waits");
         app.active_tab = 0;
         app_frame(&ctx, &mut app, vec![]);
         in_place_type(&ctx, &mut app, "First", "abc");
@@ -28274,6 +28345,26 @@ mod tests {
                 let _ = fs::remove_dir_all(document.parent().unwrap());
             }
         }
+    }
+
+    /// A key that changed the text just under the question makes its versions
+    /// stale: the answer writes none of them, and it is asked anew.
+    #[test]
+    fn an_answer_writes_nothing_over_text_changed_under_the_question() {
+        let theirs = IN_PLACE.replace("First one.", "First, theirs.");
+        let (document, ctx, mut app) = app_changed_by_both("merge-stale", &theirs);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.disk_conflict.is_some());
+        app.tabs[0].content.push_str("Typed just before.\n");
+        answer_conflict(&ctx, &mut app, ConflictChoice::Mine);
+        assert_eq!(
+            fs::read_to_string(&document).unwrap(),
+            theirs,
+            "not written"
+        );
+        app_frame(&ctx, &mut app, vec![]);
+        assert!(app.disk_conflict.is_some(), "asked anew");
+        let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
     /// A deleted file is not made again by leaving a block.
