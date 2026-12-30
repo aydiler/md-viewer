@@ -18,7 +18,7 @@
 | Ctrl+P | Quick open: go to a file in the open folder by name, or a heading with `#` |
 | Ctrl+O | Open files, each in a tab of its own (several can be picked) |
 | Ctrl+E | Switch between Preview (read only) and Edit |
-| Ctrl+S | Save an edit that could not be saved by itself (asks first when the file changed on disk) |
+| Ctrl+S | Save an edit now, merged with what another program changed in the file (asks about a place both changed) |
 | Ctrl+Shift+Enter | Open the active file in a text editor (`$VISUAL`, else the system's) |
 | Ctrl+Shift+P | Print: open the document in the browser with its print dialog |
 | F5 | Toggle file watching |
@@ -57,7 +57,7 @@ In Edit, click a paragraph, heading, list or other block to change its Markdown 
 | Delete, Ctrl+X, typing, Ctrl+V | Remove or replace what is selected |
 | Ctrl+C | Copy it as Markdown |
 | Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | With no block open, or nothing typed in it yet: undo / redo the last edit |
-| Ctrl+S | Save an edit that could not be saved by itself (asks first when the file changed on disk) |
+| Ctrl+S | Save an edit now, merged with what another program changed in the file (asks about a place both changed) |
 
 ## Selecting in Preview
 

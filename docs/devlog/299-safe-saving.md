@@ -22,6 +22,8 @@ Four faults in how files are saved, and the tests saving lacked. 24 mistakes pla
 
 ## The question
 
+*Replaced the same day: the two versions are merged now, and the question is only about a place both changed (devlog 300).*
+
 "notes.md has changed on disk. Which version do you want to keep?", with a line on what each answer loses.
 
 - Ctrl+S always asks when the file changed, also when the error bar has said so before. "Load Other Version" shows the file's text.
