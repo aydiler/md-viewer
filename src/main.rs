@@ -4170,7 +4170,6 @@ fn save_edits(tab: &mut Tab, searched: bool, search: &mut SearchState) -> Result
                 tab.in_place.save_wanted = wanted;
                 return Ok(SaveStep::Wait);
             }
-            tab.in_place.writing_since = None;
             tab.saved_in_place();
             return Ok(SaveStep::Saved);
         }
@@ -5420,6 +5419,8 @@ impl Tab {
         let saved = save_file::replace(&self.path, &self.content, holds)?;
         if saved {
             self.saved_content = self.content.clone();
+            // The write went through: any wait for the file is over.
+            self.in_place.writing_since = None;
         }
         Ok(saved)
     }
@@ -28046,6 +28047,12 @@ mod tests {
         assert_eq!(tab.in_place.writing_since, None);
         write_all_the_time(&document);
         assert!(tab.is_written_to(), "the next write is waited for anew");
+        // Past the limit a save goes through, and ends the wait.
+        tab.in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        assert!(!tab.is_written_to());
+        let same = OnDisk::Same(tab.content.as_bytes().to_vec());
+        assert!(tab.save_as_found(same).unwrap());
+        assert_eq!(tab.in_place.writing_since, None, "ended by the save");
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
