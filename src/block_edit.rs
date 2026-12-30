@@ -674,12 +674,17 @@ impl Tab {
             .is_some_and(|block| ctx.memory(|m| m.has_focus(block.id)))
     }
 
+    /// Keys typed are on their way into a block: one is about to open, or the
+    /// open one has no keyboard yet.
+    pub(crate) fn keys_pending(&self) -> bool {
+        self.in_place.open_next.is_some() || !self.in_place.held.is_empty()
+    }
+
     /// Whether the open block is out of view for a moment and has no keyboard:
     /// the keys are still meant for it, not for the page (devlog 278).
     /// So is one about to open.
     pub(crate) fn block_seeks(&self) -> bool {
-        let opens = self.in_place.open_next.is_some() || !self.in_place.held.is_empty();
-        opens
+        self.keys_pending()
             || self
                 .in_place
                 .block

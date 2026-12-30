@@ -4030,12 +4030,23 @@ fn unsaved_prompt_text(names: &[String], action: AfterPrompt) -> String {
     }
 }
 
-/// An action that waits until another program is done writing to a file.
+/// What a held action waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    /// Another program is writing to a file.
+    File,
+    /// Typed keys are on their way into a block, since then.
+    Keys(Instant),
+}
+
+/// An action that waits until another program is done writing to a file, or
+/// the keys typed are in their block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeldAction {
     action: AfterPrompt,
     /// The reader chose Save already.
     save: bool,
+    waiting: Waiting,
 }
 
 /// A tab whose unsaved edits and what another program wrote to its file
@@ -4139,6 +4150,8 @@ const WRITING_REST: Duration = Duration::from_millis(500);
 const WRITING_MOST: Duration = Duration::from_secs(3);
 /// How soon to look again.
 const WRITING_POLL: Duration = Duration::from_millis(100);
+/// Keys typed reach their block within a few frames: not longer is waited.
+const KEYS_MOST: Duration = Duration::from_secs(1);
 
 /// Save the edits of `tab`. If another program changed the file meanwhile,
 /// both changes are merged and the tab shows them, unless the reader must be
@@ -9626,12 +9639,22 @@ impl MarkdownApp {
 
     /// Run `action` now when it loses no unsaved edits, else hold it behind
     /// the Save / Don't Save / Cancel question (devlog 214), or for a single
-    /// document that changed on disk the question which version stays.
+    /// document that changed on disk the question which version stays. Keys
+    /// still on their way into a block are saved with it: `action` waits for
+    /// them a few frames first.
     fn request_unsaved_action(&mut self, action: AfterPrompt) {
-        self.tabs.iter_mut().for_each(Tab::close_block);
         self.unsaved_prompt = None;
         self.disk_conflict = None;
         self.held_action = None;
+        // Only the tab shown can take them.
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::keys_pending)
+        {
+            return self.hold_for_keys(action);
+        }
+        self.tabs.iter_mut().for_each(Tab::close_block);
         self.go_on_with(action);
     }
 
@@ -9679,19 +9702,60 @@ impl MarkdownApp {
 
     /// Try `action` again soon: another program may be writing to a file.
     fn hold(&mut self, action: AfterPrompt, save: bool) {
-        self.held_action = Some(HeldAction { action, save });
+        self.held_action = Some(HeldAction {
+            action,
+            save,
+            waiting: Waiting::File,
+        });
         self.egui_ctx.request_repaint_after(WRITING_POLL);
+    }
+
+    /// Try `action` again once the keys typed are in their block: a block is
+    /// not closed over keys still on their way.
+    fn hold_for_keys(&mut self, action: AfterPrompt) {
+        self.held_action = Some(HeldAction {
+            action,
+            save: false,
+            waiting: Waiting::Keys(Instant::now()),
+        });
+        self.egui_ctx.request_repaint();
     }
 
     /// Save the edits that waited for another program to be done writing,
     /// or for the end of the pass they were made in, and go on with an action
     /// that did. Not while a block is open: its text would change under the
-    /// reader's hands.
+    /// reader's hands. A block Ctrl+S was pressed in is closed for the save
+    /// and opened again once the file is not written to.
     fn finish_saves(&mut self) {
         if self.disk_conflict.is_some() {
             return;
         }
-        if let Some(HeldAction { action, save }) = self.held_action.take() {
+        if let Some(
+            held @ HeldAction {
+                action,
+                save,
+                waiting,
+            },
+        ) = self.held_action.take()
+        {
+            match waiting {
+                Waiting::Keys(since) => {
+                    // Only the tab shown can take them.
+                    if self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(Tab::keys_pending)
+                        && since.elapsed() < KEYS_MOST
+                    {
+                        self.held_action = Some(held);
+                        self.egui_ctx.request_repaint();
+                        return;
+                    }
+                    // In: it starts over, and the blocks are closed with them.
+                    return self.request_unsaved_action(action);
+                }
+                Waiting::File => {}
+            }
             let unsaved = unsaved_tabs_for(&self.tabs, action);
             let elsewhere = match action {
                 AfterPrompt::History { tab, .. } => {
@@ -9702,9 +9766,9 @@ impl MarkdownApp {
             if !elsewhere && !unsaved.iter().any(|&index| self.tabs[index].edits_block()) {
                 // It saves the edits it would lose itself.
                 return if save {
-                    self.save_then(action);
+                    self.save_then(action)
                 } else {
-                    self.go_on_with(action);
+                    self.go_on_with(action)
                 };
             }
             // The reader went on meanwhile, to another tab or typing: only
@@ -9714,19 +9778,32 @@ impl MarkdownApp {
                 wanted.get_or_insert(SaveWanted::Quietly);
             }
         }
+        let ctx = self.egui_ctx.clone();
         for index in 0..self.tabs.len() {
             let tab = &mut self.tabs[index];
-            // Nor with a block about to open: it is found by its place.
-            let typing = tab.edits_block() || tab.in_place.open_next.is_some();
-            let Some(wanted) = tab.in_place.save_wanted.filter(|_| !typing) else {
+            let Some(wanted) = tab.in_place.save_wanted else {
                 continue;
             };
-            if tab.has_unsaved_edits() {
-                self.save_tab(index, wanted);
-            } else {
+            if !tab.has_unsaved_edits() {
                 tab.in_place.save_wanted = None;
                 tab.in_place.writing_since = None;
+                continue;
             }
+            // Keys on their way into a block are not merged past.
+            if tab.keys_pending() {
+                continue;
+            }
+            if tab.edits_block() {
+                if wanted == SaveWanted::Asking {
+                    let id = tab.id;
+                    self.save_tab_edits(id, &ctx, true);
+                    if self.disk_conflict.is_some() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            self.save_tab(index, wanted);
             if self.disk_conflict.is_some() {
                 // One question at a time.
                 return;
@@ -10056,7 +10133,8 @@ impl MarkdownApp {
 
     /// Ctrl+S: writes the text of the tab `id` when it has unsaved changes.
     /// `last` in the frame, after the document took its keys: a block that
-    /// must be closed for the save is left alone before that.
+    /// must be closed for the save is left alone before that, as are keys
+    /// still on their way into one. `finish_saves` does the rest later.
     fn save_tab_edits(&mut self, id: egui::Id, ctx: &egui::Context, last: bool) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -10069,18 +10147,21 @@ impl MarkdownApp {
         let asked = self.unsaved_prompt.is_some()
             || self.disk_conflict.is_some()
             || self.held_action.is_some();
-        ctx.request_repaint();
         let mut before = None;
         if matches!(tab.on_disk(), Ok(OnDisk::Other(_))) {
-            let typing = tab.edits_block() || tab.in_place.open_next.is_some();
-            if asked || (typing && !last) {
+            if asked || (!last && (tab.edits_block() || tab.keys_pending())) {
+                return;
+            }
+            if tab.keys_pending() {
+                // Once they are in the block.
+                tab.in_place.save_wanted = Some(SaveWanted::Asking);
                 return;
             }
             if tab.edits_block() {
                 if tab.is_written_to() {
-                    // Once the block is left. The wait begins then.
+                    // Once the file is not written to it.
                     tab.in_place.save_wanted = Some(SaveWanted::Asking);
-                    tab.in_place.writing_since = None;
+                    ctx.request_repaint_after(WRITING_POLL);
                     return;
                 }
                 let caret = tab.block_caret(ctx);
@@ -10088,6 +10169,7 @@ impl MarkdownApp {
                 before = caret.zip(Some(tab.content.clone()));
             }
         }
+        ctx.request_repaint();
         let change = self.save_tab(index, SaveWanted::Asking);
         let tab = &mut self.tabs[index];
         if let Some(((caret, dropped), text)) = before.filter(|_| !tab.has_unsaved_edits()) {
@@ -14988,10 +15070,18 @@ impl eframe::App for MarkdownApp {
         // The window's close button (and any other close request): with
         // unsaved edits it waits for the reader's answer (devlog 214).
         let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing {
+        // Keys typed are saved with their block: it is not closed over them.
+        let settling = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::keys_pending);
+        if closing && !settling {
             self.tabs.iter_mut().for_each(Tab::close_block);
         }
-        if closing && !self.quit_confirmed && self.tabs.iter().any(Tab::has_unsaved_edits) {
+        if closing
+            && !self.quit_confirmed
+            && (settling || self.tabs.iter().any(Tab::has_unsaved_edits))
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request_quit();
         }
@@ -27618,6 +27708,88 @@ mod tests {
         file.set_modified(soon).unwrap();
     }
 
+    /// Ctrl+S in an open block whose file is written to right now: the block
+    /// stays until the file rests, then is closed for the merge and opened
+    /// again. The wait has an end.
+    #[test]
+    fn ctrl_s_in_a_block_waits_for_the_file_and_then_merges() {
+        let (theirs, both) = in_place_by_other();
+        let (document, ctx, mut app) = app_changed_by_both("merge-since", &theirs);
+        write_all_the_time(&document);
+        in_place_key(&ctx, &mut app, egui::Key::S, true);
+        assert!(app.tabs[0].edits_block(), "typing goes on");
+        assert!(matches!(
+            app.tabs[0].in_place.save_wanted,
+            Some(SaveWanted::Asking)
+        ));
+        assert_eq!(fs::read_to_string(&document).unwrap(), theirs);
+        // A file written to for that long is not waited for longer.
+        app.tabs[0].in_place.writing_since = Instant::now().checked_sub(WRITING_MOST);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.tabs[0].edits_block(), "opened again");
+        assert!(app.tabs[0].content.contains("First one.abc"));
+        assert_eq!(saved_text(&document, &app), both);
+        // The next wait begins anew.
+        assert_eq!(app.tabs[0].in_place.writing_since, None);
+        let _ = fs::remove_dir_all(document.parent().unwrap());
+    }
+
+    /// Keys typed over a selection are still on their way into the block
+    /// when Ctrl+S, Ctrl+W or Ctrl+Q comes in the same frame: they are saved
+    /// too.
+    #[test]
+    fn keys_on_their_way_into_a_block_are_saved_with_it() {
+        let (theirs, _) = in_place_by_other();
+        for key in [egui::Key::S, egui::Key::W, egui::Key::Q] {
+            let name = format!("merge-on-their-way-{key:?}");
+            let (document, ctx, mut app) = in_place_app(&name, IN_PLACE);
+            let from = page_spot(&app, IN_PLACE.find("First").unwrap());
+            let to = page_spot(&app, IN_PLACE.find("one.").unwrap());
+            page_drag(&ctx, &mut app, from, to);
+            assert!(app.tabs[0].page_selection().is_some());
+            // Not reloaded: the watcher is late.
+            write_by_other(&document, &theirs);
+            let mut events = typed_keys("Hel");
+            events.push(key_event(key, true, egui::Modifiers::CTRL));
+            app_frame(&ctx, &mut app, events);
+            app_frame(&ctx, &mut app, typed_keys("lo again"));
+            for _ in 0..4 {
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            // "First " typed over is "Hel", before "one.". Typed after Ctrl+W
+            // or Ctrl+Q is not saved, as after any close; Ctrl+S opens the
+            // block again, and "lo again" goes into it.
+            let typed = theirs.replace(
+                "First one.",
+                if key == egui::Key::S {
+                    "Hello againone."
+                } else {
+                    "Helone."
+                },
+            );
+            if key == egui::Key::S {
+                // Saved once the keys were in. Typed after that is an edit of
+                // the block opened again, saved when it is left.
+                assert!(
+                    app.tabs[0].edits_block(),
+                    "opened again where the caret was"
+                );
+                assert_eq!(
+                    fs::read_to_string(&document).unwrap(),
+                    theirs.replace("First one.", "Helone.")
+                );
+                in_place_key(&ctx, &mut app, egui::Key::Escape, false);
+                app_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(fs::read_to_string(&document).unwrap(), typed, "{key:?}");
+            assert_eq!(app.tabs.is_empty(), key == egui::Key::W, "{key:?}");
+            assert_eq!(app.quit_confirmed, key == egui::Key::Q, "{key:?}");
+            let _ = fs::remove_dir_all(document.parent().unwrap());
+        }
+    }
+
     /// A question has the keyboard: F2 opens no block under it, which the
     /// save it leads to would close.
     #[test]
@@ -27632,7 +27804,6 @@ mod tests {
 
         let (document, ctx, mut app) = app_with_disk_conflict("question-f2-disk");
         in_place_key(&ctx, &mut app, egui::Key::S, true);
-        assert_eq!(app.tabs[0].in_place.writing_since, None);
         assert!(app.disk_conflict.is_some());
         in_place_key(&ctx, &mut app, egui::Key::F2, false);
         assert!(!app.tabs[0].edits_block());
@@ -27674,23 +27845,6 @@ mod tests {
         assert!(!tab.save_as_found(OnDisk::Gone).unwrap());
         assert_eq!(fs::read_to_string(&document).unwrap(), THEIRS);
         assert!(tab.has_unsaved_edits());
-        let _ = fs::remove_dir_all(document.parent().unwrap());
-    }
-
-    /// A wait begins when the block is left, not with a Ctrl+S long before.
-    #[test]
-    fn a_ctrl_s_while_typing_does_not_use_up_the_wait() {
-        let (theirs, _) = in_place_by_other();
-        let (document, ctx, mut app) = app_changed_by_both("merge-since", &theirs);
-        write_all_the_time(&document);
-        in_place_key(&ctx, &mut app, egui::Key::S, true);
-        assert_eq!(app.tabs[0].in_place.writing_since, None);
-        assert!(app.tabs[0].in_place.save_wanted.is_some());
-        // Nor does one that found nothing to wait for any more.
-        app.tabs[0].in_place.writing_since = Some(Instant::now());
-        fs::write(&document, IN_PLACE).unwrap();
-        in_place_key(&ctx, &mut app, egui::Key::S, true);
-        assert_eq!(app.tabs[0].in_place.writing_since, None);
         let _ = fs::remove_dir_all(document.parent().unwrap());
     }
 
